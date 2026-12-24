@@ -33,7 +33,7 @@ struct PhoneBoardScreen: View {
     let onSubmit: (String, String, String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (String, String, String) -> Void
     let onOpen: (RemiSessionSummary) -> Void
-    let onSend: (RemiSessionSummary, String) async -> Bool
+    let onSend: (RemiSessionSummary, SessionSendIntent) async -> Bool
     /// Whether a connected machine can start a session; without one the plus gives way to Add
     /// machine, as on the Inbox.
     let canCreateSession: Bool
@@ -377,8 +377,8 @@ struct PhoneBoardScreen: View {
             draft: sessionDraft(session),
             focus: $focus,
             onOpen: { onOpen(session) },
-            onSend: { text in
-                let sent = await onSend(session, text)
+            onSend: { intent in
+                let sent = await onSend(session, intent)
                 if sent {
                     interactions[key] = Date()
                     // Straight on to the next card, so a run of commands is type, send, type.

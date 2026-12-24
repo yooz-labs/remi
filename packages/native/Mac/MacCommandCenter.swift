@@ -21,7 +21,7 @@ struct MacCommandCenter: View {
     let onSubmit: (_ machineID: String, _ sessionID: String, _ questionID: String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (_ machineID: String, _ sessionID: String, _ questionID: String) -> Void
     let onOpen: (RemiSessionSummary) -> Void
-    let onSend: (RemiSessionSummary, String) async -> Bool
+    let onSend: (RemiSessionSummary, SessionSendIntent) async -> Bool
     /// Requests structured chat metadata for the tile's session.
     var onPrepareComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Reconnects structured chat for the tile's session.
@@ -387,8 +387,8 @@ struct MacCommandCenter: View {
             draft: sessionDraft(session),
             focus: $focus,
             onOpen: { onOpen(session) },
-            onSend: { text in
-                let sent = await onSend(session, text)
+            onSend: { intent in
+                let sent = await onSend(session, intent)
                 if sent {
                     interactions[key] = Date()
                     // Straight on to the next tile, so a run of commands is type, Return, type.

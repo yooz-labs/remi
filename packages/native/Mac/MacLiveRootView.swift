@@ -250,16 +250,7 @@ struct MacLiveRootView: View {
                                     cancel: true
                                 )
                             },
-                            onSend: { content in
-                                let binding = store.machine(withIdentifier: session.machineID)?.sessions
-                                    .first { $0.sessionId == session.id }?.claudeSessionId
-                                return await store.sendChat(
-                                    machineID: session.machineID,
-                                    sessionId: session.id,
-                                    content: content,
-                                    claudeSessionId: binding
-                                )
-                            },
+                            onSend: { await send($0, to: session) },
                             onDismissOutgoing: { id in
                                 store.dismissOutgoing(presentationID: id)
                             },
@@ -761,7 +752,7 @@ struct MacLiveRootView: View {
             onSubmit: { submitFromInbox(machineID: $0, sessionID: $1, questionID: $2, selections: $3) },
             onCancel: { cancelFromInbox(machineID: $0, sessionID: $1, questionID: $2) },
             onOpen: openFromBoard,
-            onSend: sendFromBoard,
+            onSend: { await send($1, to: $0) },
             onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
             draft: draft(of:),
@@ -795,15 +786,10 @@ struct MacLiveRootView: View {
         preferredCompactColumn = .detail
     }
 
-    private func sendFromBoard(_ session: RemiSessionSummary, _ content: String) async -> Bool {
+    private func send(_ intent: SessionSendIntent, to session: RemiSessionSummary) async -> Bool {
         let binding = store.machine(withIdentifier: session.machineID)?.sessions
             .first { $0.sessionId == session.id }?.claudeSessionId
-        return await store.sendChat(
-            machineID: session.machineID,
-            sessionId: session.id,
-            content: content,
-            claudeSessionId: binding
-        )
+        return await store.send(intent, claudeSessionId: binding)
     }
 
     private var boardRow: some View {

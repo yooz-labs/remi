@@ -15,7 +15,7 @@ struct MacSessionDetail: View {
     let onAnswer: (String, String) -> Void
     let onSubmit: (String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (String) -> Void
-    let onSend: (String) async -> Bool
+    let onSend: (SessionSendIntent) async -> Bool
     let onDismissOutgoing: (String) -> Void
     let onResume: (() -> Void)?
     let onTerminate: () -> Void
@@ -66,7 +66,7 @@ struct MacSessionDetail: View {
         onAnswer: @escaping (String, String) -> Void = { _, _ in },
         onSubmit: @escaping (String, [RemiQuestionStepSelection]) -> Void = { _, _ in },
         onCancel: @escaping (String) -> Void = { _ in },
-        onSend: @escaping (String) async -> Bool = { _ in true },
+        onSend: @escaping (SessionSendIntent) async -> Bool = { _ in true },
         onDismissOutgoing: @escaping (String) -> Void = { _ in },
         onResume: (() -> Void)? = nil,
         onTerminate: @escaping () -> Void = {},

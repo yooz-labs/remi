@@ -76,6 +76,17 @@ final class UnifiedComposerController {
     enum Settlement: Sendable, Equatable {
         case result(ComposerOutcome)
         case lostWhileQueued
+        /// Nothing was written, because the stored device key is not the proven one any more.
+        case deviceKeyUnproven
+
+        /// Why nothing of the message was written. Nil when it was taken, or when nobody can say.
+        var refusal: ComposerNotice? {
+            switch self {
+            case .result(.refused(let code)): .refused(code)
+            case .deviceKeyUnproven: .deviceKeyUnproven
+            case .result, .lostWhileQueued: nil
+            }
+        }
 
         var isQueued: Bool {
             if case .result(.accepted(.queued, _)) = self { return true }
@@ -209,7 +220,7 @@ enum ComposerBlock: Sendable, Equatable {
         case .result(.uncertain(let code)): self = .unknown(code)
         case .result(.refused(.sequence)): self = .sequence
         case .lostWhileQueued: self = .lostWhileQueued
-        case .result: return nil
+        case .result, .deviceKeyUnproven: return nil
         }
     }
 }

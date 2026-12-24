@@ -217,7 +217,7 @@ public final class RemiSessionSendController {
         draft: SessionDraft,
         hasConfirmedImageDraft: Bool,
         preserveText: Bool = false,
-        onSend: @escaping (String) async -> Bool
+        onSend: @escaping (SessionSendIntent) async -> Bool
     ) -> Bool {
         let promptWaiting: Bool
         if case .liveMain(let waiting) = state { promptWaiting = waiting } else { return false }
@@ -233,16 +233,15 @@ public final class RemiSessionSendController {
             ) else { return false }
             content = prepared
         }
-        guard !isSending else { return false }
+        guard !isSending, let intent = draft.beginSend(content) else { return false }
 
-        let submitted = draft.beginSend()
         isSending = true
         sendFailed = false
 
         inFlightTask = Task { @MainActor [weak self] in
-            let sent = await onSend(content)
+            let sent = await onSend(intent)
             // Only the exact submitted revision leaves the draft, also when this screen is gone.
-            if sent { draft.clear(ifUntouchedSince: submitted) }
+            draft.endSend(intent, taken: sent)
             guard let self else { return }
             if !sent {
                 self.sendFailed = true
@@ -281,7 +280,7 @@ public struct RemiSessionInteractionBar: View {
     private let composer: ComposerPresentation?
     private let structuredChat: StructuredChatComposerState?
     private let onReconnect: (() -> Void)?
-    private let onSend: (String) async -> Bool
+    private let onSend: (SessionSendIntent) async -> Bool
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
@@ -304,7 +303,7 @@ public struct RemiSessionInteractionBar: View {
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
         sendController: RemiSessionSendController? = nil,
-        onSend: @escaping (String) async -> Bool,
+        onSend: @escaping (SessionSendIntent) async -> Bool,
         onInterrupt: (() -> Void)?
     ) {
         self.draft = draft
@@ -338,7 +337,8 @@ public struct RemiSessionInteractionBar: View {
                         promptWaiting: promptWaiting,
                         isSending: activeSendController.isSending,
                         hasConfirmedImageDraft: hasConfirmedImageDraft(promptWaiting: promptWaiting),
-                        sendDisabled: composer.map { !$0.allowsSend(draft.text) } ?? imageHoldsText,
+                        // Another screen of this session may be the one that sends.
+                        sendDisabled: draft.isSending || (composer.map { !$0.allowsSend(draft.text) } ?? imageHoldsText),
                         atLatest: atLatest,
                         onJumpToLatest: onJumpToLatest,
                         onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting),
@@ -350,7 +350,7 @@ public struct RemiSessionInteractionBar: View {
                     if let composer, !promptWaiting {
                         RemiComposerSentence(composer: composer, onReconnect: onReconnect)
                     }
-                    if structuredChat == .ready, !promptWaiting, !imageHoldsText, !activeSendController.isSending,
+                    if structuredChat == .ready, !promptWaiting, !imageHoldsText, !draft.isSending,
                        RemiComposerSubmission.content(from: draft.text) == nil, StructuredChatFrame.validText(draft.text) {
                         Button("Send message", action: sendDraft)
                             .buttonStyle(.bordered)
@@ -520,7 +520,7 @@ public extension View {
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
         sendController: RemiSessionSendController? = nil,
-        onSend: @escaping (String) async -> Bool,
+        onSend: @escaping (SessionSendIntent) async -> Bool,
         onInterrupt: (() -> Void)?
     ) -> some View {
         scrollEdgeEffectStyle(.soft, for: .bottom)

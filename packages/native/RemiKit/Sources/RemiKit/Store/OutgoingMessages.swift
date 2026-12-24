@@ -41,8 +41,14 @@ public struct OutgoingMessageGroup: Identifiable, Sendable {
 /// A refused message as it was written, kept on its row because the draft was changed in the meantime.
 /// Only a person puts it back, into an empty draft. The image is held by the attachment runtime.
 public struct UnsentMessage: Sendable, Equatable {
+    public enum Image: Sendable, Equatable {
+        case none, kept
+        /// Another image took its place, or the connection that held it is gone.
+        case dropped
+    }
+
     public let text: String
-    public let hasImage: Bool
+    public internal(set) var image: Image
 }
 
 /// Whether a refused message can go back into the message box.
@@ -50,8 +56,6 @@ public enum PutBackState: Sendable, Equatable {
     case offered
     /// The box holds a newer draft, which nothing replaces.
     case draftInTheWay
-    /// The session is reached a way that cannot send the image of the message.
-    case noImages
 }
 
 /// An explicit message intent. Transport handoff never proves agent acceptance.
@@ -73,6 +77,8 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
         case composer(ComposerOutcome)
         /// The connection ended while the message waited in the harness, so nobody can say.
         case composerLostWhileQueued
+        /// This app did not write it, and why.
+        case notSent(ComposerNotice)
 
         var isAccepted: Bool {
             switch self {
@@ -85,7 +91,7 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
         /// Settled only by the controller that sent it, never by a deadline or a lost connection here.
         var isStructured: Bool {
             switch self {
-            case .structuredPending, .structured, .composerPending, .composer, .composerLostWhileQueued: true
+            case .structuredPending, .structured, .composerPending, .composer, .composerLostWhileQueued, .notSent: true
             default: false
             }
         }
@@ -204,14 +210,24 @@ public struct OutgoingMessages: Sendable, Equatable {
         items[index].delivery = switch settlement {
         case .result(let outcome): .composer(outcome)
         case .lostWhileQueued: .composerLostWhileQueued
+        case .deviceKeyUnproven: .notSent(.deviceKeyUnproven)
         }
     }
 
     /// Keeps the whole refused message on its row. False when a person has dismissed that row.
     mutating func keepUnsent(id: String, origin: OutgoingOrigin, _ message: UnsentMessage) -> Bool {
-        guard let index = index(id: id, origin: origin), case .composer(.refused) = items[index].delivery else { return false }
-        items[index].unsent = message
+        guard let index = index(id: id, origin: origin) else { return false }
+        switch items[index].delivery {
+        case .composer(.refused), .notSent: items[index].unsent = message
+        default: return false
+        }
         return true
+    }
+
+    /// The image that a row kept is gone, and the row says so.
+    mutating func dropUnsentImage(id: String) {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.unsent?.image == .kept }) else { return }
+        items[index].unsent?.image = .dropped
     }
 
     /// Drops accepted messages the caller decided the transcript shows. Display reconciliation only:

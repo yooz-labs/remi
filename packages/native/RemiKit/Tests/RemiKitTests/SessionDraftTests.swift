@@ -21,13 +21,23 @@ import Testing
         #expect(draft.isEmpty)
     }
 
-    @Test func aKeyPressedRightAfterSendMakesANewerDraft() {
-        let draft = SessionDraft("one")
-        let sent = draft.beginSend()
-        draft.text = "one more"
-        #expect(draft.takeSendRevision() == sent)
-        #expect(!draft.clear(ifUntouchedSince: sent))
-        #expect(draft.takeSendRevision() == draft.revision, "One tap counts for one send")
+    /// Two screens show the draft. The second tap comes before the first message has left, and also a later
+    /// result of the first one changes nothing of what was typed since.
+    @Test(arguments: [true, false]) func aTapWhileAMessageIsBeingSentDoesNothing(_ taken: Bool) throws {
+        let draft = SessionDraft("first")
+        let intent = try #require(draft.beginSend(draft.text))
+        draft.text = "second"
+        #expect(draft.beginSend(draft.text) == nil)
+        #expect(draft.isSending)
+        #expect(intent.text == "first")
+        draft.endSend(intent, taken: taken)
+        #expect(draft.text == "second")
+        #expect(!draft.isSending)
+        let next = try #require(draft.beginSend(draft.text))
+        draft.endSend(intent, taken: true)
+        #expect(draft.isSending, "An older result ends only its own message")
+        draft.endSend(next, taken: true)
+        #expect(draft.isEmpty)
     }
 
     @Test func textIsComparedByBytes() {

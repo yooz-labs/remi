@@ -350,7 +350,7 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
     case composerAccepted(ComposerDelivery)
     case composerRefused(ComposerRefusal)
     /// Refused after the draft had changed, so this row keeps the message.
-    case composerUnsent(ComposerRefusal, PutBackState)
+    case composerUnsent(ComposerNotice, PutBackState?, imageDropped: Bool = false)
     case composerUncertain(ComposerUncertainty)
     case composerLostWhileQueued
 
@@ -358,8 +358,10 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         [.sending, .handedOff, .awaitingAgent, .accepted, .refused, .uncertain, .codexPending,
          .codexAccepted(.start), .codexAccepted(.steer), .codexRefused(.promptUp), .codexUncertain(.deliveryUnknown),
          .composerPending, .composerAccepted(.started), .composerAccepted(.steered), .composerAccepted(.ptySubmitted),
-         .composerAccepted(.queued), .composerRefused(.queueExpired), .composerUnsent(.busy, .offered),
-         .composerUnsent(.busy, .draftInTheWay), .composerUnsent(.busy, .noImages), .composerUncertain(.partialInput),
+         .composerAccepted(.queued), .composerRefused(.queueExpired),
+         .composerUnsent(.refused(.busy), .offered), .composerUnsent(.refused(.busy), .offered, imageDropped: true),
+         .composerUnsent(.refused(.busy), .draftInTheWay),
+         .composerUnsent(.deviceKeyUnproven, nil), .composerUncertain(.partialInput),
          .composerLostWhileQueued]
     }
 
@@ -398,21 +400,33 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .composer(.refused(let code)): .composerRefused(code)
         case .composer(.uncertain(let code)): .composerUncertain(code)
         case .composerLostWhileQueued: .composerLostWhileQueued
+        case .notSent(let notice): .composerUnsent(notice, nil)
         }
     }
 
     public init(message: OutgoingMessage, putBack: PutBackState? = nil) {
-        if let putBack, case .composer(.refused(let code)) = message.delivery {
-            self = .composerUnsent(code, putBack)
+        let imageDropped = message.unsent?.image == .dropped
+        switch message.delivery {
+        case .composer(.refused(let code)) where putBack != nil:
+            self = .composerUnsent(.refused(code), putBack, imageDropped: imageDropped)
             return
+        case .notSent(let notice):
+            self = .composerUnsent(notice, putBack, imageDropped: imageDropped)
+            return
+        default: break
         }
         self.init(delivery: message.delivery, awaitsAcceptance: message.awaitsAcceptance)
     }
 
     /// What the person can do with a message that this row keeps. Nil when it keeps none.
     var putBack: PutBackState? {
-        if case .composerUnsent(_, let putBack) = self { return putBack }
+        if case .composerUnsent(_, let putBack, _) = self { return putBack }
         return nil
+    }
+
+    var imageDropped: Bool {
+        if case .composerUnsent(_, _, true) = self { return true }
+        return false
     }
 
     public var title: String {
@@ -460,7 +474,8 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .composerAccepted(.steered): "The agent takes this message into the turn that is running."
         case .composerAccepted(.ptySubmitted): "The text and its Enter were typed. The agent has not confirmed them yet."
         case .composerAccepted(.queued): ComposerCopy.queued
-        case .composerRefused(let code), .composerUnsent(let code, _): ComposerCopy.sentence(code)
+        case .composerRefused(let code): ComposerCopy.sentence(code)
+        case .composerUnsent(let notice, _, _): notice.sentence
         case .composerUncertain(let code): ComposerCopy.sentence(code)
         case .composerLostWhileQueued: ComposerCopy.lostWhileQueued
         }

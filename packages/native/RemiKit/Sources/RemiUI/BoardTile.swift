@@ -139,7 +139,7 @@ public struct RemiBoardTile<Question: View>: View {
     private let draft: SessionDraft
     private let focus: FocusState<String?>.Binding
     private let onOpen: () -> Void
-    private let onSend: (String) async -> Bool
+    private let onSend: (SessionSendIntent) async -> Bool
     private let onSetSize: (RemiTileSize) -> Void
     private let onTogglePin: () -> Void
     /// What dragging the tile's header carries (``RemiBoardOrder/payload(for:)``); nil makes the
@@ -180,7 +180,7 @@ public struct RemiBoardTile<Question: View>: View {
         draft: SessionDraft,
         focus: FocusState<String?>.Binding,
         onOpen: @escaping () -> Void,
-        onSend: @escaping (String) async -> Bool,
+        onSend: @escaping (SessionSendIntent) async -> Bool,
         onSetSize: @escaping (RemiTileSize) -> Void = { _ in },
         onTogglePin: @escaping () -> Void,
         dragPayload: String? = nil,
@@ -228,7 +228,7 @@ public struct RemiBoardTile<Question: View>: View {
         return RemiBoardCardResize.trailingControlInset
     }
     private var canSend: Bool {
-        RemiBoardTileStateRules.canSend(
+        !draft.isSending && RemiBoardTileStateRules.canSend(
             draft: draft.text, isLive: session.isLive, state: sendState,
             acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil,
             composer: session.composer, imageHoldsText: session.imageHoldsText
@@ -764,13 +764,12 @@ public struct RemiBoardTile<Question: View>: View {
     }
 
     private func send() {
-        guard canSend else { return }
-        let text = draft.text, submitted = draft.beginSend()
+        guard canSend, let intent = draft.beginSend(draft.text) else { return }
         sendState = RemiBoardTileSendState(isSending: true, sendFailed: sendState.sendFailed)
         Task {
-            let sent = await onSend(text)
+            let sent = await onSend(intent)
+            draft.endSend(intent, taken: sent)
             sendState = sent ? RemiBoardTileSendState() : RemiBoardTileSendState(sendFailed: true)
-            if sent { draft.clear(ifUntouchedSince: submitted) }
         }
     }
 }
@@ -821,7 +820,7 @@ public extension RemiBoardTile where Question == EmptyView {
         draft: SessionDraft,
         focus: FocusState<String?>.Binding,
         onOpen: @escaping () -> Void,
-        onSend: @escaping (String) async -> Bool,
+        onSend: @escaping (SessionSendIntent) async -> Bool,
         onSetSize: @escaping (RemiTileSize) -> Void = { _ in },
         onTogglePin: @escaping () -> Void,
         dragPayload: String? = nil,

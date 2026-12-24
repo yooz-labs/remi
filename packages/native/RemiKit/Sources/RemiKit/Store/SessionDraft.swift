@@ -1,21 +1,43 @@
 import Foundation
 import Observation
 
+/// One tap on Send, taken down before anything else can happen: the text, the revision of the draft that
+/// held it, and the image that was on it. The send reads only this, never the draft.
+public struct SessionSendIntent: Sendable {
+    let id = UUID()
+    public let key: MachineSessionKey
+    public let text: String
+    let revision: UInt64
+    let image: AttachedImage
+}
+
+/// The chip of a draft at one moment, and which upload it stands for. A chip without one can not go out.
+struct AttachedImage: Sendable {
+    var state = ImageAttachmentState.idle
+    var uploadID: UUID?
+
+    var isOnDraft: Bool { ComposerImage(state) != .none }
+}
+
 /// The text in one session's message box. Every view of the session shares this one object: the Board
 /// tile, the session screen, and the screen that opens after it. So what a late answer does to the
 /// draft shows in whichever of them is on screen by then.
 @MainActor @Observable
 public final class SessionDraft {
+    private let key: MachineSessionKey
     private var value: String
     /// Observed apart from the text, so that a view that only asks this is not drawn for every key.
     public private(set) var isEmpty: Bool
     /// Grows with every change: typed text, also only a space, an image that a person adds or removes,
     /// and a message that is taken out or put back. An image that expires is no change.
     @ObservationIgnored public private(set) var revision: UInt64 = 0
-    @ObservationIgnored private var sendRevision: UInt64?
+    /// The one message of this session that is being sent, from the tap until its first result.
+    private var sending: UUID?
     @ObservationIgnored fileprivate var changed: (() -> Void)?
+    @ObservationIgnored fileprivate var attachedImage: (() -> AttachedImage)?
 
-    public init(_ text: String = "") {
+    public init(_ text: String = "", key: MachineSessionKey = MachineSessionKey(machineID: "", sessionID: "")) {
+        self.key = key
         value = text
         isEmpty = text.isEmpty
     }
@@ -35,17 +57,24 @@ public final class SessionDraft {
         changed?()
     }
 
-    /// A person tapped Send. The send itself starts a moment later, and a key pressed in between already
-    /// makes a newer draft.
-    public func beginSend() -> UInt64 {
-        sendRevision = revision
-        return revision
+    public var isSending: Bool { sending != nil }
+
+    /// A person tapped Send, on any screen that shows this draft. Nil while another message of the session
+    /// is being sent. `text` is the draft as the message box prepared it.
+    public func beginSend(_ text: String) -> SessionSendIntent? {
+        guard sending == nil else { return nil }
+        let intent = SessionSendIntent(key: key, text: text, revision: revision, image: attachedImage?() ?? AttachedImage())
+        sending = intent.id
+        return intent
     }
 
-    /// The revision that the send which starts now was tapped at.
-    func takeSendRevision() -> UInt64 {
-        defer { sendRevision = nil }
-        return sendRevision ?? revision
+    func isSending(_ intent: SessionSendIntent) -> Bool { sending == intent.id }
+
+    /// The first result of that message is there. A taken one leaves the draft, unless that is a newer one.
+    public func endSend(_ intent: SessionSendIntent, taken: Bool) {
+        guard isSending(intent) else { return }
+        sending = nil
+        if taken { clear(ifUntouchedSince: intent.revision) }
     }
 
     /// Takes a sent message out, unless the draft changed after `revision`: then what is there is not
@@ -62,6 +91,8 @@ public final class SessionDraft {
 @MainActor @Observable
 public final class SessionDrafts {
     @ObservationIgnored private var drafts: [MachineSessionKey: SessionDraft] = [:]
+    @ObservationIgnored private var ended: Set<MachineSessionKey> = []
+    @ObservationIgnored var attachedImage: ((MachineSessionKey) -> AttachedImage)?
     /// Grows with every change of any draft.
     public private(set) var changes: UInt64 = 0
 
@@ -69,8 +100,9 @@ public final class SessionDrafts {
 
     public subscript(key: MachineSessionKey) -> SessionDraft {
         if let draft = drafts[key] { return draft }
-        let draft = SessionDraft()
+        let draft = SessionDraft(key: key)
         draft.changed = { [weak self] in self?.changes &+= 1 }
+        draft.attachedImage = { [weak self] in self?.attachedImage?(key) ?? AttachedImage() }
         drafts[key] = draft
         return draft
     }

@@ -8,22 +8,25 @@ struct RemiPutBackControl: View {
     let onPutBack: (() -> Void)?
 
     nonisolated static let title = "Put back in the message box"
+    nonisolated static let textTitle = "Put the text back in the message box"
+    nonisolated static let imageDropped = "Its image is gone. Add it again to send it."
     nonisolated static let waiting = "Empty the message box to put this message back."
-    nonisolated static let noImages = "This connection cannot send its image, so the message stays here."
 
     var body: some View {
+        if state.imageDropped { note(Self.imageDropped) }
         if let onPutBack {
             switch state.putBack {
             case nil: EmptyView()
             case .offered:
-                Button(Self.title, systemImage: "arrow.uturn.backward", action: onPutBack)
+                Button(state.imageDropped ? Self.textTitle : Self.title, systemImage: "arrow.uturn.backward", action: onPutBack)
                     .buttonStyle(.bordered)
                     #if os(iOS)
                     .frame(minHeight: RemiTheme.Size.minimumTapTarget)
                     #endif
-                    .accessibilityHint("Puts the text and its image into the message box. Does not send them.")
+                    .accessibilityHint(state.imageDropped
+                        ? "Puts the text into the message box. Does not send it."
+                        : "Puts the text and its image into the message box. Does not send them.")
             case .draftInTheWay: note(Self.waiting)
-            case .noImages: note(Self.noImages)
             }
         }
     }

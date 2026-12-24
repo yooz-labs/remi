@@ -366,8 +366,8 @@ import UniformTypeIdentifiers
             state: .liveMain(promptWaiting: false),
             draft: draft,
             hasConfirmedImageDraft: false
-        ) { content in
-            sentPayloads.append(content)
+        ) { intent in
+            sentPayloads.append(intent.text)
             return await withCheckedContinuation { continuation in
                 resumeFirstSend = continuation
             }
@@ -381,8 +381,8 @@ import UniformTypeIdentifiers
             state: .liveMain(promptWaiting: false),
             draft: draft,
             hasConfirmedImageDraft: false
-        ) { content in
-            sentPayloads.append(content)
+        ) { intent in
+            sentPayloads.append(intent.text)
             return true
         }
         #expect(!duplicate)
@@ -405,8 +405,8 @@ import UniformTypeIdentifiers
             state: .liveMain(promptWaiting: false),
             draft: draft,
             hasConfirmedImageDraft: false
-        ) { content in
-            sentPayloads.append(content)
+        ) { intent in
+            sentPayloads.append(intent.text)
             return true
         }
         #expect(secondStarted)

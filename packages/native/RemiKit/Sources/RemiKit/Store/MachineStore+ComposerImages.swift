@@ -90,21 +90,38 @@ extension MachineStore {
                                  binding: binding, admission: admission, machineKey: machineKey, goesWithMessage: true))
     }
 
-    /// Takes the staged image for one message, or says why no message may go out. The journal records
-    /// the possible send before anything is written.
-    func claimComposerImage(for key: MachineSessionKey) async -> ComposerImageClaim {
-        switch ComposerImage(imageAttachments[key] ?? .idle) {
+    func followAttachedImages() {
+        drafts.attachedImage = { [weak self] in self?.attachedImage(for: $0) ?? AttachedImage() }
+    }
+
+    func attachedImage(for key: MachineSessionKey) -> AttachedImage {
+        let runtime = imageAttachmentRuntimes[key]
+        return AttachedImage(state: imageAttachments[key] ?? .idle, uploadID: runtime?.setAside == nil ? runtime?.id : nil)
+    }
+
+    /// Takes the image that was on the draft at the tap, or says why no message may go out. One that was
+    /// added since stays for the next message. The journal records the possible send before anything is
+    /// written.
+    func claimComposerImage(of intent: SessionSendIntent) async -> ComposerImageClaim {
+        let key = intent.key
+        /// Another image, or none, is there by now. The text never goes without the one it was sent with.
+        var gone: ComposerImageClaim {
+            .refused(ComposerImage(imageAttachments[key] ?? .idle) == .expired ? .imageExpired : .refused(.attachmentUnavailable))
+        }
+        switch ComposerImage(intent.image.state) {
         case .none: return .none
         case .uploading, .sending: return .refused(.imageNotReady)
         case .expired: return .refused(.imageExpired)
         case .failed: return .refused(.imageFailed)
         case .ready: break
         }
-        guard let runtime = imageAttachmentRuntimes[key], runtime.goesWithMessage, let recordID = runtime.recordID,
+        guard let runtime = imageAttachmentRuntimes[key], runtime.id == intent.image.uploadID, runtime.setAside == nil,
+              case .staged? = imageAttachments[key]?.phase else { return gone }
+        guard runtime.goesWithMessage, let recordID = runtime.recordID,
               !runtime.sendClaimed, let slot = runtime.transfer?.connectionSlot else { return .refused(.imageFailed) }
         let artifact = await slot.connection.stagedImageArtifact(authority: slot.authority)
         guard imageAttachmentRuntimes[key] === runtime, !runtime.sendClaimed, let state = imageAttachments[key],
-              case .staged(let expiry) = state.phase else { return .refused(.imageNotReady) }
+              case .staged(let expiry) = state.phase else { return gone }
         guard let artifact, holds(runtime.admission) else {
             retireImageAttachments(where: { $0 == key })
             return .refused(.imageExpired)
@@ -132,17 +149,17 @@ extension MachineStore {
             try? journal?.markInsertionUncertain(image.recordID)
             imageStorageHandle?.acknowledgedUncertainInsertionIDs.insert(image.recordID)
             finishComposerImage(image)
-        case .result(.refused): break
+        case .result(.refused), .deviceKeyUnproven: break
         }
     }
 
     /// Refused means unwritten, and then the host has given the image back. True when the image can go
     /// out again, on the connection that holds it.
-    private func recoverComposerImage(_ image: ClaimedComposerImage, _ code: ComposerRefusal) -> Bool {
+    private func recoverComposerImage(_ image: ClaimedComposerImage, _ notice: ComposerNotice) -> Bool {
         image.runtime.sendClaimed = false
         guard let journal = try? imageStorageHandle?.activeOwner().journal,
               (try? journal.recordInsertionRefusal(image.recordID)) != nil,
-              code != .attachmentUnavailable, imageAttachmentRuntimes[image.runtime.key] === image.runtime,
+              notice != .refused(.attachmentUnavailable), imageAttachmentRuntimes[image.runtime.key] === image.runtime,
               holds(image.runtime.admission),
               let expiry = image.staged.expiresAt.flatMap(WireTimestamp.date(from:)), expiry > Date()
         else { return false }
@@ -150,8 +167,8 @@ extension MachineStore {
     }
 
     /// Back onto the draft that it was sent from, or an expired chip in its place.
-    func returnComposerImage(_ image: ClaimedComposerImage, _ code: ComposerRefusal) {
-        if recoverComposerImage(image, code) { offerComposerImage(image.staged, of: image.runtime) } else {
+    func returnComposerImage(_ image: ClaimedComposerImage, _ notice: ComposerNotice) {
+        if recoverComposerImage(image, notice) { offerComposerImage(image.staged, of: image.runtime) } else {
             dropComposerImage(image)
             showExpiredComposerImage(for: image.runtime.key)
         }
@@ -159,8 +176,11 @@ extension MachineStore {
 
     /// The draft is a newer one. The image leaves it and waits with its message, on the row. Without a
     /// row nothing keeps it.
-    func setAsideComposerImage(_ image: ClaimedComposerImage, _ code: ComposerRefusal, for messageID: String?) {
-        guard recoverComposerImage(image, code), let messageID else { return dropComposerImage(image) }
+    func setAsideComposerImage(_ image: ClaimedComposerImage, _ notice: ComposerNotice, for messageID: String?) {
+        guard recoverComposerImage(image, notice), let messageID else {
+            if let messageID { dropUnsentImage(of: messageID) }
+            return dropComposerImage(image)
+        }
         imageAttachments[image.runtime.key] = .idle
         image.runtime.setAside = (messageID, image.staged)
         if let expiry = image.staged.expiresAt {
@@ -183,12 +203,25 @@ extension MachineStore {
     }
 
     /// The app holds one staged image at a time, so a new selection anywhere takes the place of one that
-    /// waits on a row. That row then puts back an expired chip.
+    /// waits on a row. That row then says so, and puts back its text and an expired chip.
     func releaseSetAsideComposerImages(where gone: (String) -> Bool = { _ in true }) async {
         for (key, runtime) in imageAttachmentRuntimes {
             guard let messageID = runtime.setAside?.messageID, gone(messageID),
                   imageAttachmentRuntimes[key] === runtime else { continue }
             await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
+        }
+    }
+
+    /// An upload that a row kept is over.
+    func noteEndOfSetAsideImage(_ runtime: SessionImageAttachmentRuntime) {
+        guard let messageID = runtime.setAside?.messageID else { return }
+        runtime.setAside = nil
+        dropUnsentImage(of: messageID)
+    }
+
+    private func dropUnsentImage(of messageID: String) {
+        for group in Array(outgoingByGroup.keys) where outgoingByGroup[group]?.items.contains(where: { $0.id == messageID }) == true {
+            outgoingByGroup[group]?.dropUnsentImage(id: messageID)
         }
     }
 
@@ -224,7 +257,9 @@ extension MachineStore {
 
     /// The connection, the route or the conversation of the chip is gone. A chip whose message is
     /// already out has nothing to say.
-    func expireComposerImage(for key: MachineSessionKey) {
+    func expireComposerImage(for key: MachineSessionKey, of runtime: SessionImageAttachmentRuntime) {
+        // One that waits on a row has no chip on the draft.
+        guard runtime.setAside == nil else { return noteEndOfSetAsideImage(runtime) }
         guard let current = imageAttachments[key] else { return }
         switch current.phase {
         case .idle, .cancelled: break

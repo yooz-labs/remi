@@ -48,6 +48,8 @@ public enum ComposerNotice: Sendable, Equatable {
     case refused(ComposerRefusal)
     case connecting, stillSending, tooLong, historyFull
     case imageNotReady, imageFailed, imageExpired
+    /// The stored device key is not the one that this connection was made with, or cannot be read.
+    case deviceKeyUnproven
 
     public var sentence: String {
         switch self {
@@ -59,6 +61,7 @@ public enum ComposerNotice: Sendable, Equatable {
         case .imageNotReady: "The image is not ready yet. Your message was not sent."
         case .imageFailed: "The image did not upload. Remove it or add it again. Your message was not sent."
         case .imageExpired: "\(ComposerCopy.imageExpired) Your message was not sent."
+        case .deviceKeyUnproven: "Remi could not confirm this device's identity key. Quit Remi and open it again. Your message was not sent."
         }
     }
 }

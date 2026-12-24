@@ -16,7 +16,7 @@ struct SessionScreen: View {
     let onAnswer: (String, String) -> Void
     let onSubmit: (String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (String) -> Void
-    let onSend: (String) async -> Bool
+    let onSend: (SessionSendIntent) async -> Bool
     let onDismissOutgoing: (String) -> Void
     let onTerminate: () -> Void
     let onClose: () -> Void
@@ -74,7 +74,7 @@ struct SessionScreen: View {
         onAnswer: @escaping (String, String) -> Void = { _, _ in },
         onSubmit: @escaping (String, [RemiQuestionStepSelection]) -> Void = { _, _ in },
         onCancel: @escaping (String) -> Void = { _ in },
-        onSend: @escaping (String) async -> Bool = { _ in true },
+        onSend: @escaping (SessionSendIntent) async -> Bool = { _ in true },
         onDismissOutgoing: @escaping (String) -> Void = { _ in },
         onTerminate: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {},

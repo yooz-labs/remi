@@ -575,6 +575,7 @@ final class ActiveImageAttachmentAdmission {
 /// Active per-session transfer and draft-send tracking owned by `MachineStore` (#1313).
 @MainActor
 final class SessionImageAttachmentRuntime {
+    let id = UUID()
     let key: MachineSessionKey
     let endpoint: MachineEndpoint
     let generation: UUID
@@ -837,6 +838,24 @@ extension MachineStore {
         // so background/lock, disconnect, or rebind retires it before upload can begin.
         active.claimed = true
         drafts[key].touch()
+        // An image that waits on a row gives way only to one that can be sent.
+        var normalizeTask: Task<RemiImageNormalizer.Result, Error>?
+        if imageAttachmentRuntimes.values.contains(where: { $0.setAside != nil }) {
+            imageAttachments[key] = ImageAttachmentState(phase: .preparing)
+            let task = Self.normalize(data, sourceContentType)
+            normalizeTask = task
+            let result = await task.result
+            guard activeImageAdmissions[admissionToken.id] === active, !active.cancelled else {
+                if case .preparing? = imageAttachments[key]?.phase { imageAttachments[key] = ImageAttachmentState(phase: .cancelled) }
+                return
+            }
+            imageAttachments[key] = .idle
+            if case .failure(let error) = result {
+                activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
+                imageAttachments[key] = Self.refused(error)
+                return
+            }
+        }
         await releaseSetAsideComposerImages()
         await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
 
@@ -868,8 +887,7 @@ extension MachineStore {
         let stageTask = installImageStage(
             key: key,
             initialRoute: currentRoute,
-            data: data,
-            sourceContentType: sourceContentType
+            normalizeTask: normalizeTask ?? Self.normalize(data, sourceContentType)
         )
         await stageTask.value
     }
@@ -897,11 +915,21 @@ extension MachineStore {
         }
     }
 
+    private static func normalize(_ data: Data, _ sourceContentType: UTType?) -> Task<RemiImageNormalizer.Result, Error> {
+        Task.detached(priority: .userInitiated) {
+            try RemiImageNormalizer.normalize(data: data, sourceContentType: sourceContentType)
+        }
+    }
+
+    private static func refused(_ error: Error) -> ImageAttachmentState {
+        let message = (error as? RemiImageNormalizer.Failure)?.userMessage ?? "Could not prepare this image. Choose another image."
+        return ImageAttachmentState(phase: .refused(message: message, canRetry: true))
+    }
+
     private func installImageStage(
         key: MachineSessionKey,
         initialRoute: ImageRoute,
-        data: Data,
-        sourceContentType: UTType?
+        normalizeTask: Task<RemiImageNormalizer.Result, Error>
     ) -> Task<Void, Never> {
         let runtime = SessionImageAttachmentRuntime(
             key: key,
@@ -915,9 +943,6 @@ extension MachineStore {
         imageAttachmentRuntimes[key] = runtime
         imageAttachments[key] = ImageAttachmentState(phase: .preparing)
 
-        let normalizeTask = Task.detached(priority: .userInitiated) {
-            try RemiImageNormalizer.normalize(data: data, sourceContentType: sourceContentType)
-        }
         let stageTask: Task<Void, Never> = Task { [weak self] in
             await self?.runImageStage(
                 runtime: runtime,
@@ -946,17 +971,9 @@ extension MachineStore {
             guard imageAttachmentRuntimes[key] === runtime else { return }
             imageAttachments[key] = ImageAttachmentState(phase: .cancelled)
             return
-        } catch let failure as RemiImageNormalizer.Failure {
-            guard imageAttachmentRuntimes[key] === runtime else { return }
-            imageAttachments[key] = ImageAttachmentState(
-                phase: .refused(message: failure.userMessage, canRetry: true)
-            )
-            return
         } catch {
             guard imageAttachmentRuntimes[key] === runtime else { return }
-            imageAttachments[key] = ImageAttachmentState(
-                phase: .refused(message: "Could not prepare this image. Choose another image.", canRetry: true)
-            )
+            imageAttachments[key] = Self.refused(error)
             return
         }
 
@@ -1247,6 +1264,13 @@ extension MachineStore {
     /// Cancels an active upload or preparation.
     public func cancelImageAttachment(machineID: String, sessionID: String) async {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        if case .preparing? = imageAttachments[key]?.phase, imageAttachmentRuntimes[key].map({ $0.setAside != nil }) != false {
+            // Still being checked (`stageImage`), so there is no upload of it yet.
+            drafts[key].touch()
+            cancelActiveImageAdmissions { $0 == key }
+            imageAttachments[key] = ImageAttachmentState(phase: .cancelled)
+            return
+        }
         guard let runtime = imageAttachmentRuntimes[key],
               let current = imageAttachments[key],
               current.isInFlight, !runtime.sendClaimed || !runtime.goesWithMessage
@@ -1316,7 +1340,10 @@ extension MachineStore {
             return
         }
         drafts[key].touch()
-        await cleanupSettledRuntime(for: key, confirmClearPossibleReference: confirmedPossibleReference)
+        // The chip of a refused selection is not the image that waits on a row.
+        if imageAttachmentRuntimes[key]?.setAside == nil {
+            await cleanupSettledRuntime(for: key, confirmClearPossibleReference: confirmedPossibleReference)
+        }
         imageAttachments[key] = .idle
     }
 
@@ -1543,7 +1570,7 @@ extension MachineStore {
             }
             imageAttachmentRuntimes[key] = nil
             if runtime.goesWithMessage {
-                expireComposerImage(for: key)
+                expireComposerImage(for: key, of: runtime)
                 continue
             }
             if let current = imageAttachments[key] {
@@ -1676,7 +1703,7 @@ extension MachineStore {
         }
         if runtime.goesWithMessage {
             imageAttachmentRuntimes[key] = nil
-            expireComposerImage(for: key)
+            expireComposerImage(for: key, of: runtime)
             return
         }
         if sessionEnded {
@@ -1907,7 +1934,7 @@ extension MachineStore {
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
             guard ownsChip(runtime) else { return }
-            if runtime.goesWithMessage { return expireComposerImage(for: key) }
+            if runtime.goesWithMessage { return expireComposerImage(for: key, of: runtime) }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .expired(message: "The image upload expired. Choose the image again to retry."),
                 mediaType: mediaType,
@@ -1946,7 +1973,7 @@ extension MachineStore {
             guard ownsChip(runtime) else { return }
             if runtime.goesWithMessage {
                 // Nothing of it is in a draft, and no message took it along: only a new upload helps.
-                expireComposerImage(for: key)
+                expireComposerImage(for: key, of: runtime)
                 return
             }
             imageAttachments[key] = ImageAttachmentState(
@@ -2010,7 +2037,7 @@ extension MachineStore {
             retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
         }
         imageAttachmentRuntimes[key] = nil
-        if runtime.goesWithMessage { return expireComposerImage(for: key) }
+        if runtime.goesWithMessage { return expireComposerImage(for: key, of: runtime) }
         switch current.phase {
         case .staged:
             imageAttachments[key] = ImageAttachmentState(
@@ -2253,6 +2280,7 @@ extension MachineStore {
         }
         var sessionRecordIDs = retiredImageCleanupRecordIDs.removeValue(forKey: key) ?? []
         if let runtime = imageAttachmentRuntimes.removeValue(forKey: key) {
+            noteEndOfSetAsideImage(runtime)
             runtime.cancelTasks()
             _ = runtime.sendPermit?.retire()
             runtime.sendPermit = nil

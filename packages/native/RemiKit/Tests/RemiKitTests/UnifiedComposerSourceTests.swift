@@ -97,7 +97,7 @@ struct UnifiedComposerSourceTests {
             let started = controller.submit(
                 state: .liveMain(promptWaiting: false), draft: draft,
                 hasConfirmedImageDraft: box(harness)?.image == .ready, preserveText: true
-            ) { await store.sendChat(machineID: machineID, sessionId: id(harness), content: $0, claudeSessionId: row(harness)?.claudeSessionId) }
+            ) { await store.send($0, claudeSessionId: row(harness)?.claudeSessionId) }
             guard started else { return false }
             await controller.waitForInFlightSubmission()
             // A refused text is still in the field, and a taken one is not.

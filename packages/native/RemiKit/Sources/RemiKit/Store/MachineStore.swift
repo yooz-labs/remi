@@ -522,6 +522,7 @@ public final class MachineStore {
                 pushTrustIntents.insert(endpoint.publicConfiguration)
             }
         }
+        followAttachedImages()
     }
 
     public init(
@@ -588,6 +589,7 @@ public final class MachineStore {
                 pushTrustIntents.insert(endpoint.publicConfiguration)
             }
         }
+        followAttachedImages()
     }
 
     /// Resolves either the stable authenticated ID or the legacy endpoint ID. This keeps

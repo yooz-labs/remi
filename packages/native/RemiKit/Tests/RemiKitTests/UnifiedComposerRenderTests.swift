@@ -53,9 +53,11 @@ struct UnifiedComposerRenderTests {
         Scene(name: "image-expired", box: ready(image: .expired), chip: ComposerCopy.imageExpired),
         Scene(name: "older-path-image", box: ready(), olderPath: true, line: ComposerCopy.removeImage, chip: ComposerCopy.imageExpired),
         Scene(name: "refused-newer-draft", box: ready(.refused(.busy)), draft: "A newer draft",
-              row: .composerUnsent(.busy, .draftInTheWay), line: ComposerCopy.sentence(.busy), sends: true),
-        Scene(name: "refused-put-back", box: ready(), draft: "", row: .composerUnsent(.busy, .offered),
+              row: .composerUnsent(.refused(.busy), .draftInTheWay), line: ComposerCopy.sentence(.busy), sends: true),
+        Scene(name: "refused-put-back", box: ready(), draft: "", row: .composerUnsent(.refused(.busy), .offered),
               action: RemiPutBackControl.title),
+        Scene(name: "refused-image-gone", box: ready(), draft: "", row: .composerUnsent(.refused(.busy), .offered, imageDropped: true),
+              action: RemiPutBackControl.textTitle),
     ]
 
     enum Surface: String, CaseIterable, Sendable {
@@ -115,7 +117,7 @@ struct UnifiedComposerRenderTests {
                     composer: scene.olderPath ? nil : scene.box, imageHoldsText: scene.olderPath),
                 tileKey: "render", size: .regular, isPinned: false, entries: UnifiedComposerRenderTests.entries(of: scene), draft: draft,
                 focus: $focus, onOpen: {}, onSend: { _ in true }, onTogglePin: {},
-                extras: RemiBoardTileExtras(onReconnectComposer: {}, onPutBackOutgoing: { _ in }))
+                extras: RemiBoardTileExtras(onReconnectComposer: {}, onPutBackOutgoing: { _ in }, onRemoveImage: {}))
             .padding(12)
         }
     }
@@ -150,9 +152,10 @@ struct UnifiedComposerRenderTests {
                 #expect(!drawn.isEmpty, "\(name) does not show \(text): \(view.elements.map(\.text))")
                 #expect(drawn.contains { view.darkSamples(bitmap, in: $0.frame) > 20 }, "\(text) is blank in \(name)")
             }
-            if case .composerUnsent(_, .draftInTheWay)? = scene.row { #expect(view.shows(RemiPutBackControl.waiting), "\(name)") }
+            if case .composerUnsent(_, .draftInTheWay, _)? = scene.row { #expect(view.shows(RemiPutBackControl.waiting), "\(name)") }
             #expect(view.shows(RemiPutBackControl.title) == (scene.action == RemiPutBackControl.title), "\(name)")
-            #expect(view.shows("Remove image") == (scene.chip != nil && surface != .board), "\(name)")
+            #expect(view.shows(RemiPutBackControl.imageDropped) == (scene.row?.imageDropped == true), "\(name)")
+            #expect((view.element("Remove image") != nil) == (scene.chip != nil), "\(name)")
             if !scene.draft.isEmpty { #expect(view.darkSamples(bitmap, in: field.frame) > 20, "The draft is blank in \(name)") }
         }
     }

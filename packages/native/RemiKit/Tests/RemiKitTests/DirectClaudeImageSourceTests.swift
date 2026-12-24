@@ -484,6 +484,8 @@ import UniformTypeIdentifiers
             #expect(try await fixture.stats()["inputs"] as? Int == 0)
 
             // 3. Explicit Add to draft: one no-Enter literal reference write.
+            let draft = store.drafts[store.sessionKey(machineID: machineID, sessionID: fixture.sessionID)]
+            let tappedBefore = try #require(draft.beginSend("tapped before the image was added"))
             await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
             #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .inserted(expiry: stagedExpiry))
             #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).requiresClearConfirmation)
@@ -493,6 +495,14 @@ import UniformTypeIdentifiers
             #expect(afterAdd["referenceOnly"] as? Bool == true)
             #expect(afterAdd["containsNewline"] as? Bool == false)
             #expect(afterAdd["inputs"] as? Int == 0)
+
+            // Any text would take the image along now, so one that was tapped without it stays here.
+            #expect(await !store.send(tappedBefore, claudeSessionId: fixture.bindingID))
+            draft.endSend(tappedBefore, taken: false)
+            #expect(store.latestOperationError == ComposerNotice.refused(.attachmentUnavailable).sentence)
+            #expect(store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            #expect(try await fixture.stats()["wireInputs"] as? Int == 0)
+            draft.text = ""
 
             // Repeat tap on Add to draft must be a no-op (zero extra insertion).
             await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)

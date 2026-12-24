@@ -38,9 +38,7 @@ struct LiveSurface: View {
                 }
             })
     }
-    private func send(_ text: String) async -> Bool {
-        await store.sendChat(machineID: fixture.machineID, sessionId: fixture.id(harness), content: text)
-    }
+    private func send(_ intent: SessionSendIntent) async -> Bool { await store.send(intent) }
 
     var body: some View {
         switch kind {
@@ -62,7 +60,9 @@ struct LiveSurface: View {
                     imageHoldsText: fixture.image(harness).holdsText),
                 tileKey: harness, size: .large, isPinned: false, entries: entries, draft: fixture.draft(harness), focus: $focus,
                 onOpen: {}, onSend: send, onTogglePin: {},
-                extras: RemiBoardTileExtras(onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) }))
+                extras: RemiBoardTileExtras(
+                    onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
+                    onRemoveImage: { Task { await store.removeImageFromDraft(machineID: fixture.machineID, sessionID: fixture.id(harness)) } }))
         }
     }
 }
@@ -112,7 +112,7 @@ extension UnifiedComposerSourceTests {
 
             #expect(draft.text == newer)
             #expect(fixture.box(harness)?.image == ComposerImage.none, "The image is the refused message's")
-            #expect(fixture.rows(harness).last?.unsent == UnsentMessage(text: "first", hasImage: true))
+            #expect(fixture.rows(harness).last?.unsent == UnsentMessage(text: "first", image: .kept))
             // Nothing is offered over a newer draft, and asking for it all the same does nothing.
             #expect(!view.shows(RemiPutBackControl.title))
             #expect(view.shows(RemiPutBackControl.waiting))
@@ -189,7 +189,7 @@ extension UnifiedComposerSourceTests {
             try await fixture.run(harness, "expire")
             try await until("the refusal") { fixture.rows(harness).last?.delivery == .composer(.refused(.queueExpired)) }
             let row = try #require(fixture.rows(harness).last)
-            #expect(row.unsent == UnsentMessage(text: "older", hasImage: withImage))
+            #expect(row.unsent == UnsentMessage(text: "older", image: withImage ? .kept : .none))
             #expect(draft.text == (withImage ? "newer" : ""))
             #expect(fixture.box(harness)?.image == (change == "added" ? .ready : ComposerImage.none))
             #expect(fixture.store.putBackState(of: row) == (change == "added and removed" ? .offered : .draftInTheWay))
@@ -198,7 +198,8 @@ extension UnifiedComposerSourceTests {
                 await fixture.store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness))
             case "connection lost":
                 try await fixture.run(harness, "close-child")
-                try await until("the end of the connection") { fixture.box(harness)?.state != .ready }
+                // The row says so before anyone puts it back. The box itself may be ready again at once.
+                try await until("the end of the connection") { fixture.rows(harness).last?.unsent?.image == .dropped }
                 try await ready(fixture, harness)
                 #expect(fixture.box(harness)?.image == ComposerImage.none, "The newer draft has no chip")
                 draft.text = ""
@@ -207,7 +208,7 @@ extension UnifiedComposerSourceTests {
             fixture.store.putBackOutgoing(presentationID: row.presentationID)
             #expect(draft.text == "older")
             #expect(fixture.box(harness)?.image == (withImage ? .expired : ComposerImage.none))
-            #expect(!fixture.rows(harness).contains(row))
+            #expect(!fixture.rows(harness).contains { $0.id == row.id })
             try await fixture.run(harness, "idle")
             try await Task.sleep(for: .milliseconds(300))
             if withImage { #expect(await !fixture.send("older", to: harness), "The text never goes alone") }
@@ -215,8 +216,9 @@ extension UnifiedComposerSourceTests {
         }
     }
 
-    /// Behind an older daemon the box sends no image, so a message with one stays whole on its row.
-    @Test func aRefusedImageStaysOnItsRowOnTheOlderPath() async throws {
+    /// An older daemon comes with a connection of its own, so the image of the refused message is gone. The
+    /// row says so, and the text goes back beside the expired chip, which holds it.
+    @Test func aRefusedTextComesBackWithoutItsImageOnTheOlderPath() async throws {
         try await exercise("direct-tls", ["native-images"]) { fixture in
             let harness = "opencode", draft = fixture.draft(harness)
             try await ready(fixture, harness)
@@ -235,17 +237,19 @@ extension UnifiedComposerSourceTests {
             }
             draft.text = ""
             let row = try #require(fixture.rows(harness).last)
-            #expect(fixture.store.putBackState(of: row) == .noImages)
-            fixture.store.putBackOutgoing(presentationID: row.presentationID)
-            #expect(draft.isEmpty)
-            #expect(fixture.rows(harness).contains(row))
+            #expect(row.unsent == UnsentMessage(text: "older", image: .dropped))
             for surface in LiveSurface.Kind.allCases {
                 let view = LiveSurface.render(fixture, harness, surface)
                 defer { view.close() }
                 try await view.settle()
-                #expect(view.shows(RemiPutBackControl.noImages))
+                #expect(view.shows(RemiPutBackControl.imageDropped))
                 #expect(!view.shows(RemiPutBackControl.title))
+                if surface == .board { try await view.press(RemiPutBackControl.textTitle) }
+                else { #expect(view.shows(RemiPutBackControl.textTitle)) }
             }
+            #expect(draft.text == "older")
+            #expect(fixture.image(harness).holdsText)
+            #expect(await !fixture.send("older", to: harness))
         }
     }
 
@@ -267,10 +271,31 @@ extension UnifiedComposerSourceTests {
                 try await fixture.run("claude", "release-results")
                 #expect(await !send.value)
                 let row = try #require(fixture.rows("claude").last)
-                #expect(row.unsent?.hasImage == true)
-                if dismissed { fixture.store.dismissOutgoing(presentationID: row.presentationID) }
+                #expect(row.unsent?.image == .kept)
+                let view = LiveSurface.render(fixture, "claude", .session)
+                defer { view.close() }
+                if dismissed { fixture.store.dismissOutgoing(presentationID: row.presentationID) } else {
+                    // A file that is no image takes nothing's place, here or in another session.
+                    for harness in ["claude", "opencode"] {
+                        await fixture.stage(Data("no image".utf8), .png, on: harness)
+                        guard case .failed? = fixture.box(harness)?.image else {
+                            Issue.record("\(harness): \(fixture.image(harness))")
+                            return
+                        }
+                        await fixture.store.removeImageFromDraft(machineID: fixture.machineID, sessionID: fixture.id(harness))
+                        #expect(fixture.rows("claude").last?.unsent?.image == .kept)
+                    }
+                    draft.text = ""
+                    try await view.settle()
+                    #expect(view.shows(RemiPutBackControl.title) && !view.shows(RemiPutBackControl.imageDropped))
+                    draft.text = "newer"
+                }
                 try await stageReady(fixture, "opencode")
                 draft.text = ""
+                try await view.settle()
+                #expect(view.shows(RemiPutBackControl.imageDropped) == !dismissed)
+                #expect(view.shows(RemiPutBackControl.textTitle) == !dismissed)
+                #expect(!view.shows(RemiPutBackControl.title))
                 fixture.store.putBackOutgoing(presentationID: row.presentationID)
                 #expect(draft.text == (dismissed ? "" : "with an image"))
                 #expect(fixture.box("claude")?.image == (dismissed ? ComposerImage.none : .expired))
@@ -312,16 +337,91 @@ extension UnifiedComposerSourceTests {
             #expect(try await requests(fixture, harness).isEmpty)
             #expect(draft.text == "What is in this picture?")
 
-            // The tile leaves removing an image to the session screen.
-            if surface == .board {
-                await fixture.store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness))
-            } else { try await view.press("Remove image") }
+            try await view.press("Remove image")
             try await view.settle()
             #expect(!view.shows(ComposerCopy.removeImage))
             try await press(view, surface, fixture, harness)
             try await until("the older message") { draft.isEmpty }
             try await Task.sleep(for: .milliseconds(300))
             #expect(try await requests(fixture, harness) == ["What is in this picture? +0"])
+        }
+    }
+
+    /// Two screens show one session. The second one taps Send with its own text before the first message has
+    /// left, and only the first goes out. Whatever becomes of that, the newer text stays.
+    @Test(arguments: [true, false]) func aSecondTapFromAnotherScreenSendsNothing(_ refuses: Bool) async throws {
+        try await exercise("direct") { fixture in
+            let harness = "claude", draft = fixture.draft(harness)
+            try await ready(fixture, harness)
+            if refuses { try await fixture.run(harness, "hold") }
+            let board = LiveSurface.render(fixture, harness, .board), session = LiveSurface.render(fixture, harness, .session)
+            defer { board.close(); session.close() }
+            draft.text = "first"
+            try await board.settle()
+            try await session.settle()
+            try board.pressNow("Send")
+            #expect(draft.isSending)
+            #expect(fixture.rows(harness).isEmpty, "Nothing of the first message has run yet")
+            draft.text = "second"
+            try session.pressNow("Send message")
+            try await until("the first result") { !draft.isSending }
+            #expect(draft.text == "second")
+            #expect(try await requests(fixture, harness) == ["first +0"])
+            #expect(fixture.rows(harness).map(\.content) == ["first"])
+            #expect(fixture.rows(harness).last?.unsent == (refuses ? UnsentMessage(text: "first", image: .none) : nil))
+        }
+    }
+
+    /// The tap decides what goes out. An image that is taken off or replaced before the send begins stops
+    /// the message, and one that is added then stays for the next message.
+    @Test(arguments: ["removed", "replaced", "expired", "added"])
+    func onlyTheImageOfTheTapGoesOut(_ change: String) async throws {
+        try await exercise("direct-tls", ["native-images"]) { fixture in
+            let harness = "claude", draft = fixture.draft(harness), store = fixture.store
+            try await ready(fixture, harness)
+            if change != "added" { try await stageReady(fixture, harness) }
+            draft.text = "What is this?"
+            let intent = try #require(draft.beginSend(draft.text))
+            switch change {
+            case "expired": store.retireImageAttachmentsForLifecycle()
+            case "added": try await stageReady(fixture, harness)
+            default:
+                await store.removeImageFromDraft(machineID: fixture.machineID, sessionID: fixture.id(harness))
+                if change == "replaced" { try await stageReady(fixture, harness) }
+            }
+            let taken = await store.send(intent)
+            draft.endSend(intent, taken: taken)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(taken == (change == "added"))
+            #expect(try await requests(fixture, harness) == (change == "added" ? ["What is this? +0"] : []))
+            #expect(draft.text == "What is this?", "It is a newer draft, or the same one")
+            let chips: [String: ComposerImage] = ["removed": .none, "replaced": .ready, "expired": .expired, "added": .ready]
+            #expect(fixture.box(harness)?.image == chips[change])
+            guard change != "added" else { return }
+            #expect(fixture.box(harness)?.notice == (change == "expired" ? .imageExpired : .refused(.attachmentUnavailable)))
+            // An image that expired is no change of the draft, so that one still holds the whole message.
+            #expect(fixture.rows(harness).last?.unsent == (change == "expired" ? nil : UnsentMessage(text: "What is this?", image: .dropped)))
+            guard change == "removed" else { return }
+            draft.text = ""
+            store.putBackOutgoing(presentationID: try #require(fixture.rows(harness).last).presentationID)
+            #expect(draft.text == "What is this?")
+            #expect(fixture.box(harness)?.image == .expired)
+        }
+    }
+
+    /// The Remove control of the tile, on the composer's path. The older path is in the test above.
+    @Test func theBoardTakesAnImageOffTheDraft() async throws {
+        try await exercise("direct-tls", ["native-images"]) { fixture in
+            try await ready(fixture, "opencode")
+            try await stageReady(fixture, "opencode")
+            fixture.draft("opencode").text = "without it"
+            let view = LiveSurface.render(fixture, "opencode", .board)
+            defer { view.close() }
+            try await view.press("Remove image")
+            try await until("the empty draft") { fixture.box("opencode")?.image == ComposerImage.none }
+            try await view.press("Send")
+            try await until("the message") { fixture.draft("opencode").isEmpty }
+            #expect(try await requests(fixture, "opencode") == ["without it +0"])
         }
     }
 

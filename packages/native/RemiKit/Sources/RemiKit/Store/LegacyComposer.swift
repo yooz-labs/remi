@@ -340,12 +340,20 @@ extension MachineStore {
 
     /// The v0.9.7 way in: `user_input` or `chat_submit_request`, by the harness. Never called for a
     /// session whose daemon, and hub on the relay, speak the composer contract.
-    func sendLegacyChat(_ content: String, key: MachineSessionKey, machine: MachineState,
-                        claudeSessionId: String?) async -> Bool {
+    func sendLegacyChat(_ intent: SessionSendIntent, machine: MachineState, claudeSessionId: String?) async -> Bool {
+        let key = intent.key, content = intent.text
         // The text never goes out without the image that is on its draft, unless a person removes that.
         guard imageAttachments[key]?.holdsText != true else {
             setTransientOperationError(ComposerCopy.removeImage)
             return false
+        }
+        // An image that Claude's own draft holds goes out with any text. So it must be there exactly as it
+        // was at the tap, and an image that was on the draft then must still be the same one.
+        let image = attachedImage(for: key), inserted = image.state.canSendImageOnly
+        if inserted || intent.image.state.canSendImageOnly || intent.image.isOnDraft,
+           image.uploadID != intent.image.uploadID || inserted != intent.image.state.canSendImageOnly {
+            setTransientOperationError(ComposerNotice.refused(.attachmentUnavailable).sentence)
+            return refuseToSend(intent, .refused(.attachmentUnavailable))
         }
         let sessionId = key.sessionID
         let listed = machine.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }

@@ -466,9 +466,7 @@ struct PhoneLiveRootView: View {
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
             onCancel: { cancel(machineID: $0, sessionId: $1, questionId: $2) },
             onOpen: selectSession,
-            onSend: { session, content in
-                await sendChat(machineID: session.machineID, sessionId: session.id, content: content)
-            },
+            onSend: { await send($1, to: $0) },
             canCreateSession: !availableSessionMachines.isEmpty,
             onNewSession: { activeSheet = .newSession(machineID: nil, repository: nil) },
             onPresentPairing: { activeSheet = .pairing },
@@ -990,10 +988,10 @@ struct PhoneLiveRootView: View {
         )
     }
 
-    private func sendChat(machineID: String, sessionId: String, content: String) async -> Bool {
-        let binding = store.machine(withIdentifier: machineID)?.sessions
-            .first { $0.sessionId == sessionId }?.claudeSessionId
-        return await store.sendChat(machineID: machineID, sessionId: sessionId, content: content, claudeSessionId: binding)
+    private func send(_ intent: SessionSendIntent, to session: RemiSessionSummary) async -> Bool {
+        let binding = store.machine(withIdentifier: session.machineID)?.sessions
+            .first { $0.sessionId == session.id }?.claudeSessionId
+        return await store.send(intent, claudeSessionId: binding)
     }
 
     private func addMachine(_ request: AddMachineRequest) -> UUID? {
@@ -1132,7 +1130,7 @@ struct PhoneLiveRootView: View {
             onAnswer: { answer(machineID: session.machineID, sessionId: session.id, questionId: $0, value: $1) },
             onSubmit: { submit(machineID: session.machineID, sessionId: session.id, questionId: $0, values: $1) },
             onCancel: { cancel(machineID: session.machineID, sessionId: session.id, questionId: $0) },
-            onSend: { await sendChat(machineID: session.machineID, sessionId: session.id, content: $0) },
+            onSend: { await send($0, to: session) },
             onDismissOutgoing: { id in
                 store.dismissOutgoing(presentationID: id)
             },

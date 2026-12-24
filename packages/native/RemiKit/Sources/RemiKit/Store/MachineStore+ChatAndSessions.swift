@@ -203,21 +203,18 @@ extension MachineStore {
 
     /// Sends one message the one way its session is reached (`composerPath`). True once the message has
     /// left the draft: a row in the conversation holds it, with what is known about it. False keeps
-    /// the draft, because nothing of it was written.
+    /// the draft, because nothing of it was written. The caller ends the intent with this result.
     @discardableResult
-    public func sendChat(machineID: String, sessionId: String, content: String, claudeSessionId: String? = nil) async -> Bool {
-        let key = sessionKey(machineID: machineID, sessionID: sessionId)
-        let submitted = drafts[key].takeSendRevision()
-        guard let machine = machine(withIdentifier: key.machineID) else {
+    public func send(_ intent: SessionSendIntent, claudeSessionId: String? = nil) async -> Bool {
+        let key = intent.key
+        guard let machine = machine(withIdentifier: key.machineID), drafts[key].isSending(intent) else {
             latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
         switch composerPath(for: key, machine: machine) {
-        case .legacy: return await sendLegacyChat(content, key: key, machine: machine, claudeSessionId: claudeSessionId)
-        case .unified: return await sendComposer(content, submitted: submitted, key: key)
-        case .wait:
-            composerNotices[key] = .connecting
-            return false
+        case .legacy: return await sendLegacyChat(intent, machine: machine, claudeSessionId: claudeSessionId)
+        case .unified: return await sendComposer(intent)
+        case .wait: return refuseToSend(intent, .connecting)
         }
     }
 

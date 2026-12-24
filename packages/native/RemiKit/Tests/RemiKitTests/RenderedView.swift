@@ -73,10 +73,15 @@ import Testing
     /// Presses a control. A missing or disabled one fails the test.
     func press(_ label: String) async throws {
         try await settle()
+        try pressNow(label)
+        try await settle()
+    }
+
+    /// The same without a pause, so that nothing else runs between two taps.
+    func pressNow(_ label: String) throws {
         let button = try #require(element(label), "No \(label) in \(elements.map(\.text).filter { !$0.isEmpty })")
         try #require(button.isEnabled, "\(label) is off")
         _ = button.node.perform(NSSelectorFromString("accessibilityPerformPress"))
-        try await settle()
     }
 
     /// The picture, for a person and for the pixel checks.
