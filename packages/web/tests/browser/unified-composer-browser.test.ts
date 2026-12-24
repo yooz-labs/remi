@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
-import { createIdentity } from '@remi/shared';
+import { type AgentStatus, type UUID, createIdentity, createSessionUpdate } from '@remi/shared';
 import { PNG } from '../../../daemon/tests/helpers/composer-client.ts';
 import {
   type ComposerFixture,
@@ -127,6 +127,14 @@ for (const viewport of SIZES)
 
         await fixture.child('agy').command('busy');
         const agy = await open('agy');
+        // The daemon says so with every change of the turn, and the fixture leaves that to its user.
+        const status = (value: AgentStatus) => {
+          for (const { id } of agy.child.adapter.directConnections())
+            agy.child.adapter.sendRaw(id, createSessionUpdate(agy.child.sessionId as UUID, value));
+        };
+        const again = agy.page.getByRole('button', { name: 'Send again', exact: true });
+        status('thinking');
+        await agy.page.getByText('Working', { exact: true }).first().waitFor();
         await agy.box.write('Summarize the changes.');
         await agy.page
           .getByRole('alert')
@@ -134,14 +142,17 @@ for (const viewport of SIZES)
           .waitFor();
         expect(await agy.box.text.inputValue()).toBe('Summarize the changes.');
         expect(await agy.page.getByRole('button', { name: 'Add image' }).count()).toBe(0);
+        expect(await again.count()).toBe(0);
         await agy.shoot('busy');
         await agy.child.command('idle');
+        status('idle');
+        await again.waitFor();
         await agy.page.waitForTimeout(400);
         expect(await agy.child.written()).toBe('');
-        // The person sends it again, from the notice when it offers that, or from the box.
-        const again = agy.page.getByRole('button', { name: 'Send again' });
-        await ((await again.count()) > 0 ? again : agy.box.send).click();
+        // The notice offers it now, and only the person's tap sends it.
+        await again.click();
         await agy.page.getByText('Typed into Antigravity').waitFor();
+        expect(agy.child.requests.composer).toBe(2);
         expect(await agy.box.text.inputValue()).toBe('');
         await agy.close();
 
@@ -151,6 +162,25 @@ for (const viewport of SIZES)
         await queues.page.getByText('Queued. It will be sent when this turn ends.').waitFor();
         expect(await queues.box.text.inputValue()).toBe('');
         await queues.shoot('queued');
+
+        // It is refused after the person typed a line break. That stays, and the message does too.
+        await queues.box.text.press('Shift+Enter');
+        for (const entry of Reflect.get(Reflect.get(queues.child.composer, 'queue'), 'entries'))
+          Reflect.set(entry, 'expiresAt', 0);
+        await queues.page.getByText('Empty the message box to put this message back.').waitFor();
+        expect(await queues.box.text.inputValue()).toBe('\n');
+        const putBack = queues.page.getByRole('button', { name: 'Put back in the message box' });
+        expect(await putBack.count()).toBe(0);
+        await queues.shoot('refused-newer-draft');
+        await queues.box.text.fill('');
+        await putBack.waitFor();
+        await queues.shoot('refused-put-back');
+        await putBack.click();
+        await putBack.waitFor({ state: 'detached' });
+        expect(await queues.box.text.inputValue()).toBe('Then update the changelog.');
+        expect(queues.child.requests.composer).toBe(1);
+        await queues.box.send.click();
+        await queues.page.getByText('Queued. It will be sent when this turn ends.').waitFor();
         await queues.child.command('close-child');
         await queues.page
           .getByText('Connection lost while queued. Check the session before you send again.')
@@ -164,6 +194,44 @@ for (const viewport of SIZES)
     },
     120_000,
   );
+
+browserTest(
+  'a session of a daemon without authentication has a message box and no image picker',
+  async () => {
+    const identity = await createIdentity();
+    const picker = (page: Page) =>
+      page.locator('[data-composer-image-input], button[aria-label="Add image"]');
+    // The same page over the same harness with authentication, so that the locator proves something.
+    for (const [mode, count] of [
+      ['no-auth', 0],
+      ['direct', 2],
+    ] as const) {
+      const fixture = await startComposerFixture({
+        mode,
+        harnesses: ['claude'],
+        devices: mode === 'direct' ? [identity.publicKey] : [],
+      });
+      try {
+        const child = fixture.child('claude');
+        const viewport = { width: 390, height: 844 };
+        const app = await browser.open({ identity, port: child.port, viewport });
+        const { page } = app;
+        const box = messageBox(page);
+        await page.getByText('work', { exact: true }).first().click();
+        await box.text.and(page.locator(':enabled')).waitFor();
+        expect(await picker(page).count()).toBe(count);
+        await box.write('Run the tests.');
+        await page.getByText('Typed into Claude').waitFor();
+        expect(await picker(page).count()).toBe(count);
+        expect(child.requests).toMatchObject({ composer: 1, uploads: 0, typed: 0 });
+        await app.close();
+      } finally {
+        await fixture.stop();
+      }
+    }
+  },
+  120_000,
+);
 
 /** How far the page is wider than the window. */
 function overflow(page: Page): Promise<number> {
