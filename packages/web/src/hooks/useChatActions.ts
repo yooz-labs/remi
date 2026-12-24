@@ -247,21 +247,44 @@ export function useChatActions({
   }, [selectedImageConnectionId, selectedImageSessionId, routeComposerImages]);
   // The previews of a message go with its row, and those of a session with the session. Only what was
   // here before can go: a message takes its images before its row is drawn. A row that is put aside
-  // while a conversation loads comes back in two steps (#687), so nothing goes at once.
-  const imageRowsRef = useRef<Set<string>>(new Set());
+  // while a conversation loads comes back in two steps (#687), so a row that is gone is looked for
+  // once more, at a time that later messages do not move.
+  const imageRowsRef = useRef<Map<string, ReturnType<typeof setTimeout> | null>>(new Map());
+  const imageRowIsHere = useCallback(
+    (id: string) =>
+      [messagesRef.current, ...resyncSurvivorsRef.current.values()].some((rows) =>
+        rows.some((row) => row.id === id),
+      ),
+    [messagesRef, resyncSurvivorsRef],
+  );
   useEffect(() => {
-    for (const { id, imageCount } of messages) if (imageCount) imageRowsRef.current.add(id);
-    const timer = setTimeout(() => {
-      const aside = [...resyncSurvivorsRef.current.values()].flat();
-      const here = new Set<string>([...messages, ...aside].map(({ id }) => id));
-      for (const id of imageRowsRef.current)
-        if (!here.has(id)) {
-          imageRowsRef.current.delete(id);
-          forgetSentImages({ requestId: id });
-        }
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [messages, forgetSentImages]);
+    const rows = imageRowsRef.current;
+    for (const { id, imageCount, entryInDoubt, entryUuid } of messages)
+      if (entryInDoubt && entryUuid) forgetSentImages({ requestId: id });
+      else if (imageCount && !rows.has(id)) rows.set(id, null);
+    for (const [id, timer] of rows)
+      if (timer === null && !imageRowIsHere(id))
+        rows.set(
+          id,
+          setTimeout(() => {
+            if (imageRowIsHere(id)) {
+              rows.set(id, null);
+              return;
+            }
+            rows.delete(id);
+            forgetSentImages({ requestId: id });
+          }, 900),
+        );
+  }, [messages, forgetSentImages, imageRowIsHere]);
+  useEffect(() => {
+    const rows = imageRowsRef.current;
+    return () => {
+      for (const [id, timer] of rows) {
+        if (timer) clearTimeout(timer);
+        rows.set(id, null);
+      }
+    };
+  }, []);
   const sessionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const here = new Set<string>(sessions.map(({ id }) => id));
