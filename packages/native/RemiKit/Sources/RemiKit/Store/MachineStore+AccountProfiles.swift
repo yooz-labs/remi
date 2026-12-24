@@ -203,7 +203,7 @@ extension MachineStore {
         sendProfileFrame(request, on: route) { [weak self] result in
             switch result {
             case .handedOff: break
-            case .notInvoked: self?.finishProfileLookup(request.id, .failed(.notSent))
+            case .notInvoked, .deviceKeyUnproven: self?.finishProfileLookup(request.id, .failed(.notSent))
             // A lookup changes nothing on the machine, so an unknown send is simply lost.
             case .uncertain: self?.finishProfileLookup(request.id, .failed(.connectionLost))
             }
@@ -244,7 +244,7 @@ extension MachineStore {
         sendProfileFrame(request, on: route) { [weak self] result in
             switch result {
             case .handedOff: break
-            case .notInvoked: self?.finishProfileCreate(request.id, .notSent)
+            case .notInvoked, .deviceKeyUnproven: self?.finishProfileCreate(request.id, .notSent)
             case .uncertain: self?.finishProfileCreate(request.id, .uncertain)
             }
         }

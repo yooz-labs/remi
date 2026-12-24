@@ -186,7 +186,7 @@ public enum TerminalViewMessage: Sendable, Equatable {
         switch type {
         case "session_terminal_open":
             let f = try fields(false, ["binding"])
-            return .open(SessionTerminalOpen(header: try f.header(), binding: try f.binding("binding")))
+            return .open(SessionTerminalOpen(header: try f.header(), binding: try f.binding("binding", allowed: AttachedHarness.terminalView)))
         case "session_terminal_opened":
             let f = try fields(true, ["viewId", "expiresAt"])
             return .opened(

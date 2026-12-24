@@ -24,9 +24,9 @@ struct StructuredChatControllerTests {
             }
         }
 
-        private func record(_ submission: StructuredChatController.Submission) -> Bool {
+        private func record(_ submission: StructuredChatController.Submission) -> RemiConnection.ChatSendResult {
             frames.append(submission)
-            return handoff
+            return handoff ? .handedOff : .uncertain
         }
     }
 

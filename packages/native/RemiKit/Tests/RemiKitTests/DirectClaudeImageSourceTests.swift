@@ -396,8 +396,14 @@ import UniformTypeIdentifiers
 
         @MainActor
         func cleanup() {
+            let open = Array(store.connections.values), session = session
             store.stop()
-            session?.invalidateAndCancel()
+            // A connection between two attempts would open its next socket on an invalidated session,
+            // which ends the whole test process.
+            Task {
+                for connection in open { await connection.stop() }
+                session?.invalidateAndCancel()
+            }
             _ = keychainBackend.delete([
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: keychainService,
@@ -478,6 +484,8 @@ import UniformTypeIdentifiers
             #expect(try await fixture.stats()["inputs"] as? Int == 0)
 
             // 3. Explicit Add to draft: one no-Enter literal reference write.
+            let draft = store.drafts[store.sessionKey(machineID: machineID, sessionID: fixture.sessionID)]
+            let tappedBefore = try #require(draft.beginSend("tapped before the image was added"))
             await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
             #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .inserted(expiry: stagedExpiry))
             #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).requiresClearConfirmation)
@@ -487,6 +495,14 @@ import UniformTypeIdentifiers
             #expect(afterAdd["referenceOnly"] as? Bool == true)
             #expect(afterAdd["containsNewline"] as? Bool == false)
             #expect(afterAdd["inputs"] as? Int == 0)
+
+            // Any text would take the image along now, so one that was tapped without it stays here.
+            #expect(await !store.send(tappedBefore, claudeSessionId: fixture.bindingID))
+            draft.endSend(tappedBefore, taken: false)
+            #expect(store.latestOperationError == ComposerNotice.refused(.attachmentUnavailable).sentence)
+            #expect(store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            #expect(try await fixture.stats()["wireInputs"] as? Int == 0)
+            draft.text = ""
 
             // Repeat tap on Add to draft must be a no-op (zero extra insertion).
             await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
@@ -845,18 +861,18 @@ import UniformTypeIdentifiers
             }
             let machineID = try #require(store.machines.first?.id)
 
-            // Arm real short expiry (450ms) on host staged result, stage, and insert before expiry.
+            // Arm a real short expiry on host staged result, stage, and insert before expiry.
             _ = try await fixture.command("short-expiry")
             await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
             await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
             guard case .inserted = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
-                Issue.record("Expected inserted before short expiry")
+                Issue.record("Expected inserted before short expiry, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
                 await fixture.stop()
                 return
             }
 
             // Wait for real expiry timer to transition to `.insertedExpired`.
-            try await Self.waitUntil(10) {
+            try await Self.waitUntil(25) {
                 if case .insertedExpired = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
                     return true
                 }

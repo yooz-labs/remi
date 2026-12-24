@@ -237,8 +237,8 @@ for (const [name, route, hub, session, path] of [
   ['relay-no-session-ack', 'relay', speaks, null, 'wait'],
   ['relay-no-hub-ack', 'relay', null, speaks, 'wait'],
   ['relay-no-acks', 'relay', null, null, 'wait'],
-  ['relay-older-hub-no-session-ack', 'relay', older, null, 'legacy'],
-  ['relay-no-hub-ack-older-child', 'relay', null, older, 'legacy'],
+  ['relay-older-hub-no-session-ack', 'relay', older, null, 'wait'],
+  ['relay-no-hub-ack-older-child', 'relay', null, older, 'wait'],
 ] as const)
   paths.push({ name, route, hub, session, path });
 

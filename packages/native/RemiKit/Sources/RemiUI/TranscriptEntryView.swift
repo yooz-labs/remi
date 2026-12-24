@@ -10,6 +10,7 @@ public struct RemiTranscriptEntryView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let copyPayload: String?
     private let dismissOutgoing: ((String) -> Void)?
+    private let putBackOutgoing: ((String) -> Void)?
     private let entry: RemiTranscriptEntry
     private let isSearchMatch: Bool
     private let isSelectedSearchMatch: Bool
@@ -18,12 +19,14 @@ public struct RemiTranscriptEntryView: View {
         entry: RemiTranscriptEntry,
         copyText: String? = nil,
         onDismissOutgoing: ((String) -> Void)? = nil,
+        onPutBackOutgoing: ((String) -> Void)? = nil,
         isSearchMatch: Bool = false,
         isSelectedSearchMatch: Bool = false
     ) {
         self.entry = entry
         self.copyPayload = copyText
         self.dismissOutgoing = onDismissOutgoing
+        self.putBackOutgoing = onPutBackOutgoing
         self.isSearchMatch = isSearchMatch
         self.isSelectedSearchMatch = isSelectedSearchMatch
     }
@@ -35,6 +38,7 @@ public struct RemiTranscriptEntryView: View {
             case .pending(let id, let text, let state):
                 VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xs) {
                     TranscriptMessage(text: text, role: .user, forceExpanded: isSearchMatch, pending: state)
+                    RemiPutBackControl(state: state, onPutBack: putBackOutgoing.map { putBack in { putBack(id) } })
                     outcomeActionsLayout {
                         Button("Copy message", systemImage: "doc.on.doc") { copy(copyPayload ?? text) }
                         if let dismissOutgoing {
