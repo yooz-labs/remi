@@ -110,6 +110,7 @@ public struct RemiFileDownloadView: View {
             if !isRunning, flow?.verifiedFile == nil {
                 Button("Download", systemImage: "arrow.down.circle", action: start)
                     .buttonStyle(.borderedProminent)
+                    .tint(RemiTheme.Color.accentFill)
                     .disabled(pathIssue != nil)
             }
         }
@@ -186,6 +187,7 @@ public struct RemiFileDownloadView: View {
                     exporting = true
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(RemiTheme.Color.accentFill)
                 Button("Discard", role: .destructive, action: onDiscard)
                     .buttonStyle(.bordered)
             }

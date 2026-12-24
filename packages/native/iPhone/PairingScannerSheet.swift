@@ -1,4 +1,5 @@
 import RemiKit
+import RemiUI
 import SwiftUI
 import UIKit
 import VisionKit
@@ -103,6 +104,7 @@ struct PairingScannerSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
                     .disabled(pastedCode.isEmpty)
             }
         }
@@ -180,6 +182,7 @@ private struct PairingApprovalWait: View {
                 if attempt?.phase.isTerminal == true {
                     Button("Scan a new code", action: onTryAgain)
                         .buttonStyle(.glassProminent)
+                        .tint(RemiTheme.Color.accentFill)
                 }
             }
             .frame(maxWidth: 560, alignment: .leading)
@@ -257,6 +260,7 @@ private struct PairingConfirmation: View {
             Section {
                 Button("Connect and request approval", action: onConnect)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }

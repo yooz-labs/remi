@@ -39,6 +39,7 @@ public struct RelayNotificationPanel: View {
                                 onOpenSession(destination)
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(RemiTheme.Color.accentFill)
                         }
 
                         if card.kind == .question, store.relayNotificationChoices.isEmpty {
