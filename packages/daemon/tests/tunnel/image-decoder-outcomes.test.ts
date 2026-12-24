@@ -3,7 +3,7 @@
  *
  * The real service, wire and `DecoderProcess`. Only the command of the worker and the time limits are
  * other ones, so that no outcome depends on the speed of the computer: a test about something else has
- * minutes, and a test about a limit has one that no computer keeps.
+ * minutes, and a test about a limit says itself when the time is up.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { join, resolve } from 'node:path';
@@ -37,7 +37,9 @@ const SMALL_JPEG = Buffer.from(
   '/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2MBERISGBUYLxoaL2NCOEJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY//AABEIACAAIAMBEQACEQEDEQH/xAGiAAABBQEBAQEBAQAAAAAAAAAAAQIDBAUGBwgJCgsQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+gEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoLEQACAQIEBAMEBwUEBAABAncAAQIDEQQFITEGEkFRB2FxEyIygQgUQpGhscEJIzNS8BVictEKFiQ04SXxFxgZGiYnKCkqNTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqCg4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2dri4+Tl5ufo6ery8/T19vf4+fr/2gAMAwEAAhEDEQA/AOTjg9q9hzM6cyzHB7Vi5nfTmWo4PasnM76cyzHB7Vk5nfTmVY4PatnM+GpzLUcHtWLmd9OZajg9qyczvpzLMcHtWTmd9OZVjg9q2cz4WnMtRwe1YuZ305lmOD2rJzO+nMtRwe1ZOZ305lWOD2rZzPhacy1HB7Vk5nfTmWY4PasXM76cy1HB7Vk5noU5n//Z',
   'base64',
 );
-const HANGS = ['/bin/sh', '-c', 'exec sleep 60'];
+/** Longer than any test: it ends when its upload does. */
+const HANGS = ['/bin/sh', '-c', 'exec sleep 3600'];
+const HOUR_MS = 3_600_000;
 
 let fixture: ComposerFixture | undefined;
 let logged: string[] = [];
@@ -90,14 +92,49 @@ function workerIs(
   command: readonly string[],
   Decoder: typeof DecoderProcess = DecoderProcess,
 ): DecoderProcess {
-  const decoder = new Decoder(command, Reflect.get(imagesOf(child), 'workerCwd'), PLENTY_MS);
+  const decoder = new Decoder(command, Reflect.get(imagesOf(child), 'workerCwd'), HOUR_MS);
   Reflect.set(imagesOf(child), 'decoder', decoder);
   return decoder;
 }
 
+/**
+ * From here on a check has an hour, and its timer is kept until the test says that the time is up.
+ * `at once`: it is up as soon as the check begins.
+ */
+function heldDeadlines(child: ComposerChild, atOnce = false) {
+  const real = globalThis.setTimeout;
+  const held: Array<() => void> = [];
+  limitIs(child, HOUR_MS);
+  globalThis.setTimeout = ((done: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms === undefined || ms < HOUR_MS / 2) return real(done, ms, ...rest);
+    if (atOnce) done();
+    else held.push(done);
+    return real(() => {}, 0);
+  }) as typeof setTimeout;
+  return {
+    timeIsUp: () => {
+      for (const done of held.splice(0)) done();
+    },
+    [Symbol.dispose]: () => {
+      globalThis.setTimeout = real;
+      limitIs(child, PLENTY_MS);
+    },
+  };
+}
+/** The client's own `submit`, with a limit that a loaded computer meets. */
+async function submitted(client: ComposerClient, content: string) {
+  const request = client.request(content);
+  await client.send(request);
+  return client.until(() => client.results(request)[0], `the result of ${content}`, PLENTY_MS);
+}
+
 /** Everything but the completion, which is given back. */
 async function uploaded(client: ComposerClient, bytes: Uint8Array) {
-  const transferId = await client.accepted(bytes);
+  const begin = client.begin(bytes);
+  await client.send(begin);
+  const accepted = await client.reply(begin.id, 'the upload to begin', PLENTY_MS);
+  if (accepted.type !== 'image_upload_accepted') throw new Error(JSON.stringify(accepted));
+  const { transferId } = accepted;
   for (let seq = 0; seq * 32768 < bytes.length; seq++) {
     const chunk = client.chunk(bytes, transferId, seq);
     await client.send(chunk);
@@ -136,9 +173,7 @@ const logOf = (kind: string) => [
 
 /** Nothing of a refused upload is kept, and the same image goes through once the worker is well. */
 async function goesThroughAgain(child: ComposerChild, client: ComposerClient, bytes: Uint8Array) {
-  const state = resolve(String(Reflect.get(imagesOf(child), 'workerCwd')), '..');
-  const ledger = new Reservations(join(state, 'ledger')).inspect();
-  expect(ledger.map((row) => row.state)).toEqual(['settled']);
+  expect(ledgerOf(child).map((row) => row.state)).toEqual(['settled']);
   workerIs(child, imageWorkerCommand());
   expect((await outcome(client, bytes)).type).toBe('image_upload_result');
 }
@@ -150,7 +185,7 @@ describe('a worker that gives no answer about the image', () => {
     ['prints garbage', ['/bin/sh', '-c', 'cat >/dev/null; echo garbage'], 'protocol'],
     [
       'prints too much',
-      ['/bin/sh', '-c', 'cat >/dev/null; head -c 5000 /dev/zero; sleep 60'],
+      ['/bin/sh', '-c', 'cat >/dev/null; head -c 5000 /dev/zero; exec sleep 3600'],
       'protocol',
     ],
   ] as const)
@@ -218,11 +253,14 @@ test(
       answer: question.options?.[0]?.value ?? 'yes',
     };
     await client.send(answer);
-    expect(await client.reply(answer.id, 'the answer result')).toMatchObject({
+    expect(await client.reply(answer.id, 'the answer result', PLENTY_MS)).toMatchObject({
       outcome: 'delivered',
     });
-    expect(await client.submit(client.request('meanwhile'))).toMatchObject({ outcome: 'accepted' });
+    expect(await submitted(client, 'meanwhile')).toMatchObject({ outcome: 'accepted' });
     expect(waiting.map((each) => heard(client, each))).toEqual([false, false]);
+    // Only this ends the worker.
+    for (const { transferId } of waiting)
+      expect(await cancelled(client, transferId)).toMatchObject({ outcome: 'cancelled' });
   },
   TIMEOUT,
 );
@@ -250,20 +288,22 @@ test(
       const first = await uploaded(client, PNG);
       const second = await uploaded(client, JPEG);
       workerIs(child, HANGS, SlowToEnd);
-      limitIs(child, 200);
-      await client.send(first);
-      await client.send(second);
-      expect(await answerTo(client, first)).toMatchObject(refusal('expired'));
-      expect(await answerTo(client, second)).toMatchObject(refusal('expired'));
+      {
+        using deadlines = heldDeadlines(child);
+        await client.send(first);
+        await client.until(() => started === 1, 'the worker', PLENTY_MS);
+        await client.send(second);
+        await client.until(() => stateOf(child, second.transferId) === 'checking', 'it', PLENTY_MS);
+        deadlines.timeIsUp();
+        expect(await answerTo(client, first)).toMatchObject(refusal('expired'));
+        expect(await answerTo(client, second)).toMatchObject(refusal('expired'));
+      }
       expect(logged).toEqual([...logOf('expired'), ...logOf('expired')]);
       expect(started).toBe(1);
 
       // The next image waits for that worker, and so does the end of the service.
-      limitIs(child, PLENTY_MS);
       const third = await sent(client, PNG);
-      expect(await client.submit(client.request('meanwhile'))).toMatchObject({
-        outcome: 'accepted',
-      });
+      expect(await submitted(client, 'meanwhile')).toMatchObject({ outcome: 'accepted' });
       expect(started).toBe(1);
       expect(heard(client, third)).toBe(false);
       let closed = false;
@@ -274,7 +314,7 @@ test(
           return settled;
         });
       expect(await answerTo(client, third)).toMatchObject(refusal('unavailable'));
-      await client.submit(client.request('still here'));
+      await submitted(client, 'still here');
       expect(closed).toBe(false);
       release();
       expect(await closing).toBe(true);
@@ -308,7 +348,7 @@ test(
     const { child, client } = await connected();
     // No image at all: read to its end, it would be refused as one.
     const complete = await uploaded(client, Buffer.alloc(64 * 32768, 7));
-    limitIs(child, 1);
+    using _ = heldDeadlines(child, true);
     await client.send(complete);
     expect(await answerTo(client, complete)).toMatchObject(refusal('expired'));
     expect(logged).toEqual(logOf('expired'));
@@ -318,9 +358,15 @@ test(
 
 /**
  * What a worker that is not yet gone does: from the start of the decode another process holds the lock
- * of the upload, by the same open file. It ends after the first cleanup that failed.
+ * of the upload, by the same open file. `afterFirst` runs when the first cleanup has failed, and by
+ * default ends that process. The decoder says that it is done when `gone` says so.
  */
-function heldByAnother(child: ComposerChild, command: readonly string[]) {
+function heldByAnother(
+  child: ComposerChild,
+  command: readonly string[],
+  afterFirst?: (end: () => Promise<unknown>) => Promise<unknown>,
+  gone: Promise<void> = Promise.resolve(),
+) {
   const images = imagesOf(child);
   const { ops } = Reflect.get(images, 'storage') as { ops: { lock: (fd: number) => number } };
   const { lock } = ops;
@@ -331,16 +377,24 @@ function heldByAnother(child: ComposerChild, command: readonly string[]) {
     return lock(fd);
   };
   class Held extends DecoderProcess {
-    override decode(...input: Parameters<DecoderProcess['decode']>): Promise<DecodedPixels> {
+    override async decode(...input: Parameters<DecoderProcess['decode']>): Promise<DecodedPixels> {
       ops.lock = lock;
       if (descriptor === undefined) throw new Error('No lock');
-      holder = Bun.spawn(['/bin/sh', '-c', 'exec sleep 600'], {
+      holder = Bun.spawn(['/bin/sh', '-c', 'exec sleep 3600'], {
         stdio: ['ignore', 'ignore', 'ignore', descriptor],
       });
-      return super.decode(...input);
+      try {
+        return await super.decode(...input);
+      } finally {
+        await gone;
+      }
     }
   }
   const decoder = workerIs(child, command, Held);
+  const end = async () => {
+    holder?.kill('SIGKILL');
+    await holder?.exited;
+  };
   const retire = (Reflect.get(images, 'retire') as (...input: unknown[]) => Promise<void>).bind(
     images,
   );
@@ -350,13 +404,11 @@ function heldByAnother(child: ComposerChild, command: readonly string[]) {
       await retire(...input);
     } catch (error) {
       failures.push(error);
-      // It is gone after the first attempt, and before the next one.
-      holder?.kill('SIGKILL');
-      await holder?.exited;
+      if (failures.length === 1) await (afterFirst ? afterFirst(end) : end());
       throw error;
     }
   });
-  return { decoder, failures };
+  return { decoder, failures, end };
 }
 const stateOf = (child: ComposerChild, transferId: string) =>
   (Reflect.get(imagesOf(child), 'transfers') as Map<string, { state: string }>).get(transferId)
@@ -393,6 +445,115 @@ test(
   },
   TIMEOUT,
 );
+
+const ledgerOf = (child: ComposerChild) =>
+  new Reservations(
+    join(resolve(String(Reflect.get(imagesOf(child), 'workerCwd')), '..'), 'ledger'),
+  ).inspect();
+
+describe('the end of the service', () => {
+  test(
+    'settles an upload whose lock came free only with the end of the worker',
+    async () => {
+      const { child, client } = await connected();
+      const { promise: gone, resolve: release } = Promise.withResolvers<void>();
+      const { decoder, failures, end } = heldByAnother(child, HANGS, async () => {}, gone);
+      try {
+        const complete = await sent(client, PNG);
+        await running(client, decoder);
+        const closing = imagesOf(child).close();
+        // By then the completion has given up its own retries.
+        expect(await answerTo(client, complete)).toMatchObject(refusal('unavailable'));
+        expect(failures.length).toBeGreaterThan(1);
+        expect(ledgerOf(child).map((row) => row.state)).not.toEqual(['settled']);
+        await end();
+        release();
+        expect(await closing).toBe(true);
+        expect(ledgerOf(child).map((row) => row.state)).toEqual(['settled']);
+      } finally {
+        await end();
+        release();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'starts no worker for an image that waited',
+    async () => {
+      const { child, client } = await connected();
+      const images = imagesOf(child);
+      let started = 0;
+      class Counted extends DecoderProcess {
+        override decode(...input: Parameters<DecoderProcess['decode']>): Promise<DecodedPixels> {
+          started += 1;
+          return super.decode(...input);
+        }
+      }
+      workerIs(child, HANGS, Counted);
+      const first = await sent(client, PNG);
+      await client.until(() => started === 1, 'the worker', PLENTY_MS);
+      const second = await uploaded(client, PNG);
+      const tail = Reflect.get(images, 'decodeTail');
+      await client.send(second);
+      await client.until(() => Reflect.get(images, 'decodeTail') !== tail, 'its turn', PLENTY_MS);
+      const retire = (Reflect.get(images, 'retire') as (...input: unknown[]) => Promise<void>).bind(
+        images,
+      );
+      let calls = 0;
+      Reflect.set(images, 'retire', async (...input: unknown[]) => {
+        calls += 1;
+        const only = calls === 1;
+        await retire(...input);
+        // The service is still at the first upload when the second one has its turn.
+        if (only)
+          await client.until(() => started > 1 || heard(client, second), 'the turn', PLENTY_MS);
+      });
+      expect(await images.close()).toBe(true);
+      expect(started).toBe(1);
+      for (const each of [first, second])
+        expect(await answerTo(client, each)).toMatchObject(refusal('unavailable'));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'is not followed by a cancellation that waited',
+    async () => {
+      const { child, client } = await connected();
+      const images = imagesOf(child);
+      const { promise: gone, resolve: release } = Promise.withResolvers<void>();
+      let closing: Promise<boolean> | undefined;
+      const { decoder, end } = heldByAnother(
+        child,
+        HANGS,
+        async (free) => {
+          await free();
+          closing = images.close();
+          const debt = Reflect.get(images, 'debt') as Set<unknown>;
+          await client.until(() => debt.size === 0, 'the row to be settled', PLENTY_MS);
+        },
+        gone,
+      );
+      try {
+        const { transferId } = await sent(client, PNG);
+        await running(client, decoder);
+        // The storage is still open: the worker is not gone.
+        expect(await cancelled(client, transferId)).toMatchObject({
+          type: 'image_upload_refused',
+          operation: 'image_upload_cancel',
+          code: 'unavailable',
+        });
+        release();
+        expect(await closing).toBe(true);
+      } finally {
+        await end();
+        release();
+      }
+    },
+    TIMEOUT,
+  );
+});
 
 for (const [who, attached, code] of [
   ['its sender', true, 'expired'],

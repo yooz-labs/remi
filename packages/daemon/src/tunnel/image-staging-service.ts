@@ -389,6 +389,8 @@ export class ImageStagingService {
 
   /** The caller holds the device's grant lock, and `epoch` is what it read there. */
   private assertOwner(captured: Authority, epoch: string | null, binding = true): void {
+    // Every effect and every answer but `unavailable` passes here, also one that waited during `close`.
+    if (this.closed) fault('unavailable');
     const current = this.direct(captured.connection.id);
     const actor = connectionDeviceIdentityInsideLock(current, epoch, this.host.relayAuthority);
     const session = this.host.sessionRegistry.getSessionForConnection(current.id);
@@ -886,6 +888,8 @@ export class ImageStagingService {
       clearTimeout(timer);
       record.abort.signal.removeEventListener('abort', abort);
     }
+    // No look at the deadline here: a good image that is a moment late is kept, since the clients wait
+    // some seconds longer than that.
     this.act(record, () => {
       const { reader } = record;
       if (record.state !== 'checking' || !reader) return fault('unavailable');
@@ -1098,6 +1102,14 @@ export class ImageStagingService {
     await Promise.allSettled(this.completions);
     // An answered upload can still have a worker, which runs in `workerCwd`.
     await this.decodeTail;
+    // Its lock is free now, and `maintain` no longer runs.
+    for (const record of this.debt) {
+      try {
+        await this.retire(record, 'cleanup_failed');
+      } catch {
+        /* Charged debt remains. */
+      }
+    }
     if (this.debt.size) return false;
     this.storage.close();
     fs.rmdirSync(this.workerCwd);
