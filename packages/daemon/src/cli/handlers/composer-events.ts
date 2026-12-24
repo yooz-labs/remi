@@ -93,7 +93,7 @@ interface Queued {
 
 /** What one connection has sent that is not answered yet. */
 interface Arrivals {
-  pending: number;
+  readonly pending: Set<Pick<ComposerSubmitRequest, 'sessionId' | 'seq'>>;
   /** The capture before the next one: requests keep the order they arrived in. */
   last: Promise<unknown>;
 }
@@ -104,6 +104,7 @@ interface Pair {
 }
 
 const UNAVAILABLE = { outcome: 'refused', code: 'unavailable' } as const;
+const UNKNOWN = { outcome: 'uncertain', code: 'delivery_unknown' } as const;
 const refused = (code: 'unsupported' | 'attachment_unavailable' | 'binding_changed') =>
   ({ outcome: 'refused', code }) as const;
 
@@ -112,7 +113,7 @@ function reduced(outcome: ComposerSubmitOutcome): ComposerSubmitOutcome {
   if (outcome.outcome === 'refused') return UNAVAILABLE;
   return outcome.outcome === 'uncertain' && outcome.code === 'partial_input'
     ? { outcome: 'uncertain', code: 'partial_input' }
-    : { outcome: 'uncertain', code: 'delivery_unknown' };
+    : UNKNOWN;
 }
 
 export class SessionComposerService {
@@ -344,23 +345,57 @@ export class SessionComposerService {
     const route = connection && this.route(connection);
     // Before anything waits or is kept: the limits of a pair count only after the capture.
     const arrivals = route ? this.arrivalsOf(id) : null;
-    if (!connection || !route || !arrivals || arrivals.pending >= MAX_PENDING) {
+    if (!connection || !route || !arrivals) {
       deliver(composerResult(request, UNAVAILABLE));
       return;
     }
-    arrivals.pending += 1;
+    if (arrivals.pending.size >= MAX_PENDING) {
+      this.overflow(id, arrivals, request, deliver);
+      return;
+    }
+    // An object of its own for each arrival, so that a repeated request counts again.
+    const arrival = { sessionId: request.sessionId, seq: request.seq };
+    arrivals.pending.add(arrival);
     try {
       await this.admitted(connection, route, arrivals, request, deliver);
     } finally {
-      arrivals.pending -= 1;
+      arrivals.pending.delete(arrival);
     }
+  }
+
+  /**
+   * One request over the limit. It is answered in this step and nothing of it is kept. `refused` says
+   * that nothing was written for its sequence, so only a sequence that never arrived gets that.
+   */
+  private overflow(
+    id: UUID,
+    arrivals: Arrivals,
+    request: ComposerSubmitRequest,
+    deliver: (result: ComposerSubmitResult) => void,
+  ): void {
+    const { sessionId, seq } = request;
+    const pair = this.connections.get(id)?.get(sessionId);
+    const recorded = pair?.sequence.recorded(request);
+    if (!pair || !recorded) {
+      const waits = [...arrivals.pending].some(
+        (each) => each.sessionId === sessionId && each.seq === seq,
+      );
+      deliver(composerResult(request, waits ? UNKNOWN : UNAVAILABLE));
+      return;
+    }
+    const { authority } = pair;
+    try {
+      // One try: whoever finds the lock busy gets the reduced result and does not wait.
+      if (authority && this.hold(authority, () => deliver(recorded), { learned: true })) return;
+    } catch {}
+    deliver(composerResult(request, reduced(recorded)));
   }
 
   private arrivalsOf(id: UUID): Arrivals | null {
     let arrivals = this.arrivals.get(id);
     if (!arrivals) {
       if (this.closed || this.arrivals.size >= MAX_CONNECTIONS) return null;
-      arrivals = { pending: 0, last: Promise.resolve() };
+      arrivals = { pending: new Set(), last: Promise.resolve() };
       this.arrivals.set(id, arrivals);
     }
     return arrivals;

@@ -90,7 +90,10 @@ The relay child owned the sequence and the receipts, so nothing could report an 
 A detach, a revocation, a new grant, a new conversation, a restart or 30 minutes ends a surviving message with zero bytes.
 A reconnect starts a new sequence. A request id that is queued or among the last 64 finished ones is refused as `conflict`, and nothing is ever replayed.
 
-One connection has at most 32 requests that are not answered yet; the next one is refused as `unavailable` before anything waits for it.
+One connection has at most 32 requests that are not answered yet; the next one is answered at once and nothing of it is kept.
+A new sequence is refused as `unavailable`.
+A sequence that already arrived is never refused for the limit, because its first request may still write:
+it gets the receipt that exists, reduced if the grant lock is busy, and `delivery_unknown` while there is none.
 Requests that arrive together share one wait of 250 ms for the grant lock, and a closed connection waits for it no longer.
 
 ### 5. One owner of a staged image

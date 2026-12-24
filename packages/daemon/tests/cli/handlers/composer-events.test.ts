@@ -595,6 +595,77 @@ describe('requests that wait for the grant lock', () => {
     TIMEOUT,
   );
 
+  /** Hands requests to the service in one step, as frames that arrive together. */
+  function crowd({ child }: Awaited<ReturnType<typeof start>>) {
+    const id = child.adapter.directConnections()[0]?.id ?? '';
+    const ask = (request: ComposerSubmitRequest) => {
+      const answers: ComposerSubmitResult[] = [];
+      const done = child.service.handle(id, request, (result) => answers.push(result));
+      return { answers, done };
+    };
+    /** Over the limit there is one answer, in the same step. */
+    const over = (request: ComposerSubmitRequest) => {
+      const { answers } = ask(request);
+      expect(answers).toHaveLength(1);
+      return answers[0];
+    };
+    return { ask, over };
+  }
+
+  test(
+    'are not refused for the limit while the first of their sequence can still write',
+    async () => {
+      const it = await start('direct', 'codex');
+      const { ask, over } = crowd(it);
+      const { child, client, running } = it;
+      const first = client.request('first');
+      const release = holdGrantLock(running);
+      const kept = Array.from({ length: 32 }, () => ask(first));
+      // Nothing has its sequence yet: the first of them waits for the lock.
+      expect(over(first)).toMatchObject({ ...outcome('delivery_unknown'), requestId: first.id });
+      expect(over({ ...first, content: 'other' })).toMatchObject(outcome('delivery_unknown'));
+      expect(over(client.request('fresh'))).toMatchObject(outcome('unavailable'));
+      for (const { answers } of kept) expect(answers).toEqual([]);
+      release();
+      await Promise.all(kept.map(({ done }) => done));
+      for (const { answers } of kept) expect(answers).toMatchObject([{ outcome: 'accepted' }]);
+      expect(await written(child)).toEqual([turn('turn/start', 'first')]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'get the receipt over the limit once their sequence is settled',
+    async () => {
+      const it = await start('direct', 'codex');
+      const { ask, over } = crowd(it);
+      const { child, client, running } = it;
+      const settled = client.request('settled');
+      const receipt = await client.submit(settled);
+      expect(receipt).toMatchObject({ outcome: 'accepted' });
+      const wrong = client.request('x', { binding: { harness: 'other', harnessSessionId: null } });
+      expect(await client.submit(wrong)).toMatchObject(outcome('binding_changed'));
+
+      // Their captures run in later steps, so all 32 places are taken in this one.
+      const kept = Array.from({ length: 32 }, () => ask(settled));
+      expect(over(settled)).toEqual(receipt);
+      expect(over(wrong)).toMatchObject(outcome('binding_changed'));
+      expect(over({ ...settled, content: 'other' })).toMatchObject({
+        outcome: 'uncertain',
+        code: 'conflict',
+      });
+      expect(over(client.request('fresh'))).toMatchObject(outcome('unavailable'));
+      // Without the lock nobody can say who may read the receipt, and still nothing is refused.
+      const release = holdGrantLock(running);
+      expect(over(settled)).toMatchObject(outcome('delivery_unknown'));
+      release();
+      await Promise.all(kept.map(({ done }) => done));
+      for (const { answers } of kept) expect(answers).toEqual([receipt]);
+      expect(await written(child)).toEqual([turn('turn/start', 'settled')]);
+    },
+    TIMEOUT,
+  );
+
   test(
     'end with their connection',
     async () => {

@@ -87,7 +87,7 @@ class RequestSequence<
     const { codec } = this;
     const value = codec.capture(request);
     if (this.closed) return codec.result(value, { outcome: 'refused', code: 'unavailable' });
-    const digest = createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const digest = digestOf(value);
     if (value.seq <= this.highWater) {
       const old = this.receipts.get(value.seq);
       if (!old) return codec.result(value, { outcome: 'uncertain', code: 'receipt_expired' });
@@ -135,6 +135,20 @@ class RequestSequence<
     this.receipts.set(value.seq, receipt);
     this.trim();
     return receipt.promise;
+  }
+
+  /**
+   * What `submit` would answer now, without waiting, for a sequence that it has taken. Null for one
+   * that it has not. One whose effect still runs is uncertain.
+   */
+  recorded(request: Request): Result | null {
+    const { codec } = this;
+    const value = codec.capture(request);
+    if (value.seq > this.highWater) return null;
+    const old = this.receipts.get(value.seq);
+    if (!old) return codec.result(value, { outcome: 'uncertain', code: 'receipt_expired' });
+    if (old.digest !== digestOf(value)) return this.conflict(value, old);
+    return old.result ?? codec.result(value, { outcome: 'uncertain', code: 'delivery_unknown' });
   }
 
   private conflict(value: Request, old: Receipt<Result>): Result {
@@ -198,6 +212,10 @@ class RequestSequence<
       if (sequence !== this.active && !receipt.waiting) this.receipts.delete(sequence);
     }
   }
+}
+
+function digestOf(value: object): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
 function isWaiting<Outcome extends { readonly outcome: string }>(
