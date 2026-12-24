@@ -15,6 +15,13 @@ async function hubBye(running: Running): Promise<void> {
   expect(await running.channel.receive(await running.socket.binary(MESSAGE_WAIT_MS))).toBeNull();
 }
 
+function hubChannel(running: Running): relayV2.Channel {
+  const peers = Reflect.get(running.relay, 'peers') as Map<string, { channel: relayV2.Channel }>;
+  const peer = peers.get(running.cid);
+  if (!peer) throw new Error('The ready peer is missing');
+  return peer.channel;
+}
+
 async function until(done: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!done()) {
@@ -32,10 +39,7 @@ test('stop() waits for a pipe that is still in its orderly grace', async () => {
     const started = Date.now();
     await running.relay.stop();
     expect(Date.now() - started).toBeGreaterThan(ORDERLY_CLOSE_GRACE_MS / 2);
-    await until(
-      () => running.logs.includes('Relay pipe closed by the hub (1000)'),
-      'the hub to close the pipe itself',
-    );
+    expect((await running.socket.closed).code).toBe(1000);
   } finally {
     await running.cleanup();
   }
@@ -111,6 +115,7 @@ test('after the hub ends the stream, a request from the peer is neither answered
 test('a client that answers the hub BYE with its own leaves the hub a clean stream end', async () => {
   const running = await resumed();
   try {
+    const channel = hubChannel(running);
     const stopping = running.relay.stop();
     await hubBye(running);
     // The web client answers the hub's BYE with its own and then closes. This client does not
@@ -119,14 +124,9 @@ test('a client that answers the hub BYE with its own leaves the hub a clean stre
     // pipe after its grace instead, having read the reply.
     await running.channel.bye();
     await stopping;
-    await until(
-      () => running.logs.some((line) => line.startsWith('Relay pipe closed by the hub (1000)')),
-      'the hub to close the pipe after its grace',
-    );
-    // The verdict is logged only when the stream did not end cleanly; a negative check, so a
-    // short settle after the close the verdict follows.
-    await Bun.sleep(200);
-    expect(running.logs.filter((line) => line.startsWith('Relay delivery uncertain'))).toEqual([]);
+    expect((await running.socket.closed).code).toBe(1000);
+    expect(channel.peerEnded).toBe(true);
+    expect(await channel.transportClosed()).toBe('clean');
   } finally {
     await running.cleanup();
   }
@@ -135,24 +135,20 @@ test('a client that answers the hub BYE with its own leaves the hub a clean stre
 test('a peer revoked outside the hub still ends clean when it answers the hub BYE', async () => {
   const running = await resumed();
   try {
+    const channel = hubChannel(running);
     const fingerprint = running.devices.list()[0]?.fingerprint;
-    if (!fingerprint) throw new Error('the resumed device is not enrolled');
-    // Revoked outside the hub (the stores edited), caught at the pipe's next send: the hub ends
-    // the stream with its BYE. The device is no longer enrolled, so its reply BYE must be read by
-    // the grace branch, before the ready stage's enrollment check would refuse it.
+    if (!fingerprint) throw new Error('The resumed device is not enrolled');
     running.trust.removeAuthorizedKey(fingerprint);
     running.devices.remove(fingerprint);
     running.relay.broadcast(createSessionUpdate('owned-session', 'idle'));
     await hubBye(running);
     await running.channel.bye();
-    // The client does not close (see the clean-end test above); the hub closes after its grace.
-    await until(
-      () => running.logs.some((line) => line.startsWith('Relay pipe closed by the hub')),
-      'the hub to close the pipe after its grace',
-    );
-    // A negative check, so a short settle after the close the verdict follows.
-    await Bun.sleep(200);
-    expect(running.logs.filter((line) => line.startsWith('Relay delivery uncertain'))).toEqual([]);
+    // Observe the close at the device and verify the hub consumed its authenticated reply.
+    // Bun can keep the initiating WebSocket in CLOSING after its peer received the close.
+    expect((await running.socket.closed).code).toBe(1000);
+    await until(() => channel.closed, 'hub channel teardown');
+    expect(channel.peerEnded).toBe(true);
+    expect(await channel.transportClosed()).toBe('clean');
   } finally {
     await running.cleanup();
   }

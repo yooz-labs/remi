@@ -25,6 +25,7 @@ import {
   createHelloAck,
   createPing,
   createPong,
+  createQuestion,
   createSessionListRequest,
   createSessionListResponse,
   deserialize,
@@ -38,6 +39,10 @@ import { MessageAPI } from '../../packages/daemon/src/api/message-api.ts';
 import { Authenticator } from '../../packages/daemon/src/auth/authenticator.ts';
 import { loadOrCreateCapabilityToken } from '../../packages/daemon/src/auth/capability-token.ts';
 import { IdentityStore } from '../../packages/daemon/src/auth/identity-store.ts';
+import {
+  connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
+} from '../../packages/daemon/src/auth/relay-chat-authority.ts';
 import { HUB_CAPABILITIES } from '../../packages/daemon/src/cli/capabilities.ts';
 import {
   createInputHandlers,
@@ -66,6 +71,10 @@ import {
   collect,
   installFakeAgents,
 } from '../../packages/daemon/tests/helpers/fake-agent-clis.ts';
+import {
+  grantLockProcess,
+  revokeGrantInProcess,
+} from '../../packages/daemon/tests/helpers/grant-lock-process.ts';
 import { noProfilesRelayPolicy } from '../../packages/daemon/tests/helpers/no-profiles-policy.ts';
 import { tapWorker } from '../../packages/daemon/tests/helpers/worker-tap.ts';
 import {
@@ -81,6 +90,7 @@ interface Options {
   readonly enabled?: boolean;
   readonly separateDevice?: boolean;
   readonly secondDevice?: boolean;
+  readonly announceApprovals?: boolean;
 }
 
 async function withTerminal(
@@ -108,7 +118,13 @@ async function withTerminal(
 
 async function startTerminal(
   cleanups: (() => unknown)[],
-  { advertised = true, enabled = true, separateDevice = false, secondDevice = false }: Options,
+  {
+    advertised = true,
+    enabled = true,
+    separateDevice = false,
+    secondDevice = false,
+    announceApprovals = false,
+  }: Options,
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'remi-terminal-relay-')));
   cleanups.push(() => rmSync(home, { force: true, recursive: true }));
@@ -218,17 +234,45 @@ async function startTerminal(
       terminalPromptMs: 30_000,
       escalate: () => {
         sessions.addQuestion(sessionId, question);
+        if (announceApprovals) {
+          for (const { id } of adapter.directConnections())
+            adapter.sendRaw(id, createQuestion(question, sessionId, binding));
+        }
         return question.id;
       },
     },
     sessionId,
   );
   cleanups.push(() => gate.cancelStale('owned terminal test closing'));
+  let committedApprovals = 0;
   const input = createInputHandlers({
     sessionRegistry: sessions,
     bindingStore: bindings,
     send: (id, message) => adapter.sendRaw(id, message),
     ...gateAnswerDeps(() => gate),
+    ...(announceApprovals && {
+      prepareAnswerCommit: (id) => {
+        const connection = adapter.getDirectConnection(id);
+        const key = connection && connectionDeviceKey(connection);
+        const proxy = connection?.structuredChatProxyAuthority;
+        if (!connection || !key || !proxy) return null;
+        const epoch = readConnectionAuthorizationEpoch(connection, trust, authority);
+        const attachment = sessions.getAttachmentToken(id);
+        if (!epoch || !attachment) return null;
+        return (effect) =>
+          trust.withAuthorizationEpochNonblocking(key, (current) => {
+            if (
+              current !== epoch ||
+              !authority.isCurrentFullAuthorityInsideLock(proxy, current) ||
+              adapter.getDirectConnection(id) !== connection ||
+              sessions.getAttachmentToken(id) !== attachment
+            )
+              return { kind: 'refused' };
+            committedApprovals++;
+            return { kind: 'committed', value: effect() };
+          });
+      },
+    }),
   });
   const adapter: WebSocketAdapter = new WebSocketAdapter(
     {
@@ -435,7 +479,7 @@ async function startTerminal(
     for (const { id } of adapter.directConnections()) adapter.sendRaw(id, message);
     return message;
   };
-  const holdNo = () =>
+  const holdApproval = () =>
     gate.resolvePermission({
       session_id: binding.harnessSessionId,
       cwd: home,
@@ -485,6 +529,7 @@ async function startTerminal(
       () => (capture.contextFor(sessionId)?.revision ?? 0) > revision,
       'new actual PTY output',
     );
+    await until(available, 'new output available to borrow');
   }
   function relayPeer() {
     const peers = Reflect.get(hub, 'peers') as Map<
@@ -526,6 +571,7 @@ async function startTerminal(
     read,
     close,
     available,
+    committedApprovals: () => committedApprovals,
     print,
     wire,
     hub,
@@ -550,8 +596,9 @@ async function startTerminal(
     openView,
     holdList,
     chat,
-    holdNo,
+    holdApproval,
     answerNo: () => createAnswer(sessionId, question.id, 'No', binding.harnessSessionId),
+    answerYes: () => createAnswer(sessionId, question.id, 'Yes', binding.harnessSessionId),
     charged,
     waitForViews,
   };
@@ -747,7 +794,7 @@ test.each(['chat', 'answer'] as const)(
           const chat = f.chat('Queued chat alone');
           priority = f.wait((m) => m.id === chat.id);
         } else {
-          const held = f.holdNo();
+          const held = f.holdApproval();
           const answer = f.answerNo();
           await f.send(answer);
           priority = f.wait((m) => m.type === 'answer_result' && m.requestId === answer.id);
@@ -783,7 +830,7 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
   await withTerminal(async (f) => {
     const viewId = await f.openView();
     await until(f.available, 'initial model available');
-    const held = f.holdNo();
+    const held = f.holdApproval();
     const releaseList = await f.holdList();
     const read = f.read(viewId);
     await f.send(read);
@@ -815,6 +862,67 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
   });
 }, 20_000);
 
+test('Relay preserves ordered chat and terminal across contention and commits an answer after release', async () => {
+  await withTerminal(
+    async (f) => {
+      const view = await f.openView();
+      const holder = await grantLockProcess(f.home);
+      const started = performance.now();
+      const deadline = started + 30_000;
+      const chats: string[] = [];
+      try {
+        await holder.timedLock();
+        const held = f.holdApproval();
+        const approval = await f.wait((m) => m.type === 'question', 10_000);
+        await holder.released();
+        const answer = f.answerYes();
+        await f.send(answer);
+        expect(
+          await f.wait((m) => m.type === 'answer_result' && m.requestId === answer.id, 10_000),
+        ).toMatchObject({ outcome: 'delivered' });
+        expect(await held).toBe('allow');
+        expect(f.committedApprovals()).toBe(1);
+        expect(f.messages.indexOf(approval)).toBeLessThan(
+          f.messages.findIndex((m) => m.type === 'answer_result'),
+        );
+        while (performance.now() < deadline) {
+          await holder.timedLock();
+          const batch = Array.from({ length: 4 }, (_, i) =>
+            f.chat(`owned chat ${chats.length + i + 1}`),
+          );
+          chats.push(...batch.map((chat) => chat.id));
+          await Promise.all(batch.map((chat) => f.wait((m) => m.id === chat.id, 10_000)));
+          await holder.released();
+        }
+        await holder.timedLock();
+        const readDeadline = performance.now() + 10_000;
+        let snapshot: ProtocolMessage | undefined;
+        do {
+          const read = f.read(view);
+          await f.send(read);
+          snapshot = await f.reply(read, 10_000);
+          if (snapshot.type !== 'session_terminal_refused') break;
+          if (snapshot.code !== 'busy')
+            throw new Error(`Terminal read refused: ${JSON.stringify(snapshot)}`);
+        } while (performance.now() < readDeadline);
+        expect(snapshot?.type).toBe('session_terminal_snapshot');
+        await holder.released();
+        expect(chats.length).toBeGreaterThan(0);
+        expect(f.messages.filter((m) => chats.includes(m.id)).map((m) => m.id)).toEqual(chats);
+        expect(f.isDisconnected()).toBe(false);
+        console.log(
+          `Grant contention: ${Math.round(performance.now() - started)} ms, ${chats.length} ordered chat frames, one approval, answer, and snapshot`,
+        );
+      } catch (error) {
+        throw new Error(`${String(error)}; hub log: ${f.logs.join(' | ')}`, { cause: error });
+      } finally {
+        await holder.close();
+      }
+    },
+    { announceApprovals: true },
+  );
+}, 90_000);
+
 test('Revocation after capture suppresses the waiting snapshot', async () => {
   await withTerminal(async (f) => {
     const viewId = await f.openView();
@@ -836,7 +944,7 @@ test('Revocation after capture suppresses the waiting snapshot', async () => {
         snapshotQueued = true;
       return enqueue.call(f.hub, peer, bytes);
     });
-    expect(f.trust.removeAuthorizedKey(f.device.fingerprint)).toBe(true);
+    revokeGrantInProcess(f.trust, f.device.fingerprint);
     Reflect.set(peer, 'pendingApplications', 0);
     await until(() => Reflect.get(peer, 'cancelled') === true, 'hub retired the revoked peer');
     expect(snapshotQueued).toBe(false);
@@ -1630,7 +1738,7 @@ test.each([true, false])(
         const listener = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
         const port = listener.port;
         listener.stop(true);
-        if (!port || port < 18790 || port > 65515) throw new Error('No safe CLI fixture port');
+        if (!port || port < 19090 || port > 65515) throw new Error('No safe CLI fixture port');
         return port;
       };
       const base = pickPort();

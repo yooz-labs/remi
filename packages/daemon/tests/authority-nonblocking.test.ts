@@ -143,6 +143,7 @@ test('current-only epoch reads never migrate old grant records', async () => {
   values.keys[0].authorizationEpoch = undefined;
   fs.writeFileSync(file, JSON.stringify(values));
   const before = fs.readFileSync(file);
+  expect(store.readAuthorizationEpoch(identity.publicKey)).toBeNull();
   expect(store.withAuthorizationEpochNonblocking(identity.publicKey, (epoch) => epoch)).toBeNull();
   expect(fs.readFileSync(file)).toEqual(before);
   expect(store.captureAuthorizationEpoch(identity.publicKey)).toBeTypeOf('string');
@@ -159,7 +160,7 @@ test.each(['grant', 'enrollment'])(
     await devices.add(identity.publicKey, 'owned');
     const captured = subscriptions.captureAuthority(identity.publicKey);
     if (!captured) throw new Error('MISSING_OWNED_AUTHORITY');
-    expect(subscriptions.isCurrentAuthority(captured)).toBe(true);
+    expect(subscriptions.checkAuthority(captured, 'full')).toBe('current');
     if (kind === 'grant') {
       expect(store.removeAuthorizedKey(identity.fingerprint)).toBe(true);
       await store.addAuthorizedKey(identity.publicKey, 'owned');
@@ -167,18 +168,12 @@ test.each(['grant', 'enrollment'])(
       devices.remove(identity.fingerprint);
       await devices.add(identity.publicKey, 'owned');
     }
-    let faulted = false;
-    expect(
-      subscriptions.isCurrentAuthority(captured, () => {
-        faulted = true;
-      }),
-    ).toBe(false);
-    expect(faulted).toBe(false);
+    expect(subscriptions.checkAuthority(captured, 'full')).toBe('revoked');
     const fresh = subscriptions.captureAuthority(identity.publicKey);
     if (!fresh) throw new Error('MISSING_FRESH_AUTHORITY');
     expect(fresh.authorizationEpoch === captured.authorizationEpoch).toBe(kind !== 'grant');
     expect(fresh.enrollmentEpoch === captured.enrollmentEpoch).toBe(kind !== 'enrollment');
-    expect(subscriptions.isCurrentAuthority(fresh)).toBe(true);
+    expect(subscriptions.checkAuthority(fresh, 'full')).toBe('current');
   },
 );
 

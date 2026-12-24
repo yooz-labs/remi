@@ -1,11 +1,10 @@
-/** A ready peer's authority is re-read on every frame in both directions (R3).
- * An unreadable store and a revoked grant both close the peer; the log says which (#1201).
- */
+/** READY authorization waits are ordered, bounded, and off the hub event loop (#1224). */
 import { expect, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   createPing,
+  createPong,
   createSessionListRequest,
   createSessionListResponse,
   createSessionUpdate,
@@ -13,251 +12,182 @@ import {
   relayV2,
   serialize,
 } from '@remi/shared';
-import { childEnv } from '../../packages/daemon/tests/helpers/child-env.ts';
+import { until } from '../../packages/daemon/tests/helpers/browser-link-service-fixture.ts';
+import { grantLockProcess } from '../../packages/daemon/tests/helpers/grant-lock-process.ts';
+import { resumedHub } from '../../packages/daemon/tests/remote/hub-relay-fixture.ts';
 import { MESSAGE_WAIT_MS, resumed } from './relay-r3-fixture.ts';
 
-test('a real busy authority writer retires the peer without blocking the hub event loop (#1224)', async () => {
+test('a real busy authority writer preserves outbound data without blocking the hub event loop (#1224)', async () => {
   const owned = await resumed();
-  const durablePaths = ['authorized_keys.json', 'relay_devices.json'].map((name) =>
-    join(owned.dir, name),
-  );
-  const durableBefore = durablePaths.map((file) => readFileSync(file));
-  const holder = Bun.spawn(
-    [
-      process.execPath,
-      new URL('../../packages/daemon/tests/lock-holder-worker.ts', import.meta.url).pathname,
-      owned.dir,
-      '2600',
-    ],
-    { cwd: owned.dir, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
-  );
+  const holder = await grantLockProcess(owned.dir);
   try {
-    const deadline = performance.now() + 3000;
-    while (!existsSync(join(owned.dir, 'lock-held'))) {
-      if (holder.exitCode !== null || performance.now() >= deadline)
-        throw new Error('OWNED_LOCK_HOLDER_DID_NOT_ACQUIRE');
-      await Bun.sleep(5);
+    const grants = join(owned.dir, 'authorized_keys.json');
+    const before = readFileSync(grants);
+    await holder.lock();
+    const lockPath = `${grants}.lock`;
+    const lock = readFileSync(lockPath);
+    try {
+      const started = performance.now();
+      const tick = Bun.sleep(1).then(() => performance.now() - started);
+      const reply = createPong('owned-outbound');
+      expect(owned.relay.sendRaw(owned.cid, reply)).toBe(true);
+      const data = await owned.channel.receive(await owned.socket.binary(MESSAGE_WAIT_MS));
+      expect(data && deserialize(new TextDecoder().decode(data))).toEqual(reply);
+      expect(await tick).toBeLessThan(500);
+      expect(readFileSync(lockPath)).toEqual(lock);
+      expect(readFileSync(grants)).toEqual(before);
+      expect(owned.relay.hasConnection(owned.cid)).toBe(true);
+    } finally {
+      await holder.release();
     }
-    const lockPath = join(owned.dir, 'authorized_keys.json.lock');
-    const lockBefore = readFileSync(lockPath);
-    expect(JSON.parse(lockBefore.toString()).pid).toBe(holder.pid);
-    const started = performance.now();
-    const tick = new Promise<number>((resolve) =>
-      setTimeout(() => resolve(performance.now() - started), 0),
-    );
-    owned.relay.broadcast(createSessionUpdate('owned-session', 'idle'));
-    const elapsed = performance.now() - started;
-    const timerElapsed = await tick;
-    expect(holder.exitCode).toBeNull();
-    expect(readFileSync(lockPath)).toEqual(lockBefore);
-    expect(durablePaths.map((file) => readFileSync(file))).toEqual(durableBefore);
-    expect(elapsed).toBeLessThan(500);
-    expect(timerElapsed).toBeLessThan(500);
-    // Only an authenticated BYE may leave after the failed authority check.
-    const frame = await owned.socket.binary(MESSAGE_WAIT_MS);
-    expect(frame[0]).toBe(relayV2.TYPE_BYE);
-    expect(await owned.channel.receive(frame)).toBeNull();
-    await owned.channel.bye();
-    expect((await owned.socket.closed).code).toBeGreaterThan(0);
-    expect(await owned.socket.quiet(50)).toBe(true);
-    const authority = owned.logs.filter((line) => line.startsWith('Relay authority'));
-    expect(authority).toEqual([
-      'Relay authority store unreadable (InterprocessFileLockError); failing closed, not a revocation',
-    ]);
-    expect(owned.logs.some((line) => line.includes('no longer current'))).toBe(false);
-    expect(await holder.exited).toBe(0);
-    // A transient busy writer is not durable revocation: fresh READY can resync.
-    const fresh = await owned.connect();
-    expect(owned.relay.sendRaw(fresh.cid, createSessionUpdate('owned-session', 'idle'))).toBe(true);
-    const payload = await fresh.channel.receive(await fresh.socket.binary(MESSAGE_WAIT_MS));
-    expect(payload === null || payload === undefined).toBe(false);
-    expect(payload && deserialize(new TextDecoder().decode(payload))?.type).toBe('session_update');
   } finally {
-    expect(await holder.exited).toBe(0);
-    expect(await new Response(holder.stderr).text()).toBe('');
+    await holder.close();
     await owned.cleanup();
   }
-}, 25000);
+}, 20_000);
 
 for (const trigger of ['inbound', 'connection-count', 'connection-presence'] as const) {
-  test(`a ${trigger} authority check under a real busy writer permanently retires the peer (#1224)`, async () => {
-    const owned = await resumed();
-    expect(owned.relay.hasConnection(owned.cid)).toBe(true);
-    expect(owned.relay.connectionCount).toBe(1);
-    const durablePaths = ['authorized_keys.json', 'relay_devices.json'].map((name) =>
-      join(owned.dir, name),
-    );
-    const durableBefore = durablePaths.map((file) => readFileSync(file));
-    const holder = Bun.spawn(
-      [
-        process.execPath,
-        new URL('../../packages/daemon/tests/lock-holder-worker.ts', import.meta.url).pathname,
-        owned.dir,
-        '2600',
-      ],
-      { cwd: owned.dir, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
-    );
+  test(`a ${trigger} authority check tolerates a real busy writer and retires only on sustained contention (#1224)`, async () => {
+    const owned = await resumedHub({}, { notificationOnly: true });
+    const holder = await grantLockProcess(owned.dir);
     try {
-      const deadline = performance.now() + 3000;
-      while (!existsSync(join(owned.dir, 'lock-held'))) {
-        if (holder.exitCode !== null || performance.now() >= deadline)
-          throw new Error('OWNED_LOCK_HOLDER_DID_NOT_ACQUIRE');
-        await Bun.sleep(5);
-      }
-      const lockPath = join(owned.dir, 'authorized_keys.json.lock');
-      const lockBefore = readFileSync(lockPath);
-      expect(JSON.parse(lockBefore.toString()).pid).toBe(holder.pid);
-      const started = performance.now();
-      const tick = new Promise<number>((resolve) =>
-        setTimeout(() => resolve(performance.now() - started), 0),
-      );
-      // A timeout becomes a runtime assertion: silence is not orderly retirement.
-      const received = owned.socket.binary(500).catch(() => undefined);
-      if (trigger === 'inbound')
-        await owned.channel.send(new TextEncoder().encode(serialize(createPing())));
-      else if (trigger === 'connection-count') expect(owned.relay.connectionCount).toBe(0);
-      else expect(owned.relay.hasConnection(owned.cid)).toBe(false);
-      const timerElapsed = await tick;
-      const frame = await received;
-      expect(timerElapsed).toBeLessThan(500);
-      expect(holder.exitCode).toBeNull();
-      expect(readFileSync(lockPath)).toEqual(lockBefore);
-      expect(durablePaths.map((file) => readFileSync(file))).toEqual(durableBefore);
-      expect(owned.logs.filter((line) => line.startsWith('Relay authority'))).toEqual([
-        'Relay authority store unreadable (InterprocessFileLockError); failing closed, not a revocation',
-      ]);
-      expect(frame).toBeDefined();
-      if (!frame) throw new Error('AUTHENTICATED_RETIREMENT_MISSING');
-      expect(performance.now() - started).toBeLessThan(500);
-      expect(holder.exitCode).toBeNull();
-      expect(readFileSync(lockPath)).toEqual(lockBefore);
-      expect(durablePaths.map((file) => readFileSync(file))).toEqual(durableBefore);
-      // No PONG/DATA after refusal; the wrapper queue must still consume reply BYE.
-      expect(frame[0]).toBe(relayV2.TYPE_BYE);
-      expect(await owned.channel.receive(frame)).toBeNull();
-      await owned.channel.bye();
-      // Let the hub close after its bounded grace; prove the reply BYE and clean close.
-      const close = await owned.socket.closed;
-      // The stream verdict proves its ending; a bare transport close cannot substitute for it.
-      // The 1.4.2 pin also requires 1000, without the historical 1.3.11 allowance (#1273).
-      expect(await owned.channel.transportClosed()).toBe('clean');
-      expect(close.code).toBe(1000);
-      expect(await owned.socket.quiet(50)).toBe(true);
-      expect(owned.logs.some((line) => line.includes('no longer current'))).toBe(false);
-      expect(await holder.exited).toBe(0);
-      expect(owned.logs.some((line) => line.startsWith('Relay delivery uncertain:'))).toBe(false);
-      expect(owned.relay.sendRaw(owned.cid, createSessionUpdate('owned-session', 'idle'))).toBe(
-        false,
-      );
-      // The captured peer stays retired after contention; fresh same-Dpk READY recovers.
-      const fresh = await owned.connect();
+      // A notification-only scope still takes the lock for its authority look.
+      const peers = Reflect.get(owned.relay, 'peers') as Map<
+        string,
+        { authorityUnknownSince?: number }
+      >;
+      const entry = [...peers.entries()][0];
+      if (!entry) throw new Error('READY notification peer missing');
+      const [cid, peer] = entry;
+      const check = async (ping: ReturnType<typeof createPing>) => {
+        if (trigger === 'inbound') await owned.send(ping);
+        else if (trigger === 'connection-count') expect(owned.relay.connectionCount).toBe(1);
+        else expect(owned.relay.hasConnection(cid)).toBe(true);
+      };
       const ping = createPing();
-      await fresh.channel.send(new TextEncoder().encode(serialize(ping)));
-      const payload = await fresh.channel.receive(await fresh.socket.binary(MESSAGE_WAIT_MS));
-      const pong = payload ? deserialize(new TextDecoder().decode(payload)) : null;
-      expect(pong?.type).toBe('pong');
-      expect(pong?.type === 'pong' && pong.pingId).toBe(ping.id);
+      await holder.lock();
+      try {
+        const started = performance.now();
+        const tick = Bun.sleep(1).then(() => performance.now() - started);
+        await check(ping);
+        await until(
+          () => owned.logs.some((line) => line.includes('authority lock busy')),
+          'busy look',
+        );
+        expect(await tick).toBeLessThan(500);
+        expect(await owned.quiet(100)).toBe(true);
+        expect(owned.relay.hasConnection(cid)).toBe(true);
+      } finally {
+        await holder.release();
+      }
+      if (trigger !== 'inbound') await owned.send(ping);
+      expect(await owned.receive()).toMatchObject({ type: 'pong', pingId: ping.id });
+
+      expect(owned.relay.hasConnection(cid)).toBe(true);
+      expect(peer.authorityUnknownSince).toBeUndefined();
+      await holder.lock();
+      const started = performance.now();
+      const tick = Bun.sleep(1).then(() => performance.now() - started);
+      try {
+        await check(createPing());
+        expect(await tick).toBeLessThan(500);
+        expect(await owned.quiet(500)).toBe(true);
+        expect(owned.relay.hasConnection(cid)).toBe(true);
+        const unknownSince = peer.authorityUnknownSince;
+        if (unknownSince === undefined) throw new Error('The held lock was not observed');
+        expect(await owned.receive()).toBeNull(); // Authenticated BYE.
+        expect(performance.now() - unknownSince).toBeGreaterThanOrEqual(1950);
+        expect(owned.relay.hasConnection(cid)).toBe(false);
+        expect(owned.logs.some((line) => line.includes('no longer current'))).toBe(false);
+        await owned.channel.bye();
+        expect((await owned.closed).code).toBe(1000);
+      } finally {
+        await holder.release();
+      }
+      const fresh = await owned.connect();
+      const next = createPing();
+      expect(await fresh.exchange(next)).toMatchObject({ type: 'pong', pingId: next.id });
     } finally {
-      expect(await holder.exited).toBe(0);
-      expect(await new Response(holder.stderr).text()).toBe('');
+      await holder.close();
       await owned.cleanup();
     }
-  }, 25000);
+  }, 25_000);
 }
 
-test('a held session-list response resumes into a real busy writer and retires the READY peer (#1224)', async () => {
+test('a held session-list response survives a real busy writer and transient unreadable authority (#1224)', async () => {
   let release: (() => boolean) | undefined;
-  let localRequestId: string | undefined;
-  let localRequests = 0;
   const owned = await resumed({
     onSessionListRequest: (cid, id) => {
-      localRequests++;
-      localRequestId = id;
       release = () => owned.relay.sendRaw(cid, createSessionListResponse([], id));
     },
   });
+  const holder = await grantLockProcess(owned.dir);
   try {
     const request = createSessionListRequest();
     await owned.channel.send(new TextEncoder().encode(serialize(request)));
-    const enteredDeadline = performance.now() + 1000;
-    while (!release && performance.now() < enteredDeadline) await Bun.sleep(5);
-    expect(localRequests).toBe(1);
-    expect(localRequestId).toBe(request.id);
-    expect(release).toBeDefined();
-    const durablePaths = ['authorized_keys.json', 'relay_devices.json'].map((name) =>
-      join(owned.dir, name),
-    );
-    const durableBefore = durablePaths.map((file) => readFileSync(file));
-    const holder = Bun.spawn(
-      [
-        process.execPath,
-        new URL('../../packages/daemon/tests/lock-holder-worker.ts', import.meta.url).pathname,
-        owned.dir,
-        '2600',
-      ],
-      { cwd: owned.dir, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
-    );
+    await until(() => !!release, 'held local response');
+    const grants = join(owned.dir, 'authorized_keys.json');
+    const original = readFileSync(grants);
+    await holder.lock();
     try {
-      const deadline = performance.now() + 3000;
-      while (!existsSync(join(owned.dir, 'lock-held'))) {
-        if (holder.exitCode !== null || performance.now() >= deadline)
-          throw new Error('OWNED_LOCK_HOLDER_DID_NOT_ACQUIRE');
-        await Bun.sleep(5);
-      }
-      const lockPath = join(owned.dir, 'authorized_keys.json.lock');
-      const lockBefore = readFileSync(lockPath);
-      expect(JSON.parse(lockBefore.toString()).pid).toBe(holder.pid);
-      const started = performance.now();
-      const tick = new Promise<number>((resolve) =>
-        setTimeout(() => resolve(performance.now() - started), 0),
-      );
-      const received = owned.socket.binary(500).catch(() => undefined);
-      // sendRaw resolves the matching local waiter without checking authority or
-      // emitting a frame. The first fault is sessionList's check after its await.
+      writeFileSync(grants, '{');
       expect(release?.()).toBe(false);
-      const timerElapsed = await tick;
-      const frame = await received;
-      expect(timerElapsed).toBeLessThan(500);
-      expect(holder.exitCode).toBeNull();
-      expect(readFileSync(lockPath)).toEqual(lockBefore);
-      expect(durablePaths.map((file) => readFileSync(file))).toEqual(durableBefore);
-      expect(owned.logs.filter((line) => line.startsWith('Relay authority'))).toEqual([
-        'Relay authority store unreadable (InterprocessFileLockError); failing closed, not a revocation',
-      ]);
-      expect(frame).toBeDefined();
-      if (!frame) throw new Error('POST_AWAIT_AUTHENTICATED_RETIREMENT_MISSING');
-      expect(performance.now() - started).toBeLessThan(500);
-      expect(frame[0]).toBe(relayV2.TYPE_BYE);
-      expect(await owned.channel.receive(frame)).toBeNull();
-      await owned.channel.bye();
-      // Preserve the reply BYE until the hub's bounded close, as in R3's
-      // existing clean-end tests (#1225).
-      const close = await owned.socket.closed;
-      expect(await owned.channel.transportClosed()).toBe('clean');
-      expect(close.code).toBe(1000);
-      expect(await owned.socket.quiet(50)).toBe(true);
-      expect(await holder.exited).toBe(0);
-      expect(owned.logs.some((line) => line.startsWith('Relay delivery uncertain:'))).toBe(false);
-      expect(owned.relay.sendRaw(owned.cid, createSessionUpdate('owned-session', 'idle'))).toBe(
-        false,
+      await until(
+        () => owned.logs.some((line) => line.includes('store unreadable; waiting')),
+        'session list authority wait',
       );
-      const fresh = await owned.connect();
-      const ping = createPing();
-      await fresh.channel.send(new TextEncoder().encode(serialize(ping)));
-      const payload = await fresh.channel.receive(await fresh.socket.binary(MESSAGE_WAIT_MS));
-      const pong = payload ? deserialize(new TextDecoder().decode(payload)) : null;
-      expect(pong?.type).toBe('pong');
-      expect(pong?.type === 'pong' && pong.pingId).toBe(ping.id);
-      expect(localRequests).toBe(1);
+      expect(await owned.socket.quiet(100)).toBe(true);
+      expect(owned.relay.hasConnection(owned.cid)).toBe(true);
     } finally {
-      expect(await holder.exited).toBe(0);
-      expect(await new Response(holder.stderr).text()).toBe('');
+      writeFileSync(grants, original);
+      await holder.release();
     }
+    const frame = await owned.socket.binary(MESSAGE_WAIT_MS);
+    expect(frame[0]).toBe(relayV2.TYPE_DATA);
+    const data = await owned.channel.receive(frame);
+    expect(data && deserialize(new TextDecoder().decode(data))).toMatchObject({
+      type: 'session_list_response',
+      requestId: request.id,
+    });
+    expect(owned.relay.hasConnection(owned.cid)).toBe(true);
   } finally {
-    release?.();
+    await holder.close();
     await owned.cleanup();
   }
-}, 25000);
+}, 20_000);
+
+test('a list invalidation during unreadable authority refreshes on recovery without a new request', async () => {
+  let requests = 0;
+  const owned = await resumed({
+    onSessionListRequest: (cid, id) => {
+      requests++;
+      owned.relay.sendRaw(cid, createSessionListResponse([], id));
+    },
+  });
+  const file = join(owned.dir, 'authorized_keys.json');
+  const original = readFileSync(file);
+  try {
+    const peers = Reflect.get(owned.relay, 'peers') as Map<string, { listDirty: boolean }>;
+    const peer = peers.get(owned.cid);
+    if (!peer) throw new Error('Missing ready peer');
+    writeFileSync(file, '{');
+    peer.listDirty = true;
+    const refresh = Reflect.get(owned.relay, 'refreshSessionList') as (peer: object) => void;
+    refresh.call(owned.relay, peer);
+    expect(await owned.socket.quiet(100)).toBe(true);
+    expect(requests).toBe(0);
+    writeFileSync(file, original);
+    const frame = await owned.socket.binary(MESSAGE_WAIT_MS);
+    const data = await owned.channel.receive(frame);
+    expect(data && deserialize(new TextDecoder().decode(data))).toMatchObject({
+      type: 'session_list_response',
+    });
+    expect(requests).toBe(1);
+  } finally {
+    writeFileSync(file, original);
+    await owned.cleanup();
+  }
+}, 20_000);
 
 test('a revoked grant closes the peer and is logged as a revocation (#1201)', async () => {
   const owned = await resumed();

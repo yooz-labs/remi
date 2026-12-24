@@ -100,10 +100,7 @@ import {
 import { type SessionHandlers, createSessionHandlers } from './handlers/session-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './handlers/session-profiles-events.ts';
-import type {
-  AuthorizationEpochAcquirer,
-  StructuredChatService,
-} from './handlers/structured-chat-events.ts';
+import type { StructuredChatService } from './handlers/structured-chat-events.ts';
 import type { BoardDelegation } from './handlers/subagent-board-events.ts';
 import type { SubagentControlReply } from './handlers/subagent-control-events.ts';
 import type { SubagentControlTarget } from './handlers/subagent-control-events.ts';
@@ -119,9 +116,7 @@ interface CreateConnectionWiringDeps {
   readonly cancelOrphanTimeout: () => void;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly forgetConnectionToken: (connectionId: string) => void;
@@ -339,11 +334,13 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
       directConnectionFor(id)?.allowsNativeImageUpload === true);
   const capabilitiesForConnection = (
     id: UUID,
-    options?: { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer },
+    options?: { terminalView?: boolean; fileDownload?: boolean },
   ): readonly string[] => [
     ...DAEMON_CAPABILITIES,
     ...(serveMode ? HUB_CAPABILITIES : []),
-    ...(services.fileDownloadSessionHost?.service?.isAvailable(id) ? ['file_download'] : []),
+    ...((options?.fileDownload ?? services.fileDownloadSessionHost?.service?.isAvailable(id))
+      ? ['file_download']
+      : []),
     ...(services.browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
     ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
       ? ['terminal_view']
@@ -358,12 +355,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
             ...(services.imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
           ]
         : []),
-    ...(services.structuredChatService?.isAvailable(
-      id,
-      options?.structuredChatAcquire ? { acquire: options.structuredChatAcquire } : undefined,
-    )
-      ? [STRUCTURED_CHAT_CAPABILITY]
-      : []),
+    ...(services.structuredChatService?.isAvailable(id) ? [STRUCTURED_CHAT_CAPABILITY] : []),
     // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
     // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
     ...(harnessId === 'claude' && deps.hooks.hookServer !== null
@@ -391,9 +383,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
 interface CreateInputSupportDeps {
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly connectionTokens: Map<string, string>;
   readonly deviceTokenStore: DeviceTokenStore;
@@ -457,7 +447,10 @@ export function createInputSupport(deps: CreateInputSupportDeps) {
     // Both sides must agree: this daemon lists the capability for the connection, and the client's
     // own hello asked for it. A hub's older child proxy sends no such list, so it never gets one.
     canReceive: (id) => {
-      if (!capabilitiesForConnection(id).includes(CHAT_ACCEPTANCE_CAPABILITY)) return false;
+      if (
+        !capabilitiesForConnection(id, { fileDownload: false }).includes(CHAT_ACCEPTANCE_CAPABILITY)
+      )
+        return false;
       const adapter = registry.getAdapter('websocket');
       if (!(adapter instanceof WebSocketAdapter)) return false;
       return (
@@ -636,9 +629,7 @@ interface CreateResumeHandlersDeps {
   readonly bindingStore: SessionBindingStore;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly createNewSession: (
     sessionId: string,
