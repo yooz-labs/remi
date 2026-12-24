@@ -110,13 +110,23 @@ public final class SessionDrafts {
     /// The drafts that hold text.
     public var texts: [MachineSessionKey: String] { drafts.compactMapValues { $0.isEmpty ? nil : $0.text } }
 
-    /// Text from an earlier run. It never replaces what this run already did with the draft.
+    /// Text from an earlier run. It never replaces what this run already did with the draft, and it does
+    /// not come back for a session that ended in this run.
     public func restore(_ text: String, for key: MachineSessionKey) {
+        guard !ended.contains(key) else { return }
         let draft = self[key]
         if draft.revision == 0 { draft.text = text }
     }
 
+    /// The session has ended for certain. A session that is missing from a list, or whose connection was
+    /// lost, has not.
+    func end(_ key: MachineSessionKey) {
+        ended.insert(key)
+        forget { $0 == key }
+    }
+
+    /// Empties them first, so that every screen and every stored copy follows.
     func forget(where gone: (MachineSessionKey) -> Bool) {
-        for key in Array(drafts.keys) where gone(key) { drafts[key] = nil }
+        for key in Array(drafts.keys) where gone(key) { drafts.removeValue(forKey: key)?.text = "" }
     }
 }

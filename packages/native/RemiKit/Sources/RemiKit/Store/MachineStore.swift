@@ -929,6 +929,7 @@ public final class MachineStore {
             // An ended session is no longer this socket's attachment (M2).
             if message.session.endedAt != nil {
                 endBoardAttachment(message.session.id, on: endpoint)
+                drafts.end(MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
                 dropAcceptedOutgoing(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
             }
         case .detachSessionAck(let message):
@@ -1324,6 +1325,7 @@ public final class MachineStore {
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
                 transcriptsBySession[killedKey] = nil
+                drafts.end(killedKey)
                 dropAcceptedOutgoing(for: killedKey)
                 userArrivals[killedKey] = nil
                 transcriptRouteGenerations[killedKey] = nil
@@ -1361,6 +1363,7 @@ public final class MachineStore {
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)
+                drafts.end(MachineSessionKey(machineID: machines[index].id, sessionID: attached))
             }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
                 let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)

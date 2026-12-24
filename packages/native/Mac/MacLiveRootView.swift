@@ -330,7 +330,6 @@ struct MacLiveRootView: View {
             else { return }
             graceTick += 1
             reconcileNavigation()
-            pruneDrafts()
         }
         .onChange(of: connectedMachineIDs, initial: true) { _, ids in
             let now = Date()
@@ -373,7 +372,7 @@ struct MacLiveRootView: View {
             store.warmActiveTranscripts()
             reconcileNavigation()
             validateColumnLayout()
-            pruneDrafts()
+            restoreDrafts()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -1186,20 +1185,6 @@ struct MacLiveRootView: View {
             (RemiSessionKey(machineID: $0.key.machineID, sessionID: $0.key.sessionID), $0.value)
         }))
         draftsStorage = draftBox.drafts.storageValue
-    }
-
-    /// Drops drafts of sessions that ended or machines that were removed. Only a machine whose list
-    /// has settled counts as knowing its sessions.
-    private func pruneDrafts() {
-        restoreDrafts()
-        let pruned = draftBox.drafts.pruned(
-            savedMachineIDs: Set(store.machines.map(\.id)),
-            loadedMachineIDs: settledMachineIDs,
-            sessionKeys: Set(allSessions.map(\.key))
-        )
-        for (key, _) in draftBox.drafts.all where pruned.draft(for: key).isEmpty {
-            store.drafts[MachineSessionKey(machineID: key.machineID, sessionID: key.sessionID)].text = ""
-        }
     }
 
     /// Reopens the columns the way this window left them, then checks they still make sense.

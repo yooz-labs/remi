@@ -55,7 +55,59 @@ import Testing
         #expect(drafts.changes == 1)
         #expect(drafts[MachineSessionKey(machineID: "other", sessionID: "s")].isEmpty)
         drafts.forget { $0 == key }
-        #expect(drafts[key].isEmpty)
+        #expect(first.isEmpty && drafts[key].isEmpty)
+        #expect(drafts.changes == 2, "The stored form follows a draft that is gone")
+    }
+
+    /// The end of a session, as its daemon says it, and the end of its machine. A shorter list and a lost
+    /// connection are neither.
+    @Test(arguments: ["session_update", "SESSION_ENDED", "kill_session_response", "removed machine", "shorter list", "lost connection"])
+    func aDraftLeavesWithItsSession(_ event: String) throws {
+        func decode<T: Decodable>(_ type: T.Type, _ name: String, _ change: (inout [String: Any]) -> Void = { _ in }) throws -> T {
+            var payload = try #require(JSONSerialization.jsonObject(with: FixtureConformanceTests.fixture(name)) as? [String: Any])
+            change(&payload)
+            return try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let endpoint = MachineEndpoint(host: "192.0.2.77", port: 18790)
+        let store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        defer { store.stop() }
+        store.start()
+        let generation = try #require(store.connectionGenerations[endpoint]), id = "worker-visible-parent"
+        func receive(_ event: RemiInboundEvent) { store.receive(event, from: endpoint, generation: generation) }
+        receive(.hello(try decode(HelloAckMessage.self, "hello_ack_subagent") {
+            $0["sessionId"] = id
+            $0["attachState"] = "attached"
+        }, authorityPublicKey: nil))
+        receive(.sessions(try decode(SessionListResponse.self, "session_list_response_subagent")))
+        let session = store.sessionKey(machineID: try #require(store.machines.first?.id), sessionID: id)
+        let other = MachineSessionKey(machineID: session.machineID, sessionID: "another-session")
+        store.drafts[session].text = "typed just before"
+        store.drafts[other].text = "of a session that goes on"
+        let before = store.drafts.changes
+        switch event {
+        case "session_update":
+            receive(.sessionUpdate(try decode(SessionUpdateMessage.self, event) {
+                var ended = $0["session"] as? [String: Any] ?? [:]
+                ended["id"] = id
+                ended["endedAt"] = "2026-12-15T23:00:00.000Z"
+                $0["session"] = ended
+            }))
+        case "SESSION_ENDED": receive(.error(try decode(ErrorMessage.self, "error") { $0["code"] = event }))
+        case "kill_session_response":
+            store.sessionByKillRequest["kill"] = session
+            receive(.killSessionResponse(try decode(KillSessionResponseMessage.self, event) { $0["requestId"] = "kill" }))
+        case "removed machine": store.removeMachine(endpoint)
+        case "shorter list": receive(.sessions(try decode(SessionListResponse.self, "session_list_response") { $0["sessions"] = [Any]() }))
+        default: store.receive(.retrying(attempt: 1, delaySeconds: 60), from: endpoint, generation: generation)
+        }
+        let ends = event != "shorter list" && event != "lost connection"
+        #expect(store.drafts.texts[session] == (ends ? nil : "typed just before"))
+        #expect(store.drafts.texts[other] == (event == "removed machine" ? nil : "of a session that goes on"))
+        #expect((store.drafts.changes > before) == ends, "What the window has stored follows")
+        if ends, event != "removed machine" {
+            store.drafts.restore("typed just before", for: session)
+            #expect(store.drafts[session].isEmpty, "Another window does not bring it back")
+        }
     }
 
     @Test func aStoredDraftNeverReplacesWhatThisRunDid() {

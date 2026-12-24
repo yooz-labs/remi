@@ -79,23 +79,6 @@ public struct RemiSessionDrafts: Equatable, Sendable {
         return copy
     }
 
-    /// Drafts whose session is gone. A draft is dropped when its machine is no longer saved, or
-    /// when its machine's session list is known (`loadedMachineIDs`) and the session is not in
-    /// it. A machine whose list has not loaded yet keeps its drafts: absence proves nothing.
-    public func pruned(
-        savedMachineIDs: Set<String>,
-        loadedMachineIDs: Set<String>,
-        sessionKeys: Set<RemiSessionKey>
-    ) -> Self {
-        var copy = self
-        copy.entries.removeAll { entry in
-            guard savedMachineIDs.contains(entry.machineID) else { return true }
-            guard loadedMachineIDs.contains(entry.machineID) else { return false }
-            return !sessionKeys.contains(RemiSessionKey(machineID: entry.machineID, sessionID: entry.sessionID))
-        }
-        return copy
-    }
-
     private static func limited(_ text: String) -> String {
         String(text.prefix(maximumCharacters))
     }
