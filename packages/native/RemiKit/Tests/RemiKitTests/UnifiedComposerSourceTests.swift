@@ -58,7 +58,11 @@ struct UnifiedComposerSourceTests {
         }
 
         func close() async {
+            let open = Array(store.connections.values)
             await store.suspendForegroundConnectionsAndDrain()
+            // The drain has a deadline. A connection that outlives it would open its next socket on an
+            // invalidated session, which ends the whole test process.
+            for connection in open { await connection.stop() }
             session?.invalidateAndCancel()
             try? FileManager.default.removeItem(at: directory)
         }
@@ -405,12 +409,19 @@ struct UnifiedComposerSourceTests {
                 #expect(!arrived.others.contains { $0.hasPrefix("image_") }, "\(harness) at the \(place)")
             }
         }
+        for harness in ["claude", "codex", "opencode"] { try await fixture.run(harness, "release-acks") }
         for harness in ["claude", "codex", "opencode"] {
-            try await fixture.run(harness, "release-acks")
-            try await until("the chosen way of \(harness)") {
+            // A signed connection that heard no `hello_ack` in time has started over, after a pause.
+            try await until("the chosen way of \(harness)", seconds: 60) {
                 fixture.row(harness).map { fixture.store.nativeChatAvailable(machineID: fixture.machineID, session: $0) } == true
             }
             #expect((fixture.box(harness) != nil) == composer, "\(harness)")
+            // The same image that found no way before the `hello_ack` finds one after it.
+            if composer {
+                await fixture.stage(try Self.image("fixture.png"), .png, on: harness)
+                #expect(fixture.box(harness)?.image == .ready, "\(harness): \(fixture.image(harness))")
+                await fixture.store.removeImageFromDraft(machineID: fixture.machineID, sessionID: fixture.id(harness))
+            }
             #expect(await fixture.send("now", to: harness), "\(harness)")
         }
         try await Task.sleep(for: .milliseconds(300))
@@ -421,7 +432,7 @@ struct UnifiedComposerSourceTests {
     }
 
     @Test(arguments: [true, false]) func nothingGoesOutBeforeTheSessionSaidHow(_ composer: Bool) async throws {
-        try await exercise("direct", ["held-acks"] + (composer ? [] : ["old-sessions"])) { try await waitsForTheSession($0, composer: composer) }
+        try await exercise("direct-tls", ["held-acks", "native-images"] + (composer ? [] : ["old-sessions"])) { try await waitsForTheSession($0, composer: composer) }
     }
 
     @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"), arguments: [true, false])
