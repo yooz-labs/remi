@@ -246,14 +246,21 @@ export function useChatActions({
       routeComposerImages(selectedImageConnectionId, selectedImageSessionId);
   }, [selectedImageConnectionId, selectedImageSessionId, routeComposerImages]);
   // The previews of a message go with its row, and those of a session with the session. Only what was
-  // here before can go: a message takes its images before its row is drawn.
+  // here before can go: a message takes its images before its row is drawn. A row that is put aside
+  // while a conversation loads comes back in two steps (#687), so nothing goes at once.
   const imageRowsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const here = new Set<string>();
-    for (const rows of [messages, ...resyncSurvivorsRef.current.values()])
-      for (const { id, imageCount } of rows) if (imageCount) here.add(id);
-    for (const id of imageRowsRef.current) if (!here.has(id)) forgetSentImages({ requestId: id });
-    imageRowsRef.current = here;
+    for (const { id, imageCount } of messages) if (imageCount) imageRowsRef.current.add(id);
+    const timer = setTimeout(() => {
+      const aside = [...resyncSurvivorsRef.current.values()].flat();
+      const here = new Set<string>([...messages, ...aside].map(({ id }) => id));
+      for (const id of imageRowsRef.current)
+        if (!here.has(id)) {
+          imageRowsRef.current.delete(id);
+          forgetSentImages({ requestId: id });
+        }
+    }, 1000);
+    return () => clearTimeout(timer);
   }, [messages, forgetSentImages]);
   const sessionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {

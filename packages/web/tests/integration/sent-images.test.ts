@@ -7,6 +7,7 @@ import { type UUID, generateId } from '@remi/shared';
 import {
   createKillSessionRequest,
   createKillSessionResponse,
+  createSessionRotated,
   createTranscriptContent,
 } from '@remi/shared/protocol.ts';
 import { newDevice } from '../../../daemon/tests/helpers/composer-client.ts';
@@ -212,6 +213,27 @@ test(
     expect(app.rows[0]).toMatchObject({ imageCount: 1 });
     expect(imagesOf(app, app.rows[0])).toMatchObject([{ phase: 'lost', url: null }]);
     expect(platform.urls.size).toBe(0);
+  },
+  TIMEOUT,
+);
+
+test(
+  'a message keeps its image while another conversation loads and its row is put aside',
+  async () => {
+    const { app, child } = await start('opencode');
+    await child.command('busy');
+    await app.add('a.png', taggedPng('a'));
+    app.send('later');
+    await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
+    for (const { id } of child.adapter.directConnections())
+      child.adapter.sendRaw(
+        id,
+        createSessionRotated(child.sessionId as UUID, generateId(), '/fixture/new.jsonl'),
+      );
+    await app.until(() => app.rows.length === 0, 'the row to be put aside');
+    await app.until(() => app.rows.length === 1, 'the row to be back');
+    await Bun.sleep(1500);
+    expect(await shownBy(app, app.rows[0])).toEqual(taggedPng('a'));
   },
   TIMEOUT,
 );
