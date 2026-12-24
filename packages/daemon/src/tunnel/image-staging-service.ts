@@ -82,6 +82,11 @@ class StagingFault extends Error {
     super('Image staging refused');
   }
 }
+class GrantLockBusy extends StagingFault {
+  constructor() {
+    super('busy');
+  }
+}
 type Authority = {
   connection: Connection;
   session: ManagedSession;
@@ -350,12 +355,10 @@ export class ImageStagingService {
         requestId: correlation.requestId,
         sessionId: correlation.sessionId,
         operation: correlation.operation,
-        code:
-          authority && !(known?.retired || (known && this.expired(known)))
-            ? 'malformed'
-            : 'unavailable',
+        code: 'malformed',
       },
       deliver,
+      { malformedTransfer: known },
     ).catch(() => {});
   }
 
@@ -372,7 +375,7 @@ export class ImageStagingService {
       );
     } catch (error) {
       if (!entered && error instanceof InterprocessFileLockError && error.retryable)
-        return fault('busy');
+        throw new GrantLockBusy();
       throw error;
     }
   }
@@ -828,8 +831,10 @@ export class ImageStagingService {
             : error instanceof Error && 'code' in error && error.code === 'busy'
               ? 'busy'
               : 'unavailable';
+      const lockBusy = error instanceof GrantLockBusy;
       if (
         record &&
+        !lockBusy &&
         (code === 'binding_changed' || !['staged', 'cancelled'].includes(record.state)) &&
         // `cleanup_failed`: a cancellation has tried it already, and `maintain` goes on.
         (!['busy', 'conflict', 'cleanup_failed'].includes(code) || (checking && code === 'busy'))
@@ -843,7 +848,8 @@ export class ImageStagingService {
         operation: request.type,
         code,
       };
-      await this.publishRefusal(captured, response, deliver);
+      await this.publishRefusal(captured, response, deliver, { lockBusy });
+      if (lockBusy && checking && record) await this.retireSoon(record, 'cleanup_failed');
     }
   }
 
@@ -851,16 +857,40 @@ export class ImageStagingService {
     authority: Authority | undefined,
     response: Extract<ImageStagingResponse, { type: 'image_upload_refused' }>,
     deliver: Delivery,
+    options: { lockBusy?: boolean; malformedTransfer?: Transfer | undefined } = {},
   ): Promise<void> {
+    if (this.closed) return;
     if (!authority) {
       deliver({ ...response, code: 'unavailable' });
+      return;
+    }
+    const id = authority.connection.id;
+    const stillAttached = () =>
+      !this.closed &&
+      this.host.sessionRegistry.getAttachmentToken(id) === authority.attachment &&
+      this.direct(id) === authority.connection;
+    const busy = () => {
+      try {
+        if (!stillAttached()) return;
+        let code: ImageStagingRefusalCode = 'busy';
+        try {
+          this.look(authority, false);
+        } catch (error) {
+          if (!(error instanceof StagingFault)) return;
+          code = 'unavailable';
+        }
+        deliver({ ...response, code });
+      } catch {}
+    };
+    if (options.lockBusy) {
+      busy();
       return;
     }
     let entered = false;
     try {
       await this.host.identityStore.withAuthorizationEpochAsync(authority.publicKey, (epoch) => {
         entered = true;
-        if (this.direct(authority.connection.id) !== authority.connection) return;
+        if (!stillAttached()) return;
         try {
           // A device that lost its grant or enrollment hears `unavailable`, and nothing more.
           this.assertOwner(authority, epoch, false);
@@ -870,21 +900,18 @@ export class ImageStagingService {
           return;
         }
         const binding = this.host.bindingStore.getIdentity(response.sessionId);
-        const code = !binding?.harnessSessionId
-          ? 'unavailable'
-          : sameBinding(authority.binding, binding)
-            ? response.code
-            : 'binding_changed';
+        const transfer = options.malformedTransfer;
+        const code =
+          !binding?.harnessSessionId || (transfer && (transfer.retired || this.expired(transfer)))
+            ? 'unavailable'
+            : sameBinding(authority.binding, binding)
+              ? response.code
+              : 'binding_changed';
         deliver({ ...response, code });
       });
     } catch (error) {
       if (entered && !(error instanceof StagingFault)) throw error;
-      if (!entered && error instanceof InterprocessFileLockError && error.retryable) {
-        try {
-          this.look(authority, false);
-          deliver({ ...response, code: 'busy' });
-        } catch {}
-      }
+      if (!entered && error instanceof InterprocessFileLockError && error.retryable) busy();
     }
   }
 

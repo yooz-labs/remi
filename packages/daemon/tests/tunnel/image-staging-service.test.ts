@@ -53,7 +53,7 @@ import {
 } from '../../src/tunnel/image-staging-service';
 import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storage';
 import { Reservations } from '../../src/tunnel/reservations';
-import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
+import { grantLockProcess, revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { findTestPort, pollUntil } from '../integration/hub-test-utils';
 
 const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
@@ -887,16 +887,21 @@ test('actual duplicate attach preserves a live token but reattach ends the origi
   expect(f.registry.getAttachmentToken(f.owner.id)).toBeUndefined();
   expect(f.registry.attachConnection(f.sessionId, f.owner.id).success).toBe(true);
   expect(f.registry.getAttachmentToken(f.owner.id)).not.toBe(token);
-  const refused = await invoke(f.service, f.owner.id, {
-    type: 'image_upload_chunk',
-    id: generateId(),
-    timestamp: new Date().toISOString(),
-    sessionId: f.sessionId,
-    transferId: accepted.transferId,
-    seq: 0,
-    data: bytes.subarray(0, 32768).toString('base64url'),
-  });
-  expect(refused.type === 'image_upload_refused' && refused.code).toBe('unavailable');
+  const responses: ImageStagingResponse[] = [];
+  await f.service.handle(
+    f.owner.id,
+    {
+      type: 'image_upload_chunk',
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      transferId: accepted.transferId,
+      seq: 0,
+      data: bytes.subarray(0, 32768).toString('base64url'),
+    },
+    (response) => responses.push(response),
+  );
+  expect(responses).toEqual([]);
   await f.service.maintain();
   expect(f.ledger()[0]?.state).toBe('settled');
   expect(f.ledger()[0]?.charge).toBe(0);
@@ -1314,16 +1319,17 @@ test('closing during completion joins the same retirement and cannot publish a s
   const f = await fixture();
   const { bytes, accepted } = await start(f, 'fixture.jpg');
   await chunks(f, accepted.transferId, bytes);
-  const completion = invoke(
-    f.service,
+  const responses: ImageStagingResponse[] = [];
+  const completion = f.service.handle(
     f.owner.id,
     operation(f, accepted.transferId, 'image_upload_complete'),
+    (response) => responses.push(response),
   );
   const closing = f.service.close();
   expect(f.service.close()).toBe(closing);
   expect(await closing).toBe(true);
-  const result = await completion;
-  expect(result.type === 'image_upload_refused' && result.code).toBe('unavailable');
+  await completion;
+  expect(responses).toEqual([]);
   expect(f.ledger().filter((row) => row.state !== 'settled')).toHaveLength(0);
 });
 
@@ -1594,4 +1600,59 @@ for (const stage of ['chunk', 'complete'] as const) {
     await f.service.maintain();
     expect(f.ledger().every((entry) => entry.state === 'settled')).toBe(true);
   });
+}
+
+for (const event of ['busy', 'reattach', 'close', 'retire'] as const) {
+  test(`an image refusal observes ${event} at delivery`, async () => {
+    const f = await fixture();
+    const { accepted, bytes, request: begin } = await start(f);
+    const holder = await grantLockProcess(join(f.home, 'auth'));
+    const responses: ImageStagingResponse[] = [];
+    const deliver = (response: ImageStagingResponse) => responses.push(response);
+    const chunk = {
+      type: 'image_upload_chunk' as const,
+      id: event === 'busy' ? generateId() : begin.id,
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      transferId: accepted.transferId,
+      seq: 0,
+      data: bytes.subarray(0, 32768).toString('base64url'),
+    };
+    await holder.lock();
+    let pending: Promise<void> | undefined;
+    try {
+      if (event === 'retire') {
+        f.service.refuseMalformed(
+          f.owner.id,
+          {
+            operation: chunk.type,
+            requestId: chunk.id,
+            sessionId: f.sessionId,
+            transferId: chunk.transferId,
+          },
+          deliver,
+        );
+        await f.service.invalidateSession(f.sessionId);
+      } else {
+        pending = f.service.handle(f.owner.id, chunk, deliver);
+        if (event === 'busy') {
+          expect(responses).toMatchObject([{ code: 'busy' }]);
+        } else if (event === 'close') {
+          expect(await f.service.close()).toBe(true);
+        } else {
+          f.registry.detachConnection(f.owner.id);
+          expect(f.registry.attachConnection(f.sessionId, f.owner.id).success).toBe(true);
+        }
+      }
+    } finally {
+      await holder.release();
+      await holder.close();
+      await pending;
+    }
+    if (event === 'busy') expect(responses).toMatchObject([{ code: 'busy' }]);
+    else if (event === 'retire') {
+      await pollUntil(() => responses.length > 0, 1000, 'deferred malformed refusal');
+      expect(responses).toMatchObject([{ code: 'unavailable' }]);
+    } else expect(responses).toEqual([]);
+  }, 10_000);
 }

@@ -80,6 +80,7 @@ interface Authority extends Actor {
   readonly protectedPaths: readonly string[];
   readonly workingDirectory: string;
 }
+type RefusalReason = FileDownloadRefusalCode | 'grant_busy';
 interface DownloadRecord {
   readonly begin: FileFetchBegin;
   readonly authority: Authority;
@@ -89,7 +90,7 @@ interface DownloadRecord {
   rootsCloseAttempted: boolean;
   rootsClosed: boolean;
   terminal: boolean;
-  reason: FileDownloadRefusalCode;
+  reason: RefusalReason;
   intent: FileDownloadRequest | undefined;
   preparationDone: boolean;
   cleanupConfirmed: boolean;
@@ -103,11 +104,11 @@ interface DownloadRecord {
   work: Promise<void>;
 }
 class DownloadFault extends Error {
-  constructor(readonly code: FileDownloadRefusalCode) {
+  constructor(readonly code: RefusalReason) {
     super('File download unavailable');
   }
 }
-const fail = (code: FileDownloadRefusalCode): never => {
+const fail = (code: RefusalReason): never => {
   throw new DownloadFault(code);
 };
 const totalLifetime = 300_000;
@@ -184,7 +185,7 @@ export class FileDownloadService {
       );
     } catch (error) {
       if (!entered && error instanceof InterprocessFileLockError && error.retryable)
-        return fail('busy');
+        return fail('grant_busy');
       throw error;
     }
   }
@@ -387,7 +388,7 @@ export class FileDownloadService {
         authority &&
         heldEpoch === undefined &&
         error instanceof DownloadFault &&
-        error.code === 'busy'
+        error.code === 'grant_busy'
       ) {
         this.host.onAvailabilityBusy?.(sessionId, { connectionId, grant: authority.epoch });
       }
@@ -397,11 +398,7 @@ export class FileDownloadService {
   private beginMap(connection: Connection, session: UUID): Map<string, DownloadRecord> | undefined {
     return this.connections.get(connection)?.get(session);
   }
-  private terminal(
-    record: DownloadRecord,
-    reason: FileDownloadRefusalCode,
-    intent?: FileDownloadRequest,
-  ) {
+  private terminal(record: DownloadRecord, reason: RefusalReason, intent?: FileDownloadRequest) {
     if (record.terminal) return;
     record.terminal = true;
     record.reason = reason;
@@ -450,7 +447,7 @@ export class FileDownloadService {
   private async refusal(
     id: UUID,
     request: Pick<FileDownloadRequest, 'id' | 'sessionId' | 'type'>,
-    code: FileDownloadRefusalCode,
+    code: RefusalReason,
     authority?: Authority,
   ): Promise<void> {
     const connection = authority?.connection ?? this.direct(id);
@@ -463,44 +460,47 @@ export class FileDownloadService {
         operation: request.type,
         code,
       });
-    let entered = false;
+    const readEpoch = () =>
+      readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
     try {
-      await this.host.identityStore.withAuthorizationEpochAsync(key, (epoch) => {
-        entered = true;
-        if (authority) this.current(authority, () => send(code), false, false, { epoch });
-        else {
-          this.actor(connection, request.sessionId, epoch);
-          send(code);
-        }
-      });
-    } catch (error) {
-      if (
-        !entered &&
-        error instanceof InterprocessFileLockError &&
-        error.retryable &&
-        this.direct(id) === connection
-      ) {
-        // Keep the timeout generic and verify the original actor with a read-only look.
-        try {
-          if (authority) this.current(authority, () => send('busy'), false, true);
-          else {
-            this.actor(
-              connection,
-              request.sessionId,
-              readConnectionAuthorizationEpoch(
-                connection,
-                this.host.identityStore,
-                this.host.relayAuthority,
-              ),
-              true,
-            );
-            send('busy');
-          }
-        } catch {}
+      const original = authority ?? this.actor(connection, request.sessionId, readEpoch(), true);
+      const reply = (epoch: string | null, code: FileDownloadRefusalCode, look = false) => {
+        // A deferred refusal carries the original attachment and grant, even without a record.
+        const current = this.actor(connection, request.sessionId, epoch, look);
+        if (sameActor(original, current)) send(code);
+      };
+      if (code === 'grant_busy') {
+        reply(readEpoch(), 'busy', true);
+        return;
       }
+      let entered = false;
+      try {
+        await this.host.identityStore.withAuthorizationEpochAsync(key, (epoch) => {
+          entered = true;
+          reply(epoch, code);
+        });
+      } catch (error) {
+        if (!entered && error instanceof InterprocessFileLockError && error.retryable)
+          reply(readEpoch(), 'busy', true);
+      }
+    } catch {
       // No proven original owner means no response.
     }
   }
+
+  private finishAfterWork(
+    record: DownloadRecord,
+    request: FileDownloadRequest,
+    success?: FileDownloadResponse,
+  ): Promise<void> {
+    record.work = record.work.then(() => this.finish(record, request, success));
+    return record.work;
+  }
+
   private async finish(
     record: DownloadRecord,
     request: FileDownloadRequest,
@@ -672,6 +672,7 @@ export class FileDownloadService {
       id: correlation.requestId,
       sessionId: correlation.sessionId,
     };
+    let authority: Authority | undefined;
     try {
       const connection = this.direct(connectionId);
       if (!connection) return;
@@ -691,6 +692,7 @@ export class FileDownloadService {
         known.authority.connection === connection &&
         known.begin.sessionId === correlation.sessionId
       ) {
+        authority = known.authority;
         this.owner(known, () =>
           connection.sendFileDownloadFrame({
             ...envelope(request),
@@ -701,10 +703,13 @@ export class FileDownloadService {
         );
         return;
       }
-    } catch {
-      // Lost original authority cannot expose a more specific operation result.
+    } catch (error) {
+      if (error instanceof DownloadFault && error.code === 'grant_busy') {
+        void this.refusal(connectionId, request, 'grant_busy', authority);
+        return;
+      }
     }
-    void this.refusal(connectionId, request, 'unavailable');
+    void this.refusal(connectionId, request, 'unavailable', authority);
   }
 
   handle(connectionId: UUID, input: FileDownloadRequest): Promise<void> {
@@ -794,14 +799,14 @@ export class FileDownloadService {
         return fail('unavailable');
       if (request.type === 'file_fetch_read') {
         if (record.reading) {
-          let reason: FileDownloadRefusalCode = 'sequence';
+          let reason: RefusalReason = 'sequence';
           try {
             this.owner(record, () => undefined, false, true);
           } catch (error) {
             reason = error instanceof DownloadFault ? error.code : 'unavailable';
           }
           this.terminal(record, reason, request);
-          return record.work.then(() => this.finish(record, request));
+          return this.finishAfterWork(record, request);
         }
         record.work = this.read(record, request);
         return record.work;
@@ -815,17 +820,14 @@ export class FileDownloadService {
             error instanceof DownloadFault ? error.code : 'unavailable',
             request,
           );
-          return record.work.then(() => this.finish(record, request));
+          return this.finishAfterWork(record, request);
         }
-        const cancel = request;
-        return record.work.then(() =>
-          this.finish(record, cancel, {
-            ...envelope(cancel),
-            type: 'file_fetch_cancel_result',
-            beginId: cancel.beginId,
-            outcome: 'cancelled',
-          }),
-        );
+        return this.finishAfterWork(record, request, {
+          ...envelope(request),
+          type: 'file_fetch_cancel_result',
+          beginId: request.beginId,
+          outcome: 'cancelled',
+        });
       }
       try {
         this.owner(record, () => {
@@ -839,7 +841,7 @@ export class FileDownloadService {
             return fail('integrity');
           this.terminal(record, 'unavailable', request);
         });
-        return this.finish(record, request, {
+        return this.finishAfterWork(record, request, {
           ...envelope(request),
           type: 'file_fetch_result',
           transferId: request.transferId,
@@ -847,7 +849,7 @@ export class FileDownloadService {
         });
       } catch (error) {
         this.terminal(record, error instanceof DownloadFault ? error.code : 'unavailable', request);
-        return this.finish(record, request);
+        return this.finishAfterWork(record, request);
       }
     } catch (error) {
       return this.refusal(
