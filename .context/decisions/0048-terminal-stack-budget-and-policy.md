@@ -1,6 +1,6 @@
 # ADR 0048: Versioned accounting for the complete terminal stack
 
-**Status:** accepted budget; source, lease and compiled qualification recorded in PR #1655; conditional signed direct WSS advertisement behind `[daemon.panes].terminal_view` (default false) added in #1641 without changing any quota, bound or relay refusal
+**Status:** accepted budget with Direct qualification in PR #1655 and Relay receipt accounting in T1a
 **Date:** 2026-10-23
 **Owner:** Yahya
 
@@ -70,3 +70,29 @@ acceptance remains separate. Finite retained state is not an OS/RSS ceiling.
   PR #1655 and the source/lease receipt. The old1MiB failure remains in history.
 - The session decision and exact source/binary/owned artifacts are retained in
   the task's private owner-four-mib-decision.json and APPROVED-FOUR-MIB-PLAN.md.
+
+## Amendment: snapshot ownership through Relay (T1a)
+
+The child borrows the existing model and view for its original encoded frame.
+The send slot waits for the native WebSocket pong ordered after that frame and
+for its native queue to drain. On its proven local proxy socket, the child then
+signals that receipt using a protocol ping with the frame's ID and the Unix
+epoch timestamp reserved on the private hop. The proxy consumes this ping even
+when the matching read has already ended.
+The hub queues at most one snapshot on a machine channel and keeps only its
+original JSON until the send. It sends a fresh encrypted ping after emitting the
+snapshot and returns the private correlated pong to the same child only after
+the enrolled device echoes that challenge. The child releases on the two receipts.
+
+The child quarantines its model and view after a 15-second deadline or uncertain
+retirement. A private cancellation uses the snapshot ID as the pong correlation.
+If the deadline expired, the child uses that ID for the pong's own ID as well,
+so either the child or hub timer can end the same pending read with `expired`. Closing a view or losing its authority discards any waiting hub copy.
+After an uncertain ciphertext prefix, chat and approvals continue on the
+channel and a new terminal snapshot requires a fresh channel.
+The 4 MiB model, 32 MiB home, eight model and 1/2/4/8 view caps are unchanged.
+
+The source Worker/PTY integration test exercises the two-hop receipt and
+terminal-only timeout. The recorded six compiled Direct cells do not establish
+combined Relay resource qualification, and signed devices and deployed behavior
+have separate acceptance gates.

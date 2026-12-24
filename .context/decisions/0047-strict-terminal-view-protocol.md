@@ -1,6 +1,6 @@
 # ADR 0047: Strict normalized terminal-view frames
 
-**Status:** accepted wire; amended 2026-12-10 for gated signed direct WSS advertisement (#1641); relay terminal and file downloads remain off
+**Status:** accepted wire with signed Direct WSS (#1641) and enrolled Relay child routing (T1a)
 **Date:** 2026-10-22
 **Owner:** Yahya
 
@@ -37,7 +37,7 @@ No field is optional.
   lowercase canonical UUID shape, identifying the actual attached session.
 - `timestamp`/`expiresAt`: real UTC instant in exact 24-character
   `YYYY-MM-DDTHH:mm:ss.sssZ` spelling. A client's clock grants no authority.
-- `binding`: exactly `{harness:"claude"|"codex", harnessSessionId:<text>}`;
+- `binding`: exactly `{harness:"claude"|"codex"|"agy", harnessSessionId:<text>}`;
   nonempty Unicode scalar text, at most 200 UTF-8 bytes, no C0/C1 controls.
   The harness ID is opaque and need not be a UUID.
 - `viewId`: host-generated collision-checked 16 random bytes, canonical
@@ -139,3 +139,31 @@ ADR 0047 and ADR 0048 remains unchanged:
   `openTerminal`.
 - Rendered UI (`OG-VIS`) and owner-provisioned system-trust hardware (`OG-TRUST`)
   verification remain separate explicit owner gates.
+
+## Amendment: enrolled Relay child routing (T1a)
+
+The eight frames and protocol version 1 stay in use.
+A Relay client checks `terminal_view_relay` on the hub's machine ack and
+`terminal_view` on the attached session's own ack before sending an open.
+The hub uses the strict codec in both directions and forwards the original JSON.
+The Worker carries the existing encrypted channel frames.
+
+The hub proves the local child socket and its live registration.
+It forwards the original fully enrolled device grant and enrollment to the child,
+which checks the local upgrade capability and the hub's versioned receipt header.
+The session checks its startup `[daemon.panes].terminal_view` flag, running PTY,
+capture, attachment and binding for the original actor under the grant lock.
+From open through send, the view belongs to that child connection and attachment.
+A local capability alone, a pairing ticket and plain Direct WS grant no view.
+
+The child keeps the same terminal reservations while a Relay snapshot is in flight.
+Only the ordered native child receipt and the matching encrypted device pong
+settle a snapshot. The hub assigns the snapshot's counter when the channel has
+no ordinary work waiting. Each Relay view spaces reads by at least one second.
+The 15-second receipt deadline ends the view and retains the charge when proof
+is uncertain. A channel with an uncertain snapshot prefix keeps serving chat and
+approvals and needs a fresh connection before it can send another snapshot.
+Each new connection requires a fresh open.
+
+This amendment covers daemon routing. Native Relay admission and rendering are
+covered by the separate native card.
