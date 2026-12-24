@@ -18,7 +18,7 @@ import { isWrappedNonHumanText } from './user-entry-provenance.ts';
 
 /** The longest line that is read back for one image. */
 export const MAX_MEDIA_LINE_BYTES = 16 * 1024 * 1024;
-const HEADER_BYTES = [4096, 65536];
+const HEADER_BYTES = [1024, 65536];
 const ENTRY_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_INDEX = 0xfffe;
 
