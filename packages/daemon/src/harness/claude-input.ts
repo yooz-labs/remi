@@ -24,6 +24,7 @@ const COMMAND = /^\/(?:clear|compact|model)(?:\s|$)/;
 
 export interface ClaudeInputDeps {
   readonly pty: PTYSession;
+  readonly now?: () => number;
   readonly decisions: DecisionChannel;
   /** The bound Claude session id, read fresh. May throw. */
   readonly conversation: () => string | null;
@@ -38,6 +39,7 @@ export interface ClaudeInput {
   /** The transcript shows a person's message that Claude took into the running turn. */
   noteQueuedMessage(): void;
   notePromptObserved(): void;
+  readonly clearSignals: { readonly atRest: () => boolean; readonly observed: () => object };
   dispose(): void;
 }
 
@@ -45,7 +47,24 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
   let started = false;
   let message: MessageMark | null = null;
   let observation = {};
-  let lastTurnStartedAt = Number.NEGATIVE_INFINITY;
+  let lastWorkAt = Number.NEGATIVE_INFINITY;
+  let lastStopAt = Number.NEGATIVE_INFINITY;
+  let completedAt = Number.NEGATIVE_INFINITY;
+  const now = deps.now ?? (() => performance.now());
+
+  const clearSignals = {
+    // The driver's idle state alone includes startup and Stop hooks that can continue.
+    atRest: () => {
+      const activity = Math.max(lastWorkAt, deps.pty.input.lastEnterAt);
+      // Normal Claude turns in the S0 capture ended with done and no following idle.
+      // Require a matching Stop as well; done by itself can also be a command's report.
+      return deps.pty.agentState.restingAfter(
+        Math.max(activity, lastStopAt),
+        completedAt === lastStopAt && completedAt > activity,
+      );
+    },
+    observed: () => observation,
+  };
 
   const driver = new ManagedPtyWrapperDriver({
     pty: deps.pty,
@@ -62,34 +81,37 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     imageReference: (path) => ` @"${path}" `,
     // Claude puts a message back into its box when Escape comes before any of the answer (E7).
     putBack: async () => !(await answerBegan(message)),
-    clearSignals: {
-      // The driver's idle state alone includes startup and Stop hooks that can continue.
-      atRest: () =>
-        deps.pty.agentState.restingAfter(Math.max(lastTurnStartedAt, deps.pty.input.lastEnterAt)),
-      observed: () => observation,
-    },
+    clearSignals,
   });
 
   return {
     driver,
+    clearSignals,
     noteHook: (input) => {
       observation = {};
       started = true;
       if (typeof input.agent_id === 'string' && input.agent_id !== '') return;
       switch (input.hook_event_name) {
         case 'UserPromptSubmit':
-          lastTurnStartedAt = performance.now();
+          lastWorkAt = now();
           message = markMessage(input.transcript_path);
           driver.turnStarted(typeof input.prompt === 'string' ? input.prompt : undefined);
           return;
         case 'Stop':
+          // Each Stop ends the turn; a tool that runs after it shows that it went on. A clear asks for more.
+          lastStopAt = now();
+          if (input.stop_hook_active === false) completedAt = lastStopAt;
+          driver.turnEnded();
+          return;
         case 'StopFailure':
+          lastStopAt = now();
           driver.turnEnded();
           return;
         case 'PreToolUse':
         case 'PostToolUse':
         case 'PostToolUseFailure':
-          driver.turnContinued();
+          lastWorkAt = now();
+          driver.turnContinued(true);
           return;
       }
     },
@@ -104,6 +126,7 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     },
     noteQueuedMessage: () => {
       observation = {};
+      lastWorkAt = now();
       driver.messageJoined();
     },
     notePromptObserved: () => {

@@ -907,13 +907,17 @@ export class Connection {
       return;
     }
     this.missedPongs = 0;
-    if (!this.events.onComposerClear) {
-      this.send(composerClearResult(request, { outcome: 'refused', code: 'unavailable' }));
-      return;
-    }
-    const failed = () => this.send(composerClearResult(request, { outcome: 'uncertain' }));
+    const reply = (outcome: import('@remi/shared').ComposerClearOutcome) => {
+      try {
+        this.send(composerClearResult(request, outcome));
+      } catch {
+        this.close('Composer unavailable');
+      }
+    };
+    const failed = () => reply({ outcome: 'uncertain' });
     try {
-      void Promise.resolve(this.events.onComposerClear(request)).catch(failed);
+      if (!this.events.onComposerClear) reply({ outcome: 'refused', code: 'unavailable' });
+      else void Promise.resolve(this.events.onComposerClear(request)).catch(failed);
     } catch {
       failed();
     }

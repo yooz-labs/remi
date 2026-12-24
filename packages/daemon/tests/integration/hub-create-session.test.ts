@@ -427,6 +427,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'unified_composer',
       'profile_status',
       'terminal_view_relay',
+      'composer_clear',
     ]);
   }, 60000);
 
@@ -547,6 +548,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'unified_composer',
       'profile_status',
       'terminal_view_relay',
+      'composer_clear',
     ]);
     expect(response.success, why(r, response)).toBe(true);
     const dir = path.join(path.dirname(repo), 'remi-worktrees', 'project-feature-one');

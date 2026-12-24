@@ -265,6 +265,8 @@ export interface HookBridgeDeps {
    * Called for an admitted event without holding the HTTP hook response. Throw-safe here.
    */
   onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+  /** Runs on resolver entry, before the binder or gate can answer the request. */
+  onPermissionRequestObserved?: () => void;
   /**
    * Claude reported a `SessionStart` for this session. `newStart` is false for `clear` and
    * `compact`, which arrive in a Claude that is already running. Throw-safe here.
@@ -1047,6 +1049,7 @@ export function setupHookBridge(
   // pushed or parked. The binder binding runs first (as for any event); a
   // foreign event we do not own returns 'passthrough' ({}) so we ABSTAIN.
   hookServer.setPermissionResolver(async (input, signal) => {
+    deps.onPermissionRequestObserved?.();
     binder.onHookEvent(input);
     if (!binder.admits(input)) {
       // #593: a PermissionRequest we don't own returns passthrough so the owning

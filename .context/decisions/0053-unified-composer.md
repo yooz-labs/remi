@@ -134,13 +134,14 @@ A typed card answer, `/compact` and a parent agent's message ask for the whole s
 
 `composer_clear_request` names the session, request id, connection sequence and exact conversation binding.
 `composer_clear_result` echoes the request id and sequence with `cleared`, `refused` or `uncertain`.
-Clear has its own sequence per connection and session, uses the same authority as Send, and never waits for a turn.
+Clear has its own sequence per connection and session, uses the same authority as Send, and shares the human write lane for delegated sessions.
 The web client offers it after `tui_busy` when the session ack lists `composer_clear`.
 Over Relay the hub ack must list it too.
 
 The daemon writes one Ctrl-C at the serialized input boundary only when Claude reports that its main turn is at rest, the prompt signal is clear, and it has reason to believe one press will clear a draft.
 It refuses when a Ctrl-C has reached the terminal in the previous five seconds.
-Any intervening prompt, agent report or terminal key within 300 ms leaves the draft uncertain.
+An observed prompt, agent report or terminal key within 300 ms leaves the draft uncertain.
+Until Ctrl-C is verified with Claude’s completion lists and shell mode, a box that may begin with `!` or `/` or contain `@` returns `uncertain` and is still treated as nonempty.
 A clear can discard the terminal draft and let Stop type `/exit` again.
 The web draft stays available for the next deliberate Send.
 Antigravity has no clear driver, and Codex sends directly to its thread.

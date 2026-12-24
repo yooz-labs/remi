@@ -319,6 +319,7 @@ export async function createClaudeSession(
   // dep that re-queried `sessionRegistry.getQuestion` after the fact -- the
   // deleted dep used to live here.
   const tracker = new QuestionPresenceTracker((q, opts) => messageApi.handleQuestion(q, opts), {
+    onPromptObservation: () => input?.notePromptObserved(),
     // #1126: a held subagent card does not count, its dialog is not on
     // screen (see live-questions.ts). The gate handle is registered after
     // the hook bridge is set up; read lazily, absent means nothing is held.
@@ -371,7 +372,6 @@ export async function createClaudeSession(
         messageApi.handleMessage(message);
       },
       onQuestion: (question) => {
-        input?.notePromptObserved();
         // #625 single gate: when a hook server is active the permission gate is
         // the primary authority for permission questions and drives their
         // pushes itself (held binary and multi-choice prompts at once via
@@ -480,6 +480,7 @@ export async function createClaudeSession(
           // reason until a later main Stop clears it (`turn-failed.ts`, #1226).
           pushTurnFailed,
           dismissTurnFailed,
+          onPermissionRequestObserved: () => input?.notePromptObserved(),
           onPostCompact: (event) => {
             const waiter = activeCompaction;
             if (!waiter) return;

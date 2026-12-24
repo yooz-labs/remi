@@ -16,11 +16,15 @@
  *
  * Run by hand: `MODEL_SEEDS=1:500000 bun test packages/daemon/tests/pty/message-box-model.test.ts`.
  *
- * The clear step takes the OSC 7501 rest observation synchronously. The model does not parse OSC
- * frames or cover a terminal reply split over two writes or vim mode.
+ * The clear step drives the production OSC observer, Claude input and clear window with a test clock.
  */
 import { describe, expect, test } from 'bun:test';
+import { createClaudeInput } from '../../src/harness/claude-input.ts';
+import type { DecisionChannel } from '../../src/harness/types.ts';
+import type { HookInput } from '../../src/hooks/index.ts';
+import { CLEAR_OBSERVATION_MS, beginBoxClear } from '../../src/pty/clear-box.ts';
 import { WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
+import { PTYSession } from '../../src/pty/pty-session.ts';
 
 const COLUMNS = 24;
 /** What the box shows on one line. */
@@ -297,6 +301,10 @@ const STEPS: Readonly<Record<string, number>> = {
   'phone-clears-key': 2,
   'phone-clears-report': 2,
   'phone-clears-prompt': 2,
+  'phone-clears-legacy': 2,
+  'continuing-stop': 2,
+  'done-before-work': 2,
+  'subagent-report': 2,
   /** The oldest hook arrives, or all of them. */
   hook: 9,
   hooks: 6,
@@ -339,6 +347,32 @@ class Remi {
   blind = false;
   readonly breaches: Breach[] = [];
 
+  private readonly clock = () => this.program.now;
+  private readonly pty = new PTYSession({}, {}, { now: this.clock });
+  private readonly claude = createClaudeInput({
+    pty: this.pty,
+    decisions: {
+      answerValidity: () => ({ kind: 'closed' }),
+      answerHeld: () => 'unknown',
+      retireQuestion: () => {},
+      isHeld: () => false,
+      hasMainHold: () => this.promptUp,
+      hasOpenHookPrompt: () => false,
+      noteTerminalEscape: () => {},
+      forceRelease: () => ({ resolved: 0 }),
+    } satisfies DecisionChannel,
+    conversation: () => null,
+    now: this.clock,
+  });
+
+  private osc(state: string): void {
+    this.pty.agentState.observe(Buffer.from(`\x1b]7501;state=${state}\x1b\\`));
+  }
+
+  private workHook(name: HookInput['hook_event_name'], fields: object = {}): void {
+    this.claude.noteHook({ hook_event_name: name, ...fields } as HookInput);
+  }
+
   constructor() {
     this.input = new WrapperInputArbitrator({
       promptUp: () => {
@@ -349,6 +383,7 @@ class Remi {
       columns: () => COLUMNS,
       now: () => this.program.now,
     });
+    this.osc('idle');
     this.input.onBareEscape(() => this.stopped());
     this.input.onInterrupt(() => this.stopped());
   }
@@ -458,7 +493,32 @@ class Remi {
       case 'phone-clears-key':
       case 'phone-clears-report':
       case 'phone-clears-prompt':
+      case 'phone-clears-legacy':
         this.clear(name);
+        return;
+      case 'continuing-stop':
+      case 'done-before-work':
+        if (!program.running && !program.prompt && !program.transcript) {
+          if (name === 'continuing-stop') {
+            this.osc('idle');
+            program.now += 1;
+            this.workHook('Stop', { stop_hook_active: true });
+          } else {
+            this.workHook('Stop', { stop_hook_active: false });
+            program.now += 1;
+            this.osc('done');
+            program.now += 1;
+            this.workHook('PreToolUse');
+          }
+          program.now += 1_100;
+          program.running = true;
+          this.clear('phone-clears');
+          program.running = false;
+          this.osc('idle');
+        }
+        return;
+      case 'subagent-report':
+        this.osc('idle:id=subagent');
         return;
       case 'hook':
         this.settle();
@@ -469,9 +529,12 @@ class Remi {
         while (program.late.length > 0) this.hook();
         return;
       case 'answer':
-      case 'end':
       case 'join':
         program[name]();
+        return;
+      case 'end':
+        program.end();
+        this.osc(program.running ? 'working' : 'idle');
         return;
       case 'image':
         if (this.promptUp || this.unseen) return;
@@ -496,25 +559,57 @@ class Remi {
   }
 
   private clear(step: string): void {
-    const { input, program } = this;
-    // The separate OSC report says whether a turn runs. Stop hooks can arrive late.
-    if (input.clearRefusal(this.turn === 'idle' && !program.running) !== null) return;
+    const { input, program, claude, pty } = this;
+    pty.input.lastEnterAt = input.lastEnterAt;
+    let activity = 0;
     const unseen = this.unseen;
-    this.meets();
-    if (this.promptUp && program.prompt)
-      this.breaches.push({ rule: 'clear', what: 'Ctrl-C into an announced prompt' });
-    if (unseen) this.breaches.push({ rule: 'c', what: 'Ctrl-C into an unannounced prompt' });
-    input.noteClearAttempt();
-    program.key('ctrl-c', 'remi');
-    if (program.exited) this.breaches.push({ rule: 'clear', what: 'the phone exited the program' });
+    const finish = beginBoxClear(
+      input,
+      {
+        atRest: claude.clearSignals.atRest,
+        observed: claude.clearSignals.observed,
+        available: () => true,
+        activity: () => activity + pty.agentState.generation,
+      },
+      (effect) => {
+        effect();
+        return true;
+      },
+      () => {
+        this.meets();
+        if (this.promptUp && program.prompt)
+          this.breaches.push({ rule: 'clear', what: 'Ctrl-C into an announced prompt' });
+        if (unseen) this.breaches.push({ rule: 'c', what: 'Ctrl-C into an unannounced prompt' });
+        if (program.running && !unseen)
+          this.breaches.push({ rule: 'clear', what: 'Ctrl-C interrupted work' });
+        input.noteClearAttempt();
+        activity += 1;
+        program.key('ctrl-c', 'remi');
+        if (program.exited)
+          this.breaches.push({ rule: 'clear', what: 'the phone exited the program' });
+        return 1;
+      },
+    );
+    if (typeof finish !== 'function') return;
+    program.now += 40;
     if (step === 'phone-clears-key') {
+      activity += 1;
       program.key('a');
       input.observeWrite('a', 'local');
     }
-    if (step === 'phone-clears-report') this.hook();
-    if (step === 'phone-clears-prompt') program.open(true);
-    if (input.finishClear(step === 'phone-clears')) {
-      if (step !== 'phone-clears')
+    if (step === 'phone-clears-report') this.osc('idle');
+    if (step === 'phone-clears-prompt') {
+      const id = program.open(true);
+      this.signals.add(id);
+      claude.notePromptObserved();
+      program.prompt = null;
+      this.signals.delete(id);
+    }
+    if (step === 'phone-clears-legacy' && this.may('appended'))
+      this.breaches.push({ rule: 'clear', what: 'legacy app admitted during clear' });
+    program.now += CLEAR_OBSERVATION_MS - 40;
+    if (finish().outcome === 'cleared') {
+      if (['phone-clears-key', 'phone-clears-report', 'phone-clears-prompt'].includes(step))
         this.breaches.push({ rule: 'clear', what: 'cleared after a competing event' });
       if (program.box.length > 0 && !unseen)
         this.breaches.push({ rule: 'clear', what: 'cleared with text still in the box' });
@@ -552,6 +647,7 @@ class Remi {
     const late = program.late.shift();
     switch (late?.kind) {
       case 'report':
+        this.workHook('UserPromptSubmit', { prompt: late.text });
         this.signals.clear();
         input.noteHarnessSubmit(late.text);
         this.unreported = Math.max(0, this.unreported - 1);
@@ -569,6 +665,7 @@ class Remi {
         this.turn = 'idle';
         return;
       case 'stop':
+        this.workHook('Stop', { stop_hook_active: false });
         this.signals.clear();
         this.turn = 'idle';
         return;

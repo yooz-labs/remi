@@ -320,6 +320,18 @@ export class IdentityStore {
     this.atomicWrite(this.authorizedKeysPath, JSON.stringify(file, null, 2));
   }
 
+  /** One atomic grant snapshot. Legacy records get an epoch only on capture. */
+  readAuthorizationEpoch(publicKey: string): string | null {
+    return this.authorizedKey(this.loadAuthorizedKeys(), publicKey)?.authorizationEpoch ?? null;
+  }
+
+  private authorizedKey(
+    file: AuthorizedKeysFile,
+    publicKey: string,
+  ): StoredAuthorizedKey | undefined {
+    return file.keys.find((candidate) => candidate.publicKey === publicKey);
+  }
+
   /** Capture a durable generation only for a currently present grant, migrating old records lazily. */
   captureAuthorizationEpoch(publicKey: string): string | null {
     return this.withAuthorizationEpoch(publicKey, (epoch) => epoch, true);
@@ -355,9 +367,7 @@ export class IdentityStore {
     migrate: boolean,
   ): T {
     const file = this.loadAuthorizedKeys();
-    const key = file.keys.find((candidate) => candidate.publicKey === publicKey) as
-      | StoredAuthorizedKey
-      | undefined;
+    const key = this.authorizedKey(file, publicKey);
     let epoch = key?.authorizationEpoch;
     if (key && epoch === undefined && migrate) {
       epoch = newAuthorityEpoch();

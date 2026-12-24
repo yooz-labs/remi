@@ -99,6 +99,17 @@ describe('claude: its own cases', () => {
     expect(it.driver.turn?.()).toBe('idle');
   });
 
+  test('a Stop hook can let the turn go on, and the Stop after that still ends it', async () => {
+    await it.start();
+    await it.took('from the terminal');
+    await it.hook('Stop', { stop_hook_active: false });
+    expect(it.driver.turn?.()).toBe('idle');
+    await it.hook('PreToolUse', { tool_name: 'Read', tool_input: {} });
+    expect(it.driver.turn?.()).toBe('running');
+    await it.hook('Stop', { stop_hook_active: true });
+    expect(it.driver.turn?.()).toBe('idle');
+  });
+
   test('/compact and /clear start no turn; SessionStart ends the claim and its Enter', async () => {
     await it.start();
     for (const source of ['compact', 'clear']) {

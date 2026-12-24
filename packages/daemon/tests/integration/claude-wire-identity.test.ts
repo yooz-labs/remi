@@ -219,6 +219,7 @@ describe('a Claude daemon on the wire (#1179)', () => {
         'unified_composer',
         'chat_acceptance',
         'session_compaction',
+        'composer_clear',
       ]);
     } finally {
       ws.close();

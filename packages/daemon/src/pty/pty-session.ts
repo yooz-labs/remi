@@ -10,6 +10,7 @@ import type { AgentStatus, ComposerClearOutcome, Timestamp, UUID } from '@remi/s
 import { AGENT_STATE_QUERY_REPLY, AgentStateObserver } from './agent-state-observer.ts';
 import type { AgentStateReport } from './agent-state-observer.ts';
 import { withoutRemiSecrets } from './child-env.ts';
+import { CLEAR_OBSERVATION_MS, beginBoxClear } from './clear-box.ts';
 import { WrapperInputArbitrator } from './input-arbitrator.ts';
 import type { TerminalInputOrigin } from './input-arbitrator.ts';
 import { ptyCapture } from './pty-capture.ts';
@@ -92,6 +93,7 @@ export interface PTYSessionConfig {
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
 export interface PTYSessionDependencies {
+  readonly now?: () => number;
   readonly submitDelay?: () => Promise<void>;
 }
 
@@ -190,13 +192,7 @@ export class PTYSession {
   readonly input: WrapperInputArbitrator;
   private columns: number;
   /** The state the program reports about itself (OSC 7501). */
-  readonly agentState = new AgentStateObserver({
-    onQuery: () => this.answerAgentStateQuery(),
-    onReport: (report, end) => {
-      this.observeModes(end);
-      this.publishAgentState(report);
-    },
-  });
+  readonly agentState: AgentStateObserver;
   /** The output that `modes` has not read to its end, and how far it has. */
   private modesInput: Uint8Array = NO_OUTPUT;
   private modesRead = 0;
@@ -211,10 +207,19 @@ export class PTYSession {
     this.id = generateId();
     this.createdAt = now();
     this.columns = (config.size ?? DEFAULT_SIZE).cols;
+    this.agentState = new AgentStateObserver({
+      ...(dependencies.now && { now: dependencies.now }),
+      onQuery: () => this.answerAgentStateQuery(),
+      onReport: (report, end) => {
+        this.observeModes(end);
+        this.publishAgentState(report);
+      },
+    });
     this.input = new WrapperInputArbitrator({
       promptUp: config.promptUp,
       atRest: config.atRest,
       columns: () => this.columns,
+      now: dependencies.now,
     });
     this.events = events;
     this.submitDelay =
@@ -401,7 +406,7 @@ export class PTYSession {
     if (this.state !== 'running' || !this.process?.terminal) {
       throw new Error(`Cannot write to session in state: ${this.state}`);
     }
-    return this.enqueueWrite(() => {
+    const write = () => {
       // Re-check: the session may have exited while this write was queued
       // behind another one (mirrors submitInput's re-check).
       if (this.state !== 'running' || !this.process?.terminal) {
@@ -412,7 +417,12 @@ export class PTYSession {
       if (guard && !guard()) return;
       this.termWrite(data);
       if (origin !== undefined) this.isolate(() => this.input.observeWrite(data, origin));
-    });
+    };
+    if (this.input.clearing && origin !== undefined) {
+      write();
+      return Promise.resolve();
+    }
+    return this.enqueueWrite(write);
   }
 
   /**
@@ -466,38 +476,23 @@ export class PTYSession {
   ): Promise<ComposerClearOutcome> {
     if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
     this.clearPending = true;
-    let receipt: (() => boolean) | undefined;
-    let outcome: ComposerClearOutcome = { outcome: 'refused', code: 'unavailable' };
     try {
-      await this.enqueueWrite(() => {
-        commit(() => {
-          if (this.state !== 'running' || !this.process?.terminal || !available()) return;
-          const code = this.input.clearRefusal(atRest());
-          if (code !== null) {
-            outcome = { outcome: 'refused', code };
-            return;
-          }
-          const report = observed();
-          const agent = this.agentState.generation;
-          const writes = this.writes + 1;
-          // Until the observation window ends, no safe writer can use this box.
-          this.input.markDraft();
-          outcome = { outcome: 'uncertain' };
-          if (this.termWrite('\x03') !== 1) return;
-          receipt = () =>
-            this.writes === writes &&
-            this.agentState.generation === agent &&
-            observed() === report &&
-            available() &&
-            atRest() &&
-            !this.input.isPromptUp();
-        });
+      return await this.enqueueWrite(async () => {
+        const result = beginBoxClear(
+          this.input,
+          {
+            observed,
+            atRest,
+            activity: () => this.writes + this.agentState.generation,
+            available: () => this.state === 'running' && !!this.process?.terminal && available(),
+          },
+          commit,
+          () => this.termWrite('\x03'),
+        );
+        if (typeof result !== 'function') return result;
+        await Bun.sleep(CLEAR_OBSERVATION_MS);
+        return result();
       });
-      if (!receipt) return outcome;
-      await Bun.sleep(300);
-      return this.input.finishClear(receipt()) ? { outcome: 'cleared' } : outcome;
-    } catch {
-      return outcome;
     } finally {
       this.clearPending = false;
     }
@@ -741,6 +736,7 @@ export class PTYSession {
     combined.set(textBytes, 0);
     combined.set(crByte, textBytes.length);
 
+    if (this.input.clearing) throw new Error('The terminal message box is being cleared');
     this.termWrite(combined);
   }
 
@@ -760,6 +756,7 @@ export class PTYSession {
     combined.set(textBytes, 0);
     combined.set(lfByte, textBytes.length);
 
+    if (this.input.clearing) throw new Error('The terminal message box is being cleared');
     this.termWrite(combined);
   }
 
@@ -779,6 +776,7 @@ export class PTYSession {
     combined.set(textBytes, 0);
     combined.set(crlfBytes, textBytes.length);
 
+    if (this.input.clearing) throw new Error('The terminal message box is being cleared');
     this.termWrite(combined);
   }
 

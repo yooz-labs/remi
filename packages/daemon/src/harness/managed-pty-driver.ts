@@ -163,7 +163,12 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   }
 
   /** The program did something in its turn, so an Escape before it did not end the turn. */
-  turnContinued(): void {
+  turnContinued(resumed = false): void {
+    if (resumed && this.state === 'idle') {
+      this.state = 'running';
+      this.active = true;
+      return;
+    }
     if (this.state === 'stopping' || this.state === 'interrupted') this.continued();
   }
 

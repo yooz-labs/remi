@@ -222,6 +222,8 @@ export interface QuestionPresenceTrackerDeps {
    * question-lifecycle trace.
    */
   onHooklessQuestionGone?: (questionId: string, reason: string) => void;
+  /** A prompt was seen or an existing observation ended. */
+  onPromptObservation?: () => void;
 }
 
 export class QuestionPresenceTracker {
@@ -1145,6 +1147,7 @@ export class QuestionPresenceTracker {
    *  or arbitrate decision, so the observation never depends on who owns the
    *  prompt. */
   private observePTYQuestion(ptyQuestion: Question): void {
+    this.deps.onPromptObservation?.();
     this.observedPTYQuestionId = ptyQuestion.id;
     this.observedPTYText = ptyQuestion.text;
     this.observedPTYOptions = ptyQuestion.options;
@@ -1152,6 +1155,7 @@ export class QuestionPresenceTracker {
 
   /** Forget the observed prompt: nothing is known to be on screen. */
   private clearObservedPTYQuestion(): void {
+    if (this.observedPTYOptions !== null) this.deps.onPromptObservation?.();
     this.observedPTYQuestionId = null;
     this.observedPTYText = null;
     this.observedPTYOptions = null;

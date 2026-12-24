@@ -217,7 +217,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     mayUpload,
     composerFor: () => composer,
     ...(options.beforeClear && {
-      humanClear: async (effect) => {
+      humanChat: async (effect) => {
         await options.beforeClear?.();
         return effect();
       },

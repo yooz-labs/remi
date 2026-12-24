@@ -117,6 +117,7 @@ interface Box {
   /** Only simple characters were typed, so as many Backspaces empty the box. */
   simple: boolean;
   characters: number;
+  clearUncertain: boolean;
   /**
    * What the box holds if every character that was typed reached it, or null once that cannot be told:
    * a paste, a cursor key, a completion. It is only ever compared with a report.
@@ -156,6 +157,7 @@ const emptyBox = (): Box => ({
   draft: false,
   simple: true,
   characters: 0,
+  clearUncertain: false,
   text: '',
   choice: false,
 });
@@ -203,6 +205,7 @@ export class WrapperInputArbitrator {
   private mayComeBack = false;
   private humanBytes = 0;
   private lastCtrlC = Number.NEGATIVE_INFINITY;
+  clearing = false;
   lastEnterAt = Number.NEGATIVE_INFINITY;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
     local: newParser(),
@@ -232,6 +235,14 @@ export class WrapperInputArbitrator {
     return null;
   }
 
+  get clearMustBeUncertain(): boolean {
+    return (
+      this.current.clearUncertain ||
+      (this.current.text !== null && /^[!\/]|@/u.test(this.current.text)) ||
+      this.unsent.some(({ text, cleared }) => !cleared && /^[!\/]|@/u.test(text))
+    );
+  }
+
   /** Record an attempted Ctrl-C before it can reach the PTY, even if the write fails. */
   noteClearAttempt(): void {
     this.lastCtrlC = this.now();
@@ -256,6 +267,7 @@ export class WrapperInputArbitrator {
 
   /** The one question before the first byte of a text and its Enter, inside the queued write. */
   mayWrite(writer: BoxWriter): boolean {
+    if (this.clearing) return false;
     if (writer === 'appended') return this.unsentKind !== 'message';
     if (this.state === 'draft' || this.mayComeBack) return false;
     return writer === 'message' || this.unsent.length === 0;
@@ -446,7 +458,7 @@ export class WrapperInputArbitrator {
     this.lastWasInterrupt = false;
     this.lastUnsent += 1;
     this.unsent = [...this.unsent, { number: this.lastUnsent, text, kind, cleared: false }];
-    this.markDraft();
+    this.markDraft(false);
   }
 
   /** While it is not known whether the agent puts a sent message back into its box. */
@@ -455,7 +467,9 @@ export class WrapperInputArbitrator {
   }
 
   /** Text that nobody typed here is waiting in the box. */
-  markDraft(): void {
+  markDraft(unknown = true): void {
+    this.current.clearUncertain ||=
+      unknown || (this.current.text !== null && /^[!\/]|@/u.test(this.current.text));
     this.current.draft = true;
     this.current.simple = false;
     this.current.text = null;
@@ -705,6 +719,8 @@ export class WrapperInputArbitrator {
       box.choice = true;
       this.chosenAt = this.humanBytes;
     }
+    if (character === '@' || (!box.draft && (character === '!' || character === '/')))
+      box.clearUncertain = true;
     box.draft = true;
     box.characters += 1;
     if (!SIMPLE_CHARACTER.test(character)) box.simple = false;
@@ -797,6 +813,7 @@ export class WrapperInputArbitrator {
   private editingKey(): void {
     if (!this.current.draft) return;
     this.current.simple = false;
+    this.current.clearUncertain = true;
     this.current.text = null;
   }
 

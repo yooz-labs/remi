@@ -78,6 +78,7 @@ export class AgentStateObserver {
 
   constructor(
     private readonly events: {
+      readonly now?: () => number;
       readonly onQuery?: () => void;
       /** `end` is how many bytes of the present `observe` call the report and all before it took. */
       readonly onReport?: (report: AgentStateReport, end: number) => void;
@@ -105,13 +106,18 @@ export class AgentStateObserver {
   }
 
   /** Claude's unqualified report is for the main agent. An id qualifies a subagent report. */
-  restingAfter(at: number): boolean {
+  restingAfter(at: number, allowDone: boolean): boolean {
     const main = this.main;
     return (
       main !== null &&
       main.at > at &&
-      (main.report.state === 'idle' || main.report.state === 'done')
+      this.now() - main.at >= 1_000 &&
+      (main.report.state === 'idle' || (allowDone && main.report.state === 'done'))
     );
+  }
+
+  private now(): number {
+    return this.events.now?.() ?? performance.now();
   }
 
   observe(bytes: Uint8Array): void {
@@ -244,7 +250,7 @@ export class AgentStateObserver {
           : (KINDS.find((kind) => kind === this.kindValue) ?? 'unknown'),
     });
     this.last = report;
-    if (!this.identified) this.main = { report, at: performance.now() };
+    if (!this.identified) this.main = { report, at: this.now() };
     this.reports += 1;
     this.events.onReport?.(report, this.consumed);
   }

@@ -104,6 +104,36 @@ export class SecurePushStore {
       true,
     );
   }
+  /** Full enrollment first, grant last, so a completed grant-first revoke is visible (#1999). */
+  isCurrentFullAuthority(authority: SecurePushAuthority): boolean {
+    let enrollment: boolean;
+    try {
+      enrollment = this.fullEnrollmentCurrent(authority);
+    } catch (error) {
+      // A verified grant revoke is conclusive, even while the enrollment file cannot be read.
+      if (this.trust.readAuthorizationEpoch(authority.publicKey) !== authority.authorizationEpoch)
+        return false;
+      throw error;
+    }
+    return (
+      enrollment &&
+      this.trust.readAuthorizationEpoch(authority.publicKey) === authority.authorizationEpoch
+    );
+  }
+
+  isCurrentFullAuthorityInsideLock(authority: SecurePushAuthority, grant: string | null): boolean {
+    return grant === authority.authorizationEpoch && this.fullEnrollmentCurrent(authority);
+  }
+
+  private fullEnrollmentCurrent(authority: SecurePushAuthority): boolean {
+    return readRelayEnrollments(this.directory).some(
+      (row) =>
+        row.publicKey === authority.publicKey &&
+        row.fingerprint === authority.fingerprint &&
+        row.enrollmentEpoch === authority.enrollmentEpoch,
+    );
+  }
+
   /**
    * READY peers keep the same captured generations for their entire channel lifetime.
    * A store fault (lock contention, an unreadable file) is not a revocation, but it cannot

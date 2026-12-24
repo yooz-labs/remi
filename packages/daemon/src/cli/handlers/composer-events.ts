@@ -20,8 +20,10 @@ import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
 import {
   type ConnectionDeviceIdentity,
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../../auth/relay-chat-authority';
 import { type QueuedSend, type SessionComposer, composerOf } from '../../composer/index';
 import {
@@ -66,8 +68,6 @@ export interface ComposerServiceHost {
   readonly humanChat?: <T>(
     effect: () => Promise<T>,
   ) => Promise<T | { outcome: 'refused'; code: 'busy' }>;
-  /** Clear is refused while the delegated inbox is busy. */
-  readonly humanClear?: ComposerServiceHost['humanChat'];
   /** Test seam: a composer that queues. No shipped session has one (D8). */
   readonly composerFor?: (session: RegisteredHarnessSession) => SessionComposer;
 }
@@ -103,6 +103,7 @@ interface Queued {
 /** What one connection has sent that is not answered yet. */
 interface Arrivals {
   readonly pending: Set<Pick<ComposerSubmitRequest, 'sessionId' | 'seq'>>;
+  readonly clearing: Set<Pick<ComposerClearRequest, 'sessionId' | 'seq'>>;
   /** The capture before the next one: requests keep the order they arrived in. */
   last: Promise<unknown>;
 }
@@ -202,11 +203,14 @@ export class SessionComposerService {
     route: Route,
     sessionId: UUID,
     grant: string | null,
+    look = false,
   ): Authority | null {
     const actor =
       route === 'local'
         ? null
-        : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
+        : look
+          ? connectionDeviceIdentity(connection, grant)
+          : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
     if (route !== 'local' && (!actor || !grant)) return null;
     const session = this.host.sessions.getSessionForConnection(connection.id);
     const attachment = this.host.sessions.getAttachmentToken(connection.id);
@@ -266,8 +270,23 @@ export class SessionComposerService {
     const captured = arrivals.last.then(() =>
       this.patiently(
         connection,
-        () =>
-          this.locked(device, (grant) => this.authority(connection, route, sessionId, grant), true),
+        () => {
+          const grant =
+            device === null
+              ? null
+              : readConnectionAuthorizationEpoch(
+                  connection,
+                  this.host.identityStore,
+                  this.host.relayAuthority,
+                );
+          if (grant || route !== 'signed')
+            return this.authority(connection, route, sessionId, grant, true);
+          return this.locked(
+            device,
+            (epoch) => this.authority(connection, route, sessionId, epoch),
+            true,
+          );
+        },
         arrived,
       ),
     );
@@ -304,7 +323,7 @@ export class SessionComposerService {
   private current(
     authority: Authority,
     grant: string | null,
-    { detached = false, learned = false } = {},
+    { detached = false, learned = false, look = false } = {},
   ): boolean {
     if (this.closed || (authority.device && authority.device.grant !== grant)) return false;
     let now: Omit<Authority, 'connection' | 'route' | 'device' | 'attachment'> | null;
@@ -316,7 +335,7 @@ export class SessionComposerService {
       const connection = this.connection(authority.connection.id);
       const same =
         connection === authority.connection && this.route(connection) === authority.route
-          ? this.authority(connection, authority.route, authority.session.sessionId, grant)
+          ? this.authority(connection, authority.route, authority.session.sessionId, grant, look)
           : null;
       if (
         same?.attachment !== authority.attachment ||
@@ -354,6 +373,21 @@ export class SessionComposerService {
 
   // --- One request ------------------------------------------------------------------------------
 
+  private lookAtClear(authority: Authority): boolean {
+    try {
+      const grant = authority.device
+        ? readConnectionAuthorizationEpoch(
+            authority.connection,
+            this.host.identityStore,
+            this.host.relayAuthority,
+          )
+        : null;
+      return this.current(authority, grant, { look: true });
+    } catch {
+      return false;
+    }
+  }
+
   async handleClear(
     id: UUID,
     request: ComposerClearRequest,
@@ -364,13 +398,39 @@ export class SessionComposerService {
     const arrivals = route ? this.arrivalsOf(id) : null;
     const unavailable = () => deliver(composerClearResult(request, UNAVAILABLE));
     if (!connection || !route || !arrivals) return unavailable();
-    if (arrivals.pending.size >= MAX_PENDING) {
-      // An in-flight duplicate may already have written its byte.
-      deliver(composerClearResult(request, { outcome: 'uncertain' }));
+    if (arrivals.pending.size + arrivals.clearing.size >= MAX_PENDING) {
+      const clear = this.connections.get(id)?.get(request.sessionId)?.clear;
+      const recorded = clear?.sequence.recorded(request);
+      if (recorded) {
+        try {
+          if (clear?.authority && this.hold(clear.authority, () => deliver(recorded))) return;
+        } catch {}
+        deliver(
+          composerClearResult(
+            request,
+            recorded.outcome === 'refused' ? UNAVAILABLE : { outcome: 'uncertain' },
+          ),
+        );
+      } else {
+        const waits = [...arrivals.clearing].some(
+          (each) => each.sessionId === request.sessionId && each.seq === request.seq,
+        );
+        deliver(
+          composerClearResult(
+            request,
+            waits
+              ? { outcome: 'uncertain' }
+              : {
+                  outcome: 'refused',
+                  code: 'busy',
+                },
+          ),
+        );
+      }
       return;
     }
     const arrival = { sessionId: request.sessionId, seq: request.seq };
-    arrivals.pending.add(arrival);
+    arrivals.clearing.add(arrival);
     try {
       const authority = await this.capture(connection, route, request.sessionId, arrivals);
       const pair = connection === this.connection(id) ? this.pair(id, request.sessionId) : null;
@@ -382,21 +442,39 @@ export class SessionComposerService {
       clear.authority = authority;
       const result = await clear.sequence.submit(request, async ({ binding, id }) => {
         if (!authority || !sameComposerBinding(binding, authority)) return UNAVAILABLE;
+        if (!this.lookAtClear(authority)) return UNAVAILABLE;
+        let busy = false;
         const commit = (effect: () => void): boolean => {
+          let invoked = false;
           try {
-            return this.hold(authority, effect);
-          } catch {
+            return this.hold(authority, () => {
+              invoked = true;
+              effect();
+            });
+          } catch (error) {
+            if (invoked) throw error;
+            busy = error instanceof InterprocessFileLockError && error.retryable;
             return false;
           }
         };
         const effect = () =>
           authority.composer.clear(id, authority.context, {
-            current: () => commit(() => {}),
+            current: () => this.lookAtClear(authority),
             commit,
           });
-        return this.host.humanClear ? this.host.humanClear(effect) : effect();
+        const outcome = await (this.host.humanChat ? this.host.humanChat(effect) : effect());
+        return busy && outcome.outcome === 'refused'
+          ? { outcome: 'refused', code: 'busy' }
+          : outcome;
       });
-      if (authority && (await this.owned(authority, () => deliver(result)))) return;
+      if (authority) {
+        if (result.outcome === 'refused' && result.code === 'busy' && this.lookAtClear(authority)) {
+          // Lock contention itself must still be reportable when the write took no effect.
+          deliver(result);
+          return;
+        }
+        if (await this.owned(authority, () => deliver(result))) return;
+      }
       if (connection === this.connection(id))
         deliver(
           composerClearResult(
@@ -409,7 +487,7 @@ export class SessionComposerService {
           ),
         );
     } finally {
-      arrivals.pending.delete(arrival);
+      arrivals.clearing.delete(arrival);
     }
   }
 
@@ -426,7 +504,7 @@ export class SessionComposerService {
       deliver(composerResult(request, UNAVAILABLE));
       return;
     }
-    if (arrivals.pending.size >= MAX_PENDING) {
+    if (arrivals.pending.size + arrivals.clearing.size >= MAX_PENDING) {
       this.overflow(id, arrivals, request, deliver);
       return;
     }
@@ -472,7 +550,7 @@ export class SessionComposerService {
     let arrivals = this.arrivals.get(id);
     if (!arrivals) {
       if (this.closed || this.arrivals.size >= MAX_CONNECTIONS) return null;
-      arrivals = { pending: new Set(), last: Promise.resolve() };
+      arrivals = { pending: new Set(), clearing: new Set(), last: Promise.resolve() };
       this.arrivals.set(id, arrivals);
     }
     return arrivals;
