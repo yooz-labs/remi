@@ -5,44 +5,55 @@ import * as path from 'node:path';
 import {
   formatVersionDrift,
   listSessionDaemons,
-  readPidFileLive,
   stopSessionDaemons,
   terminatePid,
 } from '../../src/cli/daemon-manager.ts';
 import type { LiveSessionEntry } from '../../src/session/session-registry-file.ts';
+import { childEnv } from '../helpers/child-env.ts';
 
-const REMI_DIR = path.join(os.homedir(), '.remi');
-const PID_FILE = path.join(REMI_DIR, 'daemon.pid');
-
-// The home is a throwaway one (tests/throwaway-home.ts), so these tests own
-// every file in it. The status-file fallback (readStatusFilePidIfAlive) is
-// exercised in the hub integration test.
+// The module fixes its folder when it loads, so each call runs in a child
+// process that gets a state folder made for the test. The status-file fallback
+// (readStatusFilePidIfAlive) is exercised in the hub integration test.
 describe('readPidFileLive (#542)', () => {
+  let state: string;
+  let pidFile: string;
+
+  function readPidFileLive(): number | null {
+    const manager = path.resolve(import.meta.dir, '../../src/cli/daemon-manager.ts');
+    const script = `const { readPidFileLive } = await import(${JSON.stringify(manager)});
+      console.log(JSON.stringify({ pid: readPidFileLive() }));`;
+    const child = Bun.spawnSync([process.execPath, '--no-env-file', '-e', script], {
+      env: childEnv({ HOME: state, REMI_HOME: state }),
+    });
+    expect({ code: child.exitCode, errors: child.stderr.toString() }).toMatchObject({ code: 0 });
+    return JSON.parse(child.stdout.toString().trim().split('\n').at(-1) as string).pid;
+  }
+
   beforeEach(() => {
-    fs.mkdirSync(REMI_DIR, { recursive: true });
-    fs.rmSync(PID_FILE, { force: true });
+    state = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-pid-file-'));
+    pidFile = path.join(state, 'daemon.pid');
   });
-  afterEach(() => fs.rmSync(PID_FILE, { force: true }));
+  afterEach(() => fs.rmSync(state, { recursive: true, force: true }));
 
   test('returns null when no PID file exists', () => {
     expect(readPidFileLive()).toBeNull();
-  });
+  }, 30_000);
 
   test('returns null for a process that is not running, and removes the file', () => {
-    fs.writeFileSync(PID_FILE, '999999', 'utf-8');
+    fs.writeFileSync(pidFile, '999999', 'utf-8');
     expect(readPidFileLive()).toBeNull();
-    expect(fs.existsSync(PID_FILE)).toBe(false);
-  });
+    expect(fs.existsSync(pidFile)).toBe(false);
+  }, 30_000);
 
   test('returns null for invalid PID file content', () => {
-    fs.writeFileSync(PID_FILE, 'not-a-number', 'utf-8');
+    fs.writeFileSync(pidFile, 'not-a-number', 'utf-8');
     expect(readPidFileLive()).toBeNull();
-  });
+  }, 30_000);
 
   test('returns the PID of a running process', () => {
-    fs.writeFileSync(PID_FILE, String(process.pid), 'utf-8');
+    fs.writeFileSync(pidFile, String(process.pid), 'utf-8');
     expect(readPidFileLive()).toBe(process.pid);
-  });
+  }, 30_000);
 });
 
 describe('formatVersionDrift (#539)', () => {
