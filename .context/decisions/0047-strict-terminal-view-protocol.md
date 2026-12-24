@@ -1,6 +1,6 @@
 # ADR 0047: Strict normalized terminal-view frames
 
-**Status:** accepted wire; amended 2026-12-10 for gated signed direct WSS advertisement (#1641); relay terminal and file downloads remain off
+**Status:** accepted wire with signed Direct WSS (#1641) and enrolled Relay child routing (T1a)
 **Date:** 2026-10-22
 **Owner:** Yahya
 
@@ -37,7 +37,7 @@ No field is optional.
   lowercase canonical UUID shape, identifying the actual attached session.
 - `timestamp`/`expiresAt`: real UTC instant in exact 24-character
   `YYYY-MM-DDTHH:mm:ss.sssZ` spelling. A client's clock grants no authority.
-- `binding`: exactly `{harness:"claude"|"codex", harnessSessionId:<text>}`;
+- `binding`: exactly `{harness:"claude"|"codex"|"agy", harnessSessionId:<text>}`;
   nonempty Unicode scalar text, at most 200 UTF-8 bytes, no C0/C1 controls.
   The harness ID is opaque and need not be a UUID.
 - `viewId`: host-generated collision-checked 16 random bytes, canonical
@@ -139,3 +139,39 @@ ADR 0047 and ADR 0048 remains unchanged:
   `openTerminal`.
 - Rendered UI (`OG-VIS`) and owner-provisioned system-trust hardware (`OG-TRUST`)
   verification remain separate explicit owner gates.
+
+## Amendment: enrolled Relay child routing (T1a and fix round 1)
+
+This replaces the Runtime boundary's B4 routing guard and real-caller prerequisite,
+and the signed-WSS amendment's statement that Relay never advertises or admits terminal views.
+The lead approved advertising the additive daemon routing capability before a real caller.
+No application calls the capability yet. T1b adds the native caller.
+
+The eight frames and protocol version 1 stay in use.
+A Relay client checks `terminal_view_relay` on the hub's machine ack and
+`terminal_view` on the attached session's ack before sending an open.
+The hub strictly decodes both directions, forwards original terminal frames,
+and uses the direct ingress decoder for correlated `malformed` refusals.
+The Worker carries the existing encrypted channel frames.
+
+The hub verifies the local child socket and its live registration.
+The child uses the loopback upgrade capability and the existing Relay authority descriptor
+for the original enrolled device. The startup setting still defaults to off.
+Admission and snapshot send check the original grant, enrollment, connection, attachment,
+runtime, PTY, capture and binding. A local capability alone, a pairing ticket and plain
+Direct WS grant no view.
+
+The child settles its charge at the ordered native pong and local drain.
+The hub has a separate snapshot lane until the matching encrypted pong.
+A read that has yet to send a result expires after 15 seconds. A snapshot already sent
+is the read's single result. Its missing pong keeps the lane busy until matching proof
+or channel closure. Close and detach end an unanswered read immediately, while any
+assigned prefix stays in the lane. Chat and approvals retain priority.
+The hub spaces successful reads by at least one second on the same session attachment.
+A reconnect requires a fresh open.
+
+The existing refusal codes still apply. `unavailable` covers a disabled setting or a
+session without usable capture, including launch with all model slots occupied.
+An active view quota can return `busy`. An open immediately after a close or an
+ended view can also briefly return `busy` while the old reservation is released.
+The client retries the open after a brief delay. T2 owns any finer client explanation.

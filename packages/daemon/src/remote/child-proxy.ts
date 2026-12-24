@@ -9,12 +9,15 @@ import {
   type NativeAnswerMessage,
   type ProtocolMessage,
   type SessionListResponseMessage,
+  type TerminalViewRequest,
   createHello,
   createPong,
   createSessionListRequest,
+  decodeTerminalViewFrame,
   deserialize,
   hasUniqueRootType,
   hubSupport,
+  isTerminalViewCandidate,
   relayV2,
   sanitizeClientCapabilities,
   serialize,
@@ -27,9 +30,11 @@ import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import type { LiveSessionEntry, SessionRegistryFile } from '../session/session-registry-file.ts';
+import type { TerminalViewResponse } from '../terminal/relay-view.ts';
 
 /** At most this many distinct (child, type) pairs are ever logged per proxy. */
 const MAX_LOGGED_UNKNOWN_TYPES = 32;
+const TERMINAL_DRAIN_MS = 1000;
 
 function incarnation(entry: LiveSessionEntry): string {
   return JSON.stringify([entry.pid, entry.wsPort, entry.startedAt]);
@@ -45,6 +50,23 @@ function supportsChatAcceptance(hello: HelloAckMessage): boolean {
 interface ChildList {
   response: SessionListResponseMessage;
   socket: WebSocket;
+}
+
+interface TerminalReceipt {
+  read?: { id: string; viewId: string } | undefined;
+  awaitingPong: boolean;
+  finish?: () => void;
+}
+
+interface TerminalRelay {
+  frame(
+    socket: WebSocket,
+    message: TerminalViewResponse,
+    original: string,
+    current: () => boolean,
+  ): void;
+  forgetSession(sessionId: string, code?: 'binding_changed' | 'unavailable'): void;
+  drains(): Set<() => void> | undefined;
 }
 
 /**
@@ -93,6 +115,7 @@ export class ChildProxy {
       /** Whether this child was told, in its one hello, that the end client is a native caller. */
       nativeImages: boolean;
       advertisedChatAcceptance: boolean;
+      receipt: TerminalReceipt;
     }
   >();
   private closed = false;
@@ -273,7 +296,32 @@ export class ChildProxy {
     private readonly relayAuthority?: SecurePushAuthority,
     private readonly listChanged?: () => void,
     private readonly localHome?: string,
+    private readonly terminal?: TerminalRelay,
   ) {}
+
+  /** A terminal request never opens a child or takes ownership of a chat sequence. */
+  sendTerminal(request: TerminalViewRequest, original: string): WebSocket | null {
+    const live = this.registry.listLive().find((entry) => entry.sessionId === request.sessionId);
+    const child = this.children.get(request.sessionId);
+    if (
+      !this.terminal ||
+      !this.relayAuthority ||
+      this.closed ||
+      !this.authorized() ||
+      !live ||
+      !child?.helloDelivered ||
+      child.generation !== incarnation(live) ||
+      child.ws.readyState !== WebSocket.OPEN ||
+      child.ws.bufferedAmount !== 0 ||
+      !child.hello ||
+      child.hello.attachState !== 'attached' ||
+      !hubSupport(child.hello, ['terminal_view']).supported
+    )
+      return null;
+    child.ws.send(original);
+    if (request.type === 'session_terminal_read') child.receipt.read = request;
+    return child.ws;
+  }
   async send(sessionId: string, message: ProtocolMessage): Promise<void> {
     // The peer's own list is untrusted input: bound it before it is stored, as the child will.
     if (message.type === 'hello') this.setClientCapabilities(message.clientCapabilities);
@@ -323,6 +371,7 @@ export class ChildProxy {
     let child = this.children.get(sessionId);
     if (child && child.generation !== generation) {
       if (this.retireStateOwner(sessionId, child.ws)) throw new Error('CHILD_OWNER_RETIRED');
+      this.terminal?.forgetSession(sessionId);
       child.ws.close();
       this.children.delete(sessionId);
       if (child.advertisedChatAcceptance) this.listChanged?.();
@@ -341,6 +390,16 @@ export class ChildProxy {
           this.relayAuthority,
         );
       const ws = new WebSocket(target.url, options as never);
+      const receipt: TerminalReceipt = { awaitingPong: false };
+      ws.addEventListener('ping', () => {
+        if (!receipt.awaitingPong) return;
+        // Bun answers with the native pong itself. Up to 1.4.2 it does so only after this event,
+        // and a close in the same turn drops it. So the receipt counts from the next turn on.
+        setImmediate(() => {
+          receipt.awaitingPong = false;
+          if (!receipt.read) receipt.finish?.();
+        });
+      });
       let verified = false;
       const ready = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -365,18 +424,63 @@ export class ChildProxy {
           ws.send(serialize(hello));
         };
         ws.onmessage = (event) => {
-          if (
-            this.closed ||
-            !this.authorized() ||
-            !matches() ||
-            this.children.get(sessionId)?.ws !== ws
-          ) {
-            this.retireStateOwner(sessionId, ws);
-            reject(new Error('CHILD_UNAVAILABLE'));
-            ws.close();
+          if (!receipt.finish) {
+            const current =
+              !this.closed &&
+              this.authorized() &&
+              matches() &&
+              this.children.get(sessionId)?.ws === ws;
+            if (!current) {
+              this.retireStateOwner(sessionId, ws);
+              // The authority and state-owner checks can both start draining this socket.
+              if (!receipt.finish) {
+                reject(new Error('CHILD_UNAVAILABLE'));
+                ws.close();
+                return;
+              }
+            }
+          }
+          const draining = receipt.finish !== undefined;
+          const original: unknown = event.data;
+          if (typeof original === 'string' && isTerminalViewCandidate(original)) {
+            const current = this.children.get(sessionId);
+            if (
+              !this.terminal ||
+              !this.relayAuthority ||
+              (!draining && (!verified || !current?.helloDelivered))
+            )
+              return;
+            const message = decodeTerminalViewFrame(original);
+            if (!message || !('requestId' in message) || message.sessionId !== sessionId) return;
+            if (
+              receipt.read &&
+              (message.requestId === receipt.read.id ||
+                (message.type === 'session_terminal_closed' &&
+                  message.viewId === receipt.read.viewId))
+            )
+              receipt.read = undefined;
+            if (
+              message.type === 'session_terminal_snapshot' ||
+              message.type === 'session_terminal_unchanged'
+            )
+              receipt.awaitingPong = true;
+            if (draining && !receipt.read && !receipt.awaitingPong) receipt.finish?.();
+            if (draining || !current) return;
+            const hello = current.hello;
+            const canSend = () =>
+              !this.closed &&
+              this.children.get(sessionId) === current &&
+              ws.readyState === WebSocket.OPEN &&
+              !!matches() &&
+              current.hello?.harnessSessionId === hello?.harnessSessionId &&
+              current.hello?.harness === hello?.harness &&
+              current.hello?.attachState === 'attached' &&
+              hubSupport(current.hello, ['terminal_view']).supported;
+            this.terminal.frame(ws, message, original, canSend);
             return;
           }
-          const incoming = typeof event.data === 'string' ? deserialize(event.data) : null;
+          if (draining) return;
+          const incoming = typeof original === 'string' ? deserialize(original) : null;
           // A verified child may speak a newer protocol: one whose single root `type` is not in this
           // build's registry cannot be a frame of any family this proxy tracks state for (those
           // are registered), so it is dropped with one line instead of closing the child (#1818).
@@ -434,6 +538,18 @@ export class ChildProxy {
               const previous = current.hello;
               current.hello = incoming;
               if (
+                previous &&
+                (previous.harness !== incoming.harness ||
+                  previous.harnessSessionId !== incoming.harnessSessionId)
+              ) {
+                this.terminal?.forgetSession(sessionId, 'binding_changed');
+              } else if (
+                incoming.attachState !== 'attached' ||
+                !hubSupport(incoming, ['terminal_view']).supported
+              ) {
+                this.terminal?.forgetSession(sessionId);
+              }
+              if (
                 current.optedInToChatAcceptance &&
                 previous &&
                 supportsChatAcceptance(previous) !== supportsChatAcceptance(incoming)
@@ -456,6 +572,18 @@ export class ChildProxy {
               ws.close();
             }
             return;
+          }
+          if (incoming.type === 'pong') return;
+          if (incoming.type === 'detach_session_ack' && incoming.success) {
+            // The hub's detach route also ends the read before forwarding the detach.
+            this.terminal?.forgetSession(sessionId);
+            const child = this.children.get(sessionId);
+            if (child?.hello) {
+              child.hello = {
+                ...child.hello,
+                capabilities: child.hello.capabilities?.filter((name) => name !== 'terminal_view'),
+              };
+            }
           }
           if (incoming.type === 'session_list_response') {
             const list = this.lists.get(incoming.requestId);
@@ -495,16 +623,19 @@ export class ChildProxy {
         };
         ws.onerror = () => {
           clearTimeout(timer);
+          if (receipt.finish) return receipt.finish();
           this.retireStateOwner(sessionId, ws);
           reject(new Error('CHILD_UNAVAILABLE'));
         };
         ws.onclose = () => {
           clearTimeout(timer);
+          if (receipt.finish) return receipt.finish();
           this.retireStateOwner(sessionId, ws);
           reject(new Error('CHILD_UNAVAILABLE'));
           const current = this.children.get(sessionId);
           if (current?.ws === ws) {
             this.children.delete(sessionId);
+            // failed() below ends terminal work too, or retires the channel for a state owner.
             if (current.advertisedChatAcceptance) this.listChanged?.();
           }
           this.refuseAnswers(sessionId, ws);
@@ -525,6 +656,7 @@ export class ChildProxy {
         optedInToChatAcceptance: false,
         nativeImages: false,
         advertisedChatAcceptance: false,
+        receipt,
       };
       this.children.set(sessionId, child);
     }
@@ -586,7 +718,21 @@ export class ChildProxy {
     for (const list of this.lists.values()) list.reject(new Error('CHILD_UNAVAILABLE'));
     this.lists.clear();
     this.issuedLists.clear();
-    for (const child of this.children.values()) child.ws.close();
+    const children = [...this.children.values()];
     this.children.clear();
+    const drains = this.terminal?.drains();
+    for (const { ws, receipt } of children) {
+      if (drains && ws.readyState === WebSocket.OPEN && (receipt.read || receipt.awaitingPong)) {
+        const finish = () => {
+          if (!drains.delete(finish)) return;
+          clearTimeout(timer);
+          if (ws.readyState === WebSocket.OPEN) ws.close();
+        };
+        const timer = setTimeout(finish, TERMINAL_DRAIN_MS);
+        timer.unref();
+        receipt.finish = finish;
+        drains.add(finish);
+      } else ws.close();
+    }
   }
 }

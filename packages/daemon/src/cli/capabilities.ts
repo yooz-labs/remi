@@ -31,7 +31,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
 ];
 
 /** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
-export const HUB_CAPABILITIES: readonly string[] = ['profile_status'];
+export const HUB_CAPABILITIES: readonly string[] = ['profile_status', 'terminal_view_relay'];
 
 /**
  * Hub capabilities listed per connection, never on every hello (#1805, ADR 0052): `config` (the
