@@ -718,7 +718,8 @@ capability was added at this milestone.
 The controller retains owned input, its single busy slot, 4,096-byte output cap,
 at-most-5,000-ms deadline, SIGKILL cancellation and awaited child exit before
 slot release. Its child environment still admits PATH, LANG and TMPDIR plus the
-fixed interpreter policy; the parent environment remains unchanged. Worker input
+fixed interpreter policy (removed on 2026-12-24; see the end of this document);
+the parent environment remains unchanged. Worker input
 bounds, normalized refusal, scalar pixel result and repeated proof mode retain
 their measured behavior.
 
@@ -761,7 +762,8 @@ until its child is reaped. The factory check does not protect against later
 mutation by the owning user. The controller added only an optional cwd and two
 spawn properties. Omitting cwd kept the original proof callers working until
 those callers were retired.
-Child environment, JIT policy, bounds, input ownership, cancellation and awaited
+Child environment, JIT policy (removed on 2026-12-24; see the end of this
+document), bounds, input ownership, cancellation and awaited
 exit remain unchanged. Normal CLI runtime configuration behavior is preserved;
 the private worker cwd prevents loading a repository's runtime configuration.
 
@@ -978,3 +980,20 @@ chat/approval paths continue working. Source and iOS Simulator protection suites
 establish fail-closed code paths; `OG-VIS`, Mac UI (M1), encrypted relay (R2)
 and physical Release device `OG-DIRECT-IMAGE` (real Claude image consumption
 and hardware protected-data lock behavior) remain separate owner gates.
+
+## Decoder worker JIT policy removed (2026-12-24)
+
+`decoderWorkerEnvironment()` in `packages/daemon/src/tunnel/image-process.ts`
+no longer sets `BUN_JSC_useJIT: '0'`. The worker keeps the same private
+environment (`PATH`, `LANG`, `TMPDIR`) so no parent `BUN_JSC_*` variable,
+credential or application configuration reaches it. The 5-second decode limit,
+size and pixel limits, and lack of crash retries are unchanged.
+
+That setting (#1417, #1453) worked around a macOS 27.0.1 startup trap in
+`pthread_jit_write_protect_np` seen on 1 of 100 starts under Bun 1.3.11;
+100 of 100 succeeded on Bun 1.4.2, which Remi adopted in #1273. With JIT off,
+a 4032 x 3024 JPEG needed 8.2 to 13.5 s of CPU time on Bun 1.4.2 (8.5 to
+11.6 s on Bun 1.5.0), past the 5-second limit (#1993). On macOS 27.3
+(2026-12-24) with JIT on, 250 of 250 compiled starts succeeded on each of
+Bun 1.4.2 and 1.5.0, and the photo decoded in 0.68 to 0.91 s of CPU time on
+1.4.2 and 0.53 to 0.85 s on 1.5.0.
