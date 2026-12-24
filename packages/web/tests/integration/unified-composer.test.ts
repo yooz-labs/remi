@@ -32,6 +32,7 @@ import vectors from '../../../shared/tests/fixtures/composer/vectors.json';
 import { projectComposerReadiness } from '../../src/lib/composer-readiness';
 import { ComposerRoutes } from '../../src/lib/composer-routes';
 import { IMAGE_EXPIRED, composerOutcomeText } from '../../src/lib/unified-composer';
+import type { ConnectionId } from '../../src/types';
 import { type AppClient, startAppClient } from '../helpers/app-client';
 import {
   COMPOSER_CAPABILITIES,
@@ -691,6 +692,26 @@ async function reconnected(app: AppClient): Promise<void> {
   await app.until(() => app.readiness?.status !== 'needs_reconnect', 'the socket to close');
   await app.ready();
 }
+
+test(
+  'a socket that proved a key which was replaced sends nothing more',
+  async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['claude'] });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    await app.add('image', PNG);
+    const other = await newDevice();
+    app.now().manager.provideIdentity(app.connections[0]?.connectionId as ConnectionId, other);
+    await app.until(() => app.readiness?.status === 'needs_reconnect', 'the box to close');
+    expect(app.images).toMatchObject([{ phase: 'expired' }]);
+    expect(app.send('hello')).toBe(false);
+    expect(app.draft).toBe('hello');
+    await Bun.sleep(QUIET);
+    expect(child.requests).toMatchObject({ composer: 0, typed: 0 });
+  },
+  TIMEOUT,
+);
 
 describe('on relay, both ends have to speak the composer', () => {
   test(

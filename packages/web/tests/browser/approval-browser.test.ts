@@ -526,11 +526,13 @@ browserTest(
           (connection: {
             status: string;
             attachState: string | null;
-            imageUploadEnabled: boolean;
+            composerRoutes: { composer: { attachments: boolean } | null }[];
+            composerNeedsReconnect: boolean;
           }) =>
             connection.status === 'connected' &&
             connection.attachState === 'attached' &&
-            connection.imageUploadEnabled,
+            connection.composerRoutes[0]?.composer?.attachments &&
+            !connection.composerNeedsReconnect,
         );
       });
 
@@ -555,7 +557,7 @@ browserTest(
         return { connection: connections.at(-1) };
       });
       expect(matchingEffectConnection.connection?.status).toBe('connected');
-      expect(matchingEffectConnection.connection?.imageUploadEnabled).toBe(true);
+      expect(matchingEffectConnection.connection?.composerNeedsReconnect).toBe(false);
 
       const replacementRevision = await page.evaluate(async () => {
         const path = '/tests/browser/approval-harness.tsx';
@@ -573,6 +575,8 @@ browserTest(
         const connections = JSON.parse(output?.textContent ?? '[]');
         return connections.at(-1);
       });
+      // The socket still speaks for the replaced key, so nothing more goes out on it.
+      expect(finalConnection?.composerNeedsReconnect).toBe(true);
       expect(finalConnection?.imageUploadEnabled).toBe(false);
       expect(finalConnection?.attachState).toBe('attached');
     } catch (error) {
