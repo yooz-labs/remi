@@ -76,38 +76,30 @@ async function pull(peer: DownloadPeer, value: FileFetchAccepted) {
 }
 const records = (f: DownloadFixture) => (f.service as unknown as { records: Set<unknown> }).records;
 
-test('file download advertises after a short writer only while owning the original grant', async () => {
+test('download availability checks the original grant without waiting for a writer', async () => {
   const f = await fixture();
   const owner = await f.client();
-  const auth = join(f.files.home, 'auth');
-  const holder = await grantLockProcess(auth);
-  const lock = join(auth, 'authorized_keys.json.lock');
-  const advertised: boolean[] = [];
+  const holder = await grantLockProcess(join(f.files.home, 'auth'));
   await holder.lock();
   try {
-    const pending = f.service.withAvailability(owner.id, (available) => {
-      expect(JSON.parse(fs.readFileSync(lock, 'utf8')).pid).toBe(process.pid);
-      advertised.push(available);
-    });
-    await Bun.sleep(30);
-    expect(advertised).toEqual([]);
-    await holder.release();
-    await pending;
-    expect(advertised).toEqual([true]);
+    const started = performance.now();
+    expect(f.service.isAvailable(owner.id)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
   } finally {
+    await holder.release();
     await holder.close();
   }
+  expect(f.service.isAvailable(owner.id)).toBe(true);
 
-  const acquire = f.base.trust.withAuthorizationEpochAsync.bind(f.base.trust);
-  f.base.trust.withAuthorizationEpochAsync = (...args) => {
+  const acquire = f.base.trust.withAuthorizationEpochNonblocking.bind(f.base.trust);
+  f.base.trust.withAuthorizationEpochNonblocking = (...args) => {
     revokeGrantInProcess(f.base.trust, f.base.identity.fingerprint);
     return acquire(...args);
   };
   try {
-    await f.service.withAvailability(owner.id, (available) => advertised.push(available));
-    expect(advertised).toEqual([true]);
+    expect(f.service.isAvailable(owner.id)).toBe(false);
   } finally {
-    Reflect.deleteProperty(f.base.trust, 'withAuthorizationEpochAsync');
+    Reflect.deleteProperty(f.base.trust, 'withAuthorizationEpochNonblocking');
   }
 });
 
