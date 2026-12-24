@@ -54,6 +54,7 @@ The hosted checks, the release, the relay soak identity, both Dockerfiles and th
 `native-app.yml` no longer sets up Bun at all (37500c3d), so it has no pin.
 Two opt-in native fixtures still refuse any runtime but 1.3.11: `local-discovery-fixture.ts` and `recovery-probe-peer.ts` stop with `pinned Bun required`.
 Their tests advertise Bonjour services on the real network, so nobody has run them on 1.5.0 yet; `pairing-source-fixture.ts` moved, because its hub starts, answers and stops on 1.5.0.
+`secure-push-fixture.ts` keeps 1.4.2 on purpose: it runs a historical source checkout (`1e96c688`) with the runtime of that time, 1.3.11 or 1.4.2 for its command line.
 
 What changed for remi, found by the hosted checks and the relay tests:
 
@@ -67,7 +68,9 @@ What changed for remi, found by the hosted checks and the relay tests:
 - **A TLS send that leaves nothing buffered no longer reports a `drain`.**
   Sends that report backpressure still do, on macOS and Linux. The terminal view releases a TLS frame on its receipt, not on the drain.
 - **The program is about twice as large**: 143 MB instead of 65 MB on macOS arm64, 164 MB instead of 85 MB on Linux x64.
-  The experimental `--trim` option gives 75 MB and 92 MB; it is not used, and has only been checked with `--version`.
+  The experimental `--trim` option gives 75 MB and 92 MB. It is not used, because the trimmed program cannot run Remi's Antigravity hooks:
+  a compiled Remi starts its hook script through itself with `BUN_BE_BUN=1` (`agy-hook-bridge.ts`), and `--trim` removes the `bun` command line, so each hook ends with exit code 70.
+  Everything else that was checked works trimmed on macOS arm64 and Linux arm64 and x64: the program check, also mixed with 1.4.2, the image worker, `bun:ffi` with its C compiler, and TLS; on macOS also the relay over TLS and signed push with a terminal session.
 
 The decoder worker keeps its JIT off (#1417).
 On macOS 27.3 the compiled worker started 250 of 250 times with the JIT on, with 1.5.0 and with 1.4.2, so the trap seen on macOS 27.0.1 did not come back; changing the setting is a separate decision (#1993).
