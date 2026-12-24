@@ -1,6 +1,6 @@
 /** A still-bound public test origin; an owned Node child preserves TCP half-closes. */
 import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,7 +14,12 @@ export function workerTestNode(): string {
   throw new Error('Node 20+ required for pinned Worker tests; set REMI_WORKER_TEST_NODE');
 }
 export function workerNodeEnvironment(executable: string): Record<string, string> {
-  return { PATH: `${dirname(executable)}:/usr/bin:/bin`, LANG: 'en_US.UTF-8', TMPDIR: tmpdir() };
+  return {
+    HOME: homedir(),
+    PATH: `${dirname(executable)}:/usr/bin:/bin`,
+    LANG: 'en_US.UTF-8',
+    TMPDIR: tmpdir(),
+  };
 }
 export async function openWorkerListener(port: number) {
   const executable = workerTestNode();

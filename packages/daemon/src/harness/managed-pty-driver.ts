@@ -39,6 +39,10 @@ const ENTER_COMMIT_MS = 250;
 /** With this as its first visible character, a message can run as a shell command (E6). */
 const SHELL_COMMAND = /^[\s\p{Cf}]*!/u;
 
+/** The signal that chat and Stop read too, for the driver and for the terminal's own `input`. */
+export const isPromptUp = (decisions: DecisionChannel): boolean =>
+  promptUpFor(decisions, decisions.screen) !== null;
+
 type Turn = 'idle' | 'claimed' | 'running' | 'stopping' | 'interrupted';
 
 export interface ManagedPtyOptions {
@@ -110,6 +114,8 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),
+      // A Ctrl-C stops a turn as an Escape does, and reports as little.
+      pty.input.onInterrupt(() => this.escaped()),
       pty.onAgentState(({ state }) => {
         this.reported = true;
         if (state === 'working' || state === 'blocked') {
@@ -310,9 +316,8 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (this.closed || !pty.isRunning) return 'unavailable';
     if (!this.options.started()) return 'starting';
     if (!this.takesPaste()) return 'unavailable';
-    if (promptUpFor(decisions, decisions.screen) !== null) return 'prompt_up';
-    if (pty.agentState.state === 'blocked') return 'prompt_up';
-    if (this.putBackCheck !== null || pty.input.state === 'draft') return 'tui_busy';
+    if (isPromptUp(decisions)) return 'prompt_up';
+    if (!pty.input.mayWrite('message')) return 'tui_busy';
     return this.options.blocked?.(phase) ?? null;
   }
 
@@ -398,7 +403,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
 
   private settleEscape(): void {
     clearTimeout(this.escapeTimer);
-    this.putBackCheck = null;
+    this.setPutBackCheck(null);
   }
 
   private escaped(): void {
@@ -423,6 +428,12 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (!command) this.checkPutBack();
   }
 
+  /** The terminal's `input` knows of the check too, because a Stop reads only that. */
+  private setPutBackCheck(check: object | null): void {
+    this.putBackCheck = check;
+    this.options.pty.input.setMayComeBack(check !== null);
+  }
+
   private checkPutBack(): void {
     const { pty, putBack } = this.options;
     if (putBack === undefined) return;
@@ -432,13 +443,14 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
       return;
     }
     const check = {};
-    this.putBackCheck = check;
+    const { clears } = pty.input;
+    this.setPutBackCheck(check);
     void putBack()
       .catch(() => true)
       .then((back) => {
         if (this.putBackCheck !== check) return;
-        this.putBackCheck = null;
-        if (back) pty.input.markDraft();
+        this.setPutBackCheck(null);
+        if (back && pty.input.clears === clears) pty.input.markDraft();
       });
   }
 }

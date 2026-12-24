@@ -317,7 +317,7 @@ const listOf = (r: Awaited<ReturnType<typeof rig>>) =>
     {
       sessionRegistry: r.registry,
       bindingStore: { getIdentity: () => null, get: () => null },
-      transcriptDiscovery: { discoverSessions: () => [] },
+      transcriptDiscovery: { discoverProfiledSessions: () => [] },
       harness: { transcriptPath: () => null },
       profiles: () => ({ entries: {} }) as never,
       sidecar: () => ({}) as never,

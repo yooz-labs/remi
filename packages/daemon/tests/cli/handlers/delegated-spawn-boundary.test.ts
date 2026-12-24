@@ -11,6 +11,7 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { NO_AGENT_STATE } from '../../helpers/no-agent-state.ts';
 
 async function runProbe(stop: boolean): Promise<Record<string, unknown>> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'remi-delegated-spawn-')));
@@ -50,7 +51,13 @@ async function runProbe(stop: boolean): Promise<Record<string, unknown>> {
     );
     const child = Bun.spawn([process.execPath, '--no-env-file', probe], {
       cwd: home,
-      env: { HOME: home, REMI_HOME: state, TMPDIR: tmpdir(), PATH: process.env['PATH'] ?? '' },
+      env: {
+        ...NO_AGENT_STATE,
+        HOME: home,
+        REMI_HOME: state,
+        TMPDIR: tmpdir(),
+        PATH: process.env['PATH'] ?? '',
+      },
       stdout: 'pipe',
       stderr: 'pipe',
     });

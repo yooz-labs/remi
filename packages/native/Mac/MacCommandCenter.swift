@@ -150,7 +150,7 @@ struct MacCommandCenter: View {
         Button(action: action) {
             HStack(spacing: RemiTheme.Spacing.xxs) {
                 Text(title).lineLimit(1)
-                Text("\(count)").foregroundStyle(.secondary).monospacedDigit()
+                Text("\(count)").foregroundStyle(selected || highlight ? .primary : .secondary).monospacedDigit()
             }
             .font(.subheadline.weight(selected ? .semibold : .regular))
             .padding(.horizontal, RemiTheme.Spacing.s)
@@ -321,7 +321,7 @@ struct MacCommandCenter: View {
         let size = "\(Int(preview.proposed.width.rounded())) × \(Int(preview.proposed.height.rounded()))"
         let label = preset.map { "\(size) · \($0.densityTitle)" } ?? size
         return RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-            .stroke(RemiTheme.Color.activityDot, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+            .stroke(RemiTheme.Color.accentText, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
             .overlay(alignment: preview.kind == .resizeTopRight ? .topTrailing : .bottomTrailing) {
                 Text(label)
                     .font(.caption.monospacedDigit().weight(.semibold))

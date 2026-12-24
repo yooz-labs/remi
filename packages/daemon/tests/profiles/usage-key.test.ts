@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { usageFingerprint, usageKey, withUsageDirectory } from '../../src/profiles/usage-key.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const directories: string[] = [];
 function scratch(): string {
@@ -46,7 +47,12 @@ describe('profile usage key', () => {
     const code = `import {usageKey,usageFingerprint} from ${JSON.stringify(modulePath)}; process.stdout.write(usageFingerprint(usageKey(process.argv[1]),'codex','synthetic'));`;
     const children = Array.from({ length: 6 }, () =>
       Bun.spawn([process.execPath, '-e', code, home], {
-        env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin:/bin', TMPDIR: os.tmpdir() },
+        env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          TMPDIR: os.tmpdir(),
+        },
         stdout: 'pipe',
         stderr: 'pipe',
       }),

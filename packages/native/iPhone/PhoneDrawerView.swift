@@ -587,7 +587,7 @@ private struct PhoneDrawerSessionRow: View {
             // where a badge would crowd the title and subtitle.
             if dynamicTypeSize.isAccessibilitySize || horizontalSizeClass == .compact {
                 Circle()
-                    .fill(RemiTheme.Color.activityDot)
+                    .fill(RemiTheme.Color.accentText)
                     .frame(width: statusDotSize, height: statusDotSize)
                     .accessibilityHidden(true)
             } else {
@@ -704,6 +704,7 @@ private struct PhoneDrawerActions: View {
             .contentShape(.rect)
         }
         .buttonStyle(.glassProminent)
+        .tint(RemiTheme.Color.accentFill)
         .disabled(!canCreateSession)
         .accessibilityHint(canCreateSession ? "Starts a session on a connected machine" : "Connect a machine first")
     }

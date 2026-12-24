@@ -281,7 +281,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
         withholdTranscriptPaths: false,
         sessionRegistry: registry,
         bindingStore: bindings,
-        transcriptDiscovery: { discoverSessions: () => [] },
+        transcriptDiscovery: { discoverProfiledSessions: () => [] },
         harness: { transcriptPath: () => null },
         acceptsTypedChat: () => sessionHasChatWriter(session),
         chatMode: () => sessionChatMode(session),

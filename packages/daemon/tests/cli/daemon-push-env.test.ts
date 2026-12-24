@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { createIdentity } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { NotificationDeviceStore } from '../../src/remote/notification-device-store.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 for (const secure of [false, true]) {
   test(`spawned session provider credential follows legacy eligibility: secure=${secure}`, async () => {
@@ -55,6 +56,7 @@ for (const secure of [false, true]) {
     const child = Bun.spawn([process.execPath, '--no-env-file', probe], {
       cwd: home,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: directory,
         TMPDIR: tmpdir(),

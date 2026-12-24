@@ -68,7 +68,7 @@ evidence, not just its conclusion.
 bun install
 bun run dev          # web dev server
 REMI_HOME=/tmp/remi-dev bun run daemon   # daemon from source; state under REMI_HOME, not ~/.remi
-bun test             # tests (NO MOCKS); a bunfig preload unsets REMI_HOME for them
+bun test             # tests (NO MOCKS); bunfig preloads give them a throwaway HOME and unset REMI_HOME, so start them at the root or in a package folder
 
 # Native apps (Mac and iPhone)
 # The legacy Capacitor iOS shell (packages/web/ios/) is retired in favor of packages/native.
@@ -103,12 +103,19 @@ The harness reads `hookServer`, `PORT`, the websocket port and `[prompts]` throu
 Claude JSONL history uses `ClaudeHarness.openTranscriptChat`, and handlers use structural lookup types.
 A second rule lets only `cli.ts` and `harness/` import `harness/index`, `harness/claude`, `harness/claude-session` or `harness/claude-chat` at runtime, which keeps the launch path from becoming an import cycle.
 A third is an allowlist for `harness/codex/` (`CODEX_MAY_IMPORT` in the test): its own files, `node:*`, `@remi/shared`, `harness/types`, `harness/decision`, `cli/session-phases/pty-session-setup.ts` (and no other session phase) and, under `session/`, the session store, binding store, registry, live-sessions registry file, `legacy-writers` and `shell-quote`, plus `api/message-api` (the chat history's bullet structuring) and `notifications/turn-events` (as a type only, which a test pins); and only `cli.ts` may import `harness/codex/`, which is why `harness/index.ts` does not re-export it.
-`remi codex` is the Codex adapter (epic #1175, ADR 0033): it launches Codex, finds the session's thread on the shared app-server, reports its status, shows the thread's command approvals as phone cards (see `docs/agent-reference/harnesses-and-codex.md`, "Codex approvals"), pushes how each turn ended and serves the thread's chat (see `docs/agent-reference/harnesses-and-codex.md`, "Codex turn events and chat"), and typed chat from a client is refused (`PROMPT_WAITING`) (`.context/codex-epic-plan-2026-10.md`).
-Structured remote chat (#1207, proposed ADR0043) uses a separate strict submit/result pair and HarnessSession.structuredChat without typing text or Enter.
+`remi codex` is the Codex adapter (epic #1175, ADR 0033): it launches Codex, finds the session's thread on the shared app-server, reports its status, shows the thread's command approvals as phone cards (see `docs/agent-reference/harnesses-and-codex.md`, "Codex approvals"), pushes how each turn ended and serves the thread's chat (see `docs/agent-reference/harnesses-and-codex.md`, "Codex turn events and chat"), and refuses an older client's `user_input` (`PROMPT_WAITING`) (`.context/codex-epic-plan-2026-10.md`).
+**One message box for every harness ([ADR 0053](.context/decisions/0053-unified-composer.md)).**
+Web, Mac and iPhone choose `composer_submit_request` when the session's `hello_ack`, and on the relay also the hub's, lists `unified_composer`; that picks the protocol and gives no permission to send.
+`SessionComposerService` checks who sends, `SessionComposer` (`packages/daemon/src/composer/`) decides whether and when, and the harness's `HarnessInputDriver` (`HarnessSession.input`) writes: a structured turn for Codex, one bracketed paste and one Enter for Claude and agy.
+agy takes text only while it waits, and no images.
+What a session takes is `composer: {input, attachments}` on its ack; a client never decides that from the harness's name, and a guard test in each client fails if it does.
+Every send ends as accepted, refused (nothing written) or uncertain, and nothing is sent again by itself. No shipped session queues.
+The three paths below are the older ones, kept for a client, daemon or hub without the capability.
+Structured remote chat (#1207, ADR 0043) uses a separate strict submit/result pair and HarnessSession.structuredChat without typing text or Enter.
 The signed direct service checks the original grant, attachment, binding and runtime and holds the grant lock through the app-server send.
-The conditional structured_chat capability and its two callers, web Send and the native RemiKit `StructuredChatController` (Mac and iPhone, Direct and Relay, #1949), distinguish acceptance, refusal and uncertain delivery; unknown input is never automatically replayed.
+The conditional structured_chat capability and its callers, web Send and the native RemiKit `StructuredChatController` (Mac and iPhone, Direct and Relay, #1949), used only on the older path, distinguish acceptance, refusal and uncertain delivery; unknown input is never automatically replayed.
 Explicit `SessionChatMode` (`'pty_guarded' | 'structured' | 'read_only'`, additive under `protocolVersion = 1`) is emitted on `DiscoverableSession` and session-bearing `hello_ack` alongside backwards-compatible `acceptsTypedChat`, and Web (`projectComposerReadiness`) and Native (`ComposerReadiness.swift`, `MachineStore.composerReadiness`) project one unified message-box readiness model across Claude, Codex, and `agy`. The headless Antigravity ACP backend was retired (Owner Q6); `remi agy` runs strictly in interactive PTY mode (`chatMode: 'read_only'`, `acceptsTypedChat: false`), refusing `--backend` and `[agy] hub_backend = "acp"` while ignoring legacy `[agy] hub_backend = "pty"` and `acp_home` on upgrade.
-Legacy user_input remains refused for Codex. Relay child chat reuses the original grant/enrollment snapshot and the child's sequence owner; losing that owner retires the machine channel. Warm/cold native startup and accountless direct/relay admission controls are recorded; hosted checks, physical-device and signed-build acceptance remain separate gates. See docs/codex-remote-chat.md.
+Legacy user_input remains refused for Codex and agy. Relay child chat reuses the original grant/enrollment snapshot and the child's sequence owner; losing that owner retires the machine channel. Warm/cold native startup and accountless direct/relay admission controls are recorded; hosted checks, physical-device and signed-build acceptance remain separate gates. See docs/codex-remote-chat.md.
 The wire names the harness (`harness`, `harnessSessionId`, `hello_ack.harnesses`; see "Harness identity and `create_session_request`" in `docs/agent-reference/harnesses-and-codex.md`).
 `Harness` has no `command`: the PTY spawn takes an optional `launch: {command, childEnv}` and an `outputSink`, and absent `launch` it is the Claude launch; whatever the launch, the agent's process does not inherit remi's own secrets (`REMI_PASSPHRASE`, `REMI_PUSH_SECRET`, `TELEGRAM_BOT_TOKEN`; `pty/child-env.ts`, #1249), and a test fails if a secret-named string literal under `packages/daemon/src` is not on that list (except a short, named list of literals that are not environment variables, such as the push paths' error codes, which a second test keeps out of every environment read). That stops inheritance only: a same-user process can still read the daemon's environment and arguments (`ps eww`, `/proc/<pid>/environ`; #1252), and commands Codex runs execute in its shared app-server, which keeps its own environment; `CodexHarness.preflight` (not a `Harness` member) is what `cli.ts` calls before it boots a Codex launch.
 `Harness.transcriptPath` may return `null` (no transcript file), which every reader treats as "no file".
@@ -184,7 +191,7 @@ Do NOT recommend `tailscale serve` as the workaround: it is a same-host reverse 
 Recommend an SSH tunnel, or an explicit `bind` plus `--auth`.
 Authentication is on for every bind (`auth.enabled = "auto"`, #873), unless explicitly disabled with `--no-auth` or `auth.enabled = false`: an unknown key is never trusted automatically, it becomes a pending candidate that the person approves at the daemon machine (`remi keys`, `remi authorize <exact-fingerprint> --label <name>`).
 `remi pair` shows a QR link and approves the phone's fingerprint in the terminal (#1275, ADR 0037); no released app scans it yet.
-The Worker in this repository is v2 (R2) and is not deployed; the legacy `POST /push` stays on by default until the R7 gate.
+The Worker in this repository is v2 (R2); the owner deployed it on 2026-10-20 ([receipt](docs/relay-production-2026-10-20.md)), and later source changes to it are not deployed until the owner does so again. The legacy `POST /push` stays on by default until the R7 gate.
 **There is no WebRTC** (#543); descriptions of peer-to-peer DTLS or TURN do not describe this source.
 
 Read [docs/agent-reference/transport-auth-pairing.md](docs/agent-reference/transport-auth-pairing.md) before changing bind, TLS, the relay, authentication, pairing or key provisioning.
@@ -253,7 +260,7 @@ Short form; the detail and the live-verification evidence are in the reference f
   remi relays, Codex decides.
   Only a plain command approval of the main thread is answerable; everything else is a `terminalOnly` card or nothing; no phone answer, Cancel, free text or chat is typed into a Codex PTY, while raw input from `remi attach`, the web Escape button and `/interrupt` is still passed through; first answer wins; there is no deadline, because the request waits in the app-server without one.
 - **Codex turn events and chat (phase 6).**
-  One `createTurnEventSink` serves both harnesses; Codex's `turn/completed` maps to `turn_complete` or `turn_failed` with the same gates as Claude; history is served from `thread/items/list`; typed chat to Codex stays refused (`PROMPT_WAITING`).
+  One `createTurnEventSink` serves both harnesses; Codex's `turn/completed` maps to `turn_complete` or `turn_failed` with the same gates as Claude; history is served from `thread/items/list`; `user_input` to Codex stays refused (`PROMPT_WAITING`), and messages go through the composer (ADR 0053).
 
 Read before changing the area:
 

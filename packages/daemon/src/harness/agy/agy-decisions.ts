@@ -94,6 +94,8 @@ export class AgyDecisions implements DecisionChannel {
   private readonly observed = new Set<string>();
   private readonly closedIds = new Set<UUID>();
   private disposed = false;
+  /** Set once the terminal exists. */
+  reportsBlocked: (() => boolean) | undefined;
 
   constructor(private readonly deps: AgyDecisionsDeps) {}
 

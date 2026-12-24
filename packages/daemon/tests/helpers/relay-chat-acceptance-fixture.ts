@@ -52,6 +52,7 @@ import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../src/transcript/transcript-discovery.ts';
 import { CLI_TS, pollUntil } from '../integration/hub-test-utils.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 import { emptySidecar, noProfiles } from './no-profiles-policy.ts';
 
 const ROOT = resolve(import.meta.dir, '../../../..');
@@ -266,6 +267,7 @@ export async function relayChatAcceptanceFixture(
       { mode: 0o700 },
     );
     const env = {
+      ...NO_AGENT_STATE,
       HOME: directory,
       REMI_HOME: home,
       PATH: `${bin}:/usr/bin:/bin`,

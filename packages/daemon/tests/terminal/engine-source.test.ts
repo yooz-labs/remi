@@ -9,6 +9,7 @@ import {
   prepareOriginalEngine,
   writeOriginalBufferTests,
 } from '../../../../scripts/terminal-engine/source';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 async function originalBufferCases(patched: boolean): Promise<void> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'remi-engine-source-')));
@@ -21,6 +22,7 @@ async function originalBufferCases(patched: boolean): Promise<void> {
     child = Bun.spawn([process.execPath, '--no-env-file', 'test', file], {
       cwd: home,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: join(home, 'state'),
         TMPDIR: home,

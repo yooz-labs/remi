@@ -39,6 +39,7 @@ import {
   type ComposerFixtureOptions,
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
+import { NO_AGENT_STATE } from '../../packages/daemon/tests/helpers/no-agent-state.ts';
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
 
 type Shared = typeof import('@remi/shared');
@@ -111,7 +112,13 @@ async function daemon(script: string, devices: readonly UnlockedIdentity[], stat
   if (devices.length === 0) args.push('--no-auth');
   const child = Bun.spawn([process.execPath, '--no-env-file', script, ...args], {
     cwd: work,
-    env: { HOME: root, REMI_HOME: home, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: tmpdir() },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: root,
+      REMI_HOME: home,
+      PATH: `${bin}:/usr/bin:/bin`,
+      TMPDIR: tmpdir(),
+    },
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'ignore',

@@ -3,8 +3,8 @@
  *
  * agy runs no hook before the first message, and its trust dialog came with no earlier signal, so a
  * message is sent only while agy waits for one (the owner's choice, Q5). The signals are its own
- * reports in the terminal stream (OSC 7501, forced on by `AGY_CLI_OSC7501`) and the cursor, which it
- * hides while it draws a dialog. The evidence is in `docs/unified-composer-characterization.md`.
+ * reports in the terminal stream (OSC 7501, forced on by `AGY_CLI_OSC7501`), and for the prompt
+ * signal also the cursor, which it hides while it draws a dialog. The evidence is in `docs/unified-composer-characterization.md`.
  */
 
 import { ManagedPtyWrapperDriver } from '../managed-pty-driver.ts';
@@ -27,8 +27,7 @@ export function createAgyInput(
     // The trust dialog is drawn on the alternate screen (E2), where an `idle` does not count.
     started: () => idleReported && !pty.modes.alternateScreen,
     blocked: (phase) => {
-      if (!pty.modes.cursorVisible) return 'prompt_up';
-      // After the paste, only a dialog holds the Enter back (`blocked`, checked for every program).
+      // After the paste, only a dialog holds the Enter back (`reportsBlocked` in the prompt signal).
       if (phase === 'enter') return null;
       const { state } = pty.agentState;
       if (state === 'idle' || state === 'done') return null;

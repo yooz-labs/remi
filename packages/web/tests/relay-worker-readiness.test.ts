@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { NO_AGENT_STATE } from '../../daemon/tests/helpers/no-agent-state.ts';
 
 test('real Worker readiness failure disposes Miniflare listeners before rejecting', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'remi1199-worker-readiness-'));
@@ -40,7 +41,7 @@ test('real Worker readiness failure disposes Miniflare listeners before rejectin
   // The real OS child consumes startup config then fails before emitting readiness.
   const runner = Bun.spawn([process.execPath, source], {
     cwd: join(import.meta.dir, '../../..'),
-    env: {
+    env: { ...NO_AGENT_STATE,
       HOME: dir,
       PATH: '/usr/bin:/bin',
       E2E_BUNDLER: 'esbuild',
