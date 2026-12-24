@@ -29,6 +29,8 @@ The view carries normalized snapshots and has no terminal input or resize.
 - The family is outside `ProtocolMessageMap`: `deserialize` answers null for it, and who speaks it calls `isChatMediaCandidate` and `decodeChatMediaFrame` first.
 - A client puts `chat_media` into the `clientCapabilities` of every hello. On the relay the first one, to the machine, counts: the hub opens the session's socket with the list that it has then.
 - On the relay both the hub's ack and the session's must list the capability before a client sends one of these messages.
+- A batch ends with `final` or with `chat_media_refused` for its `requestId`. For a history load that refusal has the operation `chat_media_list_request`, and the client loads again.
+- On the relay a client must answer each `ping` at once: the next announcement waits for the pong.
 - `chat_media_items` comes after `transcript_load_complete`, and later with `requestId: null` for live images. A client shows an item once for each `ref`, because a live one can also be in the batch of a load.
 - `busy` is a normal answer. Send the same request again after a short wait.
 - One transfer at a time on a relay channel, and one read in flight.

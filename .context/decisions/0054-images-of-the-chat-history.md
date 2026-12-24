@@ -27,6 +27,19 @@ A client asks with the client capability `chat_media` in its hello.
 A session and a hub each list the capability `chat_media`: the session because it serves images on this connection, the hub because it carries the frames.
 Over the relay a client needs both, because an older hub ends the channel at a message that it does not know.
 
+No client of today asks, and none gets a frame.
+If one did get a frame that it does not know, this is what it would do, read in the code on 2026-12-24:
+
+| Receiver | Unknown `chat_media_*` frame |
+| --- | --- |
+| Web, direct | nothing: `deserialize` gives null, and the socket stays open |
+| Web, relay | ends the channel with "Unsupported relay application message." |
+| Mac and iPhone, direct and relay | an `.unsupported` event, and the connection stays open |
+| Older hub, from a session | drops it with one log line for each type |
+| Older hub, from a client | ends the channel |
+
+So the web client must know the family in `RelayMachineChannel` before it lists the client capability.
+
 ### 2. Announce
 
 `chat_media_items` has at most 32 items and 32 KiB.
@@ -37,6 +50,7 @@ It never has bytes, a path, a file name or a digest.
 - **`chat_media_list_request {before}`** gets the 64 before that one, in the same form.
 - **Live** images follow the text of the entries that brought them, with `requestId: null`.
 - Nothing is announced for an entry that the chat hides, or for a subagent's own step.
+- **Every batch has an end:** a frame with `final`, or one `chat_media_refused` with the `requestId` of the batch. For a load, which has no operation of its own here, that refusal names `chat_media_list_request`. It comes when a frame could not be sent, or when the text of the load did not all reach the device. The client may load again.
 
 What an item says comes from the history and was not checked.
 
@@ -45,6 +59,7 @@ What an item says comes from the history and was not checked.
 The client pulls, one chunk of 32 KiB at a time:
 `chat_media_fetch_begin {binding, ref}` is answered by `chat_media_fetch_accepted` with the checked type, length, size and SHA-256.
 Each `chat_media_fetch_read {transferId, seq, receivedBytes}` is answered by one `chat_media_fetch_chunk`.
+`receivedBytes` is always `seq` times 32,768, and the codec refuses any other pair.
 `chat_media_fetch_cancel {beginId}` has no answer.
 The last chunk ends the transfer: nothing was put on a disk, so there is nothing to settle.
 
@@ -60,6 +75,9 @@ The last chunk ends the transfer: nothing was put on a disk, so there is nothing
 It is 20 bytes: the id of the entry and the position of the image in it.
 There is no room for a path, and no path is made from it.
 It is looked up only in the file that a history load of the same session would read at that moment, and the line is parsed and compared again before its bytes are used.
+That question is asked again after everything that waits: when the image is read, at the acceptance, at each chunk and for each live announcement.
+So a session that becomes hidden, or whose history is replaced, ends its transfers with `gone`.
+The file must be the regular file that the images were found in: a link, a pipe or a copy under the same name is `gone`.
 A `ref` of another session, a made-up one, and one of a history that was replaced are all `gone`.
 
 ### 5. Who
@@ -87,8 +105,10 @@ An announcement is as open as the text of the same history, which takes no lock.
 Announcing decodes no image.
 The length comes from the length of the base64 text, and the size from the first 64 KiB or from what the step itself says.
 While a history is read for its text, `TranscriptMedia` keeps the place of each line that has an image, and none of its bytes.
-`begin` reads that one line back, at most 16 MiB, checks the first bytes against the named type, and applies the limits of image staging: 10 MiB, 8,192 pixels a side and 32 million pixels.
-The daemon decodes no pixel. The client does, so an interlaced PNG is served although staging refuses it.
+`begin` reads that one line back, at most 16 MiB, takes only strict base64 with its padding, checks the first bytes against the named type, and applies the limits of image staging: 10 MiB, 8,192 pixels a side and 32 million pixels.
+A PNG needs its whole IHDR chunk, and a JPEG needs segment lengths that can be and one frame header before its first scan.
+The daemon decodes no pixel. The client does, so an interlaced PNG is served although staging refuses it, and an image with a good header and no pixels is an error of the client.
+Reading, parsing and hashing an image of 10 MiB takes the main thread 18 ms of processor time (median of 20, at most 24 ms, Bun 1.4.2 and 1.5.0, an Apple silicon Mac on 2026-12-24), so it has no thread of its own.
 
 The bytes are held in memory, and only there: at most two transfers for a device, eight and 64 MiB for the process, 30 seconds without a read and five minutes in all.
 One image is read at a time.
@@ -98,8 +118,12 @@ One image is read at a time.
 On the relay the hub keeps one lane for the images of a channel (`media/relay-lane.ts`), on the pattern of the terminal lane.
 A frame gets its counter only while nothing else is queued, arrives, runs or is on its way out.
 A channel has one transfer at a time over all its sessions, and one chunk waits at most, because the device asks for each.
+Only a message that names the session and the transfer changes it, from the socket that the transfer began on.
+If the hub gives a transfer up, for example after 15 seconds without an answer to a read, it sends the session a cancel, and no other transfer begins until the session has it or 30 seconds are over.
 If a screen and an image both wait they take turns (`remote/relay-lanes.ts`), so at most one of each is ahead of an answer on a slow connection.
-At most 32 frames wait. Announcements over that are dropped, and the next load has them.
+The device does not ask for each announcement, so a ping goes behind each one, and the next one waits for its pong. At most 32 KiB of them are under way to a device.
+At most 32 frames wait, and a list has a place for all of its frames before it goes to the session.
+A load without a place is refused as a whole. Live announcements without one are dropped, and the next load has them.
 On a direct connection a chunk needs an empty socket, and otherwise the answer is `busy`.
 
 ### 8. Logs
