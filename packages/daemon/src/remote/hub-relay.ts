@@ -813,9 +813,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
    * Close, so the socket's close event would come only when the linger is over.
    */
   private closePipe(peer: Peer, code: number, reason: string): void {
-    if (peer.ws.readyState >= WebSocket.CLOSING) return;
+    const farSideFirst = peer.ws.readyState >= WebSocket.CLOSING;
     closeUnanswered(peer.ws, code, reason, PIPE_CLOSE_LINGER_MS);
-    queueMicrotask(() => this.pipeEnded(peer, `the hub (${code})`));
+    // A pipe the far side is closing already keeps its own code, from the close event.
+    if (!farSideFirst) queueMicrotask(() => this.pipeEnded(peer, `the hub (${code})`));
   }
   private pipeEnded(peer: Peer, by: string): void {
     if (peer.pipeEnded) return;

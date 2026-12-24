@@ -561,7 +561,8 @@ export class ChildProxy {
     for (const list of this.lists.values()) list.reject(new Error('CHILD_UNAVAILABLE'));
     this.lists.clear();
     this.issuedLists.clear();
-    for (const child of this.children.values()) child.ws.close();
+    // A stopped child answers no Close: end its connection after a second.
+    for (const child of this.children.values()) closeUnanswered(child.ws, 1000, '', 1000);
     this.children.clear();
   }
 }

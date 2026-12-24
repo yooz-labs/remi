@@ -5,10 +5,17 @@
  */
 import { afterEach, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { type Server, type Socket, createServer } from 'node:net';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { type Server, type Socket, connect, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { relayV2 } from '@remi/shared';
+import { loadOrCreateCapabilityToken } from '../../src/auth/capability-token.ts';
+import { ChildProxy } from '../../src/remote/child-proxy.ts';
 import { closeUnanswered } from '../../src/remote/unanswered-close.ts';
 import { WorkerControl } from '../../src/remote/worker-control.ts';
+import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
+import { resumedHub } from './hub-relay-fixture.ts';
 
 const servers: Server[] = [];
 const sockets: Socket[] = [];
@@ -117,3 +124,143 @@ test('a close with a linger delivers the last frame and the Close, then ends the
   await until(peer.ended, 'the connection to end');
   expect(events).toHaveLength(1);
 });
+
+/** One child registered under a peer that upgrades and never speaks. */
+async function silentChild() {
+  const peer = await silentPeer();
+  const dir = mkdtempSync(join(tmpdir(), 'remi-silent-child-'));
+  chmodSync(dir, 0o700);
+  loadOrCreateCapabilityToken(join(dir, 'capability.key'));
+  const registry = new SessionRegistryFile(join(dir, 'live'));
+  registry.register({
+    sessionId: 'silent-child',
+    pid: process.pid,
+    wsPort: Number(new URL(peer.url).port),
+    hookPort: 1,
+    projectPath: dir,
+    name: 'silent',
+    startedAt: '2026-01-01T00:00:00Z',
+  });
+  const failures: string[] = [];
+  const proxy = new ChildProxy(
+    registry,
+    'owned-device',
+    () => {},
+    (id) => failures.push(id),
+    () => true,
+    undefined,
+    () => {},
+    dir,
+  );
+  const cleanup = () => {
+    proxy.close();
+    rmSync(dir, { recursive: true, force: true });
+  };
+  return { peer, proxy, failures, cleanup };
+}
+
+test('a child that never answers is dropped with its deadline, not when its Close times out', async () => {
+  const child = await silentChild();
+  try {
+    await expect(child.proxy.list('silent-child', false)).rejects.toThrow('CHILD_UNVERIFIED');
+    await until(() => child.failures.length > 0, 'the child to be dropped');
+    expect(child.failures).toEqual(['silent-child']);
+    await until(child.peer.ended, 'the connection to end');
+  } finally {
+    child.cleanup();
+  }
+}, 20_000);
+
+test('closing the proxy ends the connection of a child that does not answer', async () => {
+  const child = await silentChild();
+  try {
+    const listing = child.proxy.list('silent-child', false).catch((error: Error) => error.message);
+    await until(() => child.peer.received().length > 0, 'the hello to reach the child');
+    child.proxy.close();
+    await until(child.peer.ended, 'the connection to end');
+    expect(await listing).toBe('CHILD_UNAVAILABLE');
+    expect(child.failures).toEqual([]);
+  } finally {
+    child.cleanup();
+  }
+}, 20_000);
+
+/**
+ * Sits between the hub and the real Worker and passes everything on, until `closePipes` sends the
+ * hub a Close on its pipe as the far side would and then keeps the connection open in silence, as
+ * workerd does for 10 s after a close from its alarm.
+ */
+function tapPipes(workerUrl: string) {
+  const backendPort = Number(new URL(workerUrl).port);
+  const pipes: Socket[] = [];
+  let silent = false;
+  const server = createServer({ allowHalfOpen: true }, (hub) => {
+    const backend = connect({ port: backendPort, host: '127.0.0.1', allowHalfOpen: true });
+    sockets.push(hub, backend);
+    const pass = (from: Socket, to: Socket) => {
+      from.on('error', () => {});
+      from.on('data', (chunk) => {
+        if (from === hub && chunk.toString('latin1').startsWith('GET /v2/pipe/')) pipes.push(hub);
+        if (!silent) to.write(chunk);
+      });
+      from.on('end', () => {
+        if (!silent) to.end();
+      });
+    };
+    pass(hub, backend);
+    pass(backend, hub);
+  });
+  servers.push(server);
+  server.listen(0, '127.0.0.1');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('tap has no port');
+  return {
+    url: `ws://127.0.0.1:${address.port}`,
+    closePipes() {
+      silent = true;
+      for (const pipe of pipes)
+        pipe.write(Buffer.concat([Buffer.from([0x88, 8, 0x11, 0x30]), Buffer.from('closed')]));
+    },
+  };
+}
+
+for (const first of ['the hub', 'the far side'] as const) {
+  test(`a hub ends a pipe whose far side does not finish the close (${first} closes first)`, async () => {
+    let tap: ReturnType<typeof tapPipes> | undefined;
+    const running = await resumedHub(
+      {},
+      {
+        between: (workerUrl) => {
+          tap = tapPipes(workerUrl);
+          return tap.url;
+        },
+      },
+    );
+    try {
+      const peers = (running.relay as unknown as { peers: Map<string, { ws: WebSocket }> }).peers;
+      const [entry] = [...peers];
+      if (!entry) throw new Error('the hub has no pipe');
+      const [id, { ws }] = entry;
+      if (first === 'the far side') {
+        tap?.closePipes();
+        await until(() => ws.readyState >= WebSocket.CLOSING, 'the far side close to arrive');
+      }
+      const started = performance.now();
+      // False on Bun 1.4.2 when the far side closed first: its event came at once there.
+      running.relay.closeConnection(id);
+      const deadline = started + 10_000;
+      while (ws.readyState !== WebSocket.CLOSED && performance.now() < deadline)
+        await Bun.sleep(20);
+      // At most the 2 s grace after the BYE and the 1 s linger; Bun alone waits 20 s.
+      expect(ws.readyState).toBe(WebSocket.CLOSED);
+      const closes = running.logs.filter((line) => line.startsWith('Relay pipe closed by '));
+      expect(closes).toEqual([
+        first === 'the hub'
+          ? 'Relay pipe closed by the hub (1000)'
+          : 'Relay pipe closed by the far side (4400)',
+      ]);
+    } finally {
+      await running.cleanup();
+    }
+  }, 30_000);
+}
