@@ -502,7 +502,8 @@ export function useChatActions({
       };
       const handoff = submitComposer(session.connectionId, session, wireContent, id, report);
       if (!handoff.started) {
-        setSendRefusal({ sessionId, message: handoff.message, kind: 'local' });
+        // Why the box could not send, so it goes when the box is ready.
+        setSendRefusal({ sessionId, message: handoff.message, kind: 'route' });
         return false;
       }
       setSendRefusal(null);
@@ -719,7 +720,10 @@ export function useChatActions({
       const connId = retrySession?.connectionId ?? getActiveConnectionId();
       if (!connId) return;
       const connection = connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
-      if (retrySession && projectComposerReadiness(retrySession, connection).path) {
+      const path = retrySession && projectComposerReadiness(retrySession, connection).path;
+      // Nothing says yet how this daemon takes a message, so the row stays as it is.
+      if (path === 'wait') return;
+      if (path === 'unified') {
         // Sent over the older path, and the daemon speaks the composer now: back into the box.
         if (returnDraft(sid, message.content))
           setMessages((prev) => prev.filter((m) => m.id !== message.id));
@@ -841,8 +845,7 @@ export function useChatActions({
     : null;
   const activeStructuredStatus =
     activeComposerReadiness &&
-    !activeComposerReadiness.path &&
-    activeComposerReadiness.chatMode === 'structured'
+    (activeComposerReadiness.path || activeComposerReadiness.chatMode === 'structured')
       ? activeComposerReadiness.status
       : null;
   useEffect(() => {

@@ -526,6 +526,40 @@ describe('a v0.9.7 daemon gets the frames of v0.9.7', () => {
     );
 });
 
+test(
+  'a message that failed on the older path is never retried on it once the daemon is a new one',
+  async () => {
+    const device = await newDevice();
+    const daemon = await scripted({ harness: 'claude', ack: V097, device });
+    const app = await client(device);
+    app.direct(daemon.port);
+    await app.open(daemon.sessionId);
+    await app.ready();
+    app.send('hello');
+    await app.until(() => daemon.received.length > 0, 'the typed message');
+    const id = app.connections[0]?.connectionId as ConnectionId;
+    const retry = () => {
+      const [row] = app.rows;
+      if (!row) throw new Error('No row');
+      app.now().chat.handleRetryMessage(row);
+    };
+    app.now().manager.disconnect(id);
+    await app.until(() => app.connections.length === 0, 'the connection to end');
+    retry();
+    expect(app.rows).toHaveLength(1);
+    // The daemon was updated meanwhile.
+    daemon.push(COMPOSER);
+    app.direct(daemon.port);
+    await app.ready();
+    expect(app.readiness?.path).toBe('unified');
+    retry();
+    await app.until(() => app.rows.length === 0, 'the row to go back to the box');
+    expect(app.draft).toBe('hello');
+    expect(daemon.families()).toEqual(['user_input']);
+  },
+  TIMEOUT,
+);
+
 describe('a daemon that speaks the composer never gets an older frame', () => {
   const LOSSES: ReadonlyArray<readonly [string, Partial<HelloAckMessage>]> = [
     ['input turns false', { ...COMPOSER, composer: { input: false, attachments: false } }],
@@ -568,10 +602,14 @@ describe('a daemon that speaks the composer never gets an older frame', () => {
       expect(app.readiness).toMatchObject({ path: 'wait', status: 'connecting' });
       expect(app.send('hello')).toBe(false);
       expect(app.draft).toBe('hello');
+      await app.until(() => app.refusal !== null, 'the reason');
       await Bun.sleep(QUIET);
       expect(daemon.families()).toEqual([]);
       daemon.push(COMPOSER);
       await app.ready();
+      // The reason is gone with what caused it, and the text is still there.
+      await app.until(() => app.refusal === null, 'the reason to go');
+      expect(app.draft).toBe('hello');
       await Bun.sleep(QUIET);
       expect(daemon.families()).toEqual([]);
     },
