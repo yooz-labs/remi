@@ -326,6 +326,7 @@ const {
   terminalCaptureHost,
   isNativeImageCaller,
   canServeNativeImageIngress,
+  mayUploadImages,
 } = endpoints;
 // Omit desktop routes from both the event wiring and every connection's hello.
 const configEventHandlers = headless ? null : endpoints.configEventHandlers;
@@ -579,6 +580,7 @@ const networkObservers = createNetworkObservers({
   subagentBoardFor,
   transcriptDiscovery,
   network,
+  endpoints,
 });
 const { visibleLivePorts, startMdnsIfNeeded, startBinaryUpdateWatcher, collectLiveSessionsUpdate } =
   networkObservers;
@@ -991,6 +993,7 @@ const { currentOwnedSession, createSessionHandlers_, recentRepositoryStore, sess
     visibleLivePorts,
     network,
     registries,
+    endpoints,
   });
 
 const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
@@ -1047,6 +1050,7 @@ const { resumeSessionHandlers } = createResumeHandlers({
   sessionRegistry,
   sessionStore,
   transcriptDiscovery,
+  endpoints,
 });
 
 const { hubClientTracker } = createHubCensus({
@@ -1159,6 +1163,7 @@ const eventRouting = createSharedEvents({
   usageCandidateGroups,
   endpoints,
   delegation,
+  mayUploadImages,
 });
 const { profileUsageHandlers } = eventRouting;
 
@@ -1236,6 +1241,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   network,
   securePush,
   eventRouting,
+  mayUploadImages,
 });
 
 // Guard against unhandled rejections / uncaught exceptions killing the whole

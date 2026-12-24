@@ -55,6 +55,8 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     joinsRunningTurn: true,
     sameText: isReportedAs,
     isCommand: (text) => COMMAND.test(text),
+    // ADR 0042's form, which was seen to reach the model inside a paste (E10).
+    imageReference: (path) => ` @"${path}" `,
     // Claude puts a message back into its box when Escape comes before any of the answer (E7).
     putBack: async () => !(await answerBegan(message)),
   });

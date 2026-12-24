@@ -89,7 +89,10 @@ export class ImageInsertionCoordinator {
         // Sweep only at capacity; per-request authority remains checked above and at the effect.
         // Reopening every retained file on each new ID made a bounded request burst quadratic.
         if (this.attempts.size >= maximumAttempts) this.prune();
-        if (this.attempts.size >= maximumAttempts) throw new ImageInsertionError('busy');
+        if (this.attempts.size >= maximumAttempts) {
+          lease.release();
+          throw new ImageInsertionError('busy');
+        }
         attempt = { signature, lease, result: this.perform(request, lease) };
         this.attempts.set(key, attempt);
       }
@@ -116,6 +119,8 @@ export class ImageInsertionCoordinator {
       if (!inserted) throw new ImageInsertionError('unavailable');
       return result(request, { outcome: 'inserted', code: 'none' });
     } catch (error) {
+      // Nothing was written, so a new request may try again.
+      lease.release();
       return result(
         request,
         lease.possibleWrite ? { outcome: 'uncertain', code: 'delivery_unknown' } : refusal(error),

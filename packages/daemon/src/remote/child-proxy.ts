@@ -5,6 +5,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   type HelloAckMessage,
   MESSAGE_DIRECTION,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   type NativeAnswerMessage,
   type ProtocolMessage,
   type SessionListResponseMessage,
@@ -89,6 +90,8 @@ export class ChildProxy {
       stateOwner: boolean;
       helloDelivered: boolean;
       optedInToChatAcceptance: boolean;
+      /** Whether this child was told, in its one hello, that the end client is a native caller. */
+      nativeImages: boolean;
       advertisedChatAcceptance: boolean;
     }
   >();
@@ -99,6 +102,11 @@ export class ChildProxy {
    * never send the opt-in messages it cannot decode.
    */
   private clientCapabilities: readonly string[] = [];
+  /**
+   * Whether any hello of this end client asked for `native_image_ingress`. It never turns back: the
+   * owner's opt-in is for native callers, and a later hello must not make this one another kind.
+   */
+  private nativeImages = false;
   /** What this proxy will put in the hello of every child it opens for its end client (#1818). */
   get forwardedClientCapabilities(): readonly string[] {
     return this.clientCapabilities;
@@ -107,6 +115,7 @@ export class ChildProxy {
   setClientCapabilities(capabilities: readonly string[] | undefined): void {
     if (capabilities !== undefined) {
       this.clientCapabilities = sanitizeClientCapabilities(capabilities);
+      this.nativeImages ||= this.clientCapabilities.includes(NATIVE_IMAGE_INGRESS_CAPABILITY);
     }
   }
   /** `child:type` pairs already logged as dropped, so one noisy child cannot flood the log. */
@@ -270,15 +279,26 @@ export class ChildProxy {
     if (message.type === 'hello') this.setClientCapabilities(message.clientCapabilities);
     return this.sendToChild(sessionId, { kind: 'message', message });
   }
-  /** Original units only; the strict child service owns syntax and all transfer effects. */
-  async sendFileDownload(sessionId: string, original: string): Promise<void> {
-    return this.sendToChild(sessionId, { kind: 'file', original });
+  /**
+   * The original decrypted text of a strict family (file download, image upload, composer). The
+   * child's own service decides about it, and from here on owns the state of this channel's sends.
+   */
+  async sendOriginal(
+    sessionId: string,
+    original: string,
+    options: { readonly image?: boolean } = {},
+  ): Promise<void> {
+    return this.sendToChild(sessionId, {
+      kind: 'original',
+      original,
+      image: options.image === true,
+    });
   }
   private async sendToChild(
     sessionId: string,
     input:
       | { readonly kind: 'message'; readonly message: ProtocolMessage }
-      | { readonly kind: 'file'; readonly original: string },
+      | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
   ): Promise<void> {
     // B2 is structural only; do not allocate/attach a child for this new family.
     if (input.kind === 'message' && input.message.type.startsWith('session_terminal_'))
@@ -340,6 +360,8 @@ export class ChildProxy {
           }
           current.optedInToChatAcceptance =
             hello.clientCapabilities?.includes(CHAT_ACCEPTANCE_CAPABILITY) === true;
+          current.nativeImages =
+            hello.clientCapabilities?.includes(NATIVE_IMAGE_INGRESS_CAPABILITY) === true;
           ws.send(serialize(hello));
         };
         ws.onmessage = (event) => {
@@ -501,6 +523,7 @@ export class ChildProxy {
         stateOwner: false,
         helloDelivered: false,
         optedInToChatAcceptance: false,
+        nativeImages: false,
         advertisedChatAcceptance: false,
       };
       this.children.set(sessionId, child);
@@ -516,7 +539,11 @@ export class ChildProxy {
       this.retireStateOwner(sessionId, child.ws);
       throw new Error('CHILD_UNAVAILABLE');
     }
-    if (input.kind === 'file') {
+    if (input.kind === 'original') {
+      // The child applies the owner's opt-in by the one hello it got, perhaps before this client's
+      // own. A child that was told otherwise takes no image on this channel.
+      if (input.image && child.nativeImages !== this.nativeImages)
+        throw new Error('CHILD_IMAGE_POLICY');
       // Consume before the possible raw send, including correlatable malformed/uncertain input.
       child.stateOwner = true;
       try {

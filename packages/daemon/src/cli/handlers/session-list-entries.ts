@@ -9,6 +9,7 @@
 
 import { createSessionListResponse, errorToString, generateId } from '@remi/shared';
 import type {
+  ComposerSupport,
   DiscoverableSession,
   MachineDescriptor,
   ProtocolMessage,
@@ -68,6 +69,8 @@ export interface SessionListDeps {
    * `acceptsTypedChat`. Undefined omits the field.
    */
   readonly chatMode?: ((id: UUID) => SessionChatMode | undefined) | undefined;
+  /** What the session takes through the composer (`SessionComposerService.supportOf`). */
+  readonly composer?: ((id: UUID) => ComposerSupport | undefined) | undefined;
   /**
    * M2: a hosted delegated worker's Board state (`parentSessionId` only when the parent is
    * visible, and `humanActive`), set on its entry. Undefined for every other session.
@@ -263,12 +266,14 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
     const ref = sessionProfileRef(owner, record?.profileSnapshot, profiles);
     const chat = deps.acceptsTypedChat?.(s.sessionId as UUID);
     const mode = deps.chatMode?.(s.sessionId as UUID);
+    const composer = deps.composer?.(s.sessionId as UUID);
     const board = deps.subagentBoard?.(s.sessionId as UUID);
     const decorated: DiscoverableSession = {
       ...s,
       ...(ref && { profile: ref }),
       ...(chat !== undefined && { acceptsTypedChat: chat }),
       ...(mode !== undefined && { chatMode: mode }),
+      ...(composer !== undefined && { composer }),
       ...(board?.parentSessionId !== undefined && { parentSessionId: board.parentSessionId }),
       ...(board?.humanActive !== undefined && { humanActive: board.humanActive }),
     };

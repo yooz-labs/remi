@@ -1,6 +1,6 @@
 # ADR 0043: Structured chat submissions
 
-Status: connected direct and relay contract implemented; native conformance/UI remain separate.
+Status: connected direct and relay contract implemented; native conformance/UI remain separate. Kept for v0.9.x clients. [ADR 0053](0053-unified-composer.md) generalizes it to every harness and reverses its rule that a daemon without authentication takes no structured submission.
 Date: 2026-10-13 Pacific.
 Issue: #1207.
 

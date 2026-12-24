@@ -25,6 +25,7 @@ import { loadOrCreateCapabilityToken } from '../../../../daemon/src/auth/capabil
 import { IdentityStore } from '../../../../daemon/src/auth/identity-store';
 import { StructuredChatService } from '../../../../daemon/src/cli/handlers/structured-chat-events';
 import { AppServerClient } from '../../../../daemon/src/harness/codex/app-server-client';
+import { createCodexInput } from '../../../../daemon/src/harness/codex/codex-input';
 import { CodexTextWriter } from '../../../../daemon/src/harness/codex/codex-text-writer';
 import { SecurePushStore } from '../../../../daemon/src/notifications/secure-push-store';
 import { PTYSession } from '../../../../daemon/src/pty/pty-session';
@@ -117,11 +118,8 @@ async function startChild(
     },
   );
   lifecycle.addCleanup(() => pty.close(2000));
-  const writer = new CodexTextWriter({
-    client,
-    current: () => (bound ? { threadId, epoch } : null),
-    blocked: () => held,
-  });
+  const current = () => (bound ? { threadId, epoch } : null);
+  const writer = new CodexTextWriter({ client, current, blocked: () => held });
   const runtime = normalizeHarnessSession({
     pty,
     decisions: {
@@ -135,19 +133,8 @@ async function startChild(
       forceRelease: () => ({ resolved: 0 }),
     },
     acceptsTypedChat: false,
-    structuredChat: {
-      context: () => (bound ? epoch : null),
-      submit: (request, guard, commit) =>
-        writer.send(
-          {
-            id: request.id,
-            text: request.content,
-            threadId: request.binding.harnessSessionId,
-          },
-          guard,
-          commit,
-        ),
-    },
+    structuredChat: { context: () => current()?.epoch ?? null },
+    input: createCodexInput({ writer, current, blocked: () => held }),
     start: () => pty.start(),
     dispose: () => writer.close(),
   });

@@ -8,6 +8,7 @@
  * - All timestamps are ISO 8601 strings for serialization
  */
 
+import type { ComposerSupport } from './composer.ts';
 import type { AnswerPath, HarnessId, SessionChatMode } from './harness.ts';
 
 /** Unique identifier for messages, sessions, etc. */
@@ -618,6 +619,11 @@ export interface DiscoverableSession {
    * back via `legacySessionChatMode`.
    */
   readonly chatMode?: SessionChatMode | undefined;
+  /**
+   * What the session takes through the composer (ADR 0053), as a fact about the session and not
+   * about a connection. Absent from an older daemon and on a session that no daemon hosts.
+   */
+  readonly composer?: ComposerSupport | undefined;
 
   /**
    * The Remi session id of the parent that delegated this live worker (M2, hub-delegated

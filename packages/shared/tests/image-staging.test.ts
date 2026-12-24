@@ -1,15 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { decodeImageInsertionFrame } from '../src/image-insertion.ts';
 import {
   IMAGE_STAGING_CAPABILITY,
   type ImageStagingMessage,
+  type ImageUploadBegin,
   decodeImageStagingFrame,
   encodeImageStagingFrame,
 } from '../src/image-staging.ts';
 import { PROTOCOL_CAPABILITIES, PROTOCOL_VERSION } from '../src/protocol-version.ts';
 import { MESSAGE_DIRECTION, deserialize } from '../src/protocol.ts';
 import { fromB64u } from '../src/relay/bytes.ts';
+import insertions from './fixtures/image-insertion/vectors.json';
 import vectors from './fixtures/image-staging/vectors.json';
 
 describe('actual image staging codec', () => {
@@ -70,6 +73,22 @@ describe('actual image staging codec', () => {
     expect(
       decodeImageStagingFrame(raw.replace('session-🌱', String.fromCharCode(0xd800))),
     ).toBeNull();
+  });
+  test('the harness of a binding is an open set, unlike an insertion request (ADR 0053)', () => {
+    const begin = vectors.positive[0]?.expected as ImageUploadBegin;
+    for (const [harness, valid] of [
+      ['codex', true],
+      ['opencode', true],
+      ['', false],
+      ['Codex', false],
+      ['a b', false],
+    ] as const) {
+      const raw = JSON.stringify({ ...begin, binding: { harness, harnessSessionId: 'ses_1' } });
+      expect(decodeImageStagingFrame(raw) !== null).toBe(valid);
+    }
+    const insertion = insertions.positive[0]?.raw ?? '';
+    expect(decodeImageInsertionFrame(insertion)?.type).toBe('image_insert_request');
+    expect(decodeImageInsertionFrame(insertion.replace('"claude"', '"codex"'))).toBeNull();
   });
   test('encoder rejects values JSON would otherwise discard or coerce', () => {
     const original = vectors.positive[0]?.expected as ImageStagingMessage;

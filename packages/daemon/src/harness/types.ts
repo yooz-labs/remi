@@ -182,6 +182,8 @@ export type InputRefusal =
   | 'queue_full'
   | 'queue_expired'
   | 'conflict'
+  | 'unsupported'
+  | 'attachment_unavailable'
   | 'shell_text';
 
 /**
@@ -197,6 +199,16 @@ export type InputOutcome =
   | { readonly outcome: 'refused'; readonly code: InputRefusal }
   | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' | 'partial_input' };
 
+/** The staged images of one message, reserved for it. The paths are the daemon's own files. */
+export interface InputAttachments {
+  readonly paths: readonly string[];
+  /**
+   * Check every image again and use all of them up, or none. A driver calls it inside `commit`,
+   * after its own checks and right before the write, and writes nothing when it says no.
+   */
+  retire(): boolean;
+}
+
 /**
  * How a message reaches one harness. `SessionComposer` is its only caller. Every effect (a paste, an
  * Enter, a request) runs inside `admission.commit`; a yes from `current()` alone writes nothing.
@@ -205,6 +217,8 @@ export interface HarnessInputDriver {
   readonly tier: 'structured' | 'managed_pty';
   /** True when a send during a turn joins that turn and the harness says so (Codex). */
   readonly steers: boolean;
+  /** Whether a message to this harness can carry staged images (D6). */
+  readonly takesImages: boolean;
   /** Replaced on runtime, link or main-conversation change; null while unavailable. */
   context(): object | null;
   readiness(): InputReadiness;
@@ -222,6 +236,8 @@ export interface HarnessInputDriver {
       readonly conversationId?: string;
       /** Write only while `turn()` is `idle`, so that the text never joins a running turn. */
       readonly idleOnly?: boolean;
+      /** Only for a driver that `takesImages`. The text may then be blank. */
+      readonly attachments?: InputAttachments;
     },
     admission: InputAdmission,
   ): Promise<InputOutcome>;

@@ -424,6 +424,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'session_profiles',
       'profile_usage',
       'subagent_board',
+      'unified_composer',
       'profile_status',
     ]);
   }, 60000);
@@ -542,6 +543,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'session_profiles',
       'profile_usage',
       'subagent_board',
+      'unified_composer',
       'profile_status',
     ]);
     expect(response.success, why(r, response)).toBe(true);

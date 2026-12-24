@@ -37,16 +37,20 @@ export const exact = (
     ([key, guard]) => Object.prototype.hasOwnProperty.call(object, key) && guard(object[key]),
   );
 };
-export const binding: Guard = (v) =>
-  exact(v, {
-    harness: (h) => h === 'claude',
-    harnessSessionId: (s) =>
-      typeof s === 'string' &&
-      s.length > 0 &&
-      scalar(s) &&
-      utf8(s).length <= IMAGE_WIRE_LIMITS.bindingBytes &&
-      !/[\u0000-\u001f\u007f-\u009f]/.test(s),
-  });
+/** A harness name of the open set (ADR 0053): this build need not know it. */
+export const harnessId: Guard = (v) => typeof v === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(v);
+/** An id that another program chose. It is compared exactly and never parsed. */
+export const opaqueId: Guard = (s) =>
+  typeof s === 'string' &&
+  s.length > 0 &&
+  s.length <= IMAGE_WIRE_LIMITS.bindingBytes &&
+  scalar(s) &&
+  utf8(s).length <= IMAGE_WIRE_LIMITS.bindingBytes &&
+  !/[\u0000-\u001f\u007f-\u009f]/.test(s);
+export const binding: Guard = (v) => exact(v, { harness: harnessId, harnessSessionId: opaqueId });
+/** `image_insert_request` stays what v0.9.x sends: Claude only. */
+export const claudeBinding: Guard = (v) =>
+  exact(v, { harness: (h) => h === 'claude', harnessSessionId: opaqueId });
 export function imageWireValue(input: string | Uint8Array): unknown {
   if (typeof input !== 'string' && !(input instanceof Uint8Array)) return null;
   if (input.length > IMAGE_WIRE_LIMITS.frameBytes) return null;
