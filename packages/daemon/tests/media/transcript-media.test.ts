@@ -205,16 +205,18 @@ describe('the images of a history', () => {
   test('every item fits the contract, also with ids that it does not take', async () => {
     const history = new History();
     const image = imageBlock(pngOf(png(8, 8)));
-    for (const id of ['', 'a\n', 'x'.repeat(201), 7, 'toolu_1'])
+    history.says('shown under an id that the contract does not take');
+    (history.entries[0] as { uuid: string }).uuid = 'a\ud800';
+    for (const id of ['', 'a\n', 'a\ud800', 'x'.repeat(201), 7, 'toolu_1'])
       history.user([{ type: 'tool_result', tool_use_id: id, content: [image] }]);
     const { media } = await load(history.text);
     expect(media.items.map(({ toolUseId }) => toolUseId)).toEqual([
-      undefined,
-      undefined,
-      undefined,
-      undefined,
+      ...Array(5).fill(undefined),
       'toolu_1',
     ]);
+    expect(media.items.map(({ afterEntryUuid }) => afterEntryUuid)).toEqual(
+      Array(6).fill(undefined),
+    );
     const frame = JSON.stringify({
       type: 'chat_media_items',
       id: SESSION,

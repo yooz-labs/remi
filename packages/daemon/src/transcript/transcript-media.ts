@@ -28,6 +28,10 @@ const fields = (value: unknown): Fields =>
   value && typeof value === 'object' ? (value as Fields) : {};
 const list = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
 
+/** An id that the contract takes. */
+const idOf = (value: unknown): string | undefined =>
+  opaqueId(value) ? (value as string) : undefined;
+
 interface Image {
   readonly ref: string;
   readonly mediaType: ChatMediaType;
@@ -113,7 +117,7 @@ export class TranscriptMedia implements HarnessMedia {
 
   /** The bridge gave this entry to the clients. */
   shown(entryUuid: string): void {
-    this.lastShown = entryUuid;
+    this.lastShown = idOf(entryUuid) ?? this.lastShown;
   }
 
   /** Call it before the entry goes to the bridge. Gives the images that are new. Never throws. */
@@ -124,7 +128,7 @@ export class TranscriptMedia implements HarnessMedia {
     const images = imagesOf(entry);
     if (images.length === 0 || isHidden(entry)) return [];
     const added = images.map((image): ChatMediaItem => {
-      const toolUseId = image.result?.['tool_use_id'];
+      const toolUseId = idOf(image.result?.['tool_use_id']);
       return {
         ref: image.ref,
         entryUuid: entry.uuid,
@@ -133,9 +137,8 @@ export class TranscriptMedia implements HarnessMedia {
         mediaType: image.mediaType,
         byteLength: image.byteLength,
         ...sizeOf(image, images.length === 1, entry),
-        ...(opaqueId(toolUseId) && { toolUseId: toolUseId as string }),
-        ...(this.lastShown !== undefined &&
-          opaqueId(this.lastShown) && { afterEntryUuid: this.lastShown }),
+        ...(toolUseId !== undefined && { toolUseId }),
+        ...(this.lastShown !== undefined && { afterEntryUuid: this.lastShown }),
       };
     });
     for (const item of added) {
