@@ -171,13 +171,13 @@ browserTest(
       await page.goto(`${browser.origin}/tests/browser/sent-images-harness.html?state=${state}`);
       await page.locator('html[data-staged]').waitFor();
     };
-    const closed = () => page.getByRole('dialog').waitFor({ state: 'detached' });
-    const focused = () =>
-      page.evaluate(() => {
-        const { activeElement: active } = document;
-        if (active?.matches('[data-message-box]')) return 'message box';
-        return active?.matches('[tabindex="-1"]') ? active.textContent : active?.tagName;
-      });
+    /** The dialog is gone, and this element has the focus. The app moves it right after that. */
+    const focusOn = (selector: string) =>
+      page.waitForFunction(
+        (wanted) => !document.querySelector('dialog') && document.activeElement?.matches(wanted),
+        selector,
+      );
+    const focusedText = () => page.evaluate(() => document.activeElement?.textContent);
 
     // The third image goes behind "+N" in a narrower window.
     await open('three');
@@ -191,8 +191,8 @@ browserTest(
       .locator('[data-sent-image] img[alt="Your image, 3 of 3"]')
       .waitFor({ state: 'detached' });
     await page.keyboard.press('Escape');
-    await closed();
-    expect(await focused()).toContain('Keep the button inside the card');
+    await focusOn('[tabindex="-1"]');
+    expect(await focusedText()).toContain('Keep the button inside the card');
     await page.setViewportSize({ width: 390, height: 844 });
 
     // One line, and the image cannot be decoded: the button becomes plain text under the dialog.
@@ -201,16 +201,15 @@ browserTest(
     await page.getByText('This image cannot be shown any more.').waitFor();
     expect(await page.getByRole('dialog').count()).toBe(1);
     await page.keyboard.press('Escape');
-    await closed();
-    expect(await focused()).toContain('1 image');
+    await focusOn('[tabindex="-1"]');
+    expect(await focusedText()).toContain('1 image');
 
     // The message itself goes away under the dialog.
     await open('one');
     await page.getByRole('button', { name: 'Your image' }).first().click();
     await page.getByRole('dialog').waitFor();
     await page.evaluate(() => (window as unknown as { forgetImages(): void }).forgetImages());
-    await closed();
-    await page.waitForFunction(() => document.activeElement?.matches('[data-message-box]'));
+    await focusOn('[data-message-box]');
     await close();
     expect(browser.errors).toEqual([]);
   },
