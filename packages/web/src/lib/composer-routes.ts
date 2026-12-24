@@ -9,6 +9,7 @@ import {
   type ComposerBinding,
   type ComposerPath,
   type ComposerSupport,
+  type ErrorMessage,
   type HelloAckMessage,
   type HubSupportAck,
   composerPath,
@@ -53,16 +54,25 @@ const MAX_ROUTES = 64;
 interface RouteEntry {
   readonly ack: HubSupportAck;
   readonly route: ComposerRoute;
-  /** The session ended, or this connection left it. The next hello of it changes that. */
+  /** The session ended, or this connection lost or left it. The next hello of it changes that. */
   readonly left?: boolean;
+}
+
+/** What a connection says about the sessions that it uses now. */
+export interface RouteOwner {
+  readonly mode: 'direct' | 'relay';
+  readonly sessionId?: string | null;
+  readonly relayResumeSessionId?: string | null | undefined;
+  readonly composer?: { readonly pendingSession: string | null } | undefined;
 }
 
 /**
  * The acks of one socket. A list row can change a binding here, and never a path or `composer`.
  *
- * It holds `MAX_ROUTES` sessions, the longest unopened first. A relay channel can outlive many more,
- * and nothing says that each of them ended. A full table forgets, and never refuses a hello: the
- * session of that hello would wait for it until the socket closes.
+ * It holds `MAX_ROUTES` sessions, the one opened longest ago first, and a relay channel can outlive
+ * many more. A full table forgets sessions that are not open. A session is open while the person has
+ * it selected, while a message to it is on its way, and while this connection is attached to it. So
+ * that no hello is refused, the table grows if all of them are open. The hub attaches 32 at most.
  */
 export class ComposerRoutes {
   private readonly mode: 'direct' | 'relay';
@@ -86,12 +96,7 @@ export class ComposerRoutes {
     return this.get(sessionId)?.path ?? 'wait';
   }
 
-  /** `isOpen` names the sessions that keep their entry, and so their path, also in a full table. */
-  hello(
-    message: HelloAckMessage,
-    binding: ComposerBinding,
-    isOpen: (sessionId: string) => boolean = () => false,
-  ): void {
+  hello(message: HelloAckMessage, binding: ComposerBinding, owner?: RouteOwner): void {
     const ack: HubSupportAck = {
       protocolVersion: message.protocolVersion,
       capabilities: message.capabilities,
@@ -108,7 +113,7 @@ export class ComposerRoutes {
       return;
     }
     const previous = this.get(sessionId);
-    if (!previous) this.makeRoom(isOpen);
+    if (!previous) this.makeRoom(owner);
     const route: ComposerRoute = {
       sessionId,
       path: previous?.path ?? 'wait',
@@ -120,11 +125,25 @@ export class ComposerRoutes {
     this.entries.set(sessionId, { ack, route: this.decided(ack, route) });
   }
 
-  private makeRoom(isOpen: (sessionId: string) => boolean): void {
+  private makeRoom(owner: RouteOwner | undefined): void {
     if (this.entries.size < MAX_ROUTES) return;
-    const closed = [...this.entries].filter(([id]) => !isOpen(id));
+    const selected = owner?.mode === 'relay' ? owner.relayResumeSessionId : owner?.sessionId;
+    const closed = [...this.entries].filter(
+      ([id, { left, route }]) =>
+        (left || route.attachState !== 'attached') &&
+        id !== selected &&
+        id !== owner?.composer?.pendingSession,
+    );
     const left = closed.filter(([, entry]) => entry.left);
     for (const [id] of left.length > 0 ? left : closed.slice(0, 1)) this.entries.delete(id);
+  }
+
+  /** The hub says that it does not reach a session any more. Its route stays as it was. */
+  lost(message: ErrorMessage): void {
+    const id = message.details?.['sessionId'];
+    if (message.code !== 'SESSION_NOT_FOUND' || typeof id !== 'string') return;
+    const entry = this.entries.get(id);
+    if (entry) this.entries.set(id, { ...entry, left: true });
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {

@@ -16,6 +16,7 @@ import {
   type UUID,
   type UnlockedIdentity,
   composerPath,
+  createError,
   createIdentity,
   relayV2,
 } from '@remi/shared';
@@ -533,45 +534,78 @@ describe('the path rule', () => {
       return routes;
     };
 
-    test('and forgets the session that was opened longest ago', () => {
-      const routes = full();
-      routes.hello(ack('s1'), binding); // Opened again, so `s2` is now the oldest.
-      routes.hello(ack('new'), binding);
-      expect(routes.get('new')).toMatchObject({ path: 'unified', attachState: 'attached' });
-      expect(routes.all).toHaveLength(64);
-      expect([routes.path('s1'), routes.path('s2'), routes.path('s3')]).toEqual([
-        'unified',
-        'wait',
-        'unified',
-      ]);
+    const lost = (sessionId: string) =>
+      createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
+        sessionId,
+      });
+    /** What the connection manager passes. */
+    const relay = (selected?: string, pendingSession: string | null = null) => ({
+      mode: 'relay' as const,
+      relayResumeSessionId: selected,
+      composer: { pendingSession },
     });
 
-    test('and forgets the sessions that ended or were left before any other', () => {
+    test('and forgets the sessions that ended, were left or were lost before any other', () => {
       const routes = full();
       routes.detach('s5');
       routes.detach('s60');
       routes.bind('s60', binding);
+      routes.lost(lost('s61'));
       expect(routes.path('s60')).toBe('unified');
-      routes.hello(ack('new'), binding);
+      expect(routes.get('s61')).toMatchObject({ path: 'unified', attachState: 'attached' });
+      routes.hello(ack('new'), binding, relay('new'));
       expect(routes.path('new')).toBe('unified');
-      expect(routes.all).toHaveLength(63);
-      expect([routes.path('s1'), routes.path('s5'), routes.path('s60')]).toEqual([
+      expect(routes.all).toHaveLength(62);
+      expect(['s1', 's5', 's60', 's61'].map((id) => routes.path(id))).toEqual([
         'unified',
+        'wait',
         'wait',
         'wait',
       ]);
     });
 
-    test('and never forgets an open one, whose path stays as decided', () => {
-      const routes = full();
-      routes.detach('s2');
-      const open = (id: string) => id === 's1' || id === 's2';
-      for (let n = 65; n <= 200; n++) routes.hello(ack(`s${n}`), binding, open);
+    test('and forgets the one opened longest ago of those that never said they are attached', () => {
+      const routes = new ComposerRoutes('relay');
+      routes.hello(ack(null), binding);
+      const queued = (id: string) => ({ ...ack(id), attachState: 'queued' as const });
+      for (let n = 1; n <= 64; n++) routes.hello(queued(`s${n}`), binding, relay(`s${n}`));
+      routes.hello(queued('s1'), binding, relay('s1')); // Opened again, so `s2` is now the oldest.
+      routes.hello(ack('new'), binding, relay('new'));
       expect(routes.all).toHaveLength(64);
+      expect(['new', 's1', 's2', 's3'].map((id) => routes.path(id))).toEqual([
+        'unified',
+        'unified',
+        'wait',
+        'unified',
+      ]);
+    });
+
+    test('and never forgets an open one: attached, selected or with a message on its way', () => {
+      const routes = full();
+      // Only `s1` is still attached. The others closed, and no update said that they ended.
+      for (let n = 2; n <= 64; n++) routes.lost(lost(`s${n}`));
+      for (let n = 65; n <= 200; n++) {
+        routes.hello(ack(`s${n}`), binding, relay('s2', 's3'));
+        routes.lost(lost(`s${n}`));
+      }
       expect(routes.path('s200')).toBe('unified');
-      expect(routes.path('s2')).toBe('unified');
-      routes.hello(ack('s1', V097_CAPABILITIES), binding, open);
+      expect(routes.all.length).toBeLessThanOrEqual(64);
+      expect(['s1', 's2', 's3', 's4'].map((id) => routes.path(id))).toEqual([
+        'unified',
+        'unified',
+        'unified',
+        'wait',
+      ]);
+      routes.hello(ack('s1', V097_CAPABILITIES), binding, relay('s1'));
       expect(routes.path('s1')).toBe('unified');
+    });
+
+    test('and grows rather than refuse one while all are attached', () => {
+      const routes = full();
+      routes.hello(ack('new'), binding, relay('new'));
+      expect(routes.path('new')).toBe('unified');
+      expect(routes.path('s1')).toBe('unified');
+      expect(routes.all).toHaveLength(65);
     });
   });
 });
