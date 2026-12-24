@@ -185,12 +185,16 @@ The refusal codes stay as they are; what the host answers after a decoder failur
 | ran out of time, or was busy | `expired` | The upload took too long. Choose the image again to retry. |
 | did not start, ended without an answer, or gave an answer that is not valid | `integrity` | The host could not verify this image. Choose it again to retry. |
 
+An upload that reaches its own deadline during the check is `expired` too, for a client that may still know.
+Without authority the answer stays `unavailable`.
 After each of them the partial is retired as before; a new try is a new upload.
 When its cleanup fails, the host tries that again for about half a second before it answers `cleanup_failed`: a worker that could not be started can hold the copied lock of the upload for a moment.
+A cancellation is tried again in the same way, so that a cleanup that succeeded is recorded and answered as `cancelled`.
 
-The time limit is 12 seconds and no longer 5.
-It ends a worker that hangs; the limits on bytes and pixels, which did not change, and one worker at a time bound the work.
-It counts from the arrival of `image_upload_complete`, with the digest and the wait for other images, because the web and native clients wait 15 seconds for the result.
+The time limit is 12 seconds and no longer 5, and it bounds the answer and not only the decoder.
+It counts from the arrival of `image_upload_complete` and covers the read back, the digest, the admission, the wait for other images and the decode, because the web and native clients wait 15 seconds for the result.
+An upload whose time is up is answered at once, also while an earlier worker is still being ended; the next worker starts only when that one is gone.
+The limits on bytes and pixels did not change and bound the work, with one worker at a time.
 A longer limit needs a longer wait in the clients first.
 The log names the kind of failure and the milliseconds, and nothing about the image.
 

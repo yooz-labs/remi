@@ -6,7 +6,7 @@ All notable changes to Remi are documented here.
 
 - **A busy computer is not an unreadable image (`#1993`):** The host said "could not read this image" for a valid image whenever its check did not finish.
   Now only an image that the decoder refuses is called unreadable; after a check that ran out of time, did not start or broke, the person is asked to choose the same image again.
-  The check may take 12 seconds instead of 5, counted from the end of the upload, which stays below the 15 seconds that the apps wait.
+  The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
   The log names the kind of failure and the time it took.
 - **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
 
