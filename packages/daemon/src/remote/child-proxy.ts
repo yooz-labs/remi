@@ -393,9 +393,12 @@ export class ChildProxy {
       const receipt: TerminalReceipt = { awaitingPong: false };
       ws.addEventListener('ping', () => {
         if (!receipt.awaitingPong) return;
-        // Bun sends the native pong automatically, ahead of a subsequent graceful close.
-        receipt.awaitingPong = false;
-        if (!receipt.read) receipt.finish?.();
+        // Bun answers with the native pong itself. Up to 1.4.2 it does so only after this event,
+        // and a close in the same turn drops it. So the receipt counts from the next turn on.
+        setImmediate(() => {
+          receipt.awaitingPong = false;
+          if (!receipt.read) receipt.finish?.();
+        });
       });
       let verified = false;
       const ready = new Promise<void>((resolve, reject) => {

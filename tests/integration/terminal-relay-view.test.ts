@@ -358,7 +358,8 @@ async function startTerminal(
       },
     });
     resumeDevice = () => {
-      if (child.exitCode === null) child.kill('SIGCONT');
+      // Subprocess.kill() does not wake a stopped child on macOS with Bun 1.4.2.
+      if (child.exitCode === null) process.kill(child.pid, 'SIGCONT');
     };
     send = (message, stop = false) => child.send({ kind: 'send', message, stop });
     cleanups.push(async () => {
@@ -1743,13 +1744,23 @@ signaling_url = "${worker.wsUrl}"
         viewId: opened.viewId,
         afterRevision: null,
       });
-      const snapshot = await requestWithBusyRetry(read);
-      if (snapshot.type !== 'session_terminal_snapshot')
-        throw new Error(`CLI terminal did not return a snapshot: ${JSON.stringify(snapshot)}`);
-      expect(snapshot.lines[0]).toBe(marker);
-      const challenge = await wait(
-        (m) => m.type === 'ping' && received.indexOf(m) > received.indexOf(snapshot),
-      );
+      const readScreen = async () => {
+        const snapshot = await requestWithBusyRetry(read);
+        if (snapshot.type !== 'session_terminal_snapshot')
+          throw new Error(`CLI terminal did not return a snapshot: ${JSON.stringify(snapshot)}`);
+        const challenge = await wait(
+          (m) => m.type === 'ping' && received.indexOf(m) > received.indexOf(snapshot),
+        );
+        return { line: snapshot.lines[0], challenge };
+      };
+      // On a loaded computer the first screen can come before the agent has printed anything.
+      let screen = await readScreen();
+      for (const end = performance.now() + 10_000; !screen.line && performance.now() < end; ) {
+        await peer.send(createPong(screen.challenge.id));
+        screen = await readScreen();
+      }
+      expect(screen.line).toBe(marker);
+      const { challenge } = screen;
       const siblingWork = join(home, 'sibling');
       mkdirSync(siblingWork);
       const sibling = spawn(
