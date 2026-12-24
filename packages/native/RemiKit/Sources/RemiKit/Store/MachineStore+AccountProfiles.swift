@@ -130,6 +130,7 @@ public final class AccountProfileReplyGate<Outcome: Sendable> {
 /// result found in the middle of a store change waits here until that change is complete.
 struct ProfileReports {
     var depth = 0
+    var isDraining = false
     var waiting: [@MainActor () -> Void] = []
 }
 
@@ -317,7 +318,26 @@ extension MachineStore {
     /// Ends the change. The outermost one reports, in order.
     func releaseProfileReports() {
         profileReports.depth -= 1
-        while profileReports.depth == 0, !profileReports.waiting.isEmpty { profileReports.waiting.removeFirst()() }
+        drainProfileReports()
+    }
+
+    /// One caller at a time: what a running caller sets off waits until that caller has returned.
+    private func drainProfileReports() {
+        guard profileReports.depth == 0, !profileReports.isDraining else { return }
+        profileReports.isDraining = true
+        while !profileReports.waiting.isEmpty { profileReports.waiting.removeFirst()() }
+        profileReports.isDraining = false
+    }
+
+    /// Ends the requests of a route whose connection was retired or replaced, in the step that every such
+    /// place shares. A change that holds the reports tells the callers at its end. Without one this may be
+    /// the middle of a change, so they are told on the next turn of the main actor.
+    func endProfileRequests(on route: MachineEndpoint, generation: UUID) {
+        profileReports.depth += 1
+        failAccountProfileRequests { $0.endpoint == route && $0.generation == generation }
+        profileReports.depth -= 1
+        guard profileReports.depth == 0, !profileReports.waiting.isEmpty else { return }
+        Task { [weak self] in self?.drainProfileReports() }
     }
 
     func reportProfile(_ report: @escaping @MainActor () -> Void) {

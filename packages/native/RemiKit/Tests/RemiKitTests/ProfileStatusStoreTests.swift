@@ -1,4 +1,6 @@
 import Foundation
+import RemiPush
+import SQLite3
 import Testing
 @testable import RemiKit
 
@@ -334,21 +336,32 @@ struct ProfileStatusStoreTests {
         #expect(signIns(bench) == ["work": .signedIn, "lab": .signedOut])
         #expect(bench.statuses.count == 2)
 
-        // A late check does not count as running, and of two late checks the newer one is remembered.
+        // A late check does not count as running. Each profile's is remembered, and of two for one profile
+        // the newer one.
+        let replaced = try await expire { try check("work") }
         let first = try await expire { try check("work") }
         #expect(!bench.store.isCheckingProfile(machineID: bench.machineID, profileID: "work"))
         let second = try await expire { try check("lab") }
-        #expect(bench.checks == [.failed(.timedOut), .failed(.timedOut)])
-        #expect(Array(bench.store.profileStatus.pending.keys) == [second])
-        try answer(bench, first, [row("work", "signed_out", at: "2026-01-01T00:01:00.000Z")])
+        #expect(bench.checks.allSatisfy { $0 == .failed(.timedOut) })
+        #expect(Set(bench.store.profileStatus.pending.keys) == [first, second])
+        try answer(bench, replaced, [row("work", "signed_out", at: "2026-01-01T00:03:00.000Z")])
         #expect(signIns(bench) == ["work": .signedIn, "lab": .signedOut])
+        try answer(bench, first, [row("work", "signed_out", at: "2026-01-01T00:01:00.000Z")])
         try answer(bench, second, [row("lab", at: "2026-01-01T00:01:00.000Z")])
-        #expect(signIns(bench) == ["work": .signedIn, "lab": .signedIn])
-        #expect(bench.checks.count == 2)
+        #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
+        #expect(bench.checks.count == 3)
+
+        // A machine keeps 16 late requests; the oldest goes first.
+        var many: [String] = []
+        for number in 0..<17 { many.append(try await expire { try check("p\(number)") }) }
+        #expect(Set(bench.store.profileStatus.pending.keys) == Set(many.dropFirst()))
+        for id in many.dropFirst() { try answer(bench, id, [], refused: "unknown_profile") }
+        #expect(bench.store.profileStatus.pending.isEmpty)
 
         // A late answer that is older than a row that came meanwhile does not undo it.
         let old = try await expire { try bench.list() }
         try answer(bench, try check("work"), [row("work", "signed_out", at: "2026-01-01T00:02:00.000Z")])
+        #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
         try answer(bench, old, [row("work"), row("lab")])
         #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
 
@@ -364,7 +377,101 @@ struct ProfileStatusStoreTests {
         #expect(bench.statuses.count == count)
     }
 
+    /// What a request holds while it waits does not grow with the lists that come meanwhile.
+    @Test func aRequestCollectsOnlyTheRowsItsAnswerNeeds() throws {
+        let bench = bench()
+        defer { bench.store.stop() }
+        try admit(bench)
+        let list = try bench.list()
+        guard case .sent(let work) = bench.check(), case .sent(let lab) = bench.check("lab") else { Issue.record("Not sent"); return }
+        let settings = try #require(bench.store.requestProfileSettings(machineID: bench.machineID, profileID: "work") { _ in })
+        let guide = try #require(bench.store.requestProfileGuide(machineID: bench.machineID, guide: .list) { _ in })
+        func arrived(_ id: String) -> Set<String>? { bench.store.profileStatus.pending[id].map { Set($0.arrived.keys) } }
+
+        for number in 0..<5 { try answer(bench, try bench.list(), [row("work"), row("p\(number)")]) }
+        #expect(arrived(list) == [])
+        #expect(arrived(work.requestID) == ["work"])
+        #expect(arrived(lab.requestID) == [])
+        try answer(bench, lab.requestID, [row("lab")])
+        #expect(arrived(list) == ["lab"])
+        #expect(arrived(work.requestID) == ["work"])
+        #expect(arrived(settings.requestID) == [])
+        #expect(arrived(guide.requestID) == [])
+    }
+
     // MARK: Callers that change the store
+
+    /// The first caller removes the machine. What that sets off waits until this caller has returned.
+    @Test func oneCallerAtATime() throws {
+        let bench = bench()
+        defer { bench.store.stop() }
+        try admit(bench)
+        let store = bench.store
+        var events: [String] = []
+        func caller() {
+            events.append("begins")
+            store.removeMachine(Self.studio)
+            events.append("returns")
+        }
+        _ = store.requestProfileStatus(machineID: Self.studio.id) { _ in caller() }
+        _ = store.checkProfile(machineID: Self.studio.id, profileID: "work") { _ in caller() }
+        store.stop()
+        #expect(events == ["begins", "returns", "begins", "returns"])
+        #expect(store.machines.isEmpty)
+    }
+
+    /// One waiting check and one late list, on a machine whose route is then retired without an event.
+    private func waitForAnswers(_ bench: Bench) async throws {
+        bench.store.profileStatusTimeout = .milliseconds(30)
+        try bench.list()
+        bench.store.profileStatusTimeout = .seconds(130)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        while bench.statuses.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(bench.statuses == [.failed(.timedOut)])
+        guard case .sent = bench.check() else { throw CocoaError(.featureUnsupported) }
+        #expect(bench.store.profileStatus.pending.count == 2)
+    }
+
+    @Test func anotherConnectionPreferenceEndsTheRequestsAtOnce() async throws {
+        let key = ClientIdentity().publicKeyRaw
+        let pin = try RelayMachinePin(relayURL: "ws://127.0.0.1:1", machinePublicKey: RelayCrypto.b64(key))
+        let relay = MachineEndpoint(host: "127.0.0.1", port: 1, relayPin: pin)
+        let profile = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
+            routes: [Self.studio, relay], machinePublicKey: RelayCrypto.b64(key))
+        let bench = Bench(MachineStore(profiles: [profile], identity: ClientIdentity(), clientVersion: "test", clientId: "test"))
+        defer { bench.store.stop() }
+        try admit(bench, key: key)
+        try await waitForAnswers(bench)
+        // No connection starts in this test, so the relay does not connect.
+        bench.store.setConnectionPreference(.relayOnly, for: Self.studio)
+        #expect(bench.checks == [.failed(.connectionLost)])
+        #expect(bench.statuses.count == 1)
+        #expect(bench.store.profileStatus.pending.isEmpty)
+        #expect(bench.store.machines[0].status == .connecting)
+    }
+
+    @Test func aFailedForgetEndsTheRequestsAtOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-x2-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("public.sqlite")
+        let push = try RemiPushStore.ownedTestStore(file: file, service: "live.yooz.remi.tests.profile-status", account: UUID().uuidString)
+        let bench = Bench(MachineStore(endpoints: [Self.studio], identity: ClientIdentity(), clientVersion: "test",
+                                       clientId: "test", pushStore: push))
+        defer { bench.store.stop() }
+        try admit(bench)
+        try await waitForAnswers(bench)
+        var database: OpaquePointer?
+        try #require(sqlite3_open(file.path, &database) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "DROP TABLE machine_trust", nil, nil, nil) == SQLITE_OK)
+
+        #expect(!bench.store.removeMachine(Self.studio), "The notification trust cannot be removed")
+        #expect(bench.store.machines.count == 1)
+        #expect(bench.checks == [.failed(.connectionLost)])
+        #expect(bench.statuses.count == 1)
+        #expect(bench.store.profileStatus.pending.isEmpty)
+    }
 
     enum Ending: CaseIterable, Sendable { case hello, lostConnection, rejected, stop, forget, answer, error, otherRoute }
 

@@ -117,9 +117,12 @@ struct ProfileStatusState {
             }
         }
 
-        func isSameKind(as other: Work) -> Bool {
+        /// Whether a late answer to `other` would update the same as one to this.
+        func isSameRequest(as other: Work) -> Bool {
             switch (self, other) {
-            case (.list, .list), (.check, .check), (.settings, .settings), (.guide, .guide): true
+            case (.list, .list): true
+            case (.check(let mine, _, _), .check(let theirs, _, _)): mine == theirs
+            case (.settings(let mine, _), .settings(let theirs, _)): mine == theirs
             default: false
             }
         }
@@ -129,13 +132,19 @@ struct ProfileStatusState {
         let route: AccountProfileRoute
         var work: Work
         let timeout: Task<Void, Never>
-        /// The rows that other answers brought while this request was under way, by profile.
+        /// Rows that came while this request was under way, by profile: for a list those of checks, for a
+        /// check those of its own profile.
         var arrived: [String: ProfileStatusEntry] = [:]
-        /// The caller was told that the time ran out; the answer still updates what is known.
-        var isLate = false
+        /// Set once the caller was told that the time ran out; the answer still updates what is known. Later
+        /// requests have higher numbers.
+        var lateNumber: Int?
+        var isLate: Bool { lateNumber != nil }
     }
 
+    static let maximumLate = 16
+
     var pending: [String: Pending] = [:]
+    var lateCount = 0
     var known: [String: KnownProfileStatus] = [:]
     /// Held in memory only.
     var settings: [String: [String: KnownProfileSettings]] = [:]
@@ -273,16 +282,22 @@ extension MachineStore {
     }
 
     /// The caller waited long enough. The machine may still answer on this connection, so the request stays
-    /// without its caller: the latest one of its kind for each machine.
+    /// without its caller: the latest one of its kind for each profile, and a bounded number for a machine.
     private func expireProfileStatusRequest(_ requestID: String) {
         guard var pending = takeProfileStatusRequest(requestID) else { return }
         let work = pending.work
         if let silent = work.withoutCaller {
+            profileStatus.lateCount += 1
             pending.work = silent
-            pending.isLate = true
-            let machineID = pending.route.machineID
-            profileStatus.pending = profileStatus.pending.filter {
-                !($0.value.isLate && $0.value.route.machineID == machineID && $0.value.work.isSameKind(as: silent))
+            pending.lateNumber = profileStatus.lateCount
+            var late = profileStatus.pending.filter { $0.value.isLate && $0.value.route.machineID == pending.route.machineID }
+            for (id, other) in late where other.work.isSameRequest(as: silent) {
+                late[id] = nil
+                profileStatus.pending[id] = nil
+            }
+            if late.count >= ProfileStatusState.maximumLate,
+               let oldest = late.min(by: { $0.value.lateNumber ?? 0 < $1.value.lateNumber ?? 0 })?.key {
+                profileStatus.pending[oldest] = nil
             }
             profileStatus.pending[requestID] = pending
         }
@@ -335,7 +350,7 @@ extension MachineStore {
             profileStatus.known[machineID] = known
             let listed = Set(rows.map(\.id))
             profileStatus.settings[machineID] = profileStatus.settings[machineID]?.filter { listed.contains($0.key) }
-            noteArrivedProfiles(rows, on: pending.route)
+            noteArrivedProfiles(rows, fromCheck: false, on: pending.route)
             saveProfileStatus()
             reportProfile { onResult(.answered(known)) }
 
@@ -346,7 +361,7 @@ extension MachineStore {
             }
             guard let row = response.profiles.first(where: { $0.id == profileID }) else { return fail(.unreadable) }
             let entry = row.keepingNewerCheck(of: pending.arrived[profileID])
-            noteArrivedProfiles([entry], on: pending.route)
+            noteArrivedProfiles([entry], fromCheck: true, on: pending.route)
             // Without a list the row stays with the caller: one profile is not the machine's list.
             if var known = lastKnownProfileStatus(machineID: machineID) {
                 if let index = known.profiles.firstIndex(where: { $0.id == profileID }) {
@@ -379,9 +394,15 @@ extension MachineStore {
     }
 
     /// Tells the requests still under way which rows came before their own answer.
-    private func noteArrivedProfiles(_ rows: [ProfileStatusEntry], on route: AccountProfileRoute) {
+    private func noteArrivedProfiles(_ rows: [ProfileStatusEntry], fromCheck: Bool, on route: AccountProfileRoute) {
         for (id, pending) in profileStatus.pending where pending.route == route {
-            for row in rows { profileStatus.pending[id]?.arrived[row.id] = row }
+            switch pending.work {
+            case .list where fromCheck:
+                for row in rows { profileStatus.pending[id]?.arrived[row.id] = row }
+            case .check(let profileID, _, _):
+                if let row = rows.first(where: { $0.id == profileID }) { profileStatus.pending[id]?.arrived[profileID] = row }
+            default: break
+            }
         }
     }
 

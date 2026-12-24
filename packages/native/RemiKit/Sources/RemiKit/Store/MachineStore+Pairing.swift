@@ -213,6 +213,8 @@ extension MachineStore {
     func admitPairing(_ connection: RemiConnection, endpoint: MachineEndpoint, hints: [MachineEndpoint],
                               hello: HelloAckMessage, authority: Data, origin: PairingOrigin?,
                               preference: MachineConnectionPreference) -> PairingAdoption {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         let index: Int
         if let origin, let existing = machines.firstIndex(where: { $0.pairingLifetime == origin.lifetime }) {
             index = existing

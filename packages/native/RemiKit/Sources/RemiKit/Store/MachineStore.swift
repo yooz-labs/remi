@@ -377,6 +377,7 @@ public final class MachineStore {
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
                 loseStructuredChatTransport(route)
                 loseComposerTransport(route)
+                endProfileRequests(on: route, generation: oldGeneration)
                 if structuredChatReconnects[route]?.connection == oldGeneration { structuredChatReconnects[route] = nil }
                 if composerReconnects[route]?.connection == oldGeneration { composerReconnects[route] = nil }
                 // A take-over request on the replaced connection lost its route (M2).
