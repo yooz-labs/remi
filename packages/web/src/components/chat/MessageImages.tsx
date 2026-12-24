@@ -6,7 +6,7 @@
 import type { SentImage } from '@/lib/sent-images';
 import { clsx } from 'clsx';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
-import { type MouseEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   MORE_WIDTH,
   STRIP_GAP,
@@ -31,32 +31,14 @@ interface MessageImagesProps {
   /** How many images the message had. Some can be gone. */
   readonly total: number;
   readonly onLoad: () => void;
+  /** Show one of them large. The focus comes back to `from`. */
+  readonly onOpen: (id: string, from: HTMLElement) => void;
 }
 
 export const imageCountText = (count: number) => (count === 1 ? '1 image' : `${count} images`);
 
 const nameOf = (position: number, total: number) =>
   total === 1 ? 'Your image' : `Your image, ${position + 1} of ${total}`;
-
-/** Which image the dialog shows, and what opened it. */
-function useViewer() {
-  const [open, setOpen] = useState<string | null>(null);
-  const opener = useRef<HTMLElement | null>(null);
-  return {
-    open,
-    show(id: string) {
-      return (event: MouseEvent<HTMLElement>) => {
-        opener.current = event.currentTarget;
-        setOpen(id);
-      };
-    },
-    close() {
-      setOpen(null);
-      // A click does not focus a button in every browser, so the dialog alone would not return here.
-      opener.current?.focus();
-    },
-  };
-}
 
 const TILE = clsx(
   'flex shrink-0 items-center justify-center overflow-hidden rounded-lg border',
@@ -65,10 +47,9 @@ const TILE = clsx(
 );
 
 /** The previews, above the words. */
-export function MessageImages({ images, total, onLoad }: MessageImagesProps) {
+export function MessageImages({ images, total, onLoad, onOpen }: MessageImagesProps) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState(320);
-  const viewer = useViewer();
   const waiting = images.some(({ phase }) => phase === 'waiting');
   useEffect(() => {
     if (waiting) onLoad();
@@ -106,7 +87,7 @@ export function MessageImages({ images, total, onLoad }: MessageImagesProps) {
           aria-haspopup="dialog"
           aria-busy={image.phase === 'waiting' || undefined}
           data-sent-image={image.phase}
-          onClick={viewer.show(image.id)}
+          onClick={(event) => onOpen(image.id, event.currentTarget)}
           className={TILE}
           style={single ? singleBox(image) : { width: tileWidth(image), height: STRIP_HEIGHT }}
         >
@@ -120,42 +101,33 @@ export function MessageImages({ images, total, onLoad }: MessageImagesProps) {
           type="button"
           aria-label={`Show ${more} more ${more === 1 ? 'image' : 'images'}`}
           aria-haspopup="dialog"
-          onClick={viewer.show(tiles[fit].image.id)}
+          onClick={(event) => onOpen(tiles[fit].image.id, event.currentTarget)}
           className={clsx(TILE, 'text-sm font-medium tabular-nums text-[var(--color-text-secondary)]')}
           style={{ width: MORE_WIDTH, height: STRIP_HEIGHT }}
         >
           +{more}
         </button>
       )}
-      {viewer.open !== null && (
-        <ImageViewer images={images} total={total} start={viewer.open} onClose={viewer.close} />
-      )}
     </div>
   );
 }
 
 /** One line in the message. Nothing is made or drawn before a person opens it. */
-export function MessageImageLine({ images, total, onLoad }: MessageImagesProps) {
-  const viewer = useViewer();
+export function MessageImageLine({ images, total, onLoad, onOpen }: MessageImagesProps) {
   const first = images.find(({ phase }) => phase !== 'lost');
   if (!first) return null;
   return (
-    <>
-      <button
-        type="button"
-        aria-haspopup="dialog"
-        onClick={(event) => {
-          onLoad();
-          viewer.show(first.id)(event);
-        }}
-        className="-mx-2 -mb-1 flex min-h-8 items-center rounded-md px-2 text-xs font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-current"
-      >
-        {imageCountText(total)}
-      </button>
-      {viewer.open !== null && (
-        <ImageViewer images={images} total={total} start={viewer.open} onClose={viewer.close} />
-      )}
-    </>
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      onClick={(event) => {
+        onLoad();
+        onOpen(first.id, event.currentTarget);
+      }}
+      className="-mx-2 -mb-1 flex min-h-8 items-center rounded-md px-2 text-xs font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-current"
+    >
+      {imageCountText(total)}
+    </button>
   );
 }
 
@@ -170,18 +142,28 @@ export function ImageViewer({
   images,
   total,
   start,
+  returnTo,
   onClose,
 }: {
   readonly images: readonly SentImage[];
   readonly total: number;
   /** The ID of the image to begin with. */
   readonly start: string;
+  /** Where the focus goes afterwards: the first of these that is still there, or the message box. */
+  readonly returnTo: ReadonlyArray<HTMLElement | null>;
   readonly onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [shownId, setShownId] = useState(start);
   useEffect(() => {
-    if (!dialogRef.current?.open) dialogRef.current?.showModal();
+    const dialog = dialogRef.current;
+    if (!dialog?.open) dialog?.showModal();
+    return () => {
+      // Also when the message itself went away under the dialog.
+      if (dialog?.isConnected) return;
+      const box = document.querySelector<HTMLElement>('[data-message-box]');
+      [...returnTo, box].find((each) => each?.isConnected)?.focus();
+    };
   }, []);
 
   const position = Math.max(
