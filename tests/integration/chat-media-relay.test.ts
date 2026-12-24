@@ -350,6 +350,10 @@ describe('older ends', () => {
   );
 });
 
+interface Held {
+  pendingApplications: number;
+  readonly media: { readonly waiting: boolean };
+}
 describe('a transfer that loses what it had', () => {
   async function reading(options: Partial<ComposerFixtureOptions> = {}) {
     const it = await connected(withImage(), options);
@@ -415,6 +419,29 @@ describe('a transfer that loses what it had', () => {
       const { child, client, transferId } = await reading();
       child.bindings.update(child.sessionId, crypto.randomUUID());
       expect(await client.readMedia(transferId, 1)).toEqual(refusal('gone'));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a chunk that waited while another process took the session over is not sent',
+    async () => {
+      const { running, child, client, transferId } = await reading();
+      const [peer] = [
+        ...(Reflect.get(running.relay as HubRelay, 'peers') as Map<string, Held>).values(),
+      ];
+      if (!peer) throw new Error('No channel');
+      // As if an answer were on its way to the session.
+      peer.pendingApplications += 1;
+      const waiting = client.readMedia(transferId, 1);
+      await client.until(() => peer.media.waiting, 'the chunk to wait');
+      const live = new SessionRegistryFile(join(running.state, 'live-sessions'));
+      const entry = live.listLive().find(({ sessionId }) => sessionId === child.sessionId);
+      if (!entry) throw new Error('No live session');
+      live.register({ ...entry, startedAt: new Date(0).toISOString() });
+      peer.pendingApplications -= 1;
+      expect(await waiting).toEqual(refusal('unavailable'));
+      expect(client.closed).toBe(false);
     },
     TIMEOUT,
   );
