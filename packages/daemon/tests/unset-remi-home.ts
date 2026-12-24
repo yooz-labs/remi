@@ -15,7 +15,7 @@
  * state path, so a worker a test spawns with `...process.env` does not
  * inherit it either. Loaded by both `bunfig.toml` files (repo root and
  * `packages/daemon`), for the reason `tests/debug/test-harness-marker.ts`
- * gives.
+ * gives. `tests/throwaway-home.ts` replaces the home folder itself (#1998).
  */
 Reflect.deleteProperty(process.env, 'REMI_HOME');
 

@@ -9,10 +9,14 @@
 # for `bun test` invoked from inside that package directly -- Bun does not
 # search parent directories for bunfig.toml, so this root config alone would
 # silently miss that case.
-# The second preload removes an exported REMI_HOME from the test process
+# The last preload removes an exported REMI_HOME from the test process
 # (#1155): the README recommends exporting it to run remi from source, and
 # tests that expect the default state layout fail under it.
+# The first preload gives the test process a throwaway home folder (#1998), so
+# no test reaches the real ~/.remi of the person who runs it. Every package
+# with tests has a bunfig.toml that loads it, for the reason above.
 preload = [
+  "./packages/daemon/tests/throwaway-home.ts",
   "./packages/daemon/tests/debug/test-harness-marker.ts",
   "./packages/daemon/tests/unset-remi-home.ts",
 ]
