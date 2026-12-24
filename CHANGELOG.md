@@ -4,6 +4,7 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Your own images in your messages (web):** A message that you sent with images shows small previews of them, and a click opens one large. The browser makes the previews and keeps at most 64 MB of them in memory, never in its storage, so after a reload and on another device the message still shows only how many images it had. A new setting for each browser, "Images in chat", chooses "Small previews" (the default) or "One line".
 - **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
 
 ## [0.9.7] - 2026-12-22
