@@ -947,8 +947,11 @@ public actor RemiConnection {
         if let composer = attempt.composer {
             let session = composer.request.header.sessionId
             guard boardSocketID == attempt.origin, composerPaths?.path(for: session) == .unified,
-                  composerAttachments[session]?.sendBinding == composer.request.binding,
-                  composer.permit.claim() else { throw RelayFailure.closed }
+                  composerAttachments[session]?.sendBinding == composer.request.binding else { throw RelayFailure.closed }
+            // The same read of the stored key that comes before every signature. The app never replaces
+            // that key while it runs; if it is another one all the same, nothing goes out under this one.
+            try identity.validateForSigning()
+            guard composer.permit.claim() else { throw RelayFailure.closed }
             return
         }
         // Older input can enter the socket only after the required acknowledgments chose that path.
@@ -1341,6 +1344,8 @@ public actor RemiConnection {
         guard let attempt else { return }
         guard let current = imageBeginAuthority(for: attempt.begin, machineKey: attempt.authority.machineKey),
               current == attempt.authority else { throw RelayFailure.closed }
+        // As for a message: only under the key that this socket was admitted with.
+        try identity.validateForSigning()
         switch attempt.kind {
         case .begin:
             guard imageBeginOperation == nil else { throw RelayFailure.state }

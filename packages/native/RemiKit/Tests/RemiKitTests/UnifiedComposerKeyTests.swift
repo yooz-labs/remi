@@ -1,0 +1,67 @@
+#if os(macOS) && DEBUG
+import Foundation
+import Testing
+import UniformTypeIdentifiers
+@testable import RemiKit
+@testable import RemiPush
+
+/// An admitted socket and a stored device key that is not the proven one any more.
+extension UnifiedComposerSourceTests {
+    /// The device key in a Keychain that is kept in memory, through the app's own identity store.
+    @MainActor private final class OwnedKey {
+        let identity: ClientIdentity
+        private let scope: NativeFixtureKeychainScope
+        private let push: RemiPushStore
+        private let keychain = FixtureOperations()
+        private let root = FileManager.default.temporaryDirectory.appendingPathComponent("remi-fixture-\(UUID().uuidString)")
+
+        init() throws {
+            let id = UUID().uuidString.lowercased(), base = "TESTTEAM.live.yooz.remi.fixture.\(id)"
+            let groups = [".identity", ".image", ".push"].map { base + $0 }
+            scope = try .validate(arguments: ["--remi-debug-fixture-keychain"], bundleID: "live.yooz.remi.fixture.\(id)", identifier: id,
+                                  identityGroup: groups[0], imageGroup: groups[1], pushGroup: groups[2],
+                                  entitledGroups: groups, applicationGroups: [])
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            push = try RemiPushStore.configured(fixture: scope, root: root, operations: keychain.operations)
+            identity = try ClientIdentityStore(fixture: scope, pushStore: push, operations: keychain.operations).loadOrCreate()
+        }
+
+        func replace() throws {
+            let fresh = ClientIdentity()
+            _ = try NativeIdentityRecordStore.importIdentity(
+                authority: NativePushAuthorityAdapter(push), accessGroup: scope.identity.accessGroup,
+                pkcs8: Ed25519PKCS8.encode(fresh.privateKey), publicKey: fresh.publicKeyRaw, replacing: identity.revision,
+                service: scope.identity.service, account: scope.identity.account,
+                operations: keychain.operations, allowLegacyMigration: false)
+        }
+
+        func close() { try? FileManager.default.removeItem(at: root) }
+    }
+
+    /// No released path replaces the key while the app runs. If the stored key is not the proven one all
+    /// the same, a socket that was admitted with the old one writes no message and no image any more.
+    private func stopsWithItsKey(_ mode: String) async throws {
+        let key = try OwnedKey()
+        defer { key.close() }
+        try await exercise(mode, ["native-images"], identity: key.identity) { fixture in
+            try await ready(fixture, "claude")
+            #expect(await fixture.send("with the proven key", to: "claude"))
+            try await fixture.run("claude", "idle")
+            let before = try await fixture.frames("claude")
+            try key.replace()
+            #expect(await !fixture.send("after the key changed", to: "claude"))
+            #expect(fixture.box("claude")?.notice == .refused(.unavailable))
+            #expect(fixture.draft("claude").text == "after the key changed")
+            await fixture.stage(try Self.image("fixture.png"), .png, on: "claude")
+            #expect(fixture.box("claude")?.image != .ready)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try await fixture.frames("claude") == before)
+        }
+    }
+
+    @Test func aReplacedKeyStopsTheOpenSocket() async throws { try await stopsWithItsKey("direct-tls") }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func aReplacedKeyStopsTheOpenRelayChannel() async throws { try await stopsWithItsKey("relay") }
+}
+#endif
