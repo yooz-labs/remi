@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 export type ChildReceipt = {
   pid: number;
   exit: number;
-  signal: string | null;
+  signal: string | number | null;
   stdoutBytes: number;
   stderrBytes: number;
   awaitedExit: boolean;
