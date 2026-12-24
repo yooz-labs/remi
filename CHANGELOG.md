@@ -4,6 +4,19 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
+  - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
+  - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.
+  - **Every send has a clear end.** A refusal says why and keeps the text: it returns to the message box, or stays on the message if you have started a new one. Images come back with it while the host still has them; one that expired or that the host no longer has must be added again. When the outcome is unknown the app says so. Nothing is sent again by itself.
+  - **A message whose sent text starts with `!` is refused** for Claude Code and Antigravity, because their message box would run it as a shell command without asking. A reply starts with the quoted text, so it is not refused for this.
+  - **Restart the hub and your sessions after updating.** Until the session's daemon, and on the relay also the hub, runs this version, the apps keep using the older way for that session.
+- **Antigravity approvals (`#1982`):** For each command, write and edit that Remi does not already hold for an answer on the phone, a hook now notes the call. While such a call may have an approval open, a message from an app is refused and not typed into it. The hook adds no phone card and no extra prompt.
+- **Adding an agent (`#1986`):** The daemon starts, resumes and creates sessions from one table of agents.
+
+## [0.9.8] - 2026-12-23
+
+- **High CPU use in every remi process (`#1988`):** Since 0.9.1, building a session list walked every folder in `~/.claude/projects` again for each transcript that it listed, and each session's status change made every remi process with a sibling session build one, also with no client connected. The list now takes one walk, and a status change builds none while nobody is connected.
+
 ## [0.9.7] - 2026-12-22
 
 - **Remote profile listing and `remi new recent` alias (`#1956`):** Added `remi profile ls --host <host> [--port <port>]` to query configured profiles from a remote Remi hub over the authenticated WebSocket connection, and added `remi new recent` as a positional alias for `remi new --recent`.

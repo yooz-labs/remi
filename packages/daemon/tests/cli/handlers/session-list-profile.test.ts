@@ -148,15 +148,21 @@ test('hidden transcript roots are excluded before the discovery cap', async () =
           fs.utimesSync(file, new Date(Date.now() + 10000), new Date(Date.now() + 10000));
       }
     }
+    let scans = 0;
     const discovery = new TranscriptDiscovery({
       projectsDir: path.join(root, 'default'),
-      profileRoots: () => visibleProfileRoots(profiles, profiles),
+      // Read once on every scan of the disk.
+      profileRoots: () => {
+        scans++;
+        return visibleProfileRoots(profiles, profiles);
+      },
     });
     const entries = discovery.discoverSessions();
     expect(entries).toHaveLength(5);
     for (const entry of entries)
       expect(discovery.profileOfTranscript(entry.sessionId)).toBe('work');
     const store = new SessionStore(path.join(root, 'sessions.json'));
+    scans = 0;
     const list = buildSessionList(
       {
         profiles: () => profiles,
@@ -170,6 +176,7 @@ test('hidden transcript roots are excluded before the discovery cap', async () =
       },
       true,
     );
+    expect(scans).toBe(1);
     expect(list.external).toHaveLength(5);
     for (const entry of list.external)
       expect(entry.profile).toEqual({ id: 'work', label: 'Work', state: 'current' });
