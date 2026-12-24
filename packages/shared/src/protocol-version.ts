@@ -107,6 +107,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   profile_usage: 'show or refresh profile usage',
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
+  terminal_view_relay: 'route terminal views through Relay',
   session_compaction: 'compact the attached session on its current account',
   native_image_ingress: 'attach an image from the native app to the attached Claude session',
   subagent_board: 'show delegated workers, or take over and hand back a worker',
