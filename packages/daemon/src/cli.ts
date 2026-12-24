@@ -1406,7 +1406,9 @@ const {
 } = networkIdentity;
 
 if (servesChatMedia) {
-  const locate = createHistoryLocator(historySources, () => {});
+  // Its lines name sessions and files, and this one is asked for every chunk.
+  const quiet = () => {};
+  const locate = createHistoryLocator(historySources, quiet, quiet);
   endpoints.chatMediaService = new ChatMediaService({
     authEnabled,
     identityStore: relayTrust,

@@ -140,6 +140,8 @@ export interface HarnessMedia {
   /** Oldest first. It grows while the history is read, and with a live session. */
   readonly items: readonly ChatMediaItem[];
   item(ref: string): ChatMediaItem | undefined;
+  /** False once the history that they were found in is another one, or gone. */
+  isCurrent(): boolean;
   read(ref: string): Promise<HarnessMediaRead>;
 }
 

@@ -111,6 +111,7 @@ export type HistoryLocatorDeps = Pick<
 export function createHistoryLocator(
   deps: HistoryLocatorDeps,
   note: (line: string) => void = log,
+  noteError: (line: string) => void = logError,
 ): (sessionId: string) => { readonly filePath: string } | 'hidden' | 'unwritten' | null {
   const { transcriptDiscovery, harness, transcriptWatchers, bindingStore, transcriptIndex } = deps;
   const { subagentViews } = deps;
@@ -150,7 +151,7 @@ export function createHistoryLocator(
           }
         }
       } catch (err) {
-        logError(
+        noteError(
           `[TranscriptLoad] binding lookup failed for ${sessionId}; proceeding without store resolution: ${errorToString(err)}`,
         );
       }
@@ -192,7 +193,7 @@ export function createHistoryLocator(
           note(`[TranscriptLoad] No durable index entry for ${sessionId}`);
         }
       } catch (err) {
-        logError(
+        noteError(
           `[TranscriptLoad] transcript-index lookup failed for ${sessionId}; proceeding: ${errorToString(err)}`,
         );
       }

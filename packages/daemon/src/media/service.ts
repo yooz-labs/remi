@@ -74,6 +74,7 @@ interface Owner {
 interface Transfer {
   readonly beginId: string;
   readonly owner: Owner;
+  readonly media: HarnessMedia;
   readonly byteLength: number;
   readonly until: number;
   idleUntil: number;
@@ -82,6 +83,8 @@ interface Transfer {
   bytes: Uint8Array | null;
   sequence: number;
   sent: number;
+  /** It ran out of time, which its request is told. */
+  expired: boolean;
 }
 
 /** The newest reading of a session's history, and what its live watcher has read. */
@@ -198,8 +201,10 @@ export class ChatMediaService {
     }
   }
 
-  /** Runs `effect` while the transfer's own owner is unchanged. */
-  private whileOwned<T>({ owner }: Transfer, effect: () => T): T | ChatMediaRefusalCode {
+  /** Runs `effect` while the transfer's own owner is unchanged and may read its history. */
+  private whileOwned<T>({ owner, media }: Transfer, effect: () => T): T | ChatMediaRefusalCode {
+    // It may read files, so it is asked right before the lock. Both are one synchronous step.
+    if (!this.reads(owner.session.sessionId, media)) return 'gone';
     return this.withOwner(owner.connection, owner.session.sessionId, (now) => {
       const same =
         now.route === owner.route &&
@@ -220,9 +225,10 @@ export class ChatMediaService {
 
   // --- What there is ----------------------------------------------------------------------------
 
+  /** Asked again after everything that waits: the history or who may see it can be another one. */
   private reads(sessionId: UUID, media: HarnessMedia): boolean {
     try {
-      return this.host.reads(sessionId, media);
+      return media.isCurrent() && this.host.reads(sessionId, media);
     } catch {
       return false; // Whether a client may see the session could not be read.
     }
@@ -251,14 +257,17 @@ export class ChatMediaService {
   loaded(id: UUID, sessionId: UUID, requestId: string, media: HarnessMedia): void {
     const connection = this.listener(id, sessionId);
     if (!connection || !this.reads(sessionId, media)) return;
-    this.histories.set(sessionId, { ...this.histories.get(sessionId), loaded: media });
+    const { live } = this.histories.get(sessionId) ?? {};
+    // The file was read in one step with this one, so what it does not have is of another history.
+    const same = live?.isCurrent() && live.items.every(({ ref }) => media.item(ref));
+    this.histories.set(sessionId, { loaded: media, ...(same && { live }) });
     this.announce(connection, sessionId, requestId, media.items);
   }
 
   /** The live history got these entries, and their text went out. */
   live(sessionId: UUID, media: HarnessMedia, items: readonly ChatMediaItem[]): void {
     const session = this.host.sessions.getSession(sessionId);
-    if (this.closed || !session) return;
+    if (this.closed || !session || !this.reads(sessionId, media)) return;
     this.histories.set(sessionId, { ...this.histories.get(sessionId), live: media });
     for (const id of session.attachedConnections) {
       const connection = this.listener(id, sessionId);
@@ -268,20 +277,26 @@ export class ChatMediaService {
 
   /** Announcing must never end a load, or the process: a live history runs it on its own. */
   private announce(...batch: Parameters<ChatMediaService['sendItems']>): void {
+    const [connection, sessionId, requestId] = batch;
     try {
-      this.sendItems(...batch);
-    } catch {
-      this.host.log('[Media] not announced');
-    }
+      if (this.sendItems(...batch)) return;
+    } catch {}
+    this.host.log('[Media] not announced');
+    // Whoever asked for a batch, or loaded the history, is not left waiting for its last frame.
+    const operation = 'chat_media_list_request';
+    if (requestId) this.refuse(connection, { operation, requestId, sessionId }, 'unavailable');
   }
 
-  /** The newest items of `items`, in frames that hold what a frame may. */
+  /**
+   * The newest items of `items`, in frames that hold what a frame may. False: the socket did not
+   * take one of them, and those after it were not sent.
+   */
   private sendItems(
     connection: Connection,
     sessionId: string,
     requestId: string | null,
     items: readonly ChatMediaItem[],
-  ): void {
+  ): boolean {
     const batch = items.slice(-CHAT_MEDIA_LIMITS.itemsPerBatch);
     const pages: ChatMediaItem[][] = [[]];
     let bytes = ITEMS_ENVELOPE_BYTES;
@@ -299,7 +314,7 @@ export class ChatMediaService {
       page.unshift(item);
       bytes += size;
     }
-    pages.forEach((page, at) => {
+    return pages.every((page, at) => {
       const final = at === pages.length - 1;
       const message: ChatMediaItems = {
         type: 'chat_media_items',
@@ -309,7 +324,7 @@ export class ChatMediaService {
         final,
         more: final && items.length > batch.length,
       };
-      connection.sendChatMediaFrame(message);
+      return connection.sendChatMediaFrame(message);
     });
   }
 
@@ -401,6 +416,7 @@ export class ChatMediaService {
     const transfer: Transfer = {
       beginId: request.id,
       owner,
+      media: found.media,
       byteLength,
       until,
       idleUntil: until,
@@ -408,16 +424,20 @@ export class ChatMediaService {
       bytes: null,
       sequence: 0,
       sent: 0,
+      expired: false,
     };
     this.transfers.add(transfer);
     this.timer ??= setInterval(() => this.maintain(), 1000).unref();
+    const { sessionId } = owner.session;
     const read = this.reading.then(() =>
-      this.transfers.has(transfer) ? found.media.read(request.ref) : 'gone',
+      this.transfers.has(transfer) && this.reads(sessionId, found.media)
+        ? found.media.read(request.ref)
+        : 'gone',
     );
     this.reading = read.catch(() => {});
     const image = await read.catch(() => 'unavailable' as const);
     // Cancelled, or its connection or session has ended: nobody waits for an answer.
-    if (!this.transfers.has(transfer)) return performance.now() >= until ? 'expired' : null;
+    if (!this.transfers.has(transfer)) return transfer.expired ? 'expired' : null;
     const refusal = isCode(image) ? image : this.accept(transfer, request, image.bytes, image);
     if (refusal) this.end(transfer, null);
     return refusal;
@@ -471,7 +491,7 @@ export class ChatMediaService {
     if (transfer && isOver(transfer)) this.end(transfer, null);
     if (!transfer?.bytes) return 'expired';
     const { bytes, sequence, sent } = transfer;
-    if (request.seq !== sequence || request.receivedBytes !== sent) {
+    if (request.seq !== sequence) {
       this.end(transfer, null);
       return 'malformed';
     }
@@ -514,12 +534,15 @@ export class ChatMediaService {
   private maintain(): void {
     for (const transfer of this.transfers) {
       const { connection, attachment } = transfer.owner;
-      if (isOver(transfer)) this.end(transfer, 'expired');
-      else if (
+      if (
         !connection.isConnected ||
         this.host.sessions.getAttachmentToken(connection.id) !== attachment
       )
         this.end(transfer, 'detached');
+      else if (isOver(transfer)) {
+        transfer.expired = true;
+        this.end(transfer, 'expired');
+      }
     }
   }
 

@@ -1,6 +1,15 @@
 /** Which images a Claude history gives, where each one is, and what is read back (ADR 0054). */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -270,8 +279,8 @@ describe('the size of an image', () => {
       height: 8,
     });
     for (const [length, bytes] of [
-      [24, whole.png],
-      [12, whole.jpeg],
+      [33, whole.png], // The end of its IHDR chunk.
+      [20, whole.jpeg], // Its first scan.
     ] as const)
       for (let cut = 0; cut < length; cut++) expect(imageHeader(bytes.subarray(0, cut))).toBeNull();
     for (const bytes of [
@@ -282,6 +291,35 @@ describe('the size of an image', () => {
       Buffer.from([0xff, 0xd8, 0x00, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]),
     ])
       expect(imageHeader(bytes)).toBeNull();
+  });
+
+  test('a JPEG has one frame, and lengths that can be', () => {
+    const start = [0xff, 0xd8];
+    const frame = (side: number, length = 11, components = 1) => [
+      ...[0xff, 0xc0, 0, length, 8, 0, side, 0, side, components, 1, 0x11, 0],
+      ...Array(Math.max(0, length - 11)).fill(0),
+    ];
+    const scan = [0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 1, 2, 3];
+    const of = (...parts: number[][]) => imageHeader(Buffer.from([start, ...parts, scan].flat()));
+    const comment = [0xff, 0xfe, 0, 4, 1, 2];
+    expect(of(frame(7))).toEqual({ mediaType: 'image/jpeg', width: 7, height: 7 });
+    expect(of(comment, frame(7, 17, 3), comment)).toMatchObject({ width: 7 });
+    for (const parts of [
+      [],
+      [frame(1), frame(200)],
+      [frame(7, 2)],
+      [frame(7, 10)],
+      [frame(7, 12)],
+      [frame(7, 11, 3)],
+      [frame(7, 8, 0)],
+      [[0xff, 0xfe, 0, 1], frame(7)],
+      [[0xff, 0xfe, 0, 0], frame(7)],
+      [[0xff, 0xd8], frame(7)],
+      [[0xff, 0xd0], frame(7)],
+      [[0xff, 0x01], frame(7)],
+      [frame(7), [0xff, 0xd9]],
+    ])
+      expect(of(...parts)).toBeNull();
   });
 });
 
@@ -312,19 +350,90 @@ describe('reading one image back', () => {
     other.entries.push(...history.entries.map((entry) => ({ ...entry })));
     (other.entries[1] as { uuid: string }).uuid = SESSION;
     expect(other.text.length).toBe(history.text.length);
-    writeFileSync(join(directory, 'new'), other.text);
-    renameSync(join(directory, 'new'), file);
-    expect(await media.read(ref)).toBe('gone');
-
-    writeFileSync(file, `x${history.text}`);
-    expect(await media.read(ref)).toBe('gone');
-    writeFileSync(file, history.text.slice(0, -40));
-    expect(await media.read(ref)).toBe('gone');
-    rmSync(file);
-    expect(await media.read(ref)).toBe('gone');
-    // What it was made from is still good.
+    for (const text of [other.text, `x${history.text}`, history.text.slice(0, -40)]) {
+      writeFileSync(file, text);
+      expect(await media.read(ref)).toBe('gone');
+    }
+    // Written again in the same file, what it was made from is still good.
     writeFileSync(file, history.text);
     expect(await bytesOf(media, ref)).toMatchObject({ mediaType: 'image/png' });
+    expect(media.isCurrent()).toBe(true);
+
+    // Another file with the same text, a link to the file itself, and a pipe that nobody writes.
+    const kept = join(directory, 'kept');
+    renameSync(file, kept);
+    const swaps = {
+      copy: () => writeFileSync(file, history.text),
+      link: () => symlinkSync(kept, file),
+      directory: () => mkdirSync(file),
+      pipe: () => expect(Bun.spawnSync(['mkfifo', file]).exitCode).toBe(0),
+    };
+    for (const [what, swap] of Object.entries(swaps)) {
+      swap();
+      expect([what, media.isCurrent()]).toEqual([what, false]);
+      expect([what, await media.read(ref)]).toEqual([what, 'gone']);
+      rmSync(file, { recursive: true });
+      expect(await media.read(ref)).toBe('gone');
+    }
+    renameSync(kept, file);
+    expect(media.isCurrent()).toBe(true);
+    expect(await bytesOf(media, ref)).toMatchObject({ mediaType: 'image/png' });
+  });
+
+  test('a line that comes in parts is read to its end', async () => {
+    const history = new History();
+    const bytes = png(8, 8, 40_000);
+    history.says('before');
+    history.step([pngOf(bytes)]);
+    const { media } = await load(history.text);
+    const handle = await open(file);
+    const methods = Object.getPrototypeOf(handle) as { read: (...args: unknown[]) => unknown };
+    await handle.close();
+    const { read } = methods;
+    let parts = 0;
+    // A read may give less than it was asked for.
+    methods.read = function (buffer, offset, length, position) {
+      parts += 1;
+      return read.call(this, buffer, offset, Math.min(Number(length), 5000), position);
+    };
+    try {
+      expect(bytes.equals((await bytesOf(media, only(media).ref)).bytes)).toBe(true);
+    } finally {
+      methods.read = read;
+    }
+    expect(parts).toBeGreaterThan(5);
+  });
+
+  test('base64 counts only with its padding and its own alphabet', async () => {
+    // The lengths of the three images leave 0, 1 and 2 bytes over.
+    const images = [0, 1, 2].map((over) => {
+      const bytes = png(8, 8, 300);
+      return Buffer.concat([bytes, Buffer.alloc(3 - (bytes.length % 3) + over)]);
+    });
+    const right = images.map((bytes) => bytes.toString('base64'));
+    const [none, two, one] = right as [string, string, string];
+    expect(right.map((data) => data.match(/=*$/)?.[0])).toEqual(['', '==', '=']);
+    const at = (data: string, text: string, skip = 0) =>
+      `${data.slice(0, 100)}${text}${data.slice(100 + skip)}`;
+    const wrong = [
+      ...['!', ' ', '\n', '='].flatMap((text) => right.map((data) => at(data, text))),
+      ...['-', '_', '!', '='].flatMap((text) => right.map((data) => at(data, text, 1))),
+      `${none}=`,
+      `${none}====`,
+      two.slice(0, -1),
+      two.slice(0, -2),
+      one.slice(0, -1),
+      `${one}=`,
+    ];
+    const history = new History();
+    for (const data of [...right, ...wrong])
+      history.user([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }]);
+    const { media } = await load(history.text);
+    const reads = await Promise.all(media.items.map(({ ref }) => media.read(ref)));
+    expect(reads.map((each) => (typeof each === 'string' ? each : 'read'))).toEqual([
+      ...right.map(() => 'read'),
+      ...wrong.map(() => 'unsupported'),
+    ]);
   });
 
   test('a line over 16 MiB is not read, and one image in it is still announced', async () => {

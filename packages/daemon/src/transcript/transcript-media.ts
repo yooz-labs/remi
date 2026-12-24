@@ -2,6 +2,7 @@
  * The images in one Claude transcript (ADR 0054). It keeps where each one is, and none of its bytes:
  * the entry is parsed anyway while the history is read, and `read` goes back to that one line.
  */
+import { constants, type BigIntStats, lstatSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import {
   CHAT_MEDIA_LIMITS,
@@ -104,6 +105,23 @@ function sizeOf(image: Image, only: boolean, entry: Entry) {
   return only ? known(displayWidth, displayHeight) : null;
 }
 
+/** Base64 with its padding, and nothing beside it. `decoded` is what the lenient decoder gave. */
+function isStrict(data: string, decoded: Uint8Array, byteLength: number): boolean {
+  // The decoder skips what it does not know, which costs a byte, and it takes the URL alphabet.
+  return (
+    data.length % 4 === 0 &&
+    decoded.length === byteLength &&
+    !data.includes('-') &&
+    !data.includes('_')
+  );
+}
+
+const isSameFile = (one: BigIntStats | null, other: BigIntStats | null): boolean =>
+  one?.isFile() === true &&
+  other?.isFile() === true &&
+  one.dev === other.dev &&
+  one.ino === other.ino;
+
 export class TranscriptMedia implements HarnessMedia {
   readonly items: ChatMediaItem[] = [];
   private readonly lines = new Map<
@@ -112,6 +130,8 @@ export class TranscriptMedia implements HarnessMedia {
   >();
   private lastShown: string | undefined;
   private lastTime = new Date(0).toISOString();
+  /** The file that the first image was found in. */
+  private file: BigIntStats | null | undefined;
 
   constructor(readonly filePath: string) {}
 
@@ -141,6 +161,7 @@ export class TranscriptMedia implements HarnessMedia {
         ...(this.lastShown !== undefined && { afterEntryUuid: this.lastShown }),
       };
     });
+    if (this.file === undefined) this.file = this.stat();
     for (const item of added) {
       this.lines.set(item.ref, { line, at: this.items.length });
       this.items.push(item);
@@ -151,6 +172,18 @@ export class TranscriptMedia implements HarnessMedia {
   item(ref: string): ChatMediaItem | undefined {
     const known = this.lines.get(ref);
     return known && this.items[known.at];
+  }
+
+  private stat(): BigIntStats | null {
+    try {
+      return lstatSync(this.filePath, { bigint: true });
+    } catch {
+      return null;
+    }
+  }
+
+  isCurrent(): boolean {
+    return this.file === undefined || isSameFile(this.file, this.stat());
   }
 
   /** The line is checked again: a file that was replaced gives `gone`, and never another image. */
@@ -170,17 +203,25 @@ export class TranscriptMedia implements HarnessMedia {
     if (!image) return 'gone';
     if (image.byteLength > CHAT_MEDIA_LIMITS.imageBytes) return 'too_large';
     const bytes = Buffer.from(image.data, 'base64');
-    // Characters that are not base64 were skipped, so the history does not hold what it says.
-    if (bytes.length !== image.byteLength) return 'unsupported';
+    if (!isStrict(image.data, bytes, image.byteLength)) return 'unsupported';
     return { bytes, mediaType: image.mediaType };
   }
 
   private async lineText({ start, bytes }: TranscriptLine): Promise<string> {
-    const file = await open(this.filePath, 'r');
+    // Another file may have the name by now: a link, or a pipe that would never open.
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
+    const file = await open(this.filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     try {
+      if (!isSameFile(this.file ?? null, await file.stat({ bigint: true })))
+        throw new Error('Another file');
       const buffer = Buffer.allocUnsafe(bytes);
-      const { bytesRead } = await file.read(buffer, 0, bytes, start);
-      return buffer.toString('utf8', 0, bytesRead);
+      let filled = 0;
+      while (filled < bytes) {
+        const { bytesRead } = await file.read(buffer, filled, bytes - filled, start + filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return buffer.toString('utf8', 0, filled);
     } finally {
       await file.close();
     }

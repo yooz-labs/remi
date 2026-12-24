@@ -303,7 +303,11 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     subagentViews: new SubagentViewRegistry(),
   };
   if (options.chatMedia && sources) {
-    const locate = createHistoryLocator(sources, () => {});
+    const locate = createHistoryLocator(
+      sources,
+      () => {},
+      () => {},
+    );
     media = new ChatMediaService({
       authEnabled,
       identityStore: trust,

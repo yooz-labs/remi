@@ -16,6 +16,7 @@ import {
   RELAY_CHAT_AUTHORITY_HEADER,
   encodeRelayChatAuthority,
 } from '../../src/auth/relay-chat-authority.ts';
+import type { HarnessMedia } from '../../src/harness/types.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { withInterprocessFileLockNonblocking } from '../../src/storage/interprocess-file-lock.ts';
@@ -96,6 +97,40 @@ async function connected(images: readonly HistoryImage[], options: DirectOptions
   const items = (await client.history()).flatMap((frame) => [...frame.items]);
   return { ...it, client, items, ref: items[0]?.ref ?? '' };
 }
+const malformedRead = (
+  transferId: string,
+  seq: number,
+  receivedBytes: number,
+  sessionId: string,
+) => ({
+  type: 'chat_media_fetch_read',
+  id: crypto.randomUUID() as string,
+  timestamp: '2026-12-24T12:00:00.000Z',
+  sessionId,
+  transferId,
+  seq,
+  receivedBytes,
+});
+/** Holds the service at the next images that it reads, and counts them. The bytes stay real. */
+function holdReads(child: ComposerChild) {
+  const histories = Reflect.get(child.media as object, 'histories') as Map<
+    string,
+    { loaded?: HarnessMedia }
+  >;
+  const media = histories.get(child.sessionId)?.loaded;
+  if (!media) throw new Error('No history was loaded');
+  const gate = Promise.withResolvers<void>();
+  const held = { reads: 0, go: () => gate.resolve() };
+  const read = media.read.bind(media);
+  media.read = async (ref) => {
+    held.reads += 1;
+    await gate.promise;
+    return read(ref);
+  };
+  return held;
+}
+const openTransfers = (child: ComposerChild) =>
+  (Reflect.get(child.media as object, 'transfers') as Set<unknown>).size;
 const refusal = (code: string) => expect.objectContaining({ type: 'chat_media_refused', code });
 const chunk = () => expect.objectContaining({ type: 'chat_media_fetch_chunk' });
 const accepted = () => expect.objectContaining({ type: 'chat_media_fetch_accepted' });
@@ -151,6 +186,8 @@ describe('announcing', () => {
     async () => {
       const history = new History();
       const image = imageBlock(pngOf(png(8, 8)));
+      history.says('under the longest id');
+      (history.entries[0] as { uuid: string }).uuid = '"'.repeat(200);
       for (let at = 0; at < 40; at++)
         history.user([
           { type: 'tool_result', tool_use_id: '"'.repeat(200), content: [image, image] },
@@ -158,7 +195,9 @@ describe('announcing', () => {
       const { running, child, device } = await start({}, history);
       const client = await connectDirect(running, child, { device, clientCapabilities: ASKS });
       const frames = await client.history();
+      // The relay lane keeps a place for four of them.
       expect(frames.length).toBeGreaterThan(1);
+      expect(frames.length).toBeLessThanOrEqual(4);
       expect(frames.flatMap(({ items }) => items)).toHaveLength(64);
       for (const text of client.texts.filter((each) => each.includes('chat_media_items')))
         expect(Buffer.byteLength(text)).toBeLessThanOrEqual(32768);
@@ -191,6 +230,74 @@ describe('announcing', () => {
     },
     TIMEOUT,
   );
+
+  test(
+    'live: nothing of a session that is hidden from devices',
+    async () => {
+      const { client, child, history } = await connected([]);
+      const add = async (width: number, entries: number) => {
+        const more = new History(history.sessionId);
+        more.step([pngOf(png(width, 1))]);
+        appendFileSync(fileOf(child), more.text);
+        await read(child, entries);
+      };
+      child.hidden.value = true;
+      await add(3, 3);
+      child.hidden.value = false;
+      await add(4, 5);
+      const frames = await client.batch(null);
+      expect(frames.flatMap(({ items }) => items.map(({ width }) => width))).toEqual([4]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a frame that the socket did not take ends the batch with a refusal',
+    async () => {
+      const history = new History();
+      for (let at = 0; at < 70; at++) history.step([pngOf(png(at + 1, 1))]);
+      const { running, child, device } = await start({}, history);
+      const client = await connectDirect(running, child, { device, clientCapabilities: ASKS });
+      const connection = child.adapter.directConnections()[0] as unknown as {
+        sendChatMediaFrame: (message: ChatMediaMessage) => boolean;
+      };
+      const send = connection.sendChatMediaFrame.bind(connection);
+      // As a socket that is full does.
+      connection.sendChatMediaFrame = (message) =>
+        !(message.type === 'chat_media_items' && !message.final) && send(message);
+      const answer = await client.ask({
+        type: 'chat_media_list_request',
+        before: (await loadedRef(client, child)) ?? '',
+      });
+      expect(answer).toEqual(refusal('unavailable'));
+      expect(client.media.map(({ type }) => type)).toEqual([
+        'chat_media_refused', // The load.
+        'chat_media_refused',
+      ]);
+    },
+    TIMEOUT,
+  );
+  /** Loads the history, and gives the newest image of it as the session has it. */
+  async function loadedRef(client: ComposerClient, child: ComposerChild) {
+    const id = crypto.randomUUID();
+    await client.send({
+      type: 'transcript_load_request',
+      id,
+      timestamp: '2026-12-24T12:00:00.000Z',
+      sessionId: child.sessionId,
+    });
+    const answer = () => client.media.find((each) => 'requestId' in each && each.requestId === id);
+    expect(await client.until(answer, 'the end of the load')).toMatchObject({
+      type: 'chat_media_refused',
+      operation: 'chat_media_list_request',
+      code: 'unavailable',
+    });
+    const histories = Reflect.get(child.media as object, 'histories') as Map<
+      string,
+      { loaded?: HarnessMedia }
+    >;
+    return histories.get(child.sessionId)?.loaded?.items.at(-1)?.ref;
+  }
 
   test(
     'an older client gets the frames of today, for a load and live',
@@ -370,10 +477,30 @@ describe('fetching', () => {
       const file = fileOf(child);
       writeFileSync(`${file}.new`, other.text);
       renameSync(`${file}.new`, file);
+      const list = (before: string) => client.ask({ type: 'chat_media_list_request', before });
       expect(await client.beginMedia(ref)).toEqual(refusal('gone'));
+      expect(await list(ref)).toEqual(refusal('gone'));
       const item = (await client.history())[0]?.items[0];
       expect(item?.ref).not.toBe(ref);
       expect((await client.fetchMedia(item as ChatMediaItem)).length).toBe(item?.byteLength ?? 0);
+      expect(await client.beginMedia(ref)).toEqual(refusal('gone'));
+      expect(await list(ref)).toEqual(refusal('gone'));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a history that was written anew in the same file loses its old images with the next load',
+    async () => {
+      const { client, ref, child } = await connected([big()]);
+      const other = new History();
+      other.step([big()]);
+      other.says('and longer than before'.repeat(9));
+      writeFileSync(fileOf(child), other.text);
+      expect((await client.history())[0]?.items[0]?.ref).not.toBe(ref);
+      expect(await client.ask({ type: 'chat_media_list_request', before: ref })).toEqual(
+        refusal('gone'),
+      );
       expect(await client.beginMedia(ref)).toEqual(refusal('gone'));
     },
     TIMEOUT,
@@ -405,6 +532,31 @@ describe('fetching', () => {
       );
       child.hidden.value = false;
       expect(await client.beginMedia(ref)).toEqual(accepted());
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a session that is hidden during a transfer: no other chunk, and no image that waited',
+    async () => {
+      const { client, items, running, child, device } = await connected([big(), big(), big()]);
+      const refs = items.map((item) => item.ref) as [string, string, string];
+      const { transferId } = await client.acceptedMedia(refs[0]);
+      expect(await client.readMedia(transferId, 0)).toEqual(chunk());
+      child.hidden.value = true;
+      expect(await client.readMedia(transferId, 1)).toEqual(refusal('gone'));
+      child.hidden.value = false;
+      expect(await client.readMedia(transferId, 1)).toEqual(refusal('expired'));
+
+      // One image is being read, and another one waits for it.
+      const second = await connectDirect(running, child, { device, clientCapabilities: ASKS });
+      const held = holdReads(child);
+      const answers = [client.beginMedia(refs[1]), second.beginMedia(refs[2])];
+      await client.until(() => held.reads === 1 && openTransfers(child) === 2, 'both');
+      child.hidden.value = true;
+      held.go();
+      expect(await Promise.all(answers)).toEqual([refusal('gone'), refusal('gone')]);
+      expect(held.reads).toBe(1);
     },
     TIMEOUT,
   );
@@ -455,7 +607,14 @@ describe('fetching', () => {
       expect(await client.readMedia(transferId, 0)).toEqual(refusal('malformed'));
       expect(await client.readMedia(transferId, 1)).toEqual(refusal('expired'));
       const again = await client.acceptedMedia(ref);
-      expect(await client.readMedia(again.transferId, 0, 1)).toEqual(refusal('malformed'));
+      const wrong = malformedRead(again.transferId, 0, 1, child.sessionId);
+      await client.raw(JSON.stringify(wrong));
+      const told = () =>
+        client.media.find((each) => 'requestId' in each && each.requestId === wrong.id);
+      expect(await client.until(told, 'the refusal')).toEqual(refusal('malformed'));
+      // That was no read at all. This is one, and not the next one.
+      expect(await client.readMedia(again.transferId, 1)).toEqual(refusal('malformed'));
+      expect(await client.readMedia(again.transferId, 0)).toEqual(refusal('expired'));
       for (const bad of [{ ref: '/etc/passwd' }, { ref, path: '/etc/passwd' }]) {
         const id = crypto.randomUUID();
         await client.raw(
@@ -559,6 +718,45 @@ describe('what is held in memory', () => {
       await later(300_000, async () => {
         await client.until(() => child.mediaLog.includes(ended), 'the end');
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a cancel before the acceptance: no answer, also when the time is over',
+    async () => {
+      const { client, child, ref } = await connected([big()]);
+      const held = holdReads(child);
+      const envelope = { timestamp: '2026-12-24T12:00:00.000Z', sessionId: child.sessionId };
+      const id = crypto.randomUUID() as string;
+      await client.raw(
+        JSON.stringify({
+          type: 'chat_media_fetch_begin',
+          id,
+          ...envelope,
+          binding: child.binding(),
+          ref,
+        }),
+      );
+      await client.until(() => held.reads === 1, 'the read');
+      await client.raw(
+        JSON.stringify({
+          type: 'chat_media_fetch_cancel',
+          id: crypto.randomUUID(),
+          ...envelope,
+          beginId: id,
+        }),
+      );
+      await client.until(() => openTransfers(child) === 0, 'the cancel');
+      await later(301_000, async () => {
+        held.go();
+        // What was allowed after it has its answer.
+        expect(await client.beginMedia(ref)).toEqual(accepted());
+      });
+      expect(client.media.filter((each) => 'requestId' in each && each.requestId === id)).toEqual(
+        [],
+      );
+      expect(child.mediaLog).toEqual(['[Media] cancelled: 0 bytes']);
     },
     TIMEOUT,
   );
@@ -725,28 +923,74 @@ describe('routes', () => {
     return history;
   };
 
-  test.skipIf(!lan)(
-    'plain ws: this computer only',
+  /** A test that cannot try another address says so in its name. */
+  const named = (name: string) => (lan ? name : `${name} (NOT TRIED: no other address here)`);
+  test(
+    named('plain ws: this computer only'),
     async () => {
       const { running, device } = await start({ mode: 'direct', host: '0.0.0.0' }, withImage());
       await expectSome(running, { device });
-      await expectNone(running, { device, host: lan as string });
+      if (lan) await expectNone(running, { device, host: lan });
     },
     TIMEOUT,
   );
 
-  test.skipIf(!lan)(
-    'without authentication: this computer only',
+  test(
+    named('without authentication: this computer only'),
     async () => {
       const { running } = await start(
         { mode: 'no-auth', host: '0.0.0.0', devices: [] },
         withImage(),
       );
       await expectSome(running, {});
-      await expectNone(running, { host: lan as string });
+      if (lan) await expectNone(running, { host: lan });
     },
     TIMEOUT,
   );
+
+  for (const [mode, allowed] of [
+    ['direct', false],
+    ['no-auth', false],
+    ['direct-tls', true],
+  ] as const)
+    test(
+      `${mode}: a connection whose peer has another address gets ${allowed ? 'them' : 'none'}`,
+      async () => {
+        const { running, device, child } = await start(
+          { mode, ...(mode === 'no-auth' && { devices: [] }) },
+          withImage(),
+        );
+        const client = await connectDirect(running, child, {
+          ...(mode !== 'no-auth' && { device }),
+          clientCapabilities: ASKS,
+        });
+        const ref = (await client.history())[0]?.items[0]?.ref ?? '';
+        const [connection] = child.adapter.directConnections();
+        const available = () => child.media?.isAvailable(connection?.id ?? '');
+        expect(available()).toBe(true);
+        // The rule reads the address of the socket. No other computer is needed for that.
+        for (const address of ['192.0.2.7', '::ffff:192.0.2.7', '2001:db8::7', 'localhost']) {
+          Object.defineProperty(connection, 'connectionPeerAddress', {
+            value: address,
+            configurable: true,
+          });
+          expect(available()).toBe(allowed);
+          const answer = await client.beginMedia(ref);
+          expect(answer).toEqual(allowed ? accepted() : refusal('unavailable'));
+          if (answer.type === 'chat_media_fetch_accepted')
+            await client.raw(
+              JSON.stringify({
+                type: 'chat_media_fetch_cancel',
+                id: crypto.randomUUID(),
+                timestamp: '2026-12-24T12:00:00.000Z',
+                sessionId: child.sessionId,
+                beginId: answer.requestId,
+              }),
+            );
+        }
+      },
+      TIMEOUT,
+    );
 
   const capability = (running: ComposerFixture) => ({
     [CAPABILITY_HEADER]: loadOrCreateCapabilityToken(join(running.state, 'capability.key')),
