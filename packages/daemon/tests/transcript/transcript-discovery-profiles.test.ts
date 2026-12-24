@@ -125,34 +125,3 @@ test('duplicate diagnostics have bounded memory', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 20000);
-
-test('reads a projects directory that several profiles link to once', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discovery-linked-'));
-  const logs: string[] = [];
-  configureLogger({ writeLog: (line) => logs.push(line) });
-  try {
-    const primary = path.join(root, 'primary');
-    const project = path.join(primary, '-project');
-    fs.mkdirSync(project, { recursive: true });
-    fs.writeFileSync(
-      path.join(project, 'linked-id.jsonl'),
-      `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' } })}\n`,
-    );
-    const linked = path.join(root, 'linked');
-    fs.symlinkSync(primary, linked);
-    const discovery = new TranscriptDiscovery({
-      projectsDir: primary,
-      profileRoots: () => [{ profile: 'work', projectsDir: linked }],
-    });
-    expect(
-      discovery
-        .discoverProfiledSessions()
-        .map(({ session, profile }) => [session.sessionId, profile]),
-    ).toEqual([['linked-id', undefined]]);
-    // A second read of the same directory would report every ID in it as a duplicate.
-    expect(logs).toEqual([]);
-  } finally {
-    __resetLoggerForTests();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});

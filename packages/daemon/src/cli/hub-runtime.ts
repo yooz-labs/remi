@@ -1730,8 +1730,12 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     logError,
     // Session registrations AND removals change the hub census (#650);
     // collect() only broadcasts on new ports, so the tracker hooks the raw
-    // flush. No-op outside hub mode (tracker is null).
-    onDirChange: hubClientTracker ? () => hubClientTracker.refresh() : undefined,
+    // flush. A session daemon has no tracker and reads the registry instead, which removes the
+    // files of dead siblings: without a client, collect() never gets to do that.
+    onDirChange: () => {
+      if (hubClientTracker) hubClientTracker.refresh();
+      else liveSessionsRegistry.listLive();
+    },
   });
 
   // The session-less hub never runs Claude; only session daemons install the status line.

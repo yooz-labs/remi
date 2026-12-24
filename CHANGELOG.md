@@ -4,7 +4,7 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
-- **High CPU use in every remi process:** Since 0.9.1, building a session list walked every folder in `~/.claude/projects` again for each transcript that it listed, and each session's status change made every remi process build one, also with no client connected. The list now takes one walk, a folder that several profiles link to is read once, and no list is built while nobody is connected.
+- **High CPU use in every remi process:** Since 0.9.1, building a session list walked every folder in `~/.claude/projects` again for each transcript that it listed, and each session's status change made every remi process with a sibling session build one, also with no client connected. The list now takes one walk, and a status change builds none while nobody is connected.
 
 ## [0.9.7] - 2026-12-22
 

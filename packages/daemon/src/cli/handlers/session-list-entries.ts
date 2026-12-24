@@ -53,9 +53,8 @@ export interface SessionListDeps {
    * harness-neutral module imports nothing from `transcript/` (harness-boundary test).
    */
   readonly transcriptDiscovery: {
-    discoverSessions(excludeSessionIds: Set<string>): DiscoverableSession[];
-    /** The same sessions, each with the profile whose root won it, from one scan of the disk. */
-    discoverProfiledSessions?(
+    /** Each session with the profile whose root won it, from one scan of the disk. */
+    discoverProfiledSessions(
       excludeSessionIds: Set<string>,
     ): { readonly session: DiscoverableSession; readonly profile: string | undefined }[];
   };
@@ -322,11 +321,7 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
       );
     }
   }
-  const discovered =
-    transcriptDiscovery.discoverProfiledSessions?.(managedIds) ??
-    transcriptDiscovery
-      .discoverSessions(managedIds)
-      .map((session) => ({ session, profile: undefined }));
+  const discovered = transcriptDiscovery.discoverProfiledSessions(managedIds);
   const external = discovered.flatMap(({ session: entry, profile: transcriptProfile }) => {
     const owner = sessionProfileOwner({ transcriptProfile }, sidecar, profiles);
     if (owner.owner === 'hidden') return [];

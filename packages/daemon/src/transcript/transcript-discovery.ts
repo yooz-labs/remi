@@ -202,15 +202,9 @@ export class TranscriptDiscovery {
     const winners: TranscriptFileInfo[] = [];
     const earlierIds = new Set<string>();
     const rootCounts = new Map<string, number>();
-    const scanned = new Set<string>();
     for (const root of roots) {
       const idsInRoot = new Set<string>();
       try {
-        // Profiles may link to one projects directory. The first root wins every ID in it, so
-        // reading it again could add nothing.
-        const real = fs.realpathSync(root.projectsDir);
-        if (scanned.has(real)) continue;
-        scanned.add(real);
         for (const dirName of fs.readdirSync(root.projectsDir)) {
           const dirPath = path.join(root.projectsDir, dirName);
           try {
