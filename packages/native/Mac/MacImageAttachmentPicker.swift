@@ -708,11 +708,11 @@ private struct MacImageDropOverlay: View {
             RoundedRectangle(cornerRadius: RemiTheme.Radius.card)
                 .fill(reduceTransparency ? AnyShapeStyle(.background.opacity(0.92)) : AnyShapeStyle(.regularMaterial))
             RoundedRectangle(cornerRadius: RemiTheme.Radius.card)
-                .stroke(RemiTheme.Color.attention, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                .stroke(RemiTheme.Color.accentText, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             VStack(spacing: RemiTheme.Spacing.xs) {
                 Image(systemName: "photo.badge.plus")
                     .font(.largeTitle)
-                    .foregroundStyle(RemiTheme.Color.attention)
+                    .foregroundStyle(RemiTheme.Color.accentText)
                     .accessibilityHidden(true)
                 Text("Drop image to stage for Claude")
                     .font(.headline)

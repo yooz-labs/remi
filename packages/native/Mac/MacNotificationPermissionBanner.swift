@@ -1,3 +1,4 @@
+import RemiUI
 import SwiftUI
 
 /// The user chooses whether to request access or open System Settings.
@@ -31,6 +32,7 @@ struct MacNotificationPermissionBanner: View {
             HStack(spacing: 8) {
                 Button(denied ? "Open Notification Settings" : "Enable Notifications", action: onEnable)
                     .buttonStyle(.borderedProminent)
+                    .tint(RemiTheme.Color.accentFill)
                 Button("Not now", action: onDismiss)
             }
         }

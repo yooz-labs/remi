@@ -630,9 +630,6 @@ const registries = createSessionRegistries({
   get visibleLivePorts() {
     return visibleLivePorts;
   },
-  get withReadinessGrant() {
-    return withReadinessGrant;
-  },
   endpoints,
   get delegation() {
     return delegation;
@@ -1272,7 +1269,6 @@ const { hubClientTracker } = createHubCensus({
 
 const {
   scheduleTerminalReadiness,
-  withReadinessGrant,
   publishSessionReadiness,
   publishDownloadReadiness,
   waitForBrowserStartup,

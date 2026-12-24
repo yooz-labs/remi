@@ -53,6 +53,7 @@ import {
 } from '../../src/tunnel/image-staging-service';
 import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storage';
 import { Reservations } from '../../src/tunnel/reservations';
+import { grantLockProcess, revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { findTestPort, pollUntil } from '../integration/hub-test-utils';
 
 const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
@@ -485,7 +486,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
   expect(f.output()).toBe('');
   expect(f.ledger()).toEqual(ledger);
   const beforeRemoval = f.owner.received.length;
-  expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+  revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   // #1305 retires the revoked connection before a malformed hint reaches the service.
   f.owner.socket.send(raw);
   await pollUntil(
@@ -724,7 +725,7 @@ for (const change of [
     const pending = coordinator.handle(f.owner.id, request);
     const observed = Promise.allSettled([earlier, pending]);
     if (change === 'grant') {
-      expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+      revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
       await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
     } else if (change === 'reattach') {
       f.registry.detachConnection(f.owner.id);
@@ -1155,7 +1156,7 @@ test('wrong sequence is terminal; actual cleanup and retained cancellation are c
 test('revoke and regrant do not revive an upload; changed binding retires only the owned partial', async () => {
   const f = await fixture();
   const first = await start(f);
-  expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+  revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
   const revoked = await invoke(
     f.service,
@@ -1541,3 +1542,111 @@ test('image staging shares exact managed storage scope while native owners close
     storage.close();
   }
 });
+
+for (const stage of ['chunk', 'complete'] as const) {
+  test(`a separate writer revokes a captured image upload before ${stage} takes effect`, async () => {
+    const f = await fixture();
+    const { accepted, bytes } = await start(f);
+    const responses: ImageStagingResponse[] = [];
+    const deliver = (response: ImageStagingResponse) => responses.push(response);
+    if (stage === 'complete') {
+      await chunks(f, accepted.transferId, bytes);
+      const completion = f.service.handle(
+        f.owner.id,
+        operation(f, accepted.transferId, 'image_upload_complete'),
+        deliver,
+      );
+      revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
+      await completion;
+    } else {
+      // The chunk's capture and write run in one event-loop turn. Revoke from the
+      // independent process after capture, at entry to the real ownership call.
+      const lock = f.store.withAuthorizationEpochNonblocking.bind(f.store);
+      let revoked = false;
+      f.store.withAuthorizationEpochNonblocking = (...args) => {
+        if (!revoked) {
+          revoked = true;
+          revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
+        }
+        return lock(...args);
+      };
+      try {
+        await f.service.handle(
+          f.owner.id,
+          {
+            type: 'image_upload_chunk',
+            id: generateId(),
+            timestamp: new Date().toISOString(),
+            sessionId: f.sessionId,
+            transferId: accepted.transferId,
+            seq: 0,
+            data: bytes.toString('base64url'),
+          },
+          deliver,
+        );
+        expect(revoked).toBe(true);
+      } finally {
+        Reflect.deleteProperty(f.store, 'withAuthorizationEpochNonblocking');
+      }
+    }
+    // The client is told that it ended, and nothing about why.
+    expect(responses).toMatchObject([{ type: 'image_upload_refused', code: 'unavailable' }]);
+    await f.service.maintain();
+    expect(f.ledger().every((entry) => entry.state === 'settled')).toBe(true);
+  });
+}
+
+for (const event of ['busy', 'reattach', 'close', 'retire'] as const) {
+  test(`an image refusal observes ${event} at delivery`, async () => {
+    const f = await fixture();
+    const { accepted, bytes, request: begin } = await start(f);
+    const holder = await grantLockProcess(join(f.home, 'auth'));
+    const responses: ImageStagingResponse[] = [];
+    const deliver = (response: ImageStagingResponse) => responses.push(response);
+    const chunk = {
+      type: 'image_upload_chunk' as const,
+      id: event === 'busy' ? generateId() : begin.id,
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      transferId: accepted.transferId,
+      seq: 0,
+      data: bytes.subarray(0, 32768).toString('base64url'),
+    };
+    await holder.lock();
+    let pending: Promise<void> | undefined;
+    try {
+      if (event === 'retire') {
+        f.service.refuseMalformed(
+          f.owner.id,
+          {
+            operation: chunk.type,
+            requestId: chunk.id,
+            sessionId: f.sessionId,
+            transferId: chunk.transferId,
+          },
+          deliver,
+        );
+        await f.service.invalidateSession(f.sessionId);
+      } else {
+        pending = f.service.handle(f.owner.id, chunk, deliver);
+        if (event === 'busy') {
+          expect(responses).toMatchObject([{ code: 'busy' }]);
+        } else if (event === 'close') {
+          expect(await f.service.close()).toBe(true);
+        } else {
+          f.registry.detachConnection(f.owner.id);
+          expect(f.registry.attachConnection(f.sessionId, f.owner.id).success).toBe(true);
+        }
+      }
+    } finally {
+      await holder.release();
+      await holder.close();
+      await pending;
+    }
+    if (event === 'busy') expect(responses).toMatchObject([{ code: 'busy' }]);
+    else if (event === 'retire') {
+      await pollUntil(() => responses.length > 0, 1000, 'deferred malformed refusal');
+      expect(responses).toMatchObject([{ code: 'unavailable' }]);
+    } else expect(responses).toMatchObject([{ code: 'unavailable' }]);
+  }, 10_000);
+}

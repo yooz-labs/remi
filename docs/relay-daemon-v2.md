@@ -171,23 +171,22 @@ Direct Connection auth still uses `createChallenge`/`verifyResponse`, and detach
 signed direct `/answer` remains authorized-only and retains its actual handler.
 
 
-## Outbound authority contention (#1224)
+## Relay authority contention (#1999)
 
-A ready peer's semantic send and final encrypted-frame emission recheck its captured
-public key, fingerprint, grant epoch and enrollment epoch under the durable
-identity-store lock. This current check makes exactly one ownership attempt; it
-never waits for another process, reclaims a stale lock, or caches authority. Busy,
-unknown and stale locks refuse as a store fault, preserving the existing distinct
-fault log and peer retirement. The client can reconnect and resync after the
-contention ends. Filesystem calls remain synchronous, so this is not a hard bound
-on storage I/O.
+A full READY peer reads its captured enrollment and grant from the atomic store snapshots.
+A notification-only peer uses one nonwaiting grant-lock attempt because its effective enrollment can move between stores.
+A confirmed revocation ends either peer's channel.
+When authority is temporarily unknown, requests and replies wait in order for up to two seconds.
+A sustained fault ends the channel and a fresh connection can resync once the store recovers.
 
-Writer transactions, lazy admission migrations, secure push subscription effects
-and native-answer commit effects keep their existing blocking lock behavior and
-synchronous check/effect boundary. The change is limited to `isCurrentAuthority`.
-The real child-writer/Hub/Worker/client regression, both Bun versions and causal
-mutation receipts are recorded in
-[the #1224 validation receipt](../.context/issue-1224-authority-contention.md).
+The hub checks authority before assigning a counter and again before releasing a frame.
+On an orderly close, numbered frames can drain while their original authority holds, followed by an authenticated BYE.
+If revoked authority or a timeout prevents a numbered frame from leaving, the hub uses the failure close because a BYE cannot skip the missing counter.
+
+Grant-guarded effects keep the check and effect in one lock transaction.
+Effects that can wait use an asynchronous acquisition with a one-second limit.
+See [ADR 0055](../.context/decisions/0055-grant-authority-checks.md) and
+[the historical #1224 validation receipt](../.context/issue-1224-authority-contention.md).
 
 Focused tests live in `tests/integration/relay-r3*.test.ts` and
 `packages/daemon/tests/answer-results.test.ts`. They use private 0700 HOME/state,

@@ -4,6 +4,12 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
+  Remi reads the phone's permission while other sessions use the file.
+  If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.
+  A longer fault ends the connection, and the phone can reconnect after the store recovers.
+  Taking a device's permission away still ends its connection at once.
+- **Readable in dark (Mac, iPhone and iPad):** "Yes" and Submit on a question card are dark text on solid lime, where they were near black on dark olive. A permission that lasts longer than one time is now neutral, like "No". The question count in the Mac session list has its lime capsule. Checkmarks, the working mark and warning marks have colors that can be seen in light and in dark, and dark surfaces are lighter. What each answer sends is unchanged.
 - **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
   - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
   - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.

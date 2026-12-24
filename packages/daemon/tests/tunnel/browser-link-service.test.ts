@@ -11,6 +11,7 @@ import {
   browserFixture,
   until,
 } from '../helpers/browser-link-service-fixture.ts';
+import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 const fixtures: BrowserFixture[] = [];
 async function fixture() {
   const f = await browserFixture();
@@ -216,7 +217,7 @@ test('revoke/regrant cannot deliver an old URL or selected receipt under the new
   const a = await f.client();
   const request = a.request(1);
   expect((await a.submit(request)).outcome).toBe('selected');
-  await f.trust.removeAuthorizedKey(a.identity.fingerprint);
+  revokeGrantInProcess(f.trust, a.identity.fingerprint);
   await f.trust.addAuthorizedKey(a.identity.publicKeyRaw, 'owned new grant');
   expect(f.service.offer(f.context(), 'https://example.invalid/regrant')).toBe(false);
   const result = await a.submit(request);

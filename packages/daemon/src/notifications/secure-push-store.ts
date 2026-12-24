@@ -9,7 +9,10 @@ import {
 } from '@remi/shared';
 import type { IdentityStore } from '../auth/identity-store.ts';
 import { newAuthorityEpoch } from '../storage/authority-epoch.ts';
-import { withInterprocessFileLock } from '../storage/interprocess-file-lock.ts';
+import {
+  InterprocessFileLockError,
+  withInterprocessFileLock,
+} from '../storage/interprocess-file-lock.ts';
 import {
   NotificationStorageError,
   readNotificationEnrollments,
@@ -31,6 +34,9 @@ export interface SecurePushAuthority {
   readonly authorizationEpoch: string;
   readonly enrollmentEpoch: string;
 }
+export type EnrollmentScope = 'full' | 'notification';
+export type AuthorityVerdict = 'current' | 'revoked' | 'busy' | 'unreadable';
+
 export interface SecurePushSnapshot extends SecurePushAuthority, SecurePushRegistration {
   readonly subscriptionEpoch: string;
 }
@@ -59,6 +65,11 @@ export class SecurePushStore {
       throw new Error('SECURE_PUSH_LEASE_CONFIG');
   }
   captureAuthority(publicKey: string): SecurePushAuthority | null {
+    return this.captureScopedAuthority(publicKey)?.authority ?? null;
+  }
+  captureScopedAuthority(
+    publicKey: string,
+  ): { authority: SecurePushAuthority; scope: EnrollmentScope } | null {
     return this.trust.withAuthorizationEpoch(
       publicKey,
       (authorizationEpoch) => {
@@ -80,12 +91,15 @@ export class SecurePushStore {
           );
           if (!notification) return null;
           activateSecurePushLocked(this.directory);
-          return Object.freeze({
-            publicKey,
-            fingerprint: grant.fingerprint,
-            authorizationEpoch,
-            enrollmentEpoch: notification.enrollmentEpoch,
-          });
+          return {
+            scope: 'notification',
+            authority: Object.freeze({
+              publicKey,
+              fingerprint: grant.fingerprint,
+              authorizationEpoch,
+              enrollmentEpoch: notification.enrollmentEpoch,
+            }),
+          };
         }
         activateSecurePushLocked(this.directory);
         const enrollmentEpoch = enrolled.enrollmentEpoch ?? newAuthorityEpoch();
@@ -94,12 +108,15 @@ export class SecurePushStore {
             this.directory,
             rows.map((row) => (row === enrolled ? { ...enrolled, enrollmentEpoch } : row)),
           );
-        return Object.freeze({
-          publicKey,
-          fingerprint: grant.fingerprint,
-          authorizationEpoch,
-          enrollmentEpoch,
-        });
+        return {
+          scope: 'full',
+          authority: Object.freeze({
+            publicKey,
+            fingerprint: grant.fingerprint,
+            authorizationEpoch,
+            enrollmentEpoch,
+          }),
+        };
       },
       true,
     );
@@ -134,22 +151,20 @@ export class SecurePushStore {
     );
   }
 
-  /**
-   * READY peers keep the same captured generations for their entire channel lifetime.
-   * A store fault (lock contention, an unreadable file) is not a revocation, but it cannot
-   * show the authority is current either, so it answers false like one and, when given,
-   * reports the error to `onFault` so a caller can tell the two apart (#1201).
-   */
-  isCurrentAuthority(authority: SecurePushAuthority, onFault?: (error: unknown) => void): boolean {
+  checkAuthority(authority: SecurePushAuthority, scope: EnrollmentScope): AuthorityVerdict {
     try {
-      return this.trust.withAuthorizationEpochNonblocking(authority.publicKey, (epoch) =>
-        this.isCurrentAuthorityInsideLock(authority, epoch),
-      );
+      const current =
+        scope === 'full'
+          ? this.isCurrentFullAuthority(authority)
+          : this.trust.withAuthorizationEpochNonblocking(authority.publicKey, (epoch) =>
+              this.isCurrentAuthorityInsideLock(authority, epoch),
+            );
+      return current ? 'current' : 'revoked';
     } catch (error) {
-      onFault?.(error);
-      return false;
+      return error instanceof InterprocessFileLockError && error.retryable ? 'busy' : 'unreadable';
     }
   }
+
   /** Pure reads under an already-held authorization lock; never migrates or re-enters it. */
   isCurrentAuthorityInsideLock(authority: SecurePushAuthority, epoch: string | null): boolean {
     return !!epoch && epoch === authority.authorizationEpoch && this.enrollmentCurrent(authority);

@@ -215,6 +215,7 @@ private struct PhoneQuietInboxState: View {
             if canCreateSession {
                 Button("New session", systemImage: "plus.rectangle.on.folder", action: onNewSession)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
                     .controlSize(.large)
             }
         }

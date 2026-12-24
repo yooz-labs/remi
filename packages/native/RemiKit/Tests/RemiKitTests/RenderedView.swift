@@ -11,27 +11,39 @@ import Testing
         let role: String
         /// The label of a control, or the text of a line.
         let text: String
+        /// What a toggle says of its state.
+        let value: String
         let frame: CGRect
         let isEnabled: Bool
         fileprivate let node: NSObject
+
+        @MainActor func press() { _ = node.perform(NSSelectorFromString("accessibilityPerformPress")) }
     }
 
     let size: CGSize
     private let host: NSView
     private let window: NSWindow
 
-    init(_ view: some View, size: CGSize) {
+    init(_ view: some View, size: CGSize, scheme: ColorScheme = .light, contrast: ColorSchemeContrast = .standard) {
         self.size = size
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         // SwiftUI builds its elements only once somebody asks for them.
         NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true, with: "AXEnhancedUserInterface")
         host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
-            .background(Color.white).environment(\.colorScheme, .light))
+            .background(scheme == .dark ? Color.black : Color.white).environment(\.colorScheme, scheme)
+            .environment(\._colorSchemeContrast, contrast))
         host.frame = CGRect(origin: .zero, size: size)
         window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.setFrameOrigin(CGPoint(x: -12000, y: -12000))
+        let name: NSAppearance.Name = switch (scheme == .dark, contrast == .increased) {
+        case (false, false): .aqua
+        case (true, false): .darkAqua
+        case (false, true): .accessibilityHighContrastAqua
+        case (true, true): .accessibilityHighContrastDarkAqua
+        }
+        window.appearance = NSAppearance(named: name)
         window.contentView = host
     }
 
@@ -56,6 +68,7 @@ import Testing
             let own = Element(
                 role: Self.value(node, "accessibilityRole") as? String ?? "",
                 text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
+                value: Self.value(node, "accessibilityValue").map { "\($0)" } ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true, node: node)
             let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
@@ -81,7 +94,12 @@ import Testing
     func pressNow(_ label: String) throws {
         let button = try #require(element(label), "No \(label) in \(elements.map(\.text).filter { !$0.isEmpty })")
         try #require(button.isEnabled, "\(label) is off")
-        _ = button.node.perform(NSSelectorFromString("accessibilityPerformPress"))
+        button.press()
+    }
+
+    /// A place in the view, from its top left, as the frame that an element there would have.
+    func onScreen(_ rect: CGRect) -> CGRect {
+        window.convertToScreen(CGRect(x: rect.minX, y: size.height - rect.maxY, width: rect.width, height: rect.height))
     }
 
     /// The picture, for a person and for the pixel checks.
@@ -89,6 +107,28 @@ import Testing
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         return bitmap
+    }
+
+    /// The contrast between the lightest and the darkest point of `frame`, which for a word on a plain
+    /// fill is the contrast of the word. Inset, so that the edge and what is behind it do not count.
+    /// The picture is in the color space of the display, and a color read from it does not say so, so
+    /// the whole picture is converted first.
+    func contrast(_ picture: NSBitmapImageRep, in frame: CGRect, inset: CGFloat = 6) throws -> Double {
+        let bitmap = try #require(picture.converting(to: .sRGB, renderingIntent: .default))
+        let scale = CGFloat(bitmap.pixelsWide) / size.width
+        let local = window.convertFromScreen(frame).insetBy(dx: inset, dy: inset)
+        let columns = Int(max(0, local.minX) * scale)..<max(Int(max(0, local.minX) * scale), Int(min(size.width, local.maxX) * scale))
+        let top = Int(max(0, size.height - local.maxY) * scale), bottom = Int(min(size.height, size.height - local.minY) * scale)
+        var lightest = 0.0, darkest = 1.0
+        for y in top..<max(top, bottom) {
+            for x in columns {
+                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
+                let luminance = Contrast.luminance(color.redComponent, color.greenComponent, color.blueComponent)
+                lightest = max(lightest, luminance)
+                darkest = min(darkest, luminance)
+            }
+        }
+        return lightest < darkest ? 1 : (lightest + 0.05) / (darkest + 0.05)
     }
 
     /// How many of the sampled points of `frame` (an element's, in screen coordinates) are dark.

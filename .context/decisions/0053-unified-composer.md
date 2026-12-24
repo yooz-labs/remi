@@ -96,7 +96,7 @@ One connection has at most 32 requests that are not answered yet; the next one i
 A new sequence is refused as `unavailable`.
 A sequence that already arrived is never refused for the limit, because its first request may still write:
 it gets the receipt that exists, reduced if the grant lock is busy, and `delivery_unknown` while there is none.
-Requests that arrive together share one wait of 250 ms for the grant lock, and a closed connection waits for it no longer.
+Requests that arrive together share a bound of one second where grant acquisition can wait, and a closed connection waits for it no longer ([ADR 0055](0055-grant-authority-checks.md)).
 
 ### 5. One owner of a staged image
 

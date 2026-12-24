@@ -9,8 +9,10 @@ import type {
 import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
 import type { IdentityStore } from '../auth/identity-store.ts';
 import {
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../auth/relay-chat-authority.ts';
 import type { SessionRuntime, TerminalHandle } from '../harness/types.ts';
 import type { SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store.ts';
@@ -139,17 +141,19 @@ export class TerminalViewService {
     );
   }
 
-  /** Caller holds the original grant lock; this does not acquire it recursively. */
-  private actor(connection: Connection, sessionId: string, epoch: string | null): Authority | null {
+  private actor(
+    connection: Connection,
+    sessionId: string,
+    epoch: string | null,
+    look = false,
+  ): Authority | null {
     const session = this.host.sessions.getSessionForConnection(connection.id);
     // Narrowed first (A3a): a session without a terminal has no capture to resolve, so neither
     // the capture context nor the producer runtime is read for it.
     if (!session || session.sessionId !== sessionId || session.terminal === undefined) return null;
-    const identity = connectionDeviceIdentityInsideLock(
-      connection,
-      epoch,
-      this.host.relayAuthority,
-    );
+    const identity = look
+      ? connectionDeviceIdentity(connection, epoch)
+      : connectionDeviceIdentityInsideLock(connection, epoch, this.host.relayAuthority);
     const attachment = this.host.sessions.getAttachmentToken(connection.id);
     const runtime = this.host.runtimeFor(sessionId);
     const context = this.host.capture.contextFor(sessionId);
@@ -196,19 +200,24 @@ export class TerminalViewService {
       if (heldEpoch !== undefined) {
         return this.actor(connection, session.sessionId, heldEpoch) !== null;
       }
-      return this.grant(
-        key,
-        (epoch) => this.actor(connection, session.sessionId, epoch) !== null,
-        true,
+      const epoch = readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
       );
+      return this.actor(connection, session.sessionId, epoch, true) !== null;
     } catch {
       return false;
     }
   }
 
-  private current(record: Record, epoch: string | null): TerminalViewRefusalCode | null {
+  private current(
+    record: Record,
+    epoch: string | null,
+    look = false,
+  ): TerminalViewRefusalCode | null {
     const a = record.authority;
-    const next = this.actor(a.connection, a.session.sessionId, epoch);
+    const next = this.actor(a.connection, a.session.sessionId, epoch, look);
     if (!next || !sameActor(a, next)) return 'unavailable';
     return sameBinding(a.binding, next.binding) ? null : 'binding_changed';
   }
@@ -368,7 +377,7 @@ export class TerminalViewService {
           }
           this.schedule(record, ingress);
         },
-        true,
+        record === undefined && !connection.structuredChatProxyAuthority,
       );
     } catch (error) {
       if (grantWasBusy(error, grantEntered)) {
@@ -619,13 +628,14 @@ export class TerminalViewService {
 
   private maintain(): void {
     for (const record of this.records.values()) {
-      let grantEntered = false;
       try {
         if (record.state !== 'retired') {
-          const fault = this.grant(record.authority.publicKey, (epoch) => {
-            grantEntered = true;
-            return this.current(record, epoch);
-          });
+          const epoch = readConnectionAuthorizationEpoch(
+            record.authority.connection,
+            this.host.identityStore,
+            this.host.relayAuthority,
+          );
+          const fault = this.current(record, epoch, true);
           if (fault) {
             this.retire(record);
             continue;
@@ -635,8 +645,7 @@ export class TerminalViewService {
             else this.retire(record);
           }
         }
-      } catch (error) {
-        if (grantWasBusy(error, grantEntered)) continue;
+      } catch {
         this.retire(record);
       }
       this.advance(record);

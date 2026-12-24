@@ -225,7 +225,7 @@ const allowed: readonly Allowed[] = [
   },
   {
     file: 'cli/session-launcher.ts',
-    within: 'publishSessionReadiness',
+    within: 'sendReadiness',
     why: 'avoids a second push of a Codex thread id',
     matches: ["current.identity.harness === 'codex'"],
   },
