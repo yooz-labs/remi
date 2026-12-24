@@ -86,6 +86,24 @@ export function loadSettings(): AppSettings {
   return DEFAULT_SETTINGS;
 }
 
+/**
+ * Save what a person changed, and only that: another tab can have changed the rest since this one
+ * read it. Returns the settings as they are now.
+ */
+export function saveSettingsChange(shown: AppSettings, chosen: AppSettings): AppSettings {
+  const changed = Object.fromEntries(
+    Object.entries(chosen).filter(([key, value]) => shown[key as keyof AppSettings] !== value),
+  );
+  const settings: AppSettings = { ...loadSettings(), ...changed };
+  try {
+    localStorage.setItem(LOCALSTORAGE_SETTINGS_KEY, JSON.stringify(settings));
+  } catch (err) {
+    console.warn('Failed to save settings:', err);
+    return chosen;
+  }
+  return settings;
+}
+
 export function applyTheme(theme: AppSettings['theme']) {
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme, prefersDark));

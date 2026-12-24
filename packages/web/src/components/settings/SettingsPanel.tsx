@@ -574,7 +574,7 @@ export function SettingsPanel({
               ))}
             </div>
             <p className="mt-2 text-xs text-[var(--color-text-muted)]">
-              For this browser. After a reload, a message shows only how many images it had.
+              For this browser. Your images show until you reload the page.
             </p>
           </section>
 
