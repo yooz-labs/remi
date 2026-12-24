@@ -22,6 +22,7 @@ import type { SubagentViewRegistry } from '../../api/subagent-view-registry.ts';
 import type {
   Harness,
   HarnessChat,
+  HarnessMedia,
   HistoryEntryOrigin,
   TranscriptFileReader,
 } from '../../harness/types.ts';
@@ -68,6 +69,13 @@ export interface TranscriptHandlerDeps {
    * Same entry ids as when they were first sent, so a client shows each once.
    */
   extraRows?: (connectionId: UUID, sessionId: string) => readonly TranscriptContentMessage[];
+  /** The whole text of a history went out, so its images may be announced (ADR 0054). */
+  onHistoryLoaded?: (
+    connectionId: UUID,
+    sessionId: UUID,
+    requestId: UUID,
+    media: HarnessMedia,
+  ) => void;
   send: SendToConnection;
 }
 
@@ -83,19 +91,136 @@ export type TranscriptHandlers = ReturnType<typeof createTranscriptHandlers>;
 
 const TRANSCRIPT_NOT_FOUND_MESSAGE = "This session's history is not available yet.";
 
+/** Where {@link createHistoryLocator} looks. */
+export type HistoryLocatorDeps = Pick<
+  TranscriptHandlerDeps,
+  | 'isHiddenOwner'
+  | 'transcriptDiscovery'
+  | 'harness'
+  | 'transcriptWatchers'
+  | 'bindingStore'
+  | 'transcriptIndex'
+  | 'subagentViews'
+>;
+
+/**
+ * Which transcript file a history load of a session reads now. `hidden`: a client may not know of
+ * it. `unwritten`: a subagent's file that does not exist yet. The images of a history are served
+ * only from this same file (ADR 0054).
+ */
+export function createHistoryLocator(
+  deps: HistoryLocatorDeps,
+  note: (line: string) => void = log,
+): (sessionId: string) => { readonly filePath: string } | 'hidden' | 'unwritten' | null {
+  const { transcriptDiscovery, harness, transcriptWatchers, bindingStore, transcriptIndex } = deps;
+  const { subagentViews } = deps;
+  return (sessionId) => {
+    if (deps.isHiddenOwner(sessionId)) return 'hidden';
+
+    // First try finding by Claude session ID embedded in the filename.
+    let filePath = transcriptDiscovery.findTranscriptBySessionId(sessionId);
+
+    // If not found by Claude session ID, the request may be using a Remi UUID.
+    // Daemon sessions are identified by Remi UUID, not Claude session ID.
+    // Check if an active watcher exists for this session ID and use its path.
+    if (!filePath) {
+      const activeWatcher = transcriptWatchers.get(sessionId as UUID);
+      if (activeWatcher) {
+        filePath = activeWatcher.filePath;
+        note(`[TranscriptLoad] Resolved Remi UUID ${sessionId} to path via active watcher`);
+      }
+    }
+
+    // Last resort: no live watcher (e.g. a session wedged or torn down mid
+    // rotation). Resolve through the authoritative store binding, which the
+    // rotation handler keeps current (#451), so history loads even when the
+    // streaming watcher is absent rather than failing with NOT_FOUND.
+    if (!filePath) {
+      // A disk hiccup on the binding lookup must not throw out of this void
+      // handler (the client would hang with no response). Fail soft: log and
+      // fall through to the NOT_FOUND path below.
+      try {
+        const boundClaudeId = bindingStore.get(sessionId as UUID)?.claudeSessionId;
+        if (boundClaudeId) {
+          filePath = transcriptDiscovery.findTranscriptBySessionId(boundClaudeId);
+          if (filePath) {
+            note(
+              `[TranscriptLoad] Resolved Remi UUID ${sessionId} to path via store binding ${boundClaudeId.slice(0, 8)}`,
+            );
+          }
+        }
+      } catch (err) {
+        logError(
+          `[TranscriptLoad] binding lookup failed for ${sessionId}; proceeding without store resolution: ${errorToString(err)}`,
+        );
+      }
+    }
+
+    // Durable index fallback (#577): the session was purged from sessions.json
+    // (100-entry cap or 7-day TTL), so bindingStore.get returned null, but the
+    // long-TTL transcript-index still holds its claude id + project path. Search
+    // every discovery root first, then fall back to the primary-root path. This
+    // is what stops the recurring "Transcript for session <id> not found" for an
+    // old-but-still-on-disk session.
+    if (!filePath) {
+      try {
+        const indexed = transcriptIndex.get(sessionId as UUID);
+        if (indexed) {
+          if (deps.isHiddenOwner(indexed.claudeSessionId)) return 'hidden';
+          const candidate =
+            transcriptDiscovery.findTranscriptBySessionId(indexed.claudeSessionId) ??
+            harness.transcriptPath(indexed.projectPath, indexed.claudeSessionId);
+          if (candidate === null) {
+            // The harness names no file for this binding, so there is nothing to load.
+            note(
+              `[TranscriptLoad] Durable index hit for ${sessionId} (claude=${indexed.claudeSessionId.slice(0, 8)}) but the harness has no transcript file`,
+            );
+          } else if (fs.existsSync(candidate)) {
+            filePath = candidate;
+            note(
+              `[TranscriptLoad] Resolved Remi UUID ${sessionId} to path via durable index ${indexed.claudeSessionId.slice(0, 8)}`,
+            );
+          } else {
+            // Indexed but the .jsonl is gone (Claude transcript deleted/moved).
+            // Distinct from "never indexed" so the failure is diagnosable: the
+            // binding survived but the content did not.
+            note(
+              `[TranscriptLoad] Durable index hit for ${sessionId} (claude=${indexed.claudeSessionId.slice(0, 8)}) but transcript is absent on disk: ${candidate}`,
+            );
+          }
+        } else {
+          note(`[TranscriptLoad] No durable index entry for ${sessionId}`);
+        }
+      } catch (err) {
+        logError(
+          `[TranscriptLoad] transcript-index lookup failed for ${sessionId}; proceeding: ${errorToString(err)}`,
+        );
+      }
+    }
+
+    // A subagent view: the client echoes the agent_id back from session_views;
+    // resolve its deterministic <main>/subagents/agent-<id>.jsonl (#499 phase 3).
+    if (!filePath) {
+      const subPath = subagentViews.resolvePath(sessionId);
+      if (subPath) {
+        // The path is derived from the hook, not verified: the subagent may not have written its
+        // first line yet (tapped right after start).
+        if (!fs.existsSync(subPath)) {
+          note(`[TranscriptLoad] Subagent ${sessionId} transcript not written yet: ${subPath}`);
+          return 'unwritten';
+        }
+        filePath = subPath;
+        note(`[TranscriptLoad] Resolved subagent ${sessionId} to ${subPath}`);
+      }
+    }
+
+    return filePath ? { filePath } : null;
+  };
+}
+
 export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
-  const {
-    transcriptDiscovery,
-    harness,
-    transcriptWatchers,
-    bindingStore,
-    transcriptIndex,
-    currentOwnedSession,
-    subagentViews,
-    chatFor,
-    openTranscriptFile,
-    send,
-  } = deps;
+  const { harness, currentOwnedSession, chatFor, openTranscriptFile, send } = deps;
+  const locate = createHistoryLocator(deps);
 
   /**
    * The kept extra rows of one load, merged into its history by creation time (M2): each row goes
@@ -192,6 +317,8 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
       const extra = extras.finish();
       log(`Chat history load complete for ${sessionId}: ${count} messages`);
       send(connectionId, createTranscriptLoadComplete(sessionId, count + extra, requestId));
+      if (chat.media)
+        deps.onHistoryLoaded?.(connectionId, sessionId as UUID, requestId, chat.media);
     })().catch((error: unknown) => {
       if (error instanceof RequesterGone) {
         log(`Chat history load for ${sessionId} stopped: the requester went away`);
@@ -221,114 +348,19 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
         return;
       }
 
-      // First try finding by Claude session ID embedded in the filename.
-      let filePath = transcriptDiscovery.findTranscriptBySessionId(sessionId);
-
-      // If not found by Claude session ID, the request may be using a Remi UUID.
-      // Daemon sessions are identified by Remi UUID, not Claude session ID.
-      // Check if an active watcher exists for this session ID and use its path.
-      if (!filePath) {
-        const activeWatcher = transcriptWatchers.get(sessionId as UUID);
-        if (activeWatcher) {
-          filePath = activeWatcher.filePath;
-          log(`[TranscriptLoad] Resolved Remi UUID ${sessionId} to path via active watcher`);
-        }
+      const located = locate(sessionId);
+      if (located === 'hidden') {
+        notFound(connectionId, sessionId);
+        return;
       }
-
-      // Last resort: no live watcher (e.g. a session wedged or torn down mid
-      // rotation). Resolve through the authoritative store binding, which the
-      // rotation handler keeps current (#451), so history loads even when the
-      // streaming watcher is absent rather than failing with NOT_FOUND.
-      if (!filePath) {
-        // A disk hiccup on the binding lookup must not throw out of this void
-        // handler (the client would hang with no response). Fail soft: log and
-        // fall through to the NOT_FOUND path below.
-        try {
-          const boundClaudeId = bindingStore.get(sessionId as UUID)?.claudeSessionId;
-          if (boundClaudeId) {
-            filePath = transcriptDiscovery.findTranscriptBySessionId(boundClaudeId);
-            if (filePath) {
-              log(
-                `[TranscriptLoad] Resolved Remi UUID ${sessionId} to path via store binding ${boundClaudeId.slice(0, 8)}`,
-              );
-            }
-          }
-        } catch (err) {
-          logError(
-            `[TranscriptLoad] binding lookup failed for ${sessionId}; proceeding without store resolution: ${errorToString(err)}`,
-          );
-        }
+      if (located === 'unwritten') {
+        // Send a plain NOT_FOUND (no current-session redirect, which would wrongly bounce the user
+        // to the main session); the client clears its loaded marker on the error so a re-tap
+        // retries once it's written.
+        send(connectionId, createError('NOT_FOUND', TRANSCRIPT_NOT_FOUND_MESSAGE, { sessionId }));
+        return;
       }
-
-      // Durable index fallback (#577): the session was purged from sessions.json
-      // (100-entry cap or 7-day TTL), so bindingStore.get returned null, but the
-      // long-TTL transcript-index still holds its claude id + project path. Search
-      // every discovery root first, then fall back to the primary-root path. This
-      // is what stops the recurring "Transcript for session <id> not found" for an
-      // old-but-still-on-disk session.
-      if (!filePath) {
-        try {
-          const indexed = transcriptIndex.get(sessionId as UUID);
-          if (indexed) {
-            if (deps.isHiddenOwner(indexed.claudeSessionId)) {
-              notFound(connectionId, sessionId);
-              return;
-            }
-            const candidate =
-              transcriptDiscovery.findTranscriptBySessionId(indexed.claudeSessionId) ??
-              harness.transcriptPath(indexed.projectPath, indexed.claudeSessionId);
-            if (candidate === null) {
-              // The harness names no file for this binding, so there is nothing to load.
-              log(
-                `[TranscriptLoad] Durable index hit for ${sessionId} (claude=${indexed.claudeSessionId.slice(0, 8)}) but the harness has no transcript file`,
-              );
-            } else if (fs.existsSync(candidate)) {
-              filePath = candidate;
-              log(
-                `[TranscriptLoad] Resolved Remi UUID ${sessionId} to path via durable index ${indexed.claudeSessionId.slice(0, 8)}`,
-              );
-            } else {
-              // Indexed but the .jsonl is gone (Claude transcript deleted/moved).
-              // Distinct from "never indexed" so the failure is diagnosable: the
-              // binding survived but the content did not.
-              log(
-                `[TranscriptLoad] Durable index hit for ${sessionId} (claude=${indexed.claudeSessionId.slice(0, 8)}) but transcript is absent on disk: ${candidate}`,
-              );
-            }
-          } else {
-            log(`[TranscriptLoad] No durable index entry for ${sessionId}`);
-          }
-        } catch (err) {
-          logError(
-            `[TranscriptLoad] transcript-index lookup failed for ${sessionId}; proceeding: ${errorToString(err)}`,
-          );
-        }
-      }
-
-      // A subagent view: the client echoes the agent_id back from session_views;
-      // resolve its deterministic <main>/subagents/agent-<id>.jsonl (#499 phase 3).
-      if (!filePath) {
-        const subPath = subagentViews.resolvePath(sessionId);
-        if (subPath) {
-          // The path is derived from the hook, not verified — the subagent may
-          // not have written its first line yet (tapped right after start).
-          // Send a plain NOT_FOUND (no current-session redirect, which would
-          // wrongly bounce the user to the main session); the client clears its
-          // loaded marker on the error so a re-tap retries once it's written.
-          if (!fs.existsSync(subPath)) {
-            log(`[TranscriptLoad] Subagent ${sessionId} transcript not written yet: ${subPath}`);
-            send(
-              connectionId,
-              createError('NOT_FOUND', TRANSCRIPT_NOT_FOUND_MESSAGE, { sessionId }),
-            );
-            return;
-          }
-          filePath = subPath;
-          log(`[TranscriptLoad] Resolved subagent ${sessionId} to ${subPath}`);
-        }
-      }
-
-      if (!filePath) {
+      if (!located) {
         // Don't dead-end: tell the client the daemon's current authoritative
         // session so it can re-bind + re-fetch instead of getting stuck on a
         // stale id (the "Transcript for session X not found" screenshot) (#499).
@@ -338,8 +370,8 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
 
       try {
         const fileChat =
-          openTranscriptFile?.(sessionId as UUID, filePath) ??
-          harness.openTranscriptChat?.(sessionId as UUID, filePath);
+          openTranscriptFile?.(sessionId as UUID, located.filePath) ??
+          harness.openTranscriptChat?.(sessionId as UUID, located.filePath);
         if (!fileChat) throw new Error('No transcript file reader is configured.');
         loadFromChat(fileChat, connectionId, sessionId, requestId);
       } catch (error) {

@@ -17,6 +17,8 @@
  */
 
 import type {
+  ChatMediaItem,
+  ChatMediaType,
   CompactResultCode,
   CompactResultOutcome,
   ProtocolMessage,
@@ -121,6 +123,26 @@ export interface HistoryEntryOrigin {
   readonly timed: boolean;
 }
 
+/** The bytes of one image as the history has them, not checked, or why there are none. */
+export type HarnessMediaRead =
+  | { readonly bytes: Uint8Array; readonly mediaType: ChatMediaType }
+  | 'gone'
+  | 'unsupported'
+  | 'too_large';
+
+/**
+ * The images in one reading of a session's history (ADR 0054): what each entry has, and the bytes
+ * of one. A `ref` is the harness's own; `read` finds it only in this history and never as a path.
+ */
+export interface HarnessMedia {
+  /** The transcript file, if there is one. This counts only while a history load reads the same. */
+  readonly filePath?: string;
+  /** Oldest first. It grows while the history is read, and with a live session. */
+  readonly items: readonly ChatMediaItem[];
+  item(ref: string): ChatMediaItem | undefined;
+  read(ref: string): Promise<HarnessMediaRead>;
+}
+
 /** History from a harness's session or transcript file. The harness sends live updates separately. */
 export interface HarnessChat {
   /**
@@ -131,6 +153,8 @@ export interface HarnessChat {
   readHistory(
     emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
   ): Promise<number>;
+  /** The images of that history, complete once `readHistory` has returned. Absent: none are served. */
+  readonly media?: HarnessMedia;
 }
 
 export type TranscriptFileReader = (sessionId: UUID, filePath: string) => HarnessChat;

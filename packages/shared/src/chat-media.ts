@@ -291,6 +291,13 @@ export type ChatMediaIngress =
   | { readonly kind: 'request'; readonly request: ChatMediaRequest }
   | { readonly kind: 'malformed'; readonly correlation: ChatMediaCorrelation };
 
+/** What a refusal of this request needs. */
+export function chatMediaCorrelation(ingress: ChatMediaIngress): ChatMediaCorrelation {
+  if (ingress.kind === 'malformed') return ingress.correlation;
+  const { type: operation, id: requestId, sessionId } = ingress.request;
+  return { operation, requestId, sessionId };
+}
+
 /** Null when the frame cannot be answered: no request, or an envelope that names none. */
 export function decodeChatMediaIngress(input: string | Uint8Array): ChatMediaIngress | null {
   try {

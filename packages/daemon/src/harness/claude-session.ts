@@ -133,6 +133,8 @@ export interface ClaudeLaunchDeps {
   dismissTurnFailed: (sessionId: UUID) => void;
   /** Confirms a sent chat message when Claude reports the prompt it typed (#1818). */
   chatAcceptance?: HookBridgeDeps['chatAcceptance'];
+  /** The images that the live transcript brings (ADR 0054). */
+  onMedia?: HookBridgeDeps['onMedia'];
   /** `[prompts]` config, which picks the permission hold policy; read at each launch. */
   prompts: () => Pick<PromptsConfig, 'hold_seconds' | 'daemon_hold_seconds'>;
   /** The daemon's hook server, or null: read at launch and again at every PTY event. */
@@ -488,6 +490,7 @@ export async function createClaudeSession(
               ...(summary !== undefined && { summary }),
             });
           },
+          ...(deps.onMedia && { onMedia: deps.onMedia }),
           chatAcceptance: {
             promptSubmitted: (sid, prompt) => chatAcceptance?.promptSubmitted(sid, prompt) ?? false,
             queuedCommand: (...command) => {

@@ -1,11 +1,17 @@
 import type { UUID } from '@remi/shared';
 import { MessageAPI } from '../api/message-api.ts';
 import { logError } from '../cli/logger.ts';
-import { TranscriptMessageBridge, TranscriptWatcher } from '../transcript/index.ts';
+import {
+  TranscriptMedia,
+  TranscriptMessageBridge,
+  TranscriptWatcher,
+} from '../transcript/index.ts';
 import type { HarnessChat } from './types.ts';
 
 export function createClaudeTranscriptChat(sessionId: UUID, filePath: string): HarnessChat {
+  const media = new TranscriptMedia(filePath);
   return {
+    media,
     async readHistory(emit) {
       const messageApi = new MessageAPI({ sessionId });
       let count = 0;
@@ -14,6 +20,7 @@ export function createClaudeTranscriptChat(sessionId: UUID, filePath: string): H
         onTranscriptContent(message) {
           try {
             emit(message);
+            media.shown(message.entryUuid);
             count++;
           } catch (error) {
             aborted = { error };
@@ -24,8 +31,14 @@ export function createClaudeTranscriptChat(sessionId: UUID, filePath: string): H
       const watcher = new TranscriptWatcher(
         { filePath, readExisting: true, pollIntervalMs: 0 },
         {
-          onAssistantMessage: (entry) => bridge.handleAssistantEntry(entry),
-          onUserMessage: (entry) => bridge.handleUserEntry(entry),
+          onAssistantMessage: (entry, line) => {
+            media.add(entry, line);
+            bridge.handleAssistantEntry(entry);
+          },
+          onUserMessage: (entry, _live, line) => {
+            media.add(entry, line);
+            bridge.handleUserEntry(entry);
+          },
           onError(error) {
             // The watcher reports a callback throw here without its details. Propagate the original
             // error through its error callback so replay stops before the next entry.

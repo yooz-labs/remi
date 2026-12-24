@@ -1,4 +1,4 @@
-import { UNIFIED_COMPOSER_CAPABILITY } from '@remi/shared';
+import { CHAT_MEDIA_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY } from '@remi/shared';
 
 /**
  * The base capabilities this daemon lists on every `hello_ack` (#1237, ADR 0035).
@@ -31,7 +31,12 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
 ];
 
 /** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
-export const HUB_CAPABILITIES: readonly string[] = ['profile_status', 'terminal_view_relay'];
+export const HUB_CAPABILITIES: readonly string[] = [
+  'profile_status',
+  'terminal_view_relay',
+  // The hub has no image. It carries the frames of a session behind it (ADR 0054).
+  CHAT_MEDIA_CAPABILITY,
+];
 
 /**
  * Hub capabilities listed per connection, never on every hello (#1805, ADR 0052): `config` (the

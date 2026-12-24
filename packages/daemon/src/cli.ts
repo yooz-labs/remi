@@ -15,7 +15,7 @@ import {
   type UUID,
   createRemiStatus,
 } from '@remi/shared';
-import { AdapterRegistry } from './adapters/index.ts';
+import { AdapterRegistry, WebSocketAdapter } from './adapters/index.ts';
 import { type ParsedArgs, parseArgs } from './cli/arg-parser.ts';
 import { HUB_ROUTE_CAPABILITIES } from './cli/capabilities.ts';
 import { createDelegationRuntime, createSubagentHub } from './cli/delegation-runtime.ts';
@@ -27,7 +27,9 @@ import {
 } from './cli/handlers/input-events.ts';
 import { createPtyMessageFanout } from './cli/handlers/pty-message-fanout.ts';
 import {
+  type HistoryLocatorDeps,
   type TranscriptHandlers,
+  createHistoryLocator,
   createTranscriptHandlers,
 } from './cli/handlers/transcript-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
@@ -64,6 +66,7 @@ import {
   createSessionEndpoints,
   createSessionManagement,
   createSharedEvents,
+  servesChatMedia,
 } from './cli/session-endpoints.ts';
 import {
   createReadinessPublisher,
@@ -124,6 +127,7 @@ import {
   noAdapterRefusal,
 } from './harness/registry.ts';
 import { ForeignSessionEscalator } from './hooks/index.ts';
+import { ChatMediaService } from './media/service.ts';
 import { makeIsHiddenSessionOwner } from './profiles/session-owner.ts';
 import { sweepSessionUsage } from './profiles/session-usage-sweep.ts';
 import { AmbiguousSessionIdentityError, isClaudeRecord } from './session/index.ts';
@@ -1112,6 +1116,7 @@ function createClaudeHarness(): ClaudeHarness {
     pushTurnFailed: turnFailedRoutes.push,
     dismissTurnFailed: turnFailedRoutes.dismiss,
     chatAcceptance,
+    onMedia: (...news) => endpoints.chatMediaService?.live(...news),
     prompts: () => remiConfig.prompts,
     hookServer: () => hooks.hookServer,
     currentPort: () => network.PORT,
@@ -1202,7 +1207,7 @@ const { currentOwnedSession, createSessionHandlers_, recentRepositoryStore, sess
     endpoints,
   });
 
-const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
+const historySources: HistoryLocatorDeps = {
   isHiddenOwner: makeIsHiddenSessionOwner({ sessionStore, discovery: transcriptDiscovery }, () => ({
     profiles: remotePolicy.profiles(),
     sidecar: remotePolicy.sidecar(),
@@ -1212,8 +1217,11 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
   transcriptWatchers,
   bindingStore,
   transcriptIndex,
-  currentOwnedSession,
   subagentViews,
+};
+const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
+  ...historySources,
+  currentOwnedSession,
   // A harness that reads its own history (Codex's app-server, #1180) answers a transcript load
   // itself; Claude's sessions have no chat and take the transcript-file path.
   chatFor: (sessionId) => harnessSessions.get(sessionId)?.chat,
@@ -1221,6 +1229,7 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
     claudeHarness.openTranscriptChat(sessionId, filePath),
   // M2: a delegated worker's kept agent rows, for an opted-in requester of its history.
   extraRows: (id, sessionId) => subagentBoard.agentRowsFor(id, sessionId),
+  onHistoryLoaded: (...history) => endpoints.chatMediaService?.loaded(...history),
   send: sendToConnection,
 });
 
@@ -1393,6 +1402,26 @@ const {
   localRelayControl,
   relayIdentity,
 } = networkIdentity;
+
+if (servesChatMedia(harnessId, serveMode)) {
+  const locate = createHistoryLocator(historySources, () => {});
+  endpoints.chatMediaService = new ChatMediaService({
+    authEnabled,
+    identityStore: relayTrust,
+    relayAuthority: relayChildAuthority,
+    sessions: sessionRegistry,
+    bindings: bindingStore,
+    directAdapter: () => {
+      const adapter = registry.getAdapter('websocket');
+      return adapter instanceof WebSocketAdapter ? adapter : undefined;
+    },
+    reads: (sessionId, { filePath }) => {
+      const located = locate(sessionId);
+      return typeof located === 'object' && located !== null && located.filePath === filePath;
+    },
+    log,
+  });
+}
 
 await ensureLocalHub({
   cliDaemonMode,

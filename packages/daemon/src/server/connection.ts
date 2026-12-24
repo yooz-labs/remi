@@ -16,6 +16,7 @@
 import {
   MessageIdTracker,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
+  chatMediaCorrelation,
   createAck,
   createAnswerResult,
   createAuthResult,
@@ -30,15 +31,18 @@ import {
   createSecurePushRegisterResponse,
   createSecurePushUnregisterResponse,
   createSubagentControlResult,
+  decodeChatMediaIngress,
   decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageInsertionIngress,
   decodeImageStagingIngress,
   decodeStructuredChatFrame,
   deserialize,
+  encodeChatMediaFrame,
   extractImageInsertionRefusalCorrelation,
   extractImageStagingRefusalCorrelation,
   generateId,
+  isChatMediaCandidate,
   isComposerCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
@@ -55,6 +59,7 @@ import type {
   AnswerMessage,
   AuthResponseMessage,
   BulletExpandRequestMessage,
+  ChatMediaResponse,
   CompactRequestMessage,
   ComposerSubmitOutcome,
   ConfigReadRequestMessage,
@@ -408,6 +413,10 @@ export class Connection {
       this.handleTerminalViewFrame(data);
       return;
     }
+    if (isChatMediaCandidate(data)) {
+      this.handleChatMediaFrame(data);
+      return;
+    }
     if (isFileDownloadCandidate(data)) {
       this.handleFileDownloadFrame(data);
       return;
@@ -688,6 +697,52 @@ export class Connection {
     } catch {
       this.close('File download unavailable');
     }
+  }
+
+  /** ADR 0054. A frame that cannot be answered ends the connection, as in ADR 0045. */
+  handleChatMediaFrame(data: string | Uint8Array): void {
+    if (!this.checkAuthorization()) return;
+    if (this.state === 'authenticating') {
+      // Still challenged: nothing of the frame is read.
+      this.sendError('AUTH_REQUIRED', 'Authentication required before other messages');
+      return;
+    }
+    const ingress = decodeChatMediaIngress(data);
+    if (!ingress || !this.isConnected) {
+      this.close('Invalid chat media frame');
+      return;
+    }
+    this.missedPongs = 0;
+    if (!this.events.onChatMedia) {
+      const { sessionId, requestId, operation } = chatMediaCorrelation(ingress);
+      this.sendChatMediaFrame({
+        type: 'chat_media_refused',
+        id: generateId(),
+        timestamp: now(),
+        sessionId,
+        requestId,
+        operation,
+        code: 'unavailable',
+      });
+      return;
+    }
+    try {
+      const pending = this.events.onChatMedia(ingress);
+      if (pending) void pending.catch(() => this.close('Chat media unavailable'));
+    } catch {
+      this.close('Chat media unavailable');
+    }
+  }
+
+  /**
+   * Whether the socket took the frame. A chunk needs an empty one: it never lengthens a queue that
+   * an answer would have to wait in, and the client asks for it again.
+   */
+  sendChatMediaFrame(message: ChatMediaResponse): boolean {
+    if (!this.isConnected || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (message.type === 'chat_media_fetch_chunk' && this.ws.getBufferedAmount?.() !== 0)
+      return false;
+    return this.ws.send(encodeChatMediaFrame(message)) !== 0;
   }
 
   /** No generic ACK/error or approval-connection close for optional terminal pressure. */

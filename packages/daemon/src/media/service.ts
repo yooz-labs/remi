@@ -1,0 +1,532 @@
+/**
+ * The images of a session's chat history (ADR 0054): who learns of them, and who gets their bytes.
+ * The session's harness knows where an image is. This service keeps no path and writes no file.
+ */
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import {
+  CHAT_MEDIA_CAPABILITY,
+  CHAT_MEDIA_LIMITS,
+  type ChatMediaCorrelation,
+  type ChatMediaFetchBegin,
+  type ChatMediaFetchRead,
+  type ChatMediaIngress,
+  type ChatMediaItem,
+  type ChatMediaItems,
+  type ChatMediaListRequest,
+  type ChatMediaRefusalCode,
+  type UUID,
+  chatMediaCorrelation,
+} from '@remi/shared';
+import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
+import type { IdentityStore } from '../auth/identity-store.ts';
+import {
+  type ConnectionDeviceIdentity,
+  connectionDeviceIdentityInsideLock,
+  connectionDeviceKey,
+} from '../auth/relay-chat-authority.ts';
+import type { HarnessMedia, SessionRuntime } from '../harness/types.ts';
+import type { SecurePushStore } from '../notifications/secure-push-store.ts';
+import type { Connection } from '../server/connection.ts';
+import { isLoopbackAddress } from '../server/peer-helpers.ts';
+import type { SessionBindingStore } from '../session/session-binding-store.ts';
+import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
+import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
+import { imageHeader } from './image-header.ts';
+
+const TOTAL_MS = 300_000;
+const IDLE_MS = 30_000;
+const DEVICE_TRANSFERS = 2;
+const PROCESS_TRANSFERS = 8;
+const PROCESS_BYTES = 64 * 1024 * 1024;
+/** What a frame of items needs beside its items. */
+const ITEMS_ENVELOPE_BYTES = 512;
+
+export interface ChatMediaServiceHost {
+  /** The daemon's own setting. That a connection has no authenticator never says so. */
+  readonly authEnabled: boolean;
+  readonly identityStore: IdentityStore;
+  readonly relayAuthority?: SecurePushStore;
+  readonly sessions: SessionRegistry;
+  readonly bindings: SessionBindingStore;
+  readonly directAdapter: () => WebSocketAdapter | undefined;
+  /** Whether a history load of this session, by a client, would read this history now. */
+  readonly reads: (sessionId: UUID, media: HarnessMedia) => boolean;
+  readonly log: (line: string) => void;
+}
+
+/** `signed`: a device over its own socket. `relay`: a hub's proved child socket. `local`: no auth. */
+type Route = 'signed' | 'relay' | 'local';
+
+interface Owner {
+  readonly connection: Connection;
+  readonly route: Route;
+  /** Null only on `local`. */
+  readonly device: ConnectionDeviceIdentity | null;
+  readonly grant: string | null;
+  readonly session: ManagedSession;
+  readonly runtime: SessionRuntime;
+  readonly attachment: object;
+  readonly harness: string;
+  readonly harnessSessionId: string;
+}
+
+interface Transfer {
+  readonly beginId: string;
+  readonly owner: Owner;
+  readonly byteLength: number;
+  readonly until: number;
+  idleUntil: number;
+  /** Set together, once the image was read and checked. */
+  id: string | null;
+  bytes: Uint8Array | null;
+  sequence: number;
+  sent: number;
+}
+
+/** The newest reading of a session's history, and what its live watcher has read. */
+interface Histories {
+  loaded?: HarnessMedia;
+  live?: HarnessMedia;
+}
+
+const isCode = (value: unknown): value is ChatMediaRefusalCode => typeof value === 'string';
+const deviceOf = ({ device }: Owner): string => device?.publicKey ?? 'local';
+const envelope = (sessionId: string) => ({
+  id: randomUUID() as string,
+  timestamp: new Date().toISOString(),
+  sessionId,
+});
+
+export class ChatMediaService {
+  private readonly histories = new Map<UUID, Histories>();
+  private readonly transfers = new Set<Transfer>();
+  /** One image is read and decoded at a time. At most {@link PROCESS_TRANSFERS} wait here. */
+  private reading: Promise<unknown> = Promise.resolve();
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private closed = false;
+
+  constructor(private readonly host: ChatMediaServiceHost) {}
+
+  // --- Who --------------------------------------------------------------------------------------
+
+  private connection(id: UUID): Connection | null {
+    const adapter = this.host.directAdapter();
+    const connection = adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : null;
+    return !this.closed && connection?.isConnected ? connection : null;
+  }
+
+  /** Facts of the upgrade alone: another computer needs a device key, and TLS or the relay. */
+  private route(connection: Connection): Route | null {
+    // Only a capability-proved loopback upgrade carries this descriptor.
+    if (connection.structuredChatProxyAuthority) return 'relay';
+    const peer = connection.connectionPeerAddress;
+    const loopback = peer !== null && isIP(peer) !== 0 && isLoopbackAddress(peer);
+    if (!this.host.authEnabled) return loopback ? 'local' : null;
+    const secure = loopback || connection.connectionListenerTransport === 'public-tls';
+    return secure && connectionDeviceKey(connection) ? 'signed' : null;
+  }
+
+  /**
+   * Whether a connection may ask at all. It takes no lock, so that a busy one never hides the
+   * capability. The device's grant decides about each request.
+   */
+  isAvailable(id: UUID): boolean {
+    const connection = this.connection(id);
+    return connection !== null && this.route(connection) !== null;
+  }
+
+  /** Inside the device's grant lock, except on `local`, which has none. */
+  private owner(connection: Connection, sessionId: string, grant: string | null): Owner | null {
+    const route = this.connection(connection.id) === connection ? this.route(connection) : null;
+    if (!route) return null;
+    const device =
+      route === 'local'
+        ? null
+        : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
+    const session = this.host.sessions.getSessionForConnection(connection.id);
+    const attachment = this.host.sessions.getAttachmentToken(connection.id);
+    if (
+      (route !== 'local' && !device) ||
+      !session ||
+      !attachment ||
+      session.sessionId !== sessionId ||
+      !session.runtime.isRunning
+    )
+      return null;
+    const binding = this.host.bindings.getIdentity(session.sessionId);
+    if (!binding?.harnessSessionId) return null;
+    const { harness, harnessSessionId } = binding;
+    const { runtime } = session;
+    return {
+      connection,
+      route,
+      device,
+      grant,
+      session,
+      runtime,
+      attachment,
+      harness,
+      harnessSessionId,
+    };
+  }
+
+  /** Runs `effect` with the present owner, in one synchronous step under the grant lock. */
+  private withOwner<T>(
+    connection: Connection,
+    sessionId: string,
+    effect: (owner: Owner) => T,
+    migrate = false,
+  ): T | ChatMediaRefusalCode {
+    let entered = false;
+    const step = (grant: string | null) => {
+      entered = true;
+      const owner = this.owner(connection, sessionId, grant);
+      return owner ? effect(owner) : 'unavailable';
+    };
+    const key = connectionDeviceKey(connection);
+    try {
+      return key === null
+        ? step(null)
+        : this.host.identityStore.withAuthorizationEpochNonblocking(key, step, migrate);
+    } catch (error) {
+      // Another process holds the lock for a moment. That takes no permission away (#1999).
+      const busy = !entered && error instanceof InterprocessFileLockError && error.retryable;
+      return busy ? 'busy' : 'unavailable';
+    }
+  }
+
+  /** Runs `effect` while the transfer's own owner is unchanged. */
+  private whileOwned<T>({ owner }: Transfer, effect: () => T): T | ChatMediaRefusalCode {
+    return this.withOwner(owner.connection, owner.session.sessionId, (now) => {
+      const same =
+        now.route === owner.route &&
+        now.grant === owner.grant &&
+        now.device?.publicKey === owner.device?.publicKey &&
+        now.device?.fingerprint === owner.device?.fingerprint &&
+        now.device?.proxy === owner.device?.proxy &&
+        now.session === owner.session &&
+        now.runtime === owner.runtime &&
+        now.attachment === owner.attachment;
+      if (!same) return 'unavailable';
+      // Another conversation: a history load would not read this image any more.
+      return now.harness === owner.harness && now.harnessSessionId === owner.harnessSessionId
+        ? effect()
+        : 'gone';
+    });
+  }
+
+  // --- What there is ----------------------------------------------------------------------------
+
+  private reads(sessionId: UUID, media: HarnessMedia): boolean {
+    try {
+      return this.host.reads(sessionId, media);
+    } catch {
+      return false; // Whether a client may see the session could not be read.
+    }
+  }
+
+  private find(sessionId: UUID, ref: string): { media: HarnessMedia; item: ChatMediaItem } | null {
+    const { loaded, live } = this.histories.get(sessionId) ?? {};
+    for (const media of [loaded, live]) {
+      const item = media?.item(ref);
+      if (media && item && this.reads(sessionId, media)) return { media, item };
+    }
+    return null;
+  }
+
+  /** Whether this connection gets announcements. It is as open as the text of the same history. */
+  private listener(id: UUID, sessionId: string): Connection | null {
+    const connection = this.connection(id);
+    return connection?.connectionClientCapabilities.includes(CHAT_MEDIA_CAPABILITY) &&
+      this.route(connection) &&
+      this.host.sessions.getSessionForConnection(id)?.sessionId === sessionId
+      ? connection
+      : null;
+  }
+
+  /** A client has the whole text of this history now. */
+  loaded(id: UUID, sessionId: UUID, requestId: string, media: HarnessMedia): void {
+    const connection = this.listener(id, sessionId);
+    if (!connection || !this.reads(sessionId, media)) return;
+    this.histories.set(sessionId, { ...this.histories.get(sessionId), loaded: media });
+    this.announce(connection, sessionId, requestId, media.items);
+  }
+
+  /** The live history got these entries, and their text went out. */
+  live(sessionId: UUID, media: HarnessMedia, items: readonly ChatMediaItem[]): void {
+    const session = this.host.sessions.getSession(sessionId);
+    if (this.closed || !session) return;
+    this.histories.set(sessionId, { ...this.histories.get(sessionId), live: media });
+    for (const id of session.attachedConnections) {
+      const connection = this.listener(id, sessionId);
+      if (connection) this.announce(connection, sessionId, null, items);
+    }
+  }
+
+  /** The newest items of `items`, in frames that hold what a frame may. */
+  private announce(
+    connection: Connection,
+    sessionId: string,
+    requestId: string | null,
+    items: readonly ChatMediaItem[],
+  ): void {
+    const batch = items.slice(-CHAT_MEDIA_LIMITS.itemsPerBatch);
+    const pages: ChatMediaItem[][] = [[]];
+    let bytes = ITEMS_ENVELOPE_BYTES;
+    for (const item of batch.reverse()) {
+      const size = Buffer.byteLength(JSON.stringify(item)) + 1;
+      let page = pages.at(-1) as ChatMediaItem[];
+      if (
+        page.length === CHAT_MEDIA_LIMITS.itemsPerFrame ||
+        bytes + size > CHAT_MEDIA_LIMITS.itemsBytes
+      ) {
+        page = [];
+        pages.push(page);
+        bytes = ITEMS_ENVELOPE_BYTES;
+      }
+      page.unshift(item);
+      bytes += size;
+    }
+    pages.forEach((page, at) => {
+      const final = at === pages.length - 1;
+      const message: ChatMediaItems = {
+        type: 'chat_media_items',
+        ...envelope(sessionId),
+        requestId,
+        items: page,
+        final,
+        more: final && items.length > batch.length,
+      };
+      connection.sendChatMediaFrame(message);
+    });
+  }
+
+  // --- Requests ---------------------------------------------------------------------------------
+
+  async handle(id: UUID, ingress: ChatMediaIngress): Promise<void> {
+    const connection = this.connection(id);
+    if (!connection) return;
+    const correlation = chatMediaCorrelation(ingress);
+    if (ingress.kind === 'malformed') {
+      this.refuse(connection, correlation, 'malformed');
+      return;
+    }
+    const { request } = ingress;
+    let refusal: ChatMediaRefusalCode | null = null;
+    switch (request.type) {
+      case 'chat_media_fetch_cancel':
+        for (const transfer of this.transfers)
+          if (transfer.owner.connection === connection && transfer.beginId === request.beginId)
+            this.end(transfer, 'cancelled');
+        break;
+      case 'chat_media_list_request':
+        refusal = this.list(connection, request);
+        break;
+      case 'chat_media_fetch_begin':
+        refusal = await this.begin(connection, request);
+        break;
+      case 'chat_media_fetch_read':
+        refusal = this.read(connection, request);
+        break;
+    }
+    if (refusal) this.refuse(connection, correlation, refusal);
+  }
+
+  private refuse(
+    connection: Connection,
+    { operation, requestId, sessionId }: ChatMediaCorrelation,
+    code: ChatMediaRefusalCode,
+  ): void {
+    this.host.log(`[Media] refused: ${code}`);
+    connection.sendChatMediaFrame({
+      type: 'chat_media_refused',
+      ...envelope(sessionId),
+      requestId,
+      operation,
+      code,
+    });
+  }
+
+  private list(connection: Connection, request: ChatMediaListRequest): ChatMediaRefusalCode | null {
+    const owner = this.withOwner(connection, request.sessionId, (now) => now, true);
+    if (isCode(owner)) return owner;
+    const { sessionId } = owner.session;
+    const found = this.find(sessionId, request.before);
+    if (!found) return 'gone';
+    const { items } = found.media;
+    this.announce(connection, sessionId, request.id, items.slice(0, items.indexOf(found.item)));
+    return null;
+  }
+
+  private async begin(
+    connection: Connection,
+    request: ChatMediaFetchBegin,
+  ): Promise<ChatMediaRefusalCode | null> {
+    const owner = this.withOwner(connection, request.sessionId, (now) => now, true);
+    if (isCode(owner)) return owner;
+    const { harness, harnessSessionId } = request.binding;
+    if (harness !== owner.harness || harnessSessionId !== owner.harnessSessionId) return 'gone';
+    const found = this.find(owner.session.sessionId, request.ref);
+    if (!found) return 'gone';
+    const { byteLength } = found.item;
+    if (byteLength > CHAT_MEDIA_LIMITS.imageBytes) return 'too_large';
+
+    const open = [...this.transfers];
+    const held = open.reduce((sum, each) => sum + each.byteLength, 0);
+    if (
+      open.length >= PROCESS_TRANSFERS ||
+      held + byteLength > PROCESS_BYTES ||
+      open.filter((each) => deviceOf(each.owner) === deviceOf(owner)).length >= DEVICE_TRANSFERS ||
+      open.some(
+        (each) =>
+          each.owner.connection === connection &&
+          (owner.route === 'relay' || each.beginId === request.id),
+      )
+    )
+      return 'busy';
+
+    const until = performance.now() + TOTAL_MS;
+    const transfer: Transfer = {
+      beginId: request.id,
+      owner,
+      byteLength,
+      until,
+      idleUntil: until,
+      id: null,
+      bytes: null,
+      sequence: 0,
+      sent: 0,
+    };
+    this.transfers.add(transfer);
+    this.timer ??= setInterval(() => this.maintain(), 1000).unref();
+    const read = this.reading.then(() =>
+      this.transfers.has(transfer) ? found.media.read(request.ref) : 'gone',
+    );
+    this.reading = read.catch(() => {});
+    const image = await read.catch(() => 'unavailable' as const);
+    // Cancelled, or its connection or session has ended: nobody waits for an answer.
+    if (!this.transfers.has(transfer)) return performance.now() >= until ? 'expired' : null;
+    const refusal = isCode(image) ? image : this.accept(transfer, request, image.bytes, image);
+    if (refusal) this.end(transfer, null);
+    return refusal;
+  }
+
+  /** The checks of the image itself, and then the answer. */
+  private accept(
+    transfer: Transfer,
+    request: ChatMediaFetchBegin,
+    bytes: Uint8Array,
+    { mediaType }: { readonly mediaType: string },
+  ): ChatMediaRefusalCode | null {
+    if (bytes.length !== transfer.byteLength) return 'gone'; // The history says something else now.
+    const header = imageHeader(bytes);
+    if (header?.mediaType !== mediaType) return 'unsupported';
+    const { width, height } = header;
+    const { imageSide, imagePixels } = CHAT_MEDIA_LIMITS;
+    if (width > imageSide || height > imageSide || width * height > imagePixels) return 'too_large';
+    const id = randomBytes(16).toString('base64url');
+    const digest = createHash('sha256').update(bytes).digest('base64url');
+    const now = performance.now();
+    const sent = this.whileOwned(transfer, () =>
+      transfer.owner.connection.sendChatMediaFrame({
+        type: 'chat_media_fetch_accepted',
+        ...envelope(request.sessionId),
+        requestId: request.id,
+        transferId: id,
+        mediaType: header.mediaType,
+        byteLength: bytes.length,
+        width,
+        height,
+        digest,
+        expiresAt: new Date(Date.now() + transfer.until - now).toISOString(),
+      }),
+    );
+    if (isCode(sent)) return sent;
+    if (!sent) return 'unavailable';
+    transfer.id = id;
+    transfer.bytes = bytes;
+    transfer.idleUntil = now + IDLE_MS;
+    return null;
+  }
+
+  private read(connection: Connection, request: ChatMediaFetchRead): ChatMediaRefusalCode | null {
+    this.maintain();
+    const transfer = [...this.transfers].find(
+      ({ id, owner }) =>
+        id === request.transferId &&
+        owner.connection === connection &&
+        owner.session.sessionId === request.sessionId,
+    );
+    if (!transfer?.bytes) return 'expired';
+    const { bytes, sequence, sent } = transfer;
+    if (request.seq !== sequence || request.receivedBytes !== sent) {
+      this.end(transfer, null);
+      return 'malformed';
+    }
+    const chunk = bytes.subarray(sent, sent + CHAT_MEDIA_LIMITS.chunkBytes);
+    const result = this.whileOwned(transfer, () =>
+      connection.sendChatMediaFrame({
+        type: 'chat_media_fetch_chunk',
+        ...envelope(request.sessionId),
+        requestId: request.id,
+        transferId: request.transferId,
+        seq: sequence,
+        data: Buffer.from(chunk).toString('base64url'),
+      }),
+    );
+    // The transfer waits for the same read again: nothing was sent.
+    if (result === 'busy' || result === false) return 'busy';
+    if (isCode(result)) {
+      this.end(transfer, null);
+      return result;
+    }
+    transfer.sequence += 1;
+    transfer.sent += chunk.length;
+    transfer.idleUntil = performance.now() + IDLE_MS;
+    if (transfer.sent === bytes.length) this.end(transfer, 'complete');
+    return null;
+  }
+
+  // --- The end of a transfer --------------------------------------------------------------------
+
+  /** Lets go of the bytes. `outcome` is null when a refusal says it. */
+  private end(transfer: Transfer, outcome: string | null): void {
+    if (!this.transfers.delete(transfer)) return;
+    transfer.bytes = null;
+    if (outcome) this.host.log(`[Media] ${outcome}: ${transfer.sent} bytes`);
+    if (this.transfers.size > 0) return;
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  private maintain(): void {
+    const now = performance.now();
+    for (const transfer of this.transfers) {
+      const { connection, attachment } = transfer.owner;
+      if (now >= transfer.until || now >= transfer.idleUntil) this.end(transfer, 'expired');
+      else if (
+        !connection.isConnected ||
+        this.host.sessions.getAttachmentToken(connection.id) !== attachment
+      )
+        this.end(transfer, 'detached');
+    }
+  }
+
+  forgetConnection(id: UUID): void {
+    for (const transfer of this.transfers)
+      if (transfer.owner.connection.id === id) this.end(transfer, 'detached');
+  }
+
+  forgetSession(sessionId: UUID): void {
+    this.histories.delete(sessionId);
+    for (const transfer of this.transfers)
+      if (transfer.owner.session.sessionId === sessionId) this.end(transfer, 'detached');
+  }
+
+  close(): void {
+    this.closed = true;
+    this.histories.clear();
+    for (const transfer of this.transfers) this.end(transfer, 'closed');
+  }
+}

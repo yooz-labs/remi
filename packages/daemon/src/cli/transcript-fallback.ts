@@ -31,7 +31,7 @@ import type { SessionRegistry } from '../session/index.ts';
 import type { TranscriptDiscovery } from '../transcript/index.ts';
 import type { TranscriptWatcher } from '../transcript/index.ts';
 import { log, logError } from './logger.ts';
-import { startTranscriptWatcher } from './transcript-watcher-setup.ts';
+import { type TranscriptMediaSink, startTranscriptWatcher } from './transcript-watcher-setup.ts';
 
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const DEFAULT_POLL_TIMEOUT_MS = 120000;
@@ -41,6 +41,7 @@ export interface TranscriptFallbackDeps {
   transcriptDiscovery: TranscriptDiscovery;
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
   onQueuedCommand?: (sessionId: UUID, prompt: string, timestamp: unknown, uuid: string) => void;
+  onMedia?: TranscriptMediaSink;
   transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>>;
   /** Override for tests. Defaults to 2000ms. */
   pollIntervalMs?: number;
@@ -136,6 +137,7 @@ export function startTranscriptFallback(
           {
             transcriptWatchers,
             ...(deps.onQueuedCommand && { onQueuedCommand: deps.onQueuedCommand }),
+            ...(deps.onMedia && { onMedia: deps.onMedia }),
           },
           sessionId,
           expectedPath,
