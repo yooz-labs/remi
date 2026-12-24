@@ -176,7 +176,7 @@ export function InputArea({
       }
 
       hapticImpact('light');
-      handOff(next.draft);
+      handOff();
 
       // Reset textarea height
       if (textareaRef.current) {
@@ -208,7 +208,7 @@ export function InputArea({
     }
 
     hapticImpact('light');
-    handOff(next.draft);
+    handOff();
 
     // Reset height
     if (textareaRef.current) {

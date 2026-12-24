@@ -247,12 +247,12 @@ export async function startAppClient(
         async type(text: string): Promise<void> {
           touchDraft(key);
           current().change(text);
-          await until(() => client.draft === text, 'the draft to be saved');
+          await until(() => current().value === text, 'the text to be shown');
         },
         send(): boolean {
           const { value, handOff } = current();
           const next = composerDraftAfterSend(value, now().chat.handleSend(value.trim()));
-          if (next.accepted) handOff(next.draft);
+          if (next.accepted) handOff();
           return next.accepted;
         },
       };

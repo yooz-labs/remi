@@ -702,7 +702,7 @@ test(
     cleanups.push(
       registerDraftBox(key, {
         read: () => shown,
-        write: (text) => {
+        show: (text) => {
           shown = text;
         },
       }),
@@ -978,6 +978,16 @@ describe('a late refusal of a message with a reply and an image', () => {
     expect(draftOf(app)).toEqual(EMPTY);
     return { fixture, app, child, refuse: () => expireQueue(child) };
   };
+  /** The message box on screen, in a session that is busy and queues. */
+  const boxed = async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
+    const child = fixture.child('opencode');
+    app.direct(child.port);
+    await app.open(child.sessionId);
+    await app.ready();
+    await child.command('busy');
+    return { app, child, box: await app.box() };
+  };
   const quoted = (content: string) => ({ id: crypto.randomUUID(), content }) as unknown as UIMessage;
   type Draft = { text: string; reply: string | null; images: string[] };
   const draftOf = (app: AppClient): Draft => ({
@@ -1081,13 +1091,7 @@ describe('a late refusal of a message with a reply and an image', () => {
   test(
     'stays on its row when another tab saved a newer draft before this tab sent its older one',
     async () => {
-      const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
-      const child = fixture.child('opencode');
-      app.direct(child.port);
-      await app.open(child.sessionId);
-      await app.ready();
-      await child.command('busy');
-      const box = await app.box();
+      const { app, child, box } = await boxed();
       await box.type('older');
       elsewhere(app);
       expect(box.text).toBe('older');
@@ -1110,15 +1114,31 @@ describe('a late refusal of a message with a reply and an image', () => {
   );
 
   test(
+    'comes back saved in the same step, so a draft that another tab saves next stays',
+    async () => {
+      const { app, child, box } = await boxed();
+      await box.type('older');
+      expect(box.send()).toBe(true);
+      await app.until(() => outcomeOf(app) === 'queued' && box.text === '', 'the hand-off');
+      await box.type('newer');
+      expireQueue(child);
+      await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
+      await box.type('');
+      putBack(app);
+      // Before React runs any effect of this tab.
+      expect(app.draft).toBe('older');
+      elsewhere(app);
+      await app.until(() => box.text === 'older' && app.rows.length === 0, 'the whole message');
+      await Bun.sleep(50);
+      expect(app.draft).toBe('from another tab');
+    },
+    TIMEOUT,
+  );
+
+  test(
     'leaves no saved draft behind, and comes back into it, when no other tab touched it',
     async () => {
-      const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
-      const child = fixture.child('opencode');
-      app.direct(child.port);
-      await app.open(child.sessionId);
-      await app.ready();
-      await child.command('busy');
-      const box = await app.box();
+      const { app, child, box } = await boxed();
       await box.type(' older ');
       expect(box.send()).toBe(true);
       await app.until(() => outcomeOf(app) === 'queued' && app.draft === '', 'the hand-off');
@@ -1158,7 +1178,7 @@ describe('a late refusal of a message with a reply and an image', () => {
       cleanups.push(
         registerDraftBox(draftKeyOf(app.now().session.activeSessionId ?? ''), {
           read: () => shown,
-          write: (text) => {
+          show: (text) => {
             shown = text;
           },
         }),

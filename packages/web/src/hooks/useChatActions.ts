@@ -10,7 +10,8 @@ import {
   readDraft,
   savedDraft,
   touchDraft,
-  writeDraft,
+  restoreDraft,
+  showSavedDraft,
 } from '@/lib/composer-draft';
 import { projectComposerReadiness } from '@/lib/composer-readiness';
 import { usesStructuredChat } from '@/lib/legacy-composer';
@@ -474,7 +475,7 @@ export function useChatActions({
   const putBack = useCallback(
     (sessionId: UUID, { text, reply, images, imagesGone }: UnsentMessage): boolean => {
       const key = draftKeyOf(sessionId);
-      if (!writeDraft(key, text)) return false;
+      if (!restoreDraft(key, text)) return false;
       touchDraft(key);
       images.giveBack(imagesGone);
       const route = sessionsRef.current.find((each) => each.id === sessionId);
@@ -556,7 +557,6 @@ export function useChatActions({
         };
         if (
           draftRevision(key) === revision &&
-          savedDraft(key) === '' &&
           canPutBack(sessionId, unsent) &&
           putBack(sessionId, unsent)
         ) {
@@ -612,9 +612,8 @@ export function useChatActions({
     ({ id, sessionId, unsent }: UIMessage) => {
       if (!unsent || !draftIsEmpty(sessionId) || !canPutBack(sessionId, unsent)) return;
       const key = draftKeyOf(sessionId);
-      const saved = savedDraft(key);
       // Another tab saved it, and the box here does not show it yet. Show it, and overwrite nothing.
-      if (saved) writeDraft(key, saved);
+      if (savedDraft(key)) showSavedDraft(key);
       else if (putBack(sessionId, unsent)) setMessages((prev) => prev.filter((m) => m.id !== id));
     },
     [draftIsEmpty, putBack, canPutBack],
@@ -816,7 +815,7 @@ export function useChatActions({
       if (path === 'unified') {
         // Sent over the older path, and the daemon speaks the composer now: back into the box.
         const key = draftKeyOf(sid);
-        if (draftIsEmpty(sid) && !savedDraft(key) && writeDraft(key, message.content)) {
+        if (draftIsEmpty(sid) && restoreDraft(key, message.content)) {
           touchDraft(key);
           setMessages((prev) => prev.filter((m) => m.id !== message.id));
         }
