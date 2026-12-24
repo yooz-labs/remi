@@ -3,7 +3,7 @@
 /**
  * The real chat with messages that have images, for pictures of the states that the composer fixture
  * cannot be brought to: nine images, for one, are more than it takes. The images are drawn here, and
- * the real `SentImages` makes their previews. `?state=one|three|nine|sending|refused|line|failed`
+ * the real `SentImages` makes their previews. `?state=one|three|nine|sending|refused|line|failed|words|bare-sending|bare-refused|breaks`
  * and `&theme=light|dark`.
  */
 import '@fontsource-variable/inter-tight';
@@ -69,6 +69,8 @@ async function draw(index: number): Promise<File> {
   return new File([blob as Blob], `drawing-${index}.png`, { type: 'image/png' });
 }
 
+/** One word that does not fit into a narrow window. */
+const LONG = `/work/atlas/${'packagesrccomponents'.repeat(6)}.tsx`;
 const COUNTS: Record<string, number> = { three: 3, nine: 9 };
 const imageCount = COUNTS[state] ?? 1;
 const SUBMISSIONS: Record<string, Partial<UIMessage>> = {
@@ -87,6 +89,11 @@ const SUBMISSIONS: Record<string, Partial<UIMessage>> = {
     },
   },
 };
+SUBMISSIONS['bare-sending'] = SUBMISSIONS['sending'] ?? {};
+SUBMISSIONS['bare-refused'] = {
+  ...SUBMISSIONS['refused'],
+  chatSubmission: { outcome: 'refused', label: 'The agent is working. Your message was not sent.' },
+};
 const row = (id: string, more: Partial<UIMessage>): UIMessage =>
   ({
     id,
@@ -104,23 +111,28 @@ const accepted = { outcome: 'accepted', label: 'Accepted by Codex' } as const;
 const MESSAGES: readonly UIMessage[] = [
   row('a1', {
     sender: 'agent',
-    content: 'All 48 tests pass, and this is the empty list now. Shall I open a pull request?',
+    content:
+      state === 'words'
+        ? `The file is ${LONG}`
+        : 'All 48 tests pass, and this is the empty list now. Shall I open a pull request?',
   }),
   row('u1', {
-    content: 'Keep the button inside the card, like this.',
+    content: state.startsWith('bare') ? '' : state === 'words' ? LONG : 'Keep the button inside the card, like this.',
     imageCount,
     chatSubmission: accepted,
     ...SUBMISSIONS[state],
   }),
+  ...(state === 'words' ? [row('u3', { content: LONG, chatSubmission: accepted })] : []),
   // An image without words, after the states that need no refusal.
-  ...(SUBMISSIONS[state] ? [] : [row('u2', { imageCount: 1, chatSubmission: accepted })]),
+  ...(SUBMISSIONS[state] || state === 'words' ? [] : [row('u2', { imageCount: 1, chatSubmission: accepted })]),
 ];
 
 function Page() {
   const [all, setAll] = useState<ReadonlyMap<string, readonly SentImage[]>>(new Map());
+  const [messages, setMessages] = useState(MESSAGES);
   const images = useMemo(() => {
     const made: SentImages = new SentImages(() => setAll(made.all));
-    made.eager = state !== 'line';
+    made.eager = state !== 'line' && state !== 'breaks';
     return made;
   }, []);
   useEffect(() => {
@@ -132,26 +144,28 @@ function Page() {
             image,
             HOST,
             'session',
-            state === 'failed'
+            state === 'failed' || state === 'breaks'
               ? new File(['no image'], 'broken.png', { type: 'image/png' })
               : await draw(id === 'u2' ? 1 : index),
           );
         images.take(id, ids);
       }
       document.documentElement.dataset['staged'] = 'true';
+      // As when a session goes away under the dialog.
+      Object.assign(window, { forgetImages: () => setMessages([]) });
     })();
     return () => images.clear();
   }, [images]);
   return (
     <ChatView
       session={SESSION}
-      messages={MESSAGES}
+      messages={messages}
       composerReadiness={{ status: 'ready', path: 'unified', routeMode: 'direct' } as ComposerReadiness}
       onSend={() => true}
       onAnswer={() => {}}
       onPutBackMessage={() => {}}
       sentImages={{
-        view: state === 'line' ? 'line' : 'previews',
+        view: state === 'line' || state === 'breaks' ? 'line' : 'previews',
         all,
         onLoad: (id) => images.load(id),
       }}

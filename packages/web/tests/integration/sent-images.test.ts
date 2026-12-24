@@ -27,7 +27,10 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 }, TIMEOUT);
 
-async function start(harness: 'claude' | 'codex' | 'opencode' = 'claude') {
+async function start(
+  harness: 'claude' | 'codex' | 'opencode' = 'claude',
+  stored: Readonly<Record<string, string>> = {},
+) {
   const device = await newDevice();
   const fixture = await startComposerFixture({
     devices: [device.publicKeyRaw],
@@ -35,10 +38,13 @@ async function start(harness: 'claude' | 'codex' | 'opencode' = 'claude') {
     harnesses: [harness],
   });
   cleanups.push(fixture.stop);
-  const app = await startAppClient(device);
+  const app = await startAppClient(device, false, stored);
   cleanups.push(app.stop);
   const platform = installImagePlatform(document);
-  cleanups.push(platform.restore);
+  cleanups.push(() => {
+    expect(platform.bitmaps.closed).toBe(platform.bitmaps.opened);
+    platform.restore();
+  });
   const child = fixture.child(harness);
   app.direct(child.port);
   await app.open(child.sessionId);
@@ -234,6 +240,117 @@ test(
     await app.until(() => app.rows.length === 1, 'the row to be back');
     await Bun.sleep(1500);
     expect(await shownBy(app, app.rows[0])).toEqual(taggedPng('a'));
+  },
+  TIMEOUT,
+);
+
+test(
+  'after an unknown outcome, equal text shows no image that may belong to the other message',
+  async () => {
+    const { app, platform, child } = await start('opencode');
+    await child.command('busy');
+    await app.add('first.png', taggedPng('first'));
+    app.send('look');
+    await app.until(() => outcomeOf(app) === 'queued', 'the first message to be queued');
+    // Its result is lost. It may land, now or later, or never.
+    await child.command('close-child');
+    await app.until(() => outcomeOf(app) === 'uncertain', 'the outcome to be unknown');
+    await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
+    await child.command('idle');
+    app.direct(child.port);
+    await app.open(child.sessionId);
+    await app.ready();
+    await app.add('second.png', taggedPng('second'));
+    app.send('look');
+    await app.until(() => outcomeOf(app, 1) === 'accepted', 'the second message');
+    const [first, second] = app.rows.map(({ id }) => id);
+    const row = (id: string | undefined) => messages(app).find((each) => each.id === id);
+    await app.until(() => imagesOf(app, row(second))[0]?.phase === 'ready', 'both previews');
+    expect(await shownBy(app, row(first))).toEqual(taggedPng('first'));
+
+    // The history of one of them. It takes the first row, and it can be the second message.
+    history(child, 'look');
+    await app.until(() => row(first)?.entryUuid, 'the first entry');
+    expect(row(first)).toMatchObject({ imageCount: 1, entryInDoubt: true });
+    await app.until(() => imagesOf(app, row(first)).length === 0, 'its preview to be released');
+    expect(platform.urls.size).toBe(1);
+    // The other row is still the second message, and nothing else.
+    expect(await shownBy(app, row(second))).toEqual(taggedPng('second'));
+
+    // The uncertain one did land as well. Which entry was whose is still not known.
+    history(child, 'look');
+    await app.until(() => row(second)?.entryUuid, 'the second entry');
+    expect(row(second)).toMatchObject({ imageCount: 1, entryInDoubt: true });
+    await app.until(() => platform.urls.size === 0, 'the second preview to be released');
+
+    // It ends here: the next message with this text is not in doubt.
+    await child.command('idle');
+    await app.add('third.png', taggedPng('third'));
+    app.send('look');
+    await app.until(() => outcomeOf(app) === 'accepted', 'the third message');
+    const { id: third } = app.rows[0] as UIMessage;
+    history(child, 'look');
+    await app.until(() => row(third)?.entryUuid, 'the third entry');
+    expect(await shownBy(app, row(third))).toEqual(taggedPng('third'));
+  },
+  TIMEOUT,
+);
+
+test(
+  'a removed row lets its preview go although new messages keep coming',
+  async () => {
+    const { app, platform } = await start();
+    await app.add('a.png', taggedPng('a'));
+    app.send('look');
+    await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+    await app.until(() => platform.urls.size === 1, 'the preview');
+    const other = { ...(app.rows[0] as UIMessage), imageCount: undefined };
+    app.now().session.setMessages([]);
+    await app.until(() => app.rows.length === 0, 'the row to go');
+    const removed = Date.now();
+    while (platform.urls.size > 0 && Date.now() - removed < 5000) {
+      app.now().session.setMessages((all) => [...all, { ...other, id: generateId() } as UIMessage]);
+      await Bun.sleep(50);
+    }
+    expect(platform.urls.size).toBe(0);
+    expect(Date.now() - removed).toBeLessThan(2500);
+  },
+  TIMEOUT,
+);
+
+test(
+  'with One line from the start nothing is decoded before a person opens it',
+  async () => {
+    const { app, platform } = await start('claude', {
+      'remi-settings': JSON.stringify({ imagesInChat: 'line' }),
+    });
+    expect(app.now().settings.imagesInChat).toBe('line');
+    await app.add('a.png', taggedPng('a'));
+    app.send('look');
+    await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+    await Bun.sleep(200);
+    expect(imagesOf(app, app.rows[0])).toMatchObject([{ phase: 'waiting' }]);
+    expect([platform.decoded, platform.urls.size]).toEqual([[], 0]);
+    app.now().manager.loadSentImages(app.rows[0]?.id ?? '');
+    await app.until(() => imagesOf(app, app.rows[0])[0]?.phase === 'ready', 'the image');
+    expect(platform.decoded).toEqual(['a.png']);
+  },
+  TIMEOUT,
+);
+
+test(
+  'a choice in another tab holds here at once, also for the next image',
+  async () => {
+    const { app, platform } = await start();
+    expect(app.now().settings.imagesInChat).toBe('previews');
+    localStorage.setItem('remi-settings', JSON.stringify({ imagesInChat: 'line' }));
+    window.dispatchEvent(Object.assign(new Event('storage'), { key: 'remi-settings' }));
+    await app.until(() => app.now().settings.imagesInChat === 'line', 'the choice');
+    await app.add('a.png', taggedPng('a'));
+    app.send('look');
+    await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+    await Bun.sleep(200);
+    expect(platform.decoded).toEqual([]);
   },
   TIMEOUT,
 );

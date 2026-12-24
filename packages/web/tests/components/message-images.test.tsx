@@ -12,7 +12,7 @@ import {
   viewerStep,
 } from '../../src/components/chat/message-images-layout';
 import { SettingsPanel } from '../../src/components/settings/SettingsPanel';
-import { loadSettings } from '../../src/lib/app-storage';
+import { loadSettings, saveSettingsChange } from '../../src/lib/app-storage';
 import type { SentImage } from '../../src/lib/sent-images';
 import { type AppSettings, DEFAULT_SETTINGS, type UIMessage } from '../../src/types';
 
@@ -47,6 +47,8 @@ function shown(
   return renderToStaticMarkup(
     <MessageBubble
       message={message}
+      takesImages
+      onPutBackMessage={() => {}}
       viewMode="chat"
       sentImages={{ view, all: new Map([['request-1', images]]), onLoad: () => {} }}
     />,
@@ -114,6 +116,48 @@ describe('small previews', () => {
     }
   });
 
+  test('an image without words has its time and status under it, and no bubble', () => {
+    const BUBBLE = 'rounded-2xl';
+    const accepted = { outcome: 'accepted', label: 'Accepted by Codex' } as const;
+    const html = shown([image(1)], 'previews', { content: '', chatSubmission: accepted });
+    expect(html).not.toContain(BUBBLE);
+    expect(html).toContain('Accepted by Codex');
+    expect(html.indexOf('<img')).toBeLessThan(html.indexOf('Accepted by Codex'));
+    // Where there is something to say, there is a bubble.
+    expect(shown([image(1)], 'previews', { chatSubmission: accepted })).toContain(BUBBLE);
+    expect(shown([image(1)], 'line', { content: '' })).toContain(BUBBLE);
+    expect(shown([image(1, LOST)], 'previews', { content: '' })).toContain(BUBBLE);
+  });
+
+  test('a refused image without words keeps its reason and its button', () => {
+    const html = shown([image(1)], 'previews', {
+      content: '',
+      state: 'failed',
+      chatSubmission: { outcome: 'refused', label: 'The agent is working.' },
+      unsent: {
+        text: '',
+        reply: null,
+        images: { artifactIds: [], giveBack: () => {} },
+        imagesGone: false,
+      },
+    });
+    for (const text of ['Not sent', 'The agent is working.', 'Put back in the message box'])
+      expect(html).toContain(text);
+    expect(html).not.toContain('rounded-2xl');
+  });
+
+  test('an entry that may be another message shows the count and no image', () => {
+    const doubt = { entryInDoubt: true };
+    // Until an entry replaced it, the row is the message that this page sent.
+    expect(shown([image(1)], 'previews', doubt)).toContain('<img');
+    for (const view of ['previews', 'line'] as const) {
+      const html = shown([image(1)], view, { ...doubt, entryUuid: 'entry-1' });
+      expect(html).toContain('>1 image</p>');
+      expect(html).not.toContain('<img');
+      expect(html).not.toContain('<button');
+    }
+  });
+
   test('another message with the same text does not show them', () => {
     expect(shown([image(1)], 'previews', { id: 'request-2' as UIMessage['id'] })).not.toContain('<img');
   });
@@ -138,7 +182,7 @@ describe('one line', () => {
 describe('the dialog', () => {
   const viewer = (images: readonly SentImage[], start: string) =>
     renderToStaticMarkup(
-      <ImageViewer images={images} total={images.length} start={start} onClose={() => {}} />,
+      <ImageViewer images={images} total={images.length} start={start} returnTo={[]} onClose={() => {}} />,
     );
 
   test('names the image and its buttons, and says where it is', () => {
@@ -201,6 +245,40 @@ describe('the setting "Images in chat"', () => {
     );
   const pressed = (html: string, label: string) =>
     html.match(new RegExp(`<button[^>]*aria-pressed="(true|false)"[^>]*>${label}</button>`))?.[1];
+
+  test('says how long the images are there', () => {
+    expect(panel(DEFAULT_SETTINGS)).toContain(
+      'For this browser. Your images show until you reload the page.',
+    );
+  });
+
+  test('a write changes only what the person changed, and keeps what another tab saved', () => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    let stored = JSON.stringify({ imagesInChat: 'line', theme: 'dark' });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: () => stored,
+        setItem: (_key: string, value: string) => {
+          stored = value;
+        },
+      },
+    });
+    try {
+      // This tab still shows the defaults.
+      const saved = saveSettingsChange(DEFAULT_SETTINGS, { ...DEFAULT_SETTINGS, fontSize: 'large' });
+      expect(saved).toEqual({
+        ...DEFAULT_SETTINGS,
+        imagesInChat: 'line',
+        theme: 'dark',
+        fontSize: 'large',
+      });
+      expect(loadSettings()).toEqual(saved);
+    } finally {
+      if (before) Object.defineProperty(globalThis, 'localStorage', before);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  });
 
   test('is small previews unless a person chose one line', () => {
     const standard = panel(DEFAULT_SETTINGS);
