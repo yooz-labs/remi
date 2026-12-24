@@ -44,6 +44,8 @@ public enum RemiTheme {
             contrast == .increased ? strongOutline : attention
         }
         private static let strongOutline = adaptive(light: rgb(0x3E7018), dark: rgb(0xC9EB4A))
+        /// The second line of an answer. The system's secondary color is too faint on these fills in dark.
+        public static let answerDetail = adaptive(light: Native(white: 0, alpha: 0.65), dark: white(0.8))
         /// The edge of an answer that is not chosen; a real line with Increase Contrast.
         public static func answerEdge(_ contrast: ColorSchemeContrast) -> SwiftUI.Color {
             contrast == .increased ? SwiftUI.Color.primary.opacity(0.7) : hairline

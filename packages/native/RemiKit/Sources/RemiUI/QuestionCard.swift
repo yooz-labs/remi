@@ -220,7 +220,7 @@ private struct QuestionOptionButton: View {
             layout {
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                     Text(option.label).font(.body.weight(.semibold))
-                    if let detail = option.detail { Text(detail).font(.caption).foregroundStyle(isFilled ? RemiTheme.Color.attentionInk : .secondary) }
+                    if let detail = option.detail { Text(detail).font(.caption).foregroundStyle(isFilled ? RemiTheme.Color.attentionInk : RemiTheme.Color.answerDetail) }
                 }
                 if !dynamicTypeSize.isAccessibilitySize {
                     Spacer(minLength: RemiTheme.Spacing.xs)
@@ -299,7 +299,7 @@ private struct QuestionSteps: View {
                             VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                                 Text(option.label).font(.body.weight(.semibold))
                                 if let detail = option.detail {
-                                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                                    Text(detail).font(.caption).foregroundStyle(RemiTheme.Color.answerDetail)
                                 }
                             }
                         }
@@ -401,41 +401,44 @@ private struct QuestionSteps: View {
     }
 }
 
-/// A choice of a form, the same on every device: a filled shape with an edge, and when chosen a wash
-/// of the accent, a stronger edge and a check mark.
+/// A choice of a form. VoiceOver meets the system's own toggle, with its value and action, in the
+/// place of the drawn button.
 struct QuestionChoiceStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View { Choice(configuration: configuration) }
-
-    private struct Choice: View {
-        @Environment(\.colorSchemeContrast) private var contrast
-        let configuration: Configuration
-
-        var body: some View {
-            let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-            Button { configuration.isOn.toggle() } label: {
-                HStack(spacing: RemiTheme.Spacing.xs) {
-                    configuration.label
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    // Always there, so that choosing does not move the words.
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(RemiTheme.Color.accentText)
-                        .opacity(configuration.isOn ? 1 : 0)
-                }
-                .padding(.horizontal, RemiTheme.Spacing.s)
-                .padding(.vertical, RemiTheme.Spacing.xs)
-                .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
-                .background(configuration.isOn ? RemiTheme.Color.accentWash : RemiTheme.Color.elevatedSurface, in: shape)
-                .overlay {
-                    shape.strokeBorder(configuration.isOn ? RemiTheme.Color.accentText : RemiTheme.Color.answerEdge(contrast),
-                                       lineWidth: configuration.isOn ? 1.5 : 1)
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            // VoiceOver meets the system's own toggle, with its value and action.
+    func makeBody(configuration: Configuration) -> some View {
+        QuestionChoiceButton(isOn: configuration.$isOn) { configuration.label }
             .accessibilityRepresentation { Toggle(configuration).toggleStyle(.button) }
+    }
+}
+
+/// The choice as it is drawn, clicked and typed on, the same on every device: a filled shape with an
+/// edge, and when chosen a wash of the accent, a stronger edge and a check mark.
+struct QuestionChoiceButton<Label: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Binding var isOn: Bool
+    @ViewBuilder let label: Label
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+        Button { isOn.toggle() } label: {
+            HStack(spacing: RemiTheme.Spacing.xs) {
+                label
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                // Always there, so that choosing does not move the words.
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(RemiTheme.Color.accentText)
+                    .opacity(isOn ? 1 : 0)
+            }
+            .padding(.horizontal, RemiTheme.Spacing.s)
+            .padding(.vertical, RemiTheme.Spacing.xs)
+            .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+            .background(isOn ? RemiTheme.Color.accentWash : RemiTheme.Color.elevatedSurface, in: shape)
+            .overlay {
+                shape.strokeBorder(isOn ? RemiTheme.Color.accentText : RemiTheme.Color.answerEdge(contrast), lineWidth: isOn ? 1.5 : 1)
+            }
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
     }
 }
 
