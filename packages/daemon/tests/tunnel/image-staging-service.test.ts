@@ -725,7 +725,7 @@ for (const change of [
     const pending = coordinator.handle(f.owner.id, request);
     const observed = Promise.allSettled([earlier, pending]);
     if (change === 'grant') {
-      expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+      revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
       await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
     } else if (change === 'reattach') {
       f.registry.detachConnection(f.owner.id);
@@ -1156,14 +1156,15 @@ test('wrong sequence is terminal; actual cleanup and retained cancellation are c
 test('revoke and regrant do not revive an upload; changed binding retires only the owned partial', async () => {
   const f = await fixture();
   const first = await start(f);
-  expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+  revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
-  const revoked = await invoke(
-    f.service,
+  const revoked: ImageStagingResponse[] = [];
+  await f.service.handle(
     f.owner.id,
     operation(f, first.accepted.transferId, 'image_upload_complete'),
+    (response) => revoked.push(response),
   );
-  expect(revoked.type === 'image_upload_refused' && revoked.code).toBe('unavailable');
+  expect(revoked).toEqual([]);
   await f.service.maintain();
   expect(f.ledger()[0]?.state).toBe('settled');
   const second = await start(f);
@@ -1542,3 +1543,55 @@ test('image staging shares exact managed storage scope while native owners close
     storage.close();
   }
 });
+
+for (const stage of ['chunk', 'complete'] as const) {
+  test(`a separate writer revokes a captured image upload before ${stage} takes effect`, async () => {
+    const f = await fixture();
+    const { accepted, bytes } = await start(f);
+    const responses: ImageStagingResponse[] = [];
+    const deliver = (response: ImageStagingResponse) => responses.push(response);
+    if (stage === 'complete') {
+      await chunks(f, accepted.transferId, bytes);
+      const completion = f.service.handle(
+        f.owner.id,
+        operation(f, accepted.transferId, 'image_upload_complete'),
+        deliver,
+      );
+      revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
+      await completion;
+    } else {
+      // The chunk's capture and write run in one event-loop turn. Revoke from the
+      // independent process after capture, at entry to the real ownership call.
+      const lock = f.store.withAuthorizationEpochNonblocking.bind(f.store);
+      let revoked = false;
+      f.store.withAuthorizationEpochNonblocking = (...args) => {
+        if (!revoked) {
+          revoked = true;
+          revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
+        }
+        return lock(...args);
+      };
+      try {
+        await f.service.handle(
+          f.owner.id,
+          {
+            type: 'image_upload_chunk',
+            id: generateId(),
+            timestamp: new Date().toISOString(),
+            sessionId: f.sessionId,
+            transferId: accepted.transferId,
+            seq: 0,
+            data: bytes.toString('base64url'),
+          },
+          deliver,
+        );
+        expect(revoked).toBe(true);
+      } finally {
+        Reflect.deleteProperty(f.store, 'withAuthorizationEpochNonblocking');
+      }
+    }
+    expect(responses).toEqual([]);
+    await f.service.maintain();
+    expect(f.ledger().every((entry) => entry.state === 'settled')).toBe(true);
+  });
+}

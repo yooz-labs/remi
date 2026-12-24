@@ -39,6 +39,10 @@ import { MessageAPI } from '../../packages/daemon/src/api/message-api.ts';
 import { Authenticator } from '../../packages/daemon/src/auth/authenticator.ts';
 import { loadOrCreateCapabilityToken } from '../../packages/daemon/src/auth/capability-token.ts';
 import { IdentityStore } from '../../packages/daemon/src/auth/identity-store.ts';
+import {
+  connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
+} from '../../packages/daemon/src/auth/relay-chat-authority.ts';
 import { HUB_CAPABILITIES } from '../../packages/daemon/src/cli/capabilities.ts';
 import {
   createInputHandlers,
@@ -240,11 +244,35 @@ async function startTerminal(
     sessionId,
   );
   cleanups.push(() => gate.cancelStale('owned terminal test closing'));
+  let committedApprovals = 0;
   const input = createInputHandlers({
     sessionRegistry: sessions,
     bindingStore: bindings,
     send: (id, message) => adapter.sendRaw(id, message),
     ...gateAnswerDeps(() => gate),
+    ...(announceApprovals && {
+      prepareAnswerCommit: (id) => {
+        const connection = adapter.getDirectConnection(id);
+        const key = connection && connectionDeviceKey(connection);
+        const proxy = connection?.structuredChatProxyAuthority;
+        if (!connection || !key || !proxy) return null;
+        const epoch = readConnectionAuthorizationEpoch(connection, trust, authority);
+        const attachment = sessions.getAttachmentToken(id);
+        if (!epoch || !attachment) return null;
+        return (effect) =>
+          trust.withAuthorizationEpochNonblocking(key, (current) => {
+            if (
+              current !== epoch ||
+              !authority.isCurrentFullAuthorityInsideLock(proxy, current) ||
+              adapter.getDirectConnection(id) !== connection ||
+              sessions.getAttachmentToken(id) !== attachment
+            )
+              return { kind: 'refused' };
+            committedApprovals++;
+            return { kind: 'committed', value: effect() };
+          });
+      },
+    }),
   });
   const adapter: WebSocketAdapter = new WebSocketAdapter(
     {
@@ -451,7 +479,7 @@ async function startTerminal(
     for (const { id } of adapter.directConnections()) adapter.sendRaw(id, message);
     return message;
   };
-  const holdNo = () =>
+  const holdApproval = () =>
     gate.resolvePermission({
       session_id: binding.harnessSessionId,
       cwd: home,
@@ -501,6 +529,7 @@ async function startTerminal(
       () => (capture.contextFor(sessionId)?.revision ?? 0) > revision,
       'new actual PTY output',
     );
+    await until(available, 'new output available to borrow');
   }
   function relayPeer() {
     const peers = Reflect.get(hub, 'peers') as Map<
@@ -542,6 +571,7 @@ async function startTerminal(
     read,
     close,
     available,
+    committedApprovals: () => committedApprovals,
     print,
     wire,
     hub,
@@ -566,8 +596,9 @@ async function startTerminal(
     openView,
     holdList,
     chat,
-    holdNo,
+    holdApproval,
     answerNo: () => createAnswer(sessionId, question.id, 'No', binding.harnessSessionId),
+    answerYes: () => createAnswer(sessionId, question.id, 'Yes', binding.harnessSessionId),
     charged,
     waitForViews,
   };
@@ -763,7 +794,7 @@ test.each(['chat', 'answer'] as const)(
           const chat = f.chat('Queued chat alone');
           priority = f.wait((m) => m.id === chat.id);
         } else {
-          const held = f.holdNo();
+          const held = f.holdApproval();
           const answer = f.answerNo();
           await f.send(answer);
           priority = f.wait((m) => m.type === 'answer_result' && m.requestId === answer.id);
@@ -799,7 +830,7 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
   await withTerminal(async (f) => {
     const viewId = await f.openView();
     await until(f.available, 'initial model available');
-    const held = f.holdNo();
+    const held = f.holdApproval();
     const releaseList = await f.holdList();
     const read = f.read(viewId);
     await f.send(read);
@@ -841,25 +872,26 @@ test('Relay delivers chat, approval, answer and terminal during 30 seconds of gr
       const chats: string[] = [];
       try {
         await holder.timedLock();
-        const held = f.holdNo();
+        const held = f.holdApproval();
         const approval = await f.wait((m) => m.type === 'question', 10_000);
         await holder.released();
-        const answer = f.answerNo();
-        await holder.timedLock();
+        const answer = f.answerYes();
         await f.send(answer);
         expect(
           await f.wait((m) => m.type === 'answer_result' && m.requestId === answer.id, 10_000),
         ).toMatchObject({ outcome: 'delivered' });
-        expect(await held).toBe('deny');
-        await holder.released();
+        expect(await held).toBe('allow');
+        expect(f.committedApprovals()).toBe(1);
         expect(f.messages.indexOf(approval)).toBeLessThan(
           f.messages.findIndex((m) => m.type === 'answer_result'),
         );
         while (performance.now() < deadline) {
           await holder.timedLock();
-          const chat = f.chat(`owned chat ${chats.length + 1}`);
-          await f.wait((m) => m.id === chat.id, 10_000);
-          chats.push(chat.id);
+          const batch = Array.from({ length: 4 }, (_, i) =>
+            f.chat(`owned chat ${chats.length + i + 1}`),
+          );
+          chats.push(...batch.map((chat) => chat.id));
+          await Promise.all(batch.map((chat) => f.wait((m) => m.id === chat.id, 10_000)));
           await holder.released();
         }
         await holder.timedLock();

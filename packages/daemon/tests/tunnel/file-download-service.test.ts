@@ -22,7 +22,7 @@ import {
   downloadFixture,
   until,
 } from '../helpers/file-download-service-fixture';
-import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
+import { grantLockProcess, revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 
 const fixtures: DownloadFixture[] = [];
 async function fixture(options: Parameters<typeof downloadFixture>[0] = {}) {
@@ -75,6 +75,41 @@ async function pull(peer: DownloadPeer, value: FileFetchAccepted) {
   return Buffer.concat(chunks);
 }
 const records = (f: DownloadFixture) => (f.service as unknown as { records: Set<unknown> }).records;
+
+test('file download advertises after a short writer only while owning the original grant', async () => {
+  const f = await fixture();
+  const owner = await f.client();
+  const auth = join(f.files.home, 'auth');
+  const holder = await grantLockProcess(auth);
+  const lock = join(auth, 'authorized_keys.json.lock');
+  const advertised: boolean[] = [];
+  await holder.lock();
+  try {
+    const pending = f.service.withAvailability(owner.id, (available) => {
+      expect(JSON.parse(fs.readFileSync(lock, 'utf8')).pid).toBe(process.pid);
+      advertised.push(available);
+    });
+    await Bun.sleep(30);
+    expect(advertised).toEqual([]);
+    await holder.release();
+    await pending;
+    expect(advertised).toEqual([true]);
+  } finally {
+    await holder.close();
+  }
+
+  const acquire = f.base.trust.withAuthorizationEpochAsync.bind(f.base.trust);
+  f.base.trust.withAuthorizationEpochAsync = (...args) => {
+    revokeGrantInProcess(f.base.trust, f.base.identity.fingerprint);
+    return acquire(...args);
+  };
+  try {
+    await f.service.withAvailability(owner.id, (available) => advertised.push(available));
+    expect(advertised).toEqual([true]);
+  } finally {
+    Reflect.deleteProperty(f.base.trust, 'withAuthorizationEpochAsync');
+  }
+});
 
 test('original grant never retries a nested retryable lock error after its effect entered', async () => {
   const f = await fixture();

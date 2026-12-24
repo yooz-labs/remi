@@ -9,11 +9,12 @@ import {
   createSecurePushRegisterRequest,
   createSecurePushUnregisterRequest,
   createSessionListRequest,
+  createSessionUpdate,
   relayV2,
   serialize,
 } from '@remi/shared';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
-import { grantLockProcess } from '../helpers/grant-lock-process.ts';
+import { grantLockProcess, revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { resumedHub } from './hub-relay-fixture.ts';
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -308,3 +309,57 @@ test('notification relay closes after sustained unknown authority without loggin
     await holder.close();
   }
 }, 30_000);
+
+for (const ending of ['recovery', 'revocation', 'orderly close'] as const) {
+  test(`a numbered outbound frame waits inside the real emitter: ${ending}`, async () => {
+    const hub = await resumedHub();
+    cleanup.push(hub.cleanup);
+    const peers = Reflect.get(hub.relay, 'peers') as Map<string, { channel: relayV2.Channel }>;
+    const peer = [...peers.values()][0];
+    if (!peer) throw new Error('Missing READY peer');
+    const io = Reflect.get(peer.channel, 'io') as { emit: (frame: Uint8Array) => Promise<void> };
+    const emit = io.emit;
+    const file = join(hub.dir, 'relay_devices.json');
+    const original = readFileSync(file);
+    let entered = false;
+    io.emit = (frame) => {
+      // Change storage after the counter is assigned, immediately before the real emitter.
+      if (!entered && frame[0] === relayV2.TYPE_DATA) {
+        entered = true;
+        writeFileSync(file, '{');
+      }
+      return emit(frame);
+    };
+    const update = createSessionUpdate('owned-session', 'idle');
+    try {
+      hub.relay.broadcast(update);
+      await waitForAuthorityLog(hub.logs, 'store unreadable; waiting');
+      expect(entered).toBe(true);
+      expect(await hub.quiet(100)).toBe(true);
+      if (ending === 'revocation') {
+        revokeGrantInProcess(hub.trust, hub.device.fingerprint);
+        expect((await hub.closed).code).toBe(relayV2.FAILURE_CLOSE.code);
+        expect(await hub.channel.transportClosed()).toBe('unclean');
+        return;
+      }
+      if (ending === 'orderly close') {
+        await hub.channel.bye();
+        const deadline = performance.now() + 1000;
+        while (!peer.channel.peerEnded && performance.now() < deadline) await Bun.sleep(5);
+        expect(peer.channel.peerEnded).toBe(true);
+      }
+      writeFileSync(file, original);
+      expect(await hub.receive()).toEqual(update);
+      if (ending === 'orderly close') {
+        expect(await hub.receive()).toBeNull();
+        expect((await hub.closed).code).toBe(1000);
+      } else {
+        const ping = createPing();
+        expect(await hub.exchange(ping)).toMatchObject({ type: 'pong', pingId: ping.id });
+      }
+    } finally {
+      io.emit = emit;
+      writeFileSync(file, original);
+    }
+  }, 20_000);
+}

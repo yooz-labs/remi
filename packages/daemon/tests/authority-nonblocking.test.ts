@@ -143,6 +143,7 @@ test('current-only epoch reads never migrate old grant records', async () => {
   fs.writeFileSync(file, JSON.stringify(values));
   const before = fs.readFileSync(file);
   expect(store.readAuthorizationEpoch(identity.publicKey)).toBeNull();
+  expect(store.withAuthorizationEpochNonblocking(identity.publicKey, (epoch) => epoch)).toBeNull();
   expect(fs.readFileSync(file)).toEqual(before);
   expect(store.captureAuthorizationEpoch(identity.publicKey)).toBeTypeOf('string');
 });
