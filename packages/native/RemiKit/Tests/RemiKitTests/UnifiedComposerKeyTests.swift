@@ -47,8 +47,18 @@ extension UnifiedComposerSourceTests {
             try await ready(fixture, "claude")
             #expect(await fixture.send("with the proven key", to: "claude"))
             try await fixture.run("claude", "idle")
-            let before = try await fixture.frames("claude")
+            // The key changes while an upload is on its way: the rest of it stays here.
+            let large = try Self.largeImage()
+            let upload = Task { await fixture.stage(large, .png, on: "claude") }
+            try await until("the upload", state: { fixture.image("claude") }) {
+                if case .uploading(1..., _) = fixture.box("claude")?.image { true } else { false }
+            }
             try key.replace()
+            await upload.value
+            #expect(fixture.box("claude")?.image == .expired)
+            try await Task.sleep(for: .milliseconds(300))
+            let before = try await fixture.frames("claude")
+            await fixture.store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id("claude"))
             #expect(await !fixture.send("after the key changed", to: "claude"))
             #expect(fixture.box("claude")?.notice == .refused(.unavailable))
             #expect(fixture.draft("claude").text == "after the key changed")

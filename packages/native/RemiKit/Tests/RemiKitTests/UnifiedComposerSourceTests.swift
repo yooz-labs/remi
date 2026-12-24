@@ -486,7 +486,7 @@ struct UnifiedComposerSourceTests {
     }
 
     /// Noise, so that the upload takes many chunks.
-    private static func largeImage(side: Int = 1100) throws -> Data {
+    static func largeImage(side: Int = 1100) throws -> Data {
         var generator = SystemRandomNumberGenerator()
         var pixels = (0..<side * side).map { _ in UInt32.random(in: .min ... .max, using: &generator) | 0xFF00_0000 }
         let output = NSMutableData()
