@@ -1235,6 +1235,15 @@ extension MachineStore {
 
     // MARK: Cancel & Dismiss Actions
 
+    /// Takes the image off the draft: an upload is stopped, and anything else is cleared.
+    public func removeImageFromDraft(machineID: String, sessionID: String) async {
+        if imageAttachment(machineID: machineID, sessionID: sessionID).isInFlight {
+            await cancelImageAttachment(machineID: machineID, sessionID: sessionID)
+        } else {
+            await dismissImageAttachment(machineID: machineID, sessionID: sessionID)
+        }
+    }
+
     /// Cancels an active upload or preparation.
     public func cancelImageAttachment(machineID: String, sessionID: String) async {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)

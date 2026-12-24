@@ -86,6 +86,8 @@ public struct RemiBoardTileExtras {
     public var onReconnectComposer: (() -> Void)?
     /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
     public var onPutBackOutgoing: ((String) -> Void)?
+    /// Takes the image off the draft, as on the session screen.
+    public var onRemoveImage: (() -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -98,12 +100,14 @@ public struct RemiBoardTileExtras {
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
         onPrepareComposer: (() -> Void)? = nil,
         onReconnectComposer: (() -> Void)? = nil,
-        onPutBackOutgoing: ((String) -> Void)? = nil
+        onPutBackOutgoing: ((String) -> Void)? = nil,
+        onRemoveImage: (() -> Void)? = nil
     ) {
         self.onSubagentControl = onSubagentControl
         self.onPrepareComposer = onPrepareComposer
         self.onReconnectComposer = onReconnectComposer
         self.onPutBackOutgoing = onPutBackOutgoing
+        self.onRemoveImage = onRemoveImage
         self.sizeChoices = sizeChoices
         self.height = height
         self.preview = preview
@@ -528,14 +532,14 @@ public struct RemiBoardTile<Question: View>: View {
             .padding(.trailing, cornerResizeTrailingInset)
     }
 
-    /// The same chip and sentence as on the session screen. An image is added and removed there.
+    /// The same chip and sentence as on the session screen, where an image is added.
     @ViewBuilder private var composerStatus: some View {
         if let composer = session.composer {
-            RemiComposerImageChip(image: composer.image, onRemove: nil)
+            RemiComposerImageChip(image: composer.image, onRemove: extras.onRemoveImage)
             RemiComposerSentence(composer: composer, showsWaitingPrompt: true, onReconnect: extras.onReconnectComposer)
                 .padding(.trailing, cornerResizeTrailingInset)
         } else if session.imageHoldsText {
-            RemiHeldImage().padding(.trailing, cornerResizeTrailingInset)
+            RemiHeldImage(onRemove: extras.onRemoveImage).padding(.trailing, cornerResizeTrailingInset)
         }
     }
 

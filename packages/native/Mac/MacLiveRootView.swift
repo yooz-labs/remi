@@ -766,6 +766,9 @@ struct MacLiveRootView: View {
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
             draft: draft(of:),
             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
+            onRemoveImage: { session in
+                Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
+            },
             onSubagentControl: requestSubagentControl
         )
         .navigationTitle("Board")

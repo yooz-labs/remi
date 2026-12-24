@@ -45,7 +45,6 @@ struct RemiComposerSentence: View {
 
 /// On the older path: the image that the draft still has, and what to do about it.
 struct RemiHeldImage: View {
-    /// Nil where the image cannot be removed, as on a Board tile.
     var onRemove: (() -> Void)?
 
     var body: some View {
@@ -60,7 +59,6 @@ struct RemiHeldImage: View {
 /// The image that goes out with the next message, or why it cannot.
 struct RemiComposerImageChip: View {
     let image: ComposerImage
-    /// Nil where the image cannot be removed, as on a Board tile.
     var onRemove: (() -> Void)?
 
     private var text: String {

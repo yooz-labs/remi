@@ -53,6 +53,8 @@ struct PhoneBoardScreen: View {
     var draft: ((RemiSessionSummary) -> SessionDraft)? = nil
     /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
     var onPutBackOutgoing: ((String) -> Void)? = nil
+    /// Takes the image off the draft.
+    var onRemoveImage: ((RemiSessionSummary) -> Void)? = nil
     /// Take over or hand back a delegated worker's card (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -414,7 +416,8 @@ struct PhoneBoardScreen: View {
                 onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
                 onPrepareComposer: onPrepareComposer.map { prepare in { prepare(session) } },
                 onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } },
-                onPutBackOutgoing: onPutBackOutgoing
+                onPutBackOutgoing: onPutBackOutgoing,
+                onRemoveImage: onRemoveImage.map { remove in { remove(session) } }
             ),
             sendState: sendStateBinding(for: key)
         )

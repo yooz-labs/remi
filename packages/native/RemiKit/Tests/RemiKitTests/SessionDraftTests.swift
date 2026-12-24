@@ -74,6 +74,7 @@ import Testing
         let source = try String(contentsOf: native.appendingPathComponent(path), encoding: .utf8)
         for wiring in ["store.drafts[store.sessionKey(machineID: session.machineID, sessionID: session.id)]",
                        "draft: draft(of: session),", "draft: draft(of:),", "putBack: store.putBackState(of: $0)",
+                       "store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id)",
                        "imageHoldsText: store.imageAttachment(machineID: machine.id, sessionID: session.sessionId).holdsText"] {
             #expect(source.contains(wiring), "\(wiring)")
         }
