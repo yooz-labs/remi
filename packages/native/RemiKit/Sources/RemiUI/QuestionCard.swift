@@ -204,6 +204,7 @@ private struct QuestionOptions: View {
 
 private struct QuestionOptionButton: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.isEnabled) private var isEnabled
     let option: RemiQuestionOption
     let action: () -> Void
 
@@ -215,7 +216,7 @@ private struct QuestionOptionButton: View {
             layout {
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                     Text(option.label).font(.body.weight(.semibold))
-                    if let detail = option.detail { Text(detail).font(.caption).foregroundStyle(option.role == .allow ? RemiTheme.Color.attentionInk : .secondary) }
+                    if let detail = option.detail { Text(detail).font(.caption).foregroundStyle(isFilled ? RemiTheme.Color.attentionInk : .secondary) }
                 }
                 if !dynamicTypeSize.isAccessibilitySize {
                     Spacer(minLength: RemiTheme.Spacing.xs)
@@ -230,24 +231,21 @@ private struct QuestionOptionButton: View {
         }
         .buttonStyle(.plain)
         .background(
-            option.role == .allow
-                ? RemiTheme.Color.attention.opacity(0.16)
-                : RemiTheme.Color.elevatedSurface,
+            isFilled ? RemiTheme.Color.attention : RemiTheme.Color.elevatedSurface,
             in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
         )
         .overlay {
             RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-                .stroke(
-                    option.role == .allow
-                        ? RemiTheme.Color.attention.opacity(0.32)
-                        : RemiTheme.Color.hairline,
-                    lineWidth: 1
-                )
+                .stroke(RemiTheme.Color.hairline, lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .foregroundStyle(option.role == .allow ? RemiTheme.Color.attentionInk : .primary)
+        .foregroundStyle(isFilled ? RemiTheme.Color.attentionInk : .primary)
         .accessibilityHint(accessibilityHint)
     }
+
+    /// Only this answer is filled. A permission that lasts looks like "No", so that the loud button
+    /// is never the one that gives more than this one time. A yes that cannot be pressed has no fill.
+    private var isFilled: Bool { option.role == .allow && !option.grantsForSession && isEnabled }
 
     private var accessibilityHint: LocalizedStringKey {
         if option.grantsForSession { "Applies for this session" }
@@ -317,7 +315,7 @@ private struct QuestionSteps: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(
                                 trimmedText(for: step).count > RemiQuestionForm.freeTextLimit
-                                    ? Color.red : Color.secondary
+                                    ? RemiTheme.Color.failure : Color.secondary
                             )
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
@@ -334,7 +332,7 @@ private struct QuestionSteps: View {
                 }
                 .buttonStyle(.plain)
                 .background(
-                    RemiTheme.Color.attention.opacity(formIsComplete ? 0.16 : 0.08),
+                    formIsComplete ? RemiTheme.Color.attention : RemiTheme.Color.elevatedSurface,
                     in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
                 )
                 .foregroundStyle(formIsComplete ? RemiTheme.Color.attentionInk : .secondary)
