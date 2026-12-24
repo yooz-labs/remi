@@ -195,4 +195,5 @@ A longer limit needs a longer wait in the clients first.
 The log names the kind of failure and the milliseconds, and nothing about the image.
 
 The limit does not make every image fit on every computer.
-The worker runs without a just-in-time compiler (#1417), and on the owner's Mac a JPEG of 4032 by 3024 pixels took 7.2 seconds of processor time in it, so it could never pass the old limit there.
+The worker runs without a just-in-time compiler (#1417), and on a busy Mac a JPEG of 4032 by 3024 pixels took 7.2 seconds of processor time in it, and one of 1024 by 1024 pixels 0.9 seconds.
+A large photo can therefore still run out of time on a slow or a busy computer.
