@@ -18,7 +18,7 @@ auto-bump-dev counts `-dev.N` on develop pushes, auto-release strips the
 suffix and tags `vX.Y.Z` on main, release.yml builds per-platform binaries,
 publishes npm + GitHub release + Homebrew, and sync-develop merges back and
 opens the next dev line. Toolchain versions in release.yml are PINNED (bun
-1.4.2, npm@11) and only bumped deliberately after validating a real
+1.5.0, npm@11) and only bumped deliberately after validating a real
 artifact.
 
 ## Consequences
