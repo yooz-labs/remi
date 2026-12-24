@@ -118,6 +118,8 @@ import {
   HarnessRegistry,
   type HarnessSpec,
   type LaunchHarnessId,
+  exactLaunchRow,
+  isLaunchHarnessId,
   launchRow,
   noAdapterRefusal,
 } from './harness/registry.ts';
@@ -247,7 +249,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
           );
         if (holder === undefined) return null;
         return {
-          client: launchRow('claude').remoteRefusal.held,
+          client: exactLaunchRow('claude').remoteRefusal.held,
           detail: `a resume of the Claude session ${resumeThreadId.slice(0, 8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
         };
       },
@@ -269,9 +271,9 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
       };
     },
     localArgs: codexLocalArgs,
+    recentArgs: (args) => args.passthroughArgs,
     validateLocalArgs: validateCodexArgs,
     launchRefusal: codexLaunchRefusal,
-    recentArgs: (args) => args.passthroughArgs,
     resumeCommand: codexResumeCommand,
     remote: {
       validateRemoteArgs: validateCodexRemoteArgs,
@@ -294,7 +296,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
         const writers = legacyWriters();
         if (writers.length > 0) {
           return {
-            client: launchRow('codex').remoteRefusal.legacyWriter,
+            client: exactLaunchRow('codex').remoteRefusal.legacyWriter,
             detail: legacyWriterRefusal(writers),
           };
         }
@@ -304,12 +306,12 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
         const ending = shortThreadId(resumeThreadId);
         if (held.kind === 'ambiguous') {
           return {
-            client: launchRow('codex').remoteRefusal.ambiguous,
+            client: exactLaunchRow('codex').remoteRefusal.ambiguous,
             detail: `a resume of the Codex thread ending ${ending} was refused: the session store holds more than one active record of it`,
           };
         }
         return {
-          client: launchRow('codex').remoteRefusal.held,
+          client: exactLaunchRow('codex').remoteRefusal.held,
           detail: `a resume of the Codex thread ending ${ending} was refused: it is open in remi session ${held.remiSessionId.slice(0, 8)} (port ${held.port})`,
         };
       },
@@ -354,7 +356,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
             )
             .join('; ');
           return {
-            client: launchRow('agy').remoteRefusal.legacyWriter,
+            client: exactLaunchRow('agy').remoteRefusal.legacyWriter,
             detail: `older remi running: ${detail}`,
           };
         }
@@ -370,13 +372,13 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
             );
           if (holder === undefined) return null;
           return {
-            client: launchRow('agy').remoteRefusal.held,
+            client: exactLaunchRow('agy').remoteRefusal.held,
             detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
           };
         } catch (error) {
           if (!(error instanceof AmbiguousSessionIdentityError)) throw error;
           return {
-            client: launchRow('agy').remoteRefusal.ambiguous,
+            client: exactLaunchRow('agy').remoteRefusal.ambiguous,
             detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: the session store holds more than one active record of it`,
           };
         }
@@ -386,8 +388,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
 };
 
 function harnessEntry(id: string): HarnessEntry | undefined {
-  const row = launchRow(id);
-  return row && harnessEntries[row.id];
+  return isLaunchHarnessId(id) ? harnessEntries[id] : undefined;
 }
 
 const {
@@ -1134,12 +1135,12 @@ function createClaudeHarness(): ClaudeHarness {
 }
 
 const row = launchRow(harnessId);
-if (!row) {
+if (!row || !isLaunchHarnessId(harnessId)) {
   console.error(noAdapterRefusal(harnessId));
   process.exit(2);
 }
+const entry = harnessEntries[harnessId];
 
-const entry = harnessEntries[row.id];
 const { harness, prepare } = entry.create(row);
 // Foreign Claude history and the Claude hook filter use the read-only adapter in other modes.
 const claudeHarness = claudeAdapter ?? new ClaudeHarness(transcriptDiscovery);

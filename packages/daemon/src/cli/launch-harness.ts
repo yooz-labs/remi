@@ -4,6 +4,7 @@ import {
   type HarnessLaunchRow,
   harnessSubcommand,
   hostResumeRefusal,
+  launchRow,
   noAdapterRefusal,
 } from '../harness/registry.ts';
 import type { ParsedArgs } from './arg-parser.ts';
@@ -70,7 +71,7 @@ export function launchSelectionRefusal(
   },
   table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
 ): string | null {
-  const row = table.find((entry) => entry.id === harnessId);
+  const row = launchRow(harnessId, table);
   if (mode.resumeWithHost) return hostResumeRefusal(row);
   if (!row) return noAdapterRefusal(harnessId);
   if (mode.serve && harnessId !== DEFAULT_HARNESS) {

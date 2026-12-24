@@ -154,6 +154,8 @@ test('launch readers take their aliases and refusals from the table', () => {
       hostRefusal: 'Test host refusal',
       daemonForm: 'remi test-alias --daemon -- resume',
       wrapperRefusal: 'Test wrapper refusal',
+      appRefusal: 'Test app refusal',
+      argument: 'resume',
     },
   } satisfies HarnessLaunchRow;
   const table = [...HARNESS_LAUNCH, fixture];
