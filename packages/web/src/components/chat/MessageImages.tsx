@@ -6,7 +6,7 @@
 import type { SentImage } from '@/lib/sent-images';
 import { clsx } from 'clsx';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type ComponentProps, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   MORE_WIDTH,
   STRIP_GAP,
@@ -39,6 +39,30 @@ export const imageCountText = (count: number) => (count === 1 ? '1 image' : `${c
 
 const nameOf = (position: number, total: number) =>
   total === 1 ? 'Your image' : `Your image, ${position + 1} of ${total}`;
+
+/**
+ * A button that opens an image. When it goes away with the focus on it, the focus moves to what is
+ * there instead: "+N", the one line, a preview, or the message box.
+ */
+function ImageButton(props: ComponentProps<'button'>) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = ref.current;
+    const row = button?.closest('[data-message-row]');
+    return () => {
+      if (!button || document.activeElement !== button) return;
+      // After React has taken it out of the page and put the others in.
+      queueMicrotask(() => {
+        if (button.isConnected || document.activeElement !== document.body) return;
+        const next = ['[data-more-images]', '[data-image-line]', '[data-sent-image]']
+          .map((each) => row?.isConnected && row.querySelector<HTMLElement>(each))
+          .find((each) => each);
+        (next || document.querySelector<HTMLElement>('[data-message-box]'))?.focus();
+      });
+    };
+  }, []);
+  return <button ref={ref} type="button" aria-haspopup="dialog" {...props} />;
+}
 
 const TILE = clsx(
   'flex shrink-0 items-center justify-center overflow-hidden rounded-lg border',
@@ -80,11 +104,9 @@ export function MessageImages({ images, total, onLoad, onOpen }: MessageImagesPr
       style={{ gap: STRIP_GAP }}
     >
       {tiles.slice(0, fit).map(({ image, name }) => (
-        <button
+        <ImageButton
           key={image.id}
-          type="button"
           aria-label={image.url ? undefined : name}
-          aria-haspopup="dialog"
           aria-busy={image.phase === 'waiting' || undefined}
           data-sent-image={image.phase}
           onClick={(event) => onOpen(image.id, event.currentTarget)}
@@ -94,19 +116,18 @@ export function MessageImages({ images, total, onLoad, onOpen }: MessageImagesPr
           {image.url && (
             <img src={image.url} alt={name} draggable={false} className="size-full object-contain" />
           )}
-        </button>
+        </ImageButton>
       ))}
       {more > 0 && tiles[fit] && (
-        <button
-          type="button"
+        <ImageButton
+          data-more-images
           aria-label={`Show ${more} more ${more === 1 ? 'image' : 'images'}`}
-          aria-haspopup="dialog"
           onClick={(event) => onOpen(tiles[fit].image.id, event.currentTarget)}
           className={clsx(TILE, 'text-sm font-medium tabular-nums text-[var(--color-text-secondary)]')}
           style={{ width: MORE_WIDTH, height: STRIP_HEIGHT }}
         >
           +{more}
-        </button>
+        </ImageButton>
       )}
     </div>
   );
@@ -117,9 +138,8 @@ export function MessageImageLine({ images, total, onLoad, onOpen }: MessageImage
   const first = images.find(({ phase }) => phase !== 'lost');
   if (!first) return null;
   return (
-    <button
-      type="button"
-      aria-haspopup="dialog"
+    <ImageButton
+      data-image-line
       onClick={(event) => {
         onLoad();
         onOpen(first.id, event.currentTarget);
@@ -127,7 +147,7 @@ export function MessageImageLine({ images, total, onLoad, onOpen }: MessageImage
       className="-mx-2 -mb-1 flex min-h-8 items-center rounded-md px-2 text-xs font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-current"
     >
       {imageCountText(total)}
-    </button>
+    </ImageButton>
   );
 }
 
