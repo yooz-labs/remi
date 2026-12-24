@@ -152,6 +152,7 @@ public struct RemiBoardTile<Question: View>: View {
     private let externalSendState: Binding<RemiBoardTileSendState>?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     /// Local fallback keeps Mac tiles and other callers independent of screen-owned state.
     @State private var internalSendState = RemiBoardTileSendState()
     /// Grows the tile's fixed heights with the reader's text size, so large type is not clipped.
@@ -724,8 +725,9 @@ public struct RemiBoardTile<Question: View>: View {
     @ViewBuilder private var border: some View {
         let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
         if needsYou {
-            if reduceMotion {
-                shape.stroke(RemiTheme.Color.attention, lineWidth: 2.5).allowsHitTesting(false)
+            // Not breathing with Increase Contrast either: it is faint for half of the time.
+            if reduceMotion || contrast == .increased {
+                shape.stroke(RemiTheme.Color.attentionOutline(contrast), lineWidth: 2.5).allowsHitTesting(false)
             } else {
                 BreathingBorder().allowsHitTesting(false)
             }
