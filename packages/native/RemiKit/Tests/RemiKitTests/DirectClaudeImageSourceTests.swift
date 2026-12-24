@@ -396,8 +396,14 @@ import UniformTypeIdentifiers
 
         @MainActor
         func cleanup() {
+            let open = Array(store.connections.values), session = session
             store.stop()
-            session?.invalidateAndCancel()
+            // A connection between two attempts would open its next socket on an invalidated session,
+            // which ends the whole test process.
+            Task {
+                for connection in open { await connection.stop() }
+                session?.invalidateAndCancel()
+            }
             _ = keychainBackend.delete([
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: keychainService,
@@ -845,12 +851,12 @@ import UniformTypeIdentifiers
             }
             let machineID = try #require(store.machines.first?.id)
 
-            // Arm real short expiry (450ms) on host staged result, stage, and insert before expiry.
+            // Arm a real short expiry on host staged result, stage, and insert before expiry.
             _ = try await fixture.command("short-expiry")
             await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
             await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
             guard case .inserted = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
-                Issue.record("Expected inserted before short expiry")
+                Issue.record("Expected inserted before short expiry, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
                 await fixture.stop()
                 return
             }
