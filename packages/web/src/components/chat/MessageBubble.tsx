@@ -22,8 +22,9 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react';
-import { useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { ChatMessage, InlineMarkdown } from './ChatMessage';
+import { MessageImageLine, MessageImages, type SentImagesProps, imageCountText } from './MessageImages';
 import { SenderAttributionLabel } from './SenderAttributionLabel';
 import type { ViewMode } from './ChatView';
 
@@ -40,6 +41,8 @@ interface MessageBubbleProps {
   readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
   /** Whether the message box can send images on this connection. */
   readonly takesImages?: boolean;
+  /** The images that this page sent. Without them a message says how many it had. */
+  readonly sentImages?: SentImagesProps | undefined;
   readonly viewMode?: ViewMode;
 }
 
@@ -195,12 +198,15 @@ function MessageContent({
   enhanced,
   hasBullets,
   isUser,
+  imageNote,
   onBulletExpand,
 }: {
   readonly message: UIMessage;
   readonly enhanced: boolean;
   readonly hasBullets: boolean;
   readonly isUser: boolean;
+  /** Says that the message had images, where it does not show them all. */
+  readonly imageNote: ReactNode;
   readonly onBulletExpand?: (bulletId: number) => void;
 }) {
   if (message.isStreaming) {
@@ -212,11 +218,6 @@ function MessageContent({
       </div>
     );
   }
-
-  const images = message.imageCount ?? 0;
-  const imageNote = images > 0 && (
-    <p className="mt-1 text-xs opacity-80">{images === 1 ? '1 image' : `${images} images`}</p>
-  );
 
   if (hasBullets) {
     return (
@@ -242,7 +243,7 @@ function MessageContent({
 
   const content =
     message.content ||
-    (isUser && message.source === 'optimistic' && !imageNote ? 'Image draft' : '');
+    (isUser && message.source === 'optimistic' && !message.imageCount ? 'Image draft' : '');
 
   if (enhanced) {
     return (
@@ -283,6 +284,7 @@ export function MessageBubble({
   onRetryMessage,
   onPutBackMessage,
   takesImages = false,
+  sentImages,
   viewMode = 'compact',
 }: MessageBubbleProps) {
   const isUser = message.sender === 'user';
@@ -327,10 +329,32 @@ export function MessageBubble({
     );
   }
 
+  const imageCount = isUser ? (message.imageCount ?? 0) : 0;
+  const images = (imageCount > 0 && sentImages?.all.get(message.id)) || [];
+  const kept = images.filter(({ phase }) => phase !== 'lost').length;
+  const asLine = kept > 0 && sentImages?.view === 'line';
+  const asPreviews = kept > 0 && !asLine;
+  const imageProps = {
+    images,
+    total: imageCount,
+    onLoad: () => sentImages?.onLoad(message.id),
+  };
+  const imageNote = asLine ? (
+    <MessageImageLine {...imageProps} />
+  ) : (
+    imageCount > (asPreviews ? kept : 0) && (
+      <p className="mt-1 text-xs opacity-80">{imageCountText(imageCount)}</p>
+    )
+  );
+
   return (
     <div
-      className={clsx('flex w-full animate-[slide-up]', isUser ? 'justify-end' : 'justify-start')}
+      className={clsx(
+        'flex w-full animate-[slide-up] flex-col gap-1.5',
+        isUser ? 'items-end' : 'items-start',
+      )}
     >
+      {asPreviews && <MessageImages {...imageProps} />}
       <div
         {...(isReplyable ? longPressHandlers : {})}
         className={clsx(
@@ -378,6 +402,7 @@ export function MessageBubble({
             enhanced={enhanced}
             hasBullets={!!hasBullets}
             isUser={isUser}
+            imageNote={imageNote}
             onBulletExpand={onBulletExpand}
           />
         </div>

@@ -542,6 +542,42 @@ export function SettingsPanel({
             </div>
           </section>
 
+          {/* Images in chat */}
+          <section aria-labelledby="settings-images-in-chat">
+            <h3
+              id="settings-images-in-chat"
+              className="mb-3 text-sm font-medium text-[var(--color-text-secondary)]"
+            >
+              Images in chat
+            </h3>
+            <div className="flex gap-2">
+              {(
+                [
+                  ['previews', 'Small previews'],
+                  ['line', 'One line'],
+                ] as const
+              ).map(([view, label]) => (
+                <button
+                  key={view}
+                  type="button"
+                  aria-pressed={settings.imagesInChat === view}
+                  onClick={() => update({ imagesInChat: view })}
+                  className={clsx(
+                    'flex-1 rounded-lg py-2 text-sm transition-colors',
+                    settings.imagesInChat === view
+                      ? 'bg-[var(--color-primary)] text-[var(--color-accent-ink)]'
+                      : 'bg-[var(--color-surface-light)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-elevated)]',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-[var(--color-text-muted)]">
+              For this browser. After a reload, a message shows only how many images it had.
+            </p>
+          </section>
+
           {/* Toggles */}
           <section>
             <h3 className="mb-2 text-sm font-medium text-[var(--color-text-secondary)]">
