@@ -10,6 +10,8 @@ extension MachineStore {
     /// unsaved change is saved, and after another process wrote the file it is read again without
     /// restoring anything forgotten in this session.
     public func reconcileSecureProfiles(from store: SecureDirectProfileStore) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard !secureProfilesReconciled else {
             if secureSaveDirty { persistSecureProfiles() }
             return
