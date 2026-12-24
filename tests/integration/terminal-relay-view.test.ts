@@ -412,6 +412,8 @@ async function startTerminal(
     const opened = await reply(request);
     if (opened.type !== 'session_terminal_opened')
       throw new Error(`Terminal did not open: ${JSON.stringify(opened)}`);
+    // The session answers `busy` while it still parses its first output.
+    await until(available, 'first output parsed');
     return opened.viewId;
   }
   async function holdList() {
@@ -564,6 +566,8 @@ test('Relay opens, reads three exact PTY screens and closes with ciphertext at t
     await f.send(f.open);
     const opened = await f.reply(f.open);
     if (opened.type !== 'session_terminal_opened') throw new Error('Terminal did not open');
+    // The session answers `busy` while it still parses its first output.
+    await until(f.available, 'first output parsed');
     let revision: number | null = null;
     let previousRead = Number.NEGATIVE_INFINITY;
     for (const text of screenText) {
@@ -571,7 +575,10 @@ test('Relay opens, reads three exact PTY screens and closes with ciphertext at t
       const read = f.read(opened.viewId, revision);
       await f.send(read);
       const snapshot = await f.reply(read);
-      if (snapshot.type !== 'session_terminal_snapshot') throw new Error('No terminal snapshot');
+      if (snapshot.type !== 'session_terminal_snapshot')
+        throw new Error(
+          `No terminal snapshot: ${JSON.stringify(snapshot)} log: ${f.logs.join(',')}`,
+        );
       expect(snapshot.lines).toEqual([text, '', '', '']);
       expect(performance.now() - previousRead).toBeGreaterThanOrEqual(980);
       previousRead = performance.now();
@@ -1257,7 +1264,12 @@ test.each(['incoming frame', 'native buffer', 'last send slot'] as const)(
   15_000,
 );
 
-test.each(['attachment changed', 'slot refused', 'scheduled read threw'] as const)(
+test.each([
+  'attachment changed',
+  'attachment change was noticed first',
+  'slot refused',
+  'scheduled read threw',
+] as const)(
   'Child read receives one refusal when %s',
   async (fault) => {
     await withTerminal(async (f) => {
@@ -1271,11 +1283,15 @@ test.each(['attachment changed', 'slot refused', 'scheduled read threw'] as cons
         return blockNative ? 1 : getBufferedAmount.call(this);
       };
       const view = await f.openView();
-      if (fault === 'attachment changed') {
+      if (fault.startsWith('attachment')) {
+        // The service looks for outdated views every 250 ms; here the test decides when.
+        clearInterval(Reflect.get(f.service, 'timer'));
         const attachment = f.sessions.getAttachmentToken(child.id);
         f.sessions.detachConnection(child.id);
         f.sessions.attachConnection(f.open.sessionId, child.id);
         expect(f.sessions.getAttachmentToken(child.id)).not.toBe(attachment);
+        if (fault === 'attachment change was noticed first')
+          Reflect.get(f.service, 'maintain').call(f.service);
       } else if (fault === 'slot refused') {
         blockNative = true;
       } else {
@@ -1294,7 +1310,7 @@ test.each(['attachment changed', 'slot refused', 'scheduled read threw'] as cons
       };
       await f.send(read);
       expect(await f.reply(read)).toMatchObject({
-        code: fault === 'scheduled read threw' ? 'unavailable' : 'busy',
+        code: fault === 'attachment changed' || fault === 'slot refused' ? 'busy' : 'unavailable',
       });
       expect(responses).toHaveLength(1);
       expect(f.available()).toBe(true);
