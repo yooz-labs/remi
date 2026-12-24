@@ -71,7 +71,7 @@ public struct RemiSessionRow: View {
                 if let resumeError = session.resumeError {
                     Text(resumeError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(RemiTheme.Color.failure)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

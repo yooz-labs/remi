@@ -33,13 +33,43 @@ public struct RemiStatusBadge: View {
     private var tint: Color { status == .needsYou ? RemiTheme.Color.attentionInk : .secondary }
 
     /// Working has its own green dot; the text stays neutral so the badge is quiet.
-    private var dot: Color { status == .working ? RemiTheme.Color.activityDot : tint }
+    private var dot: Color { status == .working ? RemiTheme.Color.accentText : tint }
 
     private var background: Color {
         switch status {
         case .needsYou: RemiTheme.Color.attention
         case .working: RemiTheme.Color.activityWash
         default: RemiTheme.Color.surface
+        }
+    }
+}
+
+/// The state of a session as a dot, for a row that is too small for the badge.
+public struct RemiStatusDot: View {
+    private let status: RemiSessionStatus
+    private let size: CGFloat
+
+    public init(status: RemiSessionStatus, size: CGFloat = RemiTheme.Size.statusDot) {
+        self.status = status
+        self.size = size
+    }
+
+    public var body: some View {
+        Circle()
+            .fill(color)
+            // Lime alone cannot be seen on a light page.
+            .overlay { if status == .needsYou { Circle().strokeBorder(RemiTheme.Color.accentText, lineWidth: 1) } }
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+
+    private var color: Color {
+        switch status {
+        case .needsYou: RemiTheme.Color.attention
+        case .working: RemiTheme.Color.accentText
+        case .connecting: RemiTheme.Color.caution
+        case .idle: .secondary
+        case .offline: .secondary.opacity(0.4)
         }
     }
 }
