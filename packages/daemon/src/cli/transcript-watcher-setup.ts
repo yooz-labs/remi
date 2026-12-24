@@ -21,6 +21,13 @@ import { TranscriptMessageBridge, TranscriptWatcher } from '../transcript/index.
 import type { AssistantEntry } from '../transcript/index.ts';
 import { log, logError } from './logger.ts';
 
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The start of an entry's id for a log line; a corrupt record can hold any text in that field. */
+function entryLabel(uuid: unknown): string {
+  return typeof uuid === 'string' && UUID_SHAPE.test(uuid) ? uuid.slice(0, 8) : 'malformed-id';
+}
+
 export interface StartTranscriptWatcherDeps {
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
   onQueuedCommand?: (sessionId: UUID, prompt: string, timestamp: unknown, uuid: string) => void;
@@ -55,13 +62,13 @@ export function startTranscriptWatcher(
     },
     {
       onAssistantMessage: (entry: AssistantEntry) => {
-        log(
-          `[Transcript] Assistant entry: ${entry.uuid?.slice(0, 8)} (${entry.message?.content?.length ?? 0} blocks)`,
-        );
+        const content: unknown = entry.message?.content;
+        const blocks = Array.isArray(content) ? content.length : 0;
+        log(`[Transcript] Assistant entry: ${entryLabel(entry.uuid)} (${blocks} blocks)`);
         bridge.handleAssistantEntry(entry);
       },
       onUserMessage: (entry, liveAppend) => {
-        log(`[Transcript] User entry: ${entry.uuid?.slice(0, 8)}`);
+        log(`[Transcript] User entry: ${entryLabel(entry.uuid)}`);
         if (
           liveAppend &&
           entry.queuedCommandTimestamp !== undefined &&
