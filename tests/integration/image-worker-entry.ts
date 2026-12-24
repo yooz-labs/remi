@@ -10,13 +10,12 @@ import {
 
 if (process.argv[2] === '--internal-image-worker') {
   // This owned compiled profile exercises the real factory's self-exec command.
-  assert.equal(process.env['BUN_JSC_useJIT'], '0');
+  assert.equal(process.env['BUN_JSC_useJIT'], undefined);
   assert.equal(process.env['REMI_ENTRY_OWNED_SENTINEL'], undefined);
   assert.equal(process.env['REMI_ENTRY_OWNED_PRELOAD'], undefined);
-  assert(
-    Object.keys(process.env)
-      .filter((key) => key.startsWith('BUN_JSC_'))
-      .every((key) => key === 'BUN_JSC_useJIT'),
+  assert.deepEqual(
+    Object.keys(process.env).filter((key) => key.startsWith('BUN_JSC_')),
+    [],
   );
   await import('../../packages/daemon/src/entry');
 } else if (process.argv[2] === '--runtime-autoload-probe') {
@@ -64,7 +63,6 @@ if (process.argv[2] === '--internal-image-worker') {
     PATH: '/usr/bin:/bin',
     LANG: 'en_US.UTF-8',
     TMPDIR: os.tmpdir(),
-    BUN_JSC_useJIT: '0',
   };
   const cliEnv = {
     PATH: runtimeEnv.PATH,
