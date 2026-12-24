@@ -320,6 +320,7 @@ function App() {
         )
       }
       sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
+      clearComputerDraft={sendRefusal?.sessionId === activeSession.id ? sendRefusal.clear : undefined}
       offerSendAgain={sendRefusal?.sendAgain}
       onDismissSendRefusal={() => setSendRefusal(null)}
       onDraftChange={() =>

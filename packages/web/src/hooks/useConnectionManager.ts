@@ -48,6 +48,7 @@ import {
   usesStructuredChat,
 } from '@/lib/legacy-composer';
 import {
+  type ClearComputerDraft,
   type ComposerHandoff,
   type ComposerImage,
   ComposerImages,
@@ -399,12 +400,13 @@ function createComposer(
 ): UnifiedComposerController {
   return new UnifiedComposerController({
     send: (request) => alive() && send(request),
+    sendClear: (request) => alive() && mc.client.send(request),
     target: (sessionId) => {
       const route = mc.composerRoutes.get(sessionId);
       const generation = liveGeneration(mc);
       return alive() && generation && mc.status === 'connected' && route?.path === 'unified' &&
         route.attachState === 'attached' && route.composer?.input
-        ? { generation, binding: route.binding } : null;
+        ? { generation, binding: route.binding, ...(route.clear && { clearAttachment: route }) } : null;
     },
   });
 }
@@ -493,6 +495,7 @@ export interface UseConnectionManagerReturn {
     id: UUID,
     report: (outcome: ComposerOutcome, images: TakenImages) => void,
   ) => ComposerHandoff;
+  clearComputerDraft: (connectionId: ConnectionId, sessionId: string) => ClearComputerDraft | undefined;
   /** Validate resolved chatMode and readiness on the live connection before starting a structured send. */
   submitStructuredChat: (
     connectionId: ConnectionId,
@@ -1438,6 +1441,9 @@ export function useConnectionManager(
           if (connectionsMapRef.current.get(connectionId) !== mc) return;
           mc.composer?.receive(message);
         },
+        onComposerClearResult: (message) => {
+          if (connectionsMapRef.current.get(connectionId) === mc) mc.composer?.receiveClear(message);
+        },
         onImageInsertionMessage: (message) => {
           if (connectionsMapRef.current.get(connectionId) !== mc) return;
           mc.imageUploadController?.receiveInsertion(message);
@@ -1638,6 +1644,10 @@ export function useConnectionManager(
         }
         if (message.type === 'composer_submit_result') {
           mc.composer?.receive(message);
+          return;
+        }
+        if (message.type === 'composer_clear_result') {
+          mc.composer?.receiveClear(message);
           return;
         }
         if (message.type === 'image_upload_accepted' || message.type === 'image_upload_chunk_ack' ||
@@ -2052,6 +2062,9 @@ export function useConnectionManager(
     return handoff;
   }, [images, sendToConnection, syncState]);
 
+  const clearComputerDraft = useCallback((id: ConnectionId, sessionId: string) =>
+    connectionsMapRef.current.get(id)?.composer?.clearAction(sessionId), []);
+
   const requestBulletExpand = useCallback(
     (connectionId: ConnectionId, sessionId: UUID, bulletId: number): boolean => {
       return sendToConnection(connectionId, createBulletExpandRequest(sessionId, bulletId));
@@ -2431,6 +2444,7 @@ export function useConnectionManager(
     loadSentImages,
     forgetSentImages,
     submitComposer,
+    clearComputerDraft,
     requestBulletExpand,
     requestSessionList,
     requestTranscriptLoad,

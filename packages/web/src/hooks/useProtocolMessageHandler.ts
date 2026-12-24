@@ -1747,6 +1747,8 @@ export function useProtocolMessageHandler({
       case 'chat_submit_result':
       case 'composer_submit_request':
       case 'composer_submit_result':
+      case 'composer_clear_request':
+      case 'composer_clear_result':
       case 'image_insert_result':
         break;
 

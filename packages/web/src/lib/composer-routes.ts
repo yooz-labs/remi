@@ -6,6 +6,7 @@
 
 import type { ConnectionState } from '@/types';
 import {
+  COMPOSER_CLEAR_CAPABILITY,
   type ComposerBinding,
   type ComposerPath,
   type ComposerSupport,
@@ -13,6 +14,8 @@ import {
   type HelloAckMessage,
   type HubSupportAck,
   composerPath,
+  hubSupport,
+  sameComposerBinding,
 } from '@remi/shared';
 
 /** What the session's own daemon said about it on this socket. */
@@ -24,6 +27,7 @@ export interface ComposerRoute {
   readonly composer: ComposerSupport | null;
   readonly attachState: 'attached' | 'queued' | null;
   readonly binding: ComposerBinding;
+  readonly clear?: boolean;
 }
 
 /** The path of one session. One that no ack named waits. */
@@ -143,19 +147,21 @@ export class ComposerRoutes {
     const id = message.details?.['sessionId'];
     if (message.code !== 'SESSION_NOT_FOUND' || typeof id !== 'string') return;
     const entry = this.entries.get(id);
-    if (entry) this.entries.set(id, { ...entry, left: true });
+    if (entry)
+      this.entries.set(id, { ...entry, route: { ...entry.route, clear: false }, left: true });
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {
     const entry = this.entries.get(sessionId);
-    if (entry) this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding } });
+    if (entry && !sameComposerBinding(entry.route.binding, binding))
+      this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding } });
   }
 
   /** The session ended, or this connection left it. Its path stays until a full table forgets it. */
   detach(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
-    const route = { ...entry.route, composer: null, attachState: null };
+    const route = { ...entry.route, composer: null, attachState: null, clear: false };
     this.entries.set(sessionId, { ack: entry.ack, route, left: true });
   }
 
@@ -170,7 +176,13 @@ export class ComposerRoutes {
    * until the session has said hello, nothing shows that this channel reaches it.
    */
   private decided(ack: HubSupportAck, route: ComposerRoute): ComposerRoute {
-    if (route.path !== 'wait' || (this.mode === 'relay' && !this.hub)) return route;
-    return { ...route, path: composerPath(this.mode, this.hub, ack) };
+    if (this.mode === 'relay' && !this.hub) return route;
+    const path = route.path === 'wait' ? composerPath(this.mode, this.hub, ack) : route.path;
+    const clear =
+      path === 'unified' &&
+      hubSupport(ack, [COMPOSER_CLEAR_CAPABILITY]).supported &&
+      (this.mode === 'direct' ||
+        (this.hub !== null && hubSupport(this.hub, [COMPOSER_CLEAR_CAPABILITY]).supported));
+    return { ...route, path, ...(clear || route.clear !== undefined ? { clear } : {}) };
   }
 }

@@ -7,6 +7,7 @@
 import { useStoredDraft } from '@/hooks/useStoredDraft';
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
 import { touchDraft } from '@/lib/composer-draft';
+import { COMPUTER_DRAFT, type ClearComputerDraft, clearOutcomeText } from '@/lib/unified-composer';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -27,6 +28,7 @@ interface InputAreaProps {
   /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
+  readonly clearComputerDraft?: ClearComputerDraft | undefined;
   /** Whether the box holds any text, also only a space. */
   readonly onEmptyChange?: (empty: boolean) => void;
   /** Enables Send without text: an image is in the terminal's draft, or waits with this one. */
@@ -95,9 +97,10 @@ function QuickResponse({
 export function InputArea({
   onSend,
   onDraftChange,
+  clearComputerDraft,
   onEmptyChange,
   hasImageDraft = false,
-  sendBlocked = false,
+  sendBlocked: otherSendBlocked = false,
   leading,
   submitRef,
   onAnswer,
@@ -121,6 +124,28 @@ export function InputArea({
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressedRef = useRef(false);
   const [stopDialogOpen, setStopDialogOpen] = useState(false);
+  const [clearNotice, setClearNotice] = useState<{
+    readonly action: ClearComputerDraft;
+    readonly phase: 'confirm' | 'waiting' | 'finished';
+    readonly message?: string | null;
+  }>();
+  const notice = clearNotice?.action === clearComputerDraft ? clearNotice : undefined;
+  const sendBlocked = otherSendBlocked || notice?.phase === 'waiting';
+
+  const confirmClear = async () => {
+    if (!clearComputerDraft || notice?.phase !== 'confirm') return;
+    const action = clearComputerDraft;
+    setClearNotice({ action, phase: 'waiting' });
+    let message: string | null;
+    try {
+      message = clearOutcomeText(await action());
+    } catch {
+      message = clearOutcomeText({ outcome: 'uncertain' });
+    }
+    setClearNotice((current) =>
+      current?.action === action ? { action, phase: 'finished', message } : current,
+    );
+  };
 
   const empty = value === '';
   useEffect(() => onEmptyChange?.(empty), [empty, onEmptyChange]);
@@ -332,6 +357,27 @@ export function InputArea({
         </div>
       )}
 
+      {clearComputerDraft && (notice?.phase !== 'finished' || notice.message) && (
+        <div className="flex flex-wrap items-center gap-2 px-3 pt-2 text-xs text-[var(--color-text)]">
+          <p role="status" className="mr-auto">
+            {notice?.phase === 'confirm'
+              ? 'Text typed at the computer will be lost.'
+              : notice?.phase === 'waiting'
+                ? 'Clearing the message box at the computer.'
+                : notice?.message ?? COMPUTER_DRAFT}
+          </p>
+          {notice?.phase === 'confirm' ? (
+            <>
+              <QuickResponse label="Clear" onClick={() => void confirmClear()} variant="danger" />
+              <QuickResponse label="Keep" onClick={() => setClearNotice(undefined)} />
+            </>
+          ) : notice?.phase !== 'waiting' && (
+            <QuickResponse label="Clear it..." onClick={() =>
+              setClearNotice({ action: clearComputerDraft, phase: 'confirm' })
+            } />
+          )}
+        </div>
+      )}
       {/* Input row */}
       <div className="flex items-end gap-2 p-3">
         {leading}
