@@ -153,21 +153,21 @@ struct DeliveryRelaySourceTests {
             #expect(await active.chatOrigin() == replacement)
             let current = UserInputMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
                 sessionId: UUID().uuidString.lowercased(), content: "owned inert input to an absent session", claudeSessionId: nil)
-            #expect(await active.sendChat(current, origin: replacement) == .handedOff)
-            // The real hub refuses its absent child after admitting the frame. The replacement
-            // must still decrypt the response and a later census, with no sequence gap or reset.
-            try await until("current input reaches real relay") { probe.errorSessions.contains(current.sessionId) }
+            // No acknowledgment chose the older path for this session, so nothing of it is sent
+            // either. What an older session gets over the relay is in UnifiedComposerSourceTests.
+            #expect(await active.sendChat(current, origin: replacement) == .notInvoked)
+            // Neither may end the replacement, or leave a gap in what it counts.
             let beforeLists = probe.lists
             try await active.send(SessionListRequestMessage(id: UUID().uuidString.lowercased(),
                 timestamp: Date().ISO8601Format(), includeExternal: false))
             try await until("replacement relay remains usable") { probe.lists > beforeLists }
             #expect(await active.chatOrigin() == replacement)
             #expect(probe.helloCount == 2)
-            #expect(!probe.errorSessions.contains(stale.sessionId))
+            #expect(probe.errorSessions.isEmpty)
             try await process.writeLine("stats")
             let stats = try await line()
-            #expect(stats["inputs"] as? [String] == [current.id])
-            print("Owned relay stale-origin control: one current ingress, no stale ingress, unchanged replacement socket; log \(log.path)")
+            #expect(stats["inputs"] as? [String] == [])
+            print("Owned relay stale-origin control: no ingress, unchanged replacement socket; log \(log.path)")
             await stop()
         } catch { await stop(); throw error }
     }
