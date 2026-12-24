@@ -209,6 +209,11 @@ function MessageContent({
     );
   }
 
+  const images = message.imageCount ?? 0;
+  const imageNote = images > 0 && (
+    <p className="mt-1 text-xs opacity-80">{images === 1 ? '1 image' : `${images} images`}</p>
+  );
+
   if (hasBullets) {
     return (
       <div className="space-y-2">
@@ -220,6 +225,7 @@ function MessageContent({
             onExpand={onBulletExpand}
           />
         ))}
+        {imageNote}
       </div>
     );
   }
@@ -230,8 +236,6 @@ function MessageContent({
     ? message.contentBlocks!.filter((b) => b.type === 'tool_use' || b.type === 'tool_result')
     : [];
 
-  const images = message.imageCount ?? 0;
-  const imageNote = images > 0 ? (images === 1 ? '1 image' : `${images} images`) : '';
   const content =
     message.content ||
     (isUser && message.source === 'optimistic' && !imageNote ? 'Image draft' : '');
@@ -240,7 +244,7 @@ function MessageContent({
     return (
       <>
         {content && <ChatMessage content={content} isUser={isUser} />}
-        {imageNote && <p className="mt-1 text-xs opacity-80">{imageNote}</p>}
+        {imageNote}
         {toolBlocks.length > 0 && (
           <div className="mt-1">
             {toolBlocks.map((block, i) => (
@@ -255,7 +259,7 @@ function MessageContent({
   return (
     <>
       {content && <InlineMarkdown content={content} isUser={isUser} />}
-      {imageNote && <p className="mt-1 text-xs opacity-80">{imageNote}</p>}
+      {imageNote}
       {toolBlocks.length > 0 && (
         <div className="mt-1">
           {toolBlocks.map((block, i) => (

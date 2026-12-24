@@ -104,7 +104,10 @@ export function deduplicateMessage(
   return { action: 'add' };
 }
 
-/** A transcript item cannot erase the separately correlated submission verdict. */
+/**
+ * A transcript item cannot erase what only this client knows: the separately correlated submission
+ * verdict, and how many images went out with the text.
+ */
 export function replaceTranscriptMessage(previous: UIMessage, incoming: UIMessage): UIMessage {
   return {
     ...incoming,
@@ -115,5 +118,7 @@ export function replaceTranscriptMessage(previous: UIMessage, incoming: UIMessag
           state: previous.state,
         }
       : {}),
+    ...(incoming.imageCount === undefined &&
+      previous.imageCount !== undefined && { imageCount: previous.imageCount }),
   };
 }

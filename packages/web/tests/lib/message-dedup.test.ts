@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'bun:test';
-import { type IncomingMessage, deduplicateMessage } from '../../src/lib/message-dedup';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MessageBubble } from '../../src/components/chat/MessageBubble';
+import {
+  type IncomingMessage,
+  deduplicateMessage,
+  replaceTranscriptMessage,
+} from '../../src/lib/message-dedup';
 import type { UIMessage } from '../../src/types';
 
 function makeUIMessage(overrides: Partial<UIMessage> = {}): UIMessage {
@@ -256,5 +263,45 @@ describe('deduplicateMessage', () => {
       replaceIndex: 0,
       preserveId: 'opt-xyz',
     });
+  });
+});
+
+describe('a transcript entry that replaces a message with images', () => {
+  const sent = makeUIMessage({
+    sender: 'user',
+    source: 'optimistic',
+    content: 'Compare these',
+    imageCount: 2,
+    chatSubmission: { outcome: 'accepted', label: 'Typed into Claude' },
+  });
+  const entry = makeUIMessage({
+    id: 'entry' as UIMessage['id'],
+    sender: 'user',
+    source: 'transcript',
+    entryUuid: 'entry-1',
+    content: 'Compare these',
+  });
+  const shown = (message: UIMessage) => renderToStaticMarkup(createElement(MessageBubble, { message }));
+
+  test('keeps the count and its label', () => {
+    const replaced = replaceTranscriptMessage(sent, entry);
+    expect(replaced).toMatchObject({ id: sent.id, entryUuid: 'entry-1', imageCount: 2 });
+    expect(shown(replaced)).toContain('2 images');
+  });
+
+  test('keeps the label when the entry is a list', () => {
+    const bullets = [
+      { bulletId: 1, type: 'dash', content: 'one', startLine: 0, endLine: 0 } as const,
+    ];
+    expect(shown(replaceTranscriptMessage(sent, { ...entry, bullets }))).toContain('2 images');
+  });
+
+  test('takes the count of an entry that has its own', () => {
+    expect(replaceTranscriptMessage(sent, { ...entry, imageCount: 1 }).imageCount).toBe(1);
+  });
+
+  test('adds none to a message without images', () => {
+    const { imageCount: _none, ...plain } = sent;
+    expect('imageCount' in replaceTranscriptMessage(plain, entry)).toBe(false);
   });
 });
