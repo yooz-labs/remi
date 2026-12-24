@@ -5,7 +5,7 @@
  */
 
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
-import { registerDraftBox } from '@/lib/composer-draft';
+import { registerDraftBox, touchDraft } from '@/lib/composer-draft';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -26,6 +26,8 @@ interface InputAreaProps {
   /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
+  /** Whether the box holds any text, also only a space. */
+  readonly onEmptyChange?: (empty: boolean) => void;
   /** Enables Send without text: an image is in the terminal's draft, or waits with this one. */
   readonly hasImageDraft?: boolean;
   /** Typing stays on and Send does nothing: a message or an image is on its way. */
@@ -92,6 +94,7 @@ function QuickResponse({
 export function InputArea({
   onSend,
   onDraftChange,
+  onEmptyChange,
   hasImageDraft = false,
   sendBlocked = false,
   leading,
@@ -140,16 +143,19 @@ export function InputArea({
 
   const valueRef = useRef(value);
   valueRef.current = value;
-  // A refused send brings its text back, unless something newer was typed meanwhile.
+  // A refused message can come back into the box. `composer-draft.ts` says when.
   useEffect(() => {
     if (!draftKey) return;
-    return registerDraftBox(draftKey, (text) => {
-      if (valueRef.current.trim()) return false;
-      valueRef.current = text;
-      setValue(text);
-      return true;
+    return registerDraftBox(draftKey, {
+      read: () => valueRef.current,
+      write: (text) => {
+        valueRef.current = text;
+        setValue(text);
+      },
     });
   }, [draftKey]);
+  const empty = value === '';
+  useEffect(() => onEmptyChange?.(empty), [empty, onEmptyChange]);
 
   // Persist on every keystroke. Empty drafts remove the key so localStorage
   // doesn't grow unboundedly with one entry per session that was once
@@ -194,6 +200,7 @@ export function InputArea({
       return;
     }
     onDraftChange?.();
+    if (draftKey) touchDraft(draftKey);
     setValue(e.target.value);
   };
 

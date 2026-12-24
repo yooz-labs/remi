@@ -35,7 +35,7 @@ import vectors from '../../../shared/tests/fixtures/composer/vectors.json';
 import { projectComposerReadiness } from '../../src/lib/composer-readiness';
 import { ComposerRoutes } from '../../src/lib/composer-routes';
 import { IMAGE_EXPIRED, composerOutcomeText } from '../../src/lib/unified-composer';
-import type { ConnectionId } from '../../src/types';
+import type { ConnectionId, UIMessage } from '../../src/types';
 import { type AppClient, startAppClient } from '../helpers/app-client';
 import {
   COMPOSER_CAPABILITIES,
@@ -709,21 +709,144 @@ describe('every result code', () => {
       'Some text may be in the terminal. Check it before you send again.',
     );
   });
+});
+
+describe('a late refusal of a message with a reply and an image', () => {
+  /** Queued, so that the draft can change before the refusal. `refuse` ends its lifetime. */
+  const queued = async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
+    const child = fixture.child('opencode');
+    await open(app, fixture, child);
+    await app.ready();
+    await child.command('busy');
+    await app.add('older.png', PNG);
+    app.now().chat.handleReply(quoted('the older quote'));
+    await app.until(() => app.now().chat.sessionReplyContext !== null, 'the reply');
+    expect(app.send('older')).toBe(true);
+    await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
+    expect(draftOf(app)).toEqual(EMPTY);
+    const refuse = () => {
+      for (const entry of Reflect.get(Reflect.get(child.composer, 'queue'), 'entries'))
+        Reflect.set(entry, 'expiresAt', 0);
+    };
+    return { fixture, app, child, refuse };
+  };
+  const quoted = (content: string) => ({ id: crypto.randomUUID(), content }) as unknown as UIMessage;
+  const draftOf = (app: AppClient) => ({
+    text: app.draft,
+    reply: app.now().chat.sessionReplyContext?.content ?? null,
+    images: app.images.map(({ filename, phase }) => `${filename} ${phase}`),
+  });
+  const EMPTY = { text: '', reply: null, images: [] as string[] };
+  const OLDER = { text: 'older', reply: 'the older quote', images: ['older.png staged'] };
+  const putBack = (app: AppClient) => {
+    const [row] = app.rows;
+    if (!row) throw new Error('No row');
+    app.now().chat.handlePutBackMessage(row);
+  };
+  const clear = async (app: AppClient) => {
+    app.type('');
+    app.now().chat.handleClearReply();
+    for (const { id } of app.images)
+      app.now().manager.removeComposerImage(app.now().session.activeSessionId as UUID, id);
+    await app.until(() => Bun.deepEquals(draftOf(app), EMPTY), 'the draft to be empty');
+  };
 
   test(
-    'a refusal that comes back to a box with newer text stays on its row',
+    'comes back as a whole into a draft that nobody touched',
     async () => {
-      const { daemon, app } = await answered(() => null);
-      app.send('older');
-      await app.until(() => daemon.received.length > 0, 'the message');
-      expect(app.readiness).toMatchObject({ status: 'submitting', forCurrentSession: true });
-      expect(app.send('newer')).toBe(false);
-      expect(app.draft).toBe('newer');
-      daemon.reply({ outcome: 'refused', code: 'busy' });
+      const { app, child, refuse } = await queued();
+      refuse();
+      await app.until(() => app.refusal !== null, 'the refusal');
+      await app.until(() => Bun.deepEquals(draftOf(app), OLDER), 'the whole message');
+      expect(app.rows).toEqual([]);
+      await child.command('idle');
+      await Bun.sleep(QUIET);
+      expect(child.requests.composer).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  const TOUCHES: ReadonlyArray<
+    readonly [string, (app: AppClient) => unknown, Partial<typeof EMPTY>]
+  > = [
+    ['a typed line break', (app) => app.type('\n'), { text: '\n' }],
+    [
+      'another reply',
+      (app) => app.now().chat.handleReply(quoted('the newer quote')),
+      { reply: 'the newer quote' },
+    ],
+    ['another image', (app) => app.add('newer.png', PNG), { images: ['newer.png staged'] }],
+    [
+      'an image that was added and removed',
+      async (app) => {
+        await app.add('newer.png', PNG);
+        await clear(app);
+      },
+      {},
+    ],
+  ];
+  for (const [name, touch, change] of TOUCHES)
+    test(
+      `stays whole on its row after ${name}, until a person puts it back`,
+      async () => {
+        const { app, child, refuse } = await queued();
+        const newer = { ...EMPTY, ...change };
+        await touch(app);
+        await app.until(() => Bun.deepEquals(draftOf(app), newer), 'the newer draft');
+        refuse();
+        await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
+        await Bun.sleep(50);
+        expect(draftOf(app)).toEqual(newer);
+        expect(app.rows).toMatchObject([{ state: 'failed', imageCount: 1 }]);
+        expect(app.rows[0]?.chatSubmission?.label).toBe(
+          composerOutcomeText({ outcome: 'refused', code: 'queue_expired' }),
+        );
+        if (!Bun.deepEquals(newer, EMPTY)) {
+          // Not over a newer draft, whatever it holds.
+          putBack(app);
+          await Bun.sleep(50);
+          expect(draftOf(app)).toEqual(newer);
+          expect(app.rows).toHaveLength(1);
+          await clear(app);
+        }
+        putBack(app);
+        await app.until(() => Bun.deepEquals(draftOf(app), OLDER), 'the whole message');
+        expect(app.rows).toEqual([]);
+        await child.command('idle');
+        await Bun.sleep(QUIET);
+        expect(child.requests.composer).toBe(1);
+        // Only the person sends it, and all of it goes out.
+        expect(app.send(app.draft)).toBe(true);
+        await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+        const sent = await child.written();
+        for (const part of ['> the older quote', 'older', '.png']) expect(sent).toContain(part);
+        expect(child.requests.composer).toBe(2);
+      },
+      TIMEOUT,
+    );
+
+  test(
+    'comes back with an expired image when the connection of that image is gone',
+    async () => {
+      const { fixture, app, child, refuse } = await queued();
+      app.type('newer');
+      refuse();
       await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
-      expect(app.rows[0]?.content).toBe('older');
-      expect(app.draft).toBe('newer');
-      expect(daemon.received).toHaveLength(1);
+      await child.command('close-child');
+      await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
+      await open(app, fixture, child);
+      await app.ready();
+      expect(draftOf(app)).toEqual({ ...EMPTY, text: 'newer' });
+      app.type('');
+      putBack(app);
+      await app.until(
+        () => Bun.deepEquals(draftOf(app), { ...OLDER, images: ['older.png expired'] }),
+        'the message with its expired image',
+      );
+      expect(app.send(app.draft)).toBe(false);
+      await Bun.sleep(QUIET);
+      expect(child.requests.composer).toBe(1);
     },
     TIMEOUT,
   );

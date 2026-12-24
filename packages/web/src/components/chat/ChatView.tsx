@@ -104,6 +104,8 @@ interface ChatViewProps {
   readonly onReply?: (message: UIMessage) => void;
   /** Tap-to-retry a 'failed' message bubble (#663). */
   readonly onRetryMessage?: (message: UIMessage) => void;
+  /** Put a refused message, which stayed on its row, back into the empty message box. */
+  readonly onPutBackMessage?: (message: UIMessage) => void;
   /** Active reply context for this session, if any (#401). */
   readonly replyContext?: ReplyContext | null;
   /** Clear the active reply context (X button on the InputArea banner). */
@@ -164,6 +166,7 @@ export function ChatView({
   onCancelQuestion,
   onReply,
   onRetryMessage,
+  onPutBackMessage,
   replyContext,
   onClearReply,
   onCancel,
@@ -242,6 +245,8 @@ export function ChatView({
     : Boolean(chatUnavailable);
   const submitRef = useRef<(() => void) | null>(null);
   const draftImages = composerImages?.images ?? [];
+  const [boxEmpty, setBoxEmpty] = useState(true);
+  const draftEmpty = boxEmpty && !replyContext && draftImages.length === 0;
   const imagesReady = draftImages.every((image) => image.phase === 'staged');
   const composerPlaceholder = !isConnected
     ? 'Not connected'
@@ -328,6 +333,7 @@ export function ChatView({
         onBulletExpand={onBulletExpand}
         onReply={onReply}
         onRetryMessage={onRetryMessage}
+        onPutBackMessage={draftEmpty ? onPutBackMessage : undefined}
         viewMode={viewMode}
         keyboardVisible={keyboardVisible}
         showTimestamps={showTimestamps}
@@ -404,6 +410,7 @@ export function ChatView({
           <InputArea
             onSend={onSend}
             onDraftChange={onDraftChange}
+            onEmptyChange={setBoxEmpty}
             hasImageDraft={
               (draftImages.length > 0 && imagesReady) ||
               (imageUpload?.state.phase === 'staged' && imageUpload.state.draft?.phase === 'inserted')

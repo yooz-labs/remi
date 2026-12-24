@@ -3,7 +3,7 @@
  * React runs them for real. The document is a stub, because the component draws nothing.
  */
 import type { UnlockedIdentity } from '@remi/shared';
-import { draftKeyOf } from '../../src/lib/composer-draft';
+import { draftKeyOf, touchDraft } from '../../src/lib/composer-draft';
 import type { ComposerReadiness } from '../../src/lib/composer-readiness';
 import type { ComposerImage } from '../../src/lib/unified-composer';
 import type { RelayMachinePin } from '../../src/lib/relay-machine-channel';
@@ -204,9 +204,12 @@ export async function startAppClient(identity: UnlockedIdentity | null = null) {
     async ready(): Promise<void> {
       await until(() => client.readiness?.status === 'ready', 'the message box to be ready');
     },
-    /** Type without sending. */
+    /** Type without sending, or clear the box, with what `InputArea` does around it. */
     type(text: string): void {
-      if (text) localStorage.setItem(draftKeyOf(activeId()), text);
+      const key = draftKeyOf(activeId());
+      touchDraft(key);
+      if (text) localStorage.setItem(key, text);
+      else localStorage.removeItem(key);
     },
     /** Type and press Send, with what `InputArea` does around it. */
     send(text: string): boolean {

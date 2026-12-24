@@ -200,6 +200,7 @@ function App() {
     handleEscape,
     handleSend,
     handleRetryMessage,
+    handlePutBackMessage,
     handleReply,
     handleClearReply,
   } = useChatActions({
@@ -339,6 +340,7 @@ function App() {
       onCancel={handleEscape}
       onReply={handleReply}
       onRetryMessage={handleRetryMessage}
+      onPutBackMessage={handlePutBackMessage}
       replyContext={sessionReplyContext}
       onClearReply={handleClearReply}
       onBack={handleBack}

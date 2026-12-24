@@ -6,6 +6,7 @@
  * sent back as it came, and a label in a sentence.
  */
 
+import { draftKeyOf, touchDraft } from '@/lib/composer-draft';
 import { type ImageUploadContext, ImageUploadController } from '@/lib/image-upload';
 import { harnessName } from '@/lib/session-display';
 import type { ConnectionId } from '@/types';
@@ -237,10 +238,16 @@ interface Chip {
   expiry: ReturnType<typeof setTimeout> | null;
 }
 
-/** The images that one message took. Give them back when nothing of it was written. */
+/**
+ * The images that one message took. Give them back when nothing of it was written, also much later:
+ * each still belongs to its connection, and still expires when the host said it would.
+ */
 export interface TakenImages {
   readonly artifactIds: readonly string[];
-  /** Back onto the draft, unless it has other images by now. `gone`: the host has them no more. */
+  /**
+   * Back onto the draft, which has no others. One that can no longer be used comes back expired.
+   * `gone`: the host has them no more.
+   */
   giveBack(gone: boolean): void;
 }
 
@@ -288,6 +295,7 @@ export class ComposerImages {
       (each) => usable(each) || each.filename !== file.name,
     );
     this.chips.set(sessionId, [...others, chip]);
+    touchDraft(draftKeyOf(sessionId));
     // A controller of its own, so that an earlier unknown upload does not block this one: the host
     // stages bytes, and a second copy of them has no effect in the session.
     const upload = new ImageUploadController(
@@ -336,6 +344,7 @@ export class ComposerImages {
     const uploading = chip.view.phase === 'uploading';
     this.retire(chip);
     this.put(sessionId, chips.filter((each) => each !== chip));
+    touchDraft(draftKeyOf(sessionId));
     if (uploading) void this.uploads.get(chip.connectionId)?.cancel();
     this.host.changed();
   }
@@ -375,7 +384,7 @@ export class ComposerImages {
     return {
       artifactIds,
       giveBack: (gone) => {
-        if (chips.length === 0 || (this.chips.get(sessionId) ?? []).length > 0) return;
+        if (chips.length === 0) return;
         this.put(sessionId, chips);
         for (const chip of chips) if (gone || !this.owned(chip)) this.expire(chip);
         this.host.changed();

@@ -36,6 +36,8 @@ interface MessageBubbleProps {
   /** Tap-to-retry a message stuck in the 'failed' state (#663): no ack
    *  arrived within the timeout even after one automatic retry. */
   readonly onRetryMessage?: (message: UIMessage) => void;
+  /** Put a refused message back into the message box. Absent while the box holds a draft. */
+  readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
   readonly viewMode?: ViewMode;
 }
 
@@ -277,6 +279,7 @@ export function MessageBubble({
   onBulletExpand,
   onReply,
   onRetryMessage,
+  onPutBackMessage,
   viewMode = 'compact',
 }: MessageBubbleProps) {
   const isUser = message.sender === 'user';
@@ -440,6 +443,20 @@ export function MessageBubble({
         {isUser && message.chatSubmission && ['queued', 'refused', 'uncertain'].includes(message.chatSubmission.outcome) && (
           <p role={message.chatSubmission.outcome === 'queued' ? 'status' : 'alert'} className="mt-2 max-w-full text-xs leading-4">{message.chatSubmission.label}</p>
         )}
+        {isUser && message.unsent &&
+          (onPutBackMessage ? (
+            <button
+              type="button"
+              onClick={() => onPutBackMessage(message)}
+              className="mt-2 rounded-lg border border-current px-3 py-2 text-xs font-medium hover:opacity-80"
+            >
+              Put back in the message box
+            </button>
+          ) : (
+            <p className="mt-2 max-w-full text-xs leading-4 opacity-80">
+              Empty the message box to put this message back.
+            </p>
+          ))}
         {isUser && message.inputMayBePartial && (
           <p role="alert" className="mt-2 max-w-full text-xs leading-4 text-[var(--color-error)]">
             Some text may remain in the terminal. Check it before sending again.

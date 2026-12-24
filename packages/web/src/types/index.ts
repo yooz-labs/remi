@@ -192,6 +192,8 @@ export interface UIMessage {
     readonly outcome: 'pending' | 'queued' | 'accepted' | 'refused' | 'uncertain';
     readonly label: string;
   };
+  /** A refused message that is nowhere but on this row. A person can put it back into the box. */
+  readonly unsent?: import('@/lib/composer-draft').UnsentMessage;
   readonly isEditing: boolean;
   readonly editedAt?: Timestamp;
   readonly tool?: string;
