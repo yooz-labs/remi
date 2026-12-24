@@ -1,6 +1,6 @@
 # ADR 0053: One composer contract for every harness
 
-**Status:** Accepted (owner answers Q2, Q3, Q5 and Q6, 2026-12-22 and 2026-12-23); the daemon, the shared codec and the RemiKit codec are implemented; no client sends it yet
+**Status:** Accepted (owner answers Q2, Q3, Q5 and Q6, 2026-12-22 and 2026-12-23); implemented in the daemon, the web client and the Mac and iPhone apps; signed builds, physical devices and a deployed Worker are not tested
 **Date:** 2026-12-23
 **Owner:** Yahya
 **Builds on:** ADR 0011 (verify before you describe), 0031 (held prompts), 0032 (harness seam), 0034 (relay v2), 0035 (capabilities), 0041 (image staging), 0042 (image insertion), 0043 (structured chat)
