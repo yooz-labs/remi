@@ -331,28 +331,23 @@ export class TranscriptWatcher {
       fs.closeSync(fd);
       fd = null;
 
-      // Parse the new data line by line
-      const newData = buffer.toString('utf-8');
-      const lines = newData.split('\n');
+      // Split on newline bytes, so offsets stay exact even where the text is not valid UTF-8.
+      // An incomplete final line is not consumed; the next read starts with it.
+      const readStart = this.fileOffset;
+      const consumed = buffer.lastIndexOf(0x0a) + 1;
+      this.fileOffset += consumed;
 
-      // If the data doesn't end with a newline, the last element is incomplete;
-      // don't advance offset past it so it's included in the next read.
-      const hasTrailingNewline = newData.endsWith('\n');
-      const lastIncomplete = !hasTrailingNewline ? (lines.pop() ?? '') : '';
-      const bytesConsumed = bufferSize - Buffer.byteLength(lastIncomplete, 'utf-8');
-      let lineOffset = this.fileOffset;
-      this.fileOffset += bytesConsumed;
-
-      for (const line of lines) {
-        const lineStart = lineOffset;
-        const lineBytes = Buffer.byteLength(line, 'utf-8');
+      for (let start = 0, end = 0; start < consumed; start = end + 1) {
+        end = buffer.indexOf(0x0a, start);
+        const lineStart = readStart + start;
+        const lineBytes = end - start;
         const liveAppend = lineStart >= this.replayThrough;
-        lineOffset += lineBytes + 1;
-        const trimmed = line.trim();
+        const trimmed = buffer.toString('utf-8', start, end).trim();
         if (!trimmed) continue;
 
         // Callers log these messages, so they carry no text from the line. A `JSON.parse` message
-        // can quote its input, and a callback's message can hold anything, so neither is passed on.
+        // can quote its input, and a thrown error's name and message can hold anything, so none of
+        // them is passed on.
         let raw: unknown;
         try {
           raw = JSON.parse(trimmed);
@@ -364,12 +359,9 @@ export class TranscriptWatcher {
         }
         try {
           this.processEntry(queuedCommandEntry(raw) ?? (raw as TranscriptEntry), liveAppend);
-        } catch (error) {
-          const name = error instanceof Error ? error.name : typeof error;
+        } catch {
           this.events.onError?.(
-            new Error(
-              `Failed to handle transcript line at byte ${lineStart} (${lineBytes} bytes): ${name}`,
-            ),
+            new Error(`Failed to handle transcript line at byte ${lineStart} (${lineBytes} bytes)`),
           );
         }
       }

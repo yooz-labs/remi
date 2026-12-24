@@ -145,7 +145,7 @@ describe('TranscriptWatcher errors carry no conversation text', () => {
     expect(Bun.inspect(errors)).not.toContain(MARKER);
   });
 
-  test('a callback failure is reported as its own kind, by name only', async () => {
+  test('a callback failure is reported as its own kind, with nothing from the thrown error', async () => {
     fs.writeFileSync(file, `${userLine('u-1', MARKER)}\n${userLine('u-2', 'good')}\n`);
 
     const errors: Error[] = [];
@@ -155,7 +155,11 @@ describe('TranscriptWatcher errors carry no conversation text', () => {
       {
         onError: (e) => errors.push(e),
         onUserMessage: (e) => {
-          if (e.uuid === 'u-1') throw new RangeError(`cannot send ${String(e.message.content)}`);
+          if (e.uuid === 'u-1') {
+            const error = new Error(`cannot send ${String(e.message.content)}`);
+            error.name = String(e.message.content);
+            throw error;
+          }
           seen.push(e.uuid);
         },
       },
@@ -164,9 +168,55 @@ describe('TranscriptWatcher errors carry no conversation text', () => {
     watcher.stop();
 
     expect(seen).toEqual(['u-2']);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]?.message).toStartWith('Failed to handle transcript line at byte 0 ');
-    expect(errors[0]?.message).toEndWith(': RangeError');
+    expect(errors.map((e) => e.message)).toEqual([
+      `Failed to handle transcript line at byte 0 (${Buffer.byteLength(userLine('u-1', MARKER))} bytes)`,
+    ]);
+    expect(errors[0]?.name).toBe('Error');
     expect(Bun.inspect(errors)).not.toContain(MARKER);
+  });
+
+  test('positions are raw file bytes when a line is not valid UTF-8', async () => {
+    fs.writeFileSync(
+      file,
+      Buffer.concat([
+        Buffer.from([0xff, 0x0a]),
+        Buffer.from(`${MARKER}\n${userLine('u-1', 'good')}\n`),
+      ]),
+    );
+
+    const errors: Error[] = [];
+    const seen: string[] = [];
+    const watcher = new TranscriptWatcher(
+      { filePath: file },
+      { onError: (e) => errors.push(e), onUserMessage: (e) => seen.push(e.uuid) },
+    );
+    await watcher.start();
+    watcher.stop();
+
+    expect(errors.map((e) => e.message)).toEqual([
+      'Failed to parse transcript line at byte 0 (1 bytes)',
+      `Failed to parse transcript line at byte 2 (${MARKER.length} bytes)`,
+    ]);
+    expect(seen).toEqual(['u-1']);
+  });
+
+  test('a line whose first read ends inside a character is read whole later', async () => {
+    const line = Buffer.from(`${userLine('u-1', '\u4e16')}\n`);
+    const cut = line.indexOf(0xe4) + 1;
+    fs.writeFileSync(file, line.subarray(0, cut));
+
+    const errors: Error[] = [];
+    const seen: unknown[] = [];
+    const watcher = new TranscriptWatcher(
+      { filePath: file },
+      { onError: (e) => errors.push(e), onUserMessage: (e) => seen.push(e.message.content) },
+    );
+    await watcher.start();
+    fs.appendFileSync(file, line.subarray(cut));
+    await watcher.forceRead();
+    watcher.stop();
+
+    expect(errors).toEqual([]);
+    expect(seen).toEqual(['\u4e16']);
   });
 });
