@@ -1,0 +1,758 @@
+/**
+ * The message box over the real daemon service (ADR 0053): the app's own hooks, its real sockets, and
+ * U2's composer fixture on Direct and through the real Worker. The programs in the terminals are
+ * inert. What the fixture cannot be brought to comes from `scripted-daemon.ts`, over the same wire.
+ */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  COMPOSER_DELIVERIES,
+  COMPOSER_REFUSAL_CODES,
+  COMPOSER_UNCERTAIN_CODES,
+  type ComposerSubmitOutcome,
+  type HelloAckMessage,
+  type UnlockedIdentity,
+  composerPath,
+  relayV2,
+} from '@remi/shared';
+import { DAEMON_CAPABILITIES } from '../../../daemon/src/cli/capabilities.ts';
+import { HubRelay } from '../../../daemon/src/remote/hub-relay.ts';
+import { JPEG, PNG, newDevice } from '../../../daemon/tests/helpers/composer-client.ts';
+import {
+  type ComposerChild,
+  type ComposerFixture,
+  type ComposerFixtureOptions,
+  type ComposerHarness,
+  startComposerFixture,
+} from '../../../daemon/tests/helpers/composer-fixture.ts';
+import { tapWorker } from '../../../daemon/tests/helpers/worker-tap.ts';
+import vectors from '../../../shared/tests/fixtures/composer/vectors.json';
+import { projectComposerReadiness } from '../../src/lib/composer-readiness';
+import { ComposerRoutes } from '../../src/lib/composer-routes';
+import { IMAGE_EXPIRED, composerOutcomeText } from '../../src/lib/unified-composer';
+import { type AppClient, startAppClient } from '../helpers/app-client';
+import {
+  COMPOSER_CAPABILITIES,
+  type ScriptedDaemonOptions,
+  V097_CAPABILITIES,
+  startScriptedDaemon,
+} from '../helpers/scripted-daemon';
+
+const TIMEOUT = 60_000;
+/** Longer than anything that could still send by itself: the queue looks ten times a second. */
+const QUIET = 400;
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+}, TIMEOUT);
+
+type Route = 'direct' | 'relay';
+const ROUTES: Route[] = ['direct', 'relay'];
+
+async function client(device: UnlockedIdentity | null): Promise<AppClient> {
+  const app = await startAppClient(device);
+  cleanups.push(app.stop);
+  return app;
+}
+
+async function start(options: ComposerFixtureOptions) {
+  const device = await newDevice();
+  const fixture = await startComposerFixture({ devices: [device.publicKeyRaw], ...options });
+  cleanups.push(fixture.stop);
+  const app = await client(options.mode === 'no-auth' ? null : device);
+  return { fixture, app, device };
+}
+
+const pinOf = (fixture: ComposerFixture) => ({
+  relayUrl: fixture.worker?.wsUrl ?? '',
+  machinePublicKey: relayV2.b64u(
+    new Uint8Array(Buffer.from(fixture.identity.publicKeyRaw, 'base64')),
+  ),
+});
+
+/** Open one session over the fixture's route. */
+async function open(app: AppClient, fixture: ComposerFixture, child: { port: number; sessionId: string }) {
+  if (fixture.mode === 'relay') await app.relay(pinOf(fixture));
+  else app.direct(child.port);
+  await app.open(child.sessionId);
+}
+
+/** Everything that reached the harness itself: its terminal, or its server. */
+const reached = async (child: ComposerChild) =>
+  `${await child.written()}${JSON.stringify(child.turns())}`;
+const count = (text: string, part: string) => text.split(part).length - 1;
+const outcomeOf = (app: AppClient, row = 0) => app.rows[row]?.chatSubmission?.outcome;
+
+describe.each(ROUTES)('on %s', (mode) => {
+  test(
+    'one body sends text to every harness that takes it',
+    async () => {
+      const { fixture, app } = await start({ mode });
+      for (const child of fixture.children) {
+        await open(app, fixture, child);
+        await app.ready();
+        expect(app.readiness).toMatchObject({ path: 'unified', routeMode: mode });
+        const text = `hello ${child.sessionId}`;
+        expect(app.send(text)).toBe(true);
+        expect(app.draft).toBe('');
+        await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+        expect(app.refusal).toBeNull();
+        expect(count(await reached(child), text)).toBe(1);
+        expect(child.requests).toMatchObject({ composer: 1, typed: 0, structured: 0 });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a message that waits for the turn is queued, and one later result settles it',
+    async () => {
+      const { fixture, app } = await start({ mode, harnesses: ['opencode'] });
+      const child = fixture.child('opencode');
+      await open(app, fixture, child);
+      await app.ready();
+      await child.command('busy');
+      app.send('later');
+      await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
+      expect(app.rows[0]?.chatSubmission?.label).toBe('Queued. It will be sent when this turn ends.');
+      // The box is free for the next message, and nothing of the first is written yet.
+      expect(app.readiness?.status).toBe('ready');
+      expect(await child.written()).toBe('');
+      await child.command('idle');
+      await app.until(() => outcomeOf(app) === 'accepted', 'the queued message to start');
+      expect(count(await child.written(), 'later')).toBe(1);
+
+      await child.command('busy');
+      expireSoon(child);
+      app.send('too late');
+      await app.until(() => outcomeOf(app, 1) === 'queued', 'the second one to be queued');
+      await app.until(() => app.refusal !== null, 'it to expire');
+      expect(app.refusal).toBe(composerOutcomeText({ outcome: 'refused', code: 'queue_expired' }));
+      expect(app.draft).toBe('too late');
+      expect(app.rows).toHaveLength(1);
+      await child.command('idle');
+      await Bun.sleep(QUIET);
+      expect(await child.written()).not.toContain('too late');
+      expect(child.requests.composer).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a connection lost while a message is queued leaves it unknown, and it is never sent again',
+    async () => {
+      const { fixture, app } = await start({ mode, harnesses: ['opencode'] });
+      const child = fixture.child('opencode');
+      await open(app, fixture, child);
+      await app.ready();
+      await child.command('busy');
+      app.send('later');
+      await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
+      await child.command('close-child');
+      await app.until(() => outcomeOf(app) === 'uncertain', 'the row to be settled');
+      expect(app.rows[0]?.chatSubmission?.label).toBe(
+        'Connection lost while queued. Check the session before you send again.',
+      );
+      await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
+      await open(app, fixture, child);
+      await app.ready();
+      await Bun.sleep(QUIET);
+      expect(child.requests.composer).toBe(1);
+      expect(outcomeOf(app)).toBe('uncertain');
+      expect(app.draft).toBe('');
+    },
+    TIMEOUT,
+  );
+
+  for (const [harness, image] of [
+    ['claude', PNG],
+    ['codex', JPEG],
+  ] as const)
+    test(
+      `an image and its text go out in one request: ${harness}`,
+      async () => {
+        const { fixture, app } = await start({ mode, harnesses: [harness] });
+        const child = fixture.child(harness);
+        await open(app, fixture, child);
+        await app.ready();
+        expect(app.picker).toBe(true);
+        const adding = app.add('one image', image);
+        // A send waits for the image, and keeps the text.
+        expect(app.send('look')).toBe(false);
+        expect(app.draft).toBe('look');
+        await adding;
+        expect(app.images).toMatchObject([{ filename: 'one image', phase: 'staged' }]);
+        expect(child.requests.composer).toBe(0);
+        expect(app.send('look')).toBe(true);
+        await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+        expect(app.rows[0]).toMatchObject({ content: 'look', imageCount: 1 });
+        expect(app.images).toEqual([]);
+        const sent = await reached(child);
+        expect(count(sent, 'look')).toBe(1);
+        expect(sent).toMatch(/\.(png|jpe?g)/);
+        expect(child.requests).toMatchObject({ composer: 1, typed: 0, structured: 0, inserts: 0 });
+      },
+      TIMEOUT,
+    );
+
+  test(
+    'a session that takes no images has no picker',
+    async () => {
+      const { fixture, app } = await start({ mode, harnesses: ['agy'] });
+      const child = fixture.child('agy');
+      await open(app, fixture, child);
+      await app.ready();
+      expect(app.picker).toBe(false);
+      await app.add('no.png', PNG);
+      expect(app.images).toEqual([]);
+      expect(child.requests.uploads).toBe(0);
+    },
+    TIMEOUT,
+  );
+});
+
+/** The fixture's queue holds a message for half an hour. */
+function expireSoon(child: ComposerChild): void {
+  const queue = Reflect.get(child.composer, 'queue');
+  Reflect.set(Reflect.get(queue, 'deps'), 'lifetimeMs', 300);
+}
+
+test(
+  'on a daemon without authentication there is text and no picker',
+  async () => {
+    const { fixture, app } = await start({ mode: 'no-auth', harnesses: ['claude', 'codex'] });
+    for (const child of fixture.children) {
+      await open(app, fixture, child);
+      await app.ready();
+      expect(app.picker).toBe(false);
+      expect(app.send('hello')).toBe(true);
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+      expect(count(await reached(child), 'hello')).toBe(1);
+      expect(child.requests).toMatchObject({ composer: 1, uploads: 0, typed: 0, structured: 0 });
+    }
+  },
+  TIMEOUT,
+);
+
+describe('during a turn', () => {
+  const DURING: ReadonlyArray<readonly [ComposerHarness, string]> = [
+    ['claude', 'pty_submitted'],
+    ['codex', 'steered'],
+  ];
+  for (const [harness, delivery] of DURING)
+    test(
+      `${harness} takes a message into the running turn: ${delivery}`,
+      async () => {
+        const { fixture, app } = await start({ mode: 'direct', harnesses: [harness] });
+        const child = fixture.child(harness);
+        await open(app, fixture, child);
+        await app.ready();
+        await child.command('busy');
+        app.send('now');
+        await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+        expect(child.results).toMatchObject([{ outcome: 'accepted', delivery }]);
+        expect(count(await reached(child), 'now')).toBe(1);
+      },
+      TIMEOUT,
+    );
+
+  test(
+    'agy refuses it as busy, the draft stays, and nothing is sent when the turn ends',
+    async () => {
+      const { fixture, app } = await start({ mode: 'direct', harnesses: ['agy'] });
+      const child = fixture.child('agy');
+      await open(app, fixture, child);
+      await app.ready();
+      // The turn gives the session its first conversation, which no ack announces. The first send
+      // learns that, and the list tells this client which one it is.
+      await child.command('busy');
+      app.send('wait');
+      await app.until(() => app.refusal !== null, 'the first refusal');
+      expect(app.refusal).toContain('Your message was not sent.');
+      await app.until(
+        () => app.connections[0]?.composerRoutes?.[0]?.binding.harnessSessionId,
+        'the conversation to be known',
+      );
+      expect(app.draft).toBe('wait');
+      app.send('wait');
+      await app.until(
+        () => app.refusal === 'The agent is working. Your message was not sent.',
+        'the busy refusal',
+      );
+      expect(app.offersSendAgain).toBe(true);
+      expect(app.draft).toBe('wait');
+      expect(app.rows).toEqual([]);
+      await child.command('idle');
+      await Bun.sleep(QUIET);
+      expect(await child.written()).toBe('');
+      expect(child.requests).toMatchObject({ composer: 2, typed: 0 });
+      // Only the person sends it.
+      app.send(app.draft);
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+      expect(count(await child.written(), 'wait')).toBe(1);
+    },
+    TIMEOUT,
+  );
+});
+
+test(
+  'what the terminal is doing refuses a message, and the text, the reply and the image come back',
+  async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['claude'] });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    await app.add('kept.png', PNG);
+    const refusedAs = async (text: string, message: string) => {
+      expect(app.send(text)).toBe(true);
+      await app.until(() => app.refusal === message, message);
+      expect(app.draft).toBe(text);
+      expect(app.rows).toEqual([]);
+      expect(app.images).toMatchObject([{ filename: 'kept.png', phase: 'staged' }]);
+      expect(app.offersSendAgain).toBe(false);
+    };
+    await refusedAs(
+      '! ls',
+      'A message that starts with ! would run as a shell command. Your message was not sent.',
+    );
+    await child.command('hold');
+    await refusedAs('one', 'Answer the waiting prompt first. Your message was not sent.');
+    await child.command('release');
+    await child.launched.type('x');
+    app.now().state.setReplyContexts(
+      new Map([[child.sessionId, { messageId: child.sessionId, content: 'quoted' }]]),
+    );
+    await app.until(() => app.now().chat.sessionReplyContext !== null, 'the reply');
+    await refusedAs(
+      'two',
+      'There is unsent text in the terminal. Send or clear it there first. Your message was not sent.',
+    );
+    expect(app.now().chat.sessionReplyContext?.content).toBe('quoted');
+    expect(await child.written()).toBe('x');
+    expect(child.requests).toMatchObject({ composer: 3, typed: 0, inserts: 0 });
+  },
+  TIMEOUT,
+);
+
+test(
+  'an image that the host no longer has expires on the draft, and the text stays',
+  async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['claude'] });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    await app.add('gone.png', PNG);
+    await child.images?.close();
+    app.send('look');
+    await app.until(() => app.refusal !== null, 'the refusal');
+    expect(app.refusal).toBe(
+      composerOutcomeText({ outcome: 'refused', code: 'attachment_unavailable' }),
+    );
+    expect(app.draft).toBe('look');
+    expect(app.images).toMatchObject([{ phase: 'expired', message: IMAGE_EXPIRED }]);
+    // The text does not go out alone while the lost image is on the draft.
+    expect(app.send('look')).toBe(false);
+    expect(await child.written()).toBe('');
+    app.now().manager.removeComposerImage(child.sessionId, app.images[0]?.id ?? '');
+    await app.until(() => app.images.length === 0, 'the image to be removed');
+    expect(app.send('look')).toBe(true);
+    await app.until(() => outcomeOf(app) === 'accepted', 'the text to be accepted');
+  },
+  TIMEOUT,
+);
+
+describe('on relay, a lost channel expires the image', () => {
+  const LARGE = new Uint8Array(3 * 1024 * 1024);
+  LARGE.set(PNG.subarray(0, 64));
+  for (const [when, image] of [
+    ['during the upload', LARGE],
+    ['with a staged chip', PNG],
+  ] as const)
+    test(
+      when,
+      async () => {
+        const { fixture, app } = await start({ mode: 'relay', harnesses: ['codex'] });
+        const child = fixture.child('codex');
+        await open(app, fixture, child);
+        await app.ready();
+        const adding = app.add('image', image);
+        if (image === LARGE) {
+          await app.until(() => (app.images[0]?.progress ?? 0) > 0, 'the first chunk');
+          expect(app.images[0]?.phase).toBe('uploading');
+        } else {
+          await adding;
+          expect(app.images[0]?.phase).toBe('staged');
+        }
+        app.type('look');
+        await child.command('close-child');
+        await app.until(() => app.images[0]?.phase === 'expired', 'the image to expire');
+        expect(app.images[0]?.message).toBe('Image expired. Add it again.');
+        await adding;
+        await app.until(() => app.connections[0]?.status !== 'connected', 'the channel to end');
+        const { uploads } = child.requests;
+        await open(app, fixture, child);
+        await app.ready();
+        await Bun.sleep(QUIET);
+        expect(app.images).toMatchObject([{ phase: 'expired' }]);
+        expect(app.draft).toBe('look');
+        expect(child.requests).toMatchObject({ composer: 0, uploads });
+        // Added again by the person, it replaces the expired one and goes out.
+        await app.add('image', PNG);
+        expect(app.images).toMatchObject([{ phase: 'staged' }]);
+        app.send('look');
+        await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+        expect(child.turns()).toHaveLength(1);
+      },
+      TIMEOUT,
+    );
+});
+
+test(
+  'an image from one route expires when the session is reached over another',
+  async () => {
+    const { fixture, app, device } = await start({ mode: 'relay', harnesses: ['claude'] });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    await app.add('image', PNG);
+    expect(app.images).toMatchObject([{ phase: 'staged' }]);
+    app.direct(child.port);
+    await app.until(
+      () =>
+        app.now().session.sessions.find((each) => each.id === child.sessionId)?.connectionId ===
+        `127.0.0.1:${child.port}`,
+      'the session on the direct connection',
+    );
+    await app.until(() => app.images[0]?.phase === 'expired', 'the image to expire');
+    expect(device).toBeDefined();
+  },
+  TIMEOUT,
+);
+
+// --- Which path ---------------------------------------------------------------------------------
+
+async function scripted(options: Omit<ScriptedDaemonOptions, 'state'> & { state?: string }) {
+  let { state } = options;
+  if (!state) {
+    const own = mkdtempSync(join(tmpdir(), 'remi-scripted-'));
+    cleanups.push(() => rmSync(own, { recursive: true, force: true }));
+    state = own;
+  }
+  const daemon = await startScriptedDaemon({ ...options, state });
+  cleanups.push(daemon.stop);
+  return daemon;
+}
+
+const V097: Partial<HelloAckMessage> = {
+  capabilities: V097_CAPABILITIES,
+  acceptsTypedChat: true,
+};
+const COMPOSER: Partial<HelloAckMessage> = {
+  capabilities: COMPOSER_CAPABILITIES,
+  composer: { input: true, attachments: true },
+  // What an older client decides from, so that a wrong path would send something.
+  acceptsTypedChat: true,
+};
+
+/** Every text frame that this client sends to a direct daemon from now on. */
+function sentTo(port: number) {
+  const tap = tapWorker(`ws://127.0.0.1:${port}`);
+  cleanups.push(tap.stop);
+  return () =>
+    tap.frames.filter(({ sent }) => sent).map(({ bytes }) => new TextDecoder().decode(bytes));
+}
+const plain = (text: string) =>
+  text
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
+    .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<time>');
+
+describe('the path rule', () => {
+  for (const { name, route, hub, session, path } of vectors.paths)
+    test(`${name} is ${path}`, () => {
+      const routes = new ComposerRoutes(route as Route);
+      const ack = (value: object, sessionId: string | null) =>
+        ({ ...value, sessionId }) as unknown as HelloAckMessage;
+      const binding = { harness: 'claude', harnessSessionId: null };
+      if (session) routes.hello(ack(session, 'one'), binding);
+      if (hub) routes.hello(ack(hub, null), binding);
+      expect(routes.path('one')).toBe(path as 'wait');
+      expect(composerPath(route as Route, hub, session)).toBe(path as 'wait');
+    });
+
+  test('is decided once for a socket, and again on the next one', () => {
+    const routes = new ComposerRoutes('direct');
+    const ack = (capabilities: string[]) =>
+      ({ protocolVersion: 1, capabilities, sessionId: 'one' }) as unknown as HelloAckMessage;
+    const binding = { harness: 'claude', harnessSessionId: null };
+    routes.hello(ack(COMPOSER_CAPABILITIES), binding);
+    routes.hello(ack(V097_CAPABILITIES), binding);
+    expect(routes.get('one')).toMatchObject({ path: 'unified', composer: null });
+    routes.clear();
+    routes.hello(ack(V097_CAPABILITIES), binding);
+    expect(routes.get('one')?.path).toBe('legacy');
+  });
+});
+
+describe('a v0.9.7 daemon gets the frames of v0.9.7', () => {
+  // Recorded from the v0.9.7 client with this same test.
+  const RECORDED = {
+    claude:
+      '{"type":"user_input","id":"<uuid>","timestamp":"<time>","sessionId":"<uuid>","content":"hello"}',
+    codex:
+      '{"type":"chat_submit_request","id":"<uuid>","timestamp":"<time>","sessionId":"<uuid>","seq":1,"binding":{"harness":"codex","harnessSessionId":"<uuid>"},"content":"hello"}',
+  };
+  for (const harness of ['claude', 'codex'] as const)
+    test(
+      harness,
+      async () => {
+        const device = await newDevice();
+        const daemon = await scripted({ harness, ack: V097, device });
+        const sent = sentTo(daemon.port);
+        const app = await client(device);
+        app.direct(daemon.port);
+        await app.open(daemon.sessionId);
+        await app.ready();
+        expect(app.readiness?.path).toBeUndefined();
+        expect(app.send('hello')).toBe(true);
+        await app.until(() => daemon.received.length > 0, 'the message');
+        const messages = sent().filter((text) => text.includes('"content"'));
+        expect(messages.map(plain)).toEqual([RECORDED[harness]]);
+        expect(sent().join()).not.toContain('composer_submit');
+      },
+      TIMEOUT,
+    );
+});
+
+describe('a daemon that speaks the composer never gets an older frame', () => {
+  const LOSSES: ReadonlyArray<readonly [string, Partial<HelloAckMessage>]> = [
+    ['input turns false', { ...COMPOSER, composer: { input: false, attachments: false } }],
+    ['the composer field goes missing', { ...COMPOSER, composer: undefined }],
+    ['the capability goes missing', V097],
+    ['the field cannot be read', { ...COMPOSER, composer: { input: 'yes' } as never }],
+  ];
+  for (const harness of ['claude', 'codex'] as const)
+    for (const [name, ack] of LOSSES)
+      test(
+        `${harness}: ${name}`,
+        async () => {
+          const device = await newDevice();
+          const daemon = await scripted({ harness, ack: COMPOSER, device });
+          const app = await client(device);
+          app.direct(daemon.port);
+          await app.open(daemon.sessionId);
+          await app.ready();
+          daemon.push(ack);
+          await app.until(() => app.readiness?.status === 'read_only', 'the box to close');
+          expect(app.readiness?.path).toBe('unified');
+          expect(app.send('hello')).toBe(false);
+          expect(app.draft).toBe('hello');
+          await app.add('image', PNG);
+          await Bun.sleep(QUIET);
+          expect(daemon.families()).toEqual([]);
+        },
+        TIMEOUT,
+      );
+
+  test(
+    'before the first ack it says Connecting, and sends nothing',
+    async () => {
+      const device = await newDevice();
+      const daemon = await scripted({ harness: 'claude', ack: null, device });
+      const app = await client(device);
+      app.direct(daemon.port);
+      await app.open(daemon.sessionId);
+      await app.until(() => app.connections[0]?.status === 'connected', 'the connection');
+      expect(app.readiness).toMatchObject({ path: 'wait', status: 'connecting' });
+      expect(app.send('hello')).toBe(false);
+      expect(app.draft).toBe('hello');
+      await Bun.sleep(QUIET);
+      expect(daemon.families()).toEqual([]);
+      daemon.push(COMPOSER);
+      await app.ready();
+      await Bun.sleep(QUIET);
+      expect(daemon.families()).toEqual([]);
+    },
+    TIMEOUT,
+  );
+});
+
+describe('every result code', () => {
+  const answered = async (answer: () => ComposerSubmitOutcome | null) => {
+    const device = await newDevice();
+    const daemon = await scripted({ harness: 'claude', ack: COMPOSER, device, answer });
+    const app = await client(device);
+    app.direct(daemon.port);
+    await app.open(daemon.sessionId);
+    await app.ready();
+    return { daemon, app };
+  };
+
+  test(
+    'a refusal keeps the draft, says why, and is never sent again by itself',
+    async () => {
+      let code: (typeof COMPOSER_REFUSAL_CODES)[number] = 'busy';
+      const { daemon, app } = await answered(() => ({ outcome: 'refused', code }));
+      const said = new Set<string>();
+      for (code of COMPOSER_REFUSAL_CODES) {
+        const before = daemon.received.length;
+        expect(app.send(`text ${code}`)).toBe(true);
+        const text = composerOutcomeText({ outcome: 'refused', code });
+        await app.until(() => app.refusal === text, text);
+        expect(text).toEndWith('Your message was not sent.');
+        said.add(text);
+        expect(app.draft).toBe(`text ${code}`);
+        expect(app.rows).toEqual([]);
+        expect(app.offersSendAgain).toBe(code === 'busy');
+        expect(daemon.received).toHaveLength(before + 1);
+        if (code !== 'sequence') continue;
+        // Only another socket gets the two back into step.
+        await app.until(() => app.readiness?.status === 'needs_reconnect', 'the reconnect state');
+        await reconnected(app);
+      }
+      expect(said.size).toBe(COMPOSER_REFUSAL_CODES.length);
+      await Bun.sleep(QUIET);
+      expect(daemon.families()).toEqual(COMPOSER_REFUSAL_CODES.map(() => 'composer_submit_request'));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'an unknown outcome stays on its row, and only a reconnect allows another message',
+    async () => {
+      let code: (typeof COMPOSER_UNCERTAIN_CODES)[number] = 'delivery_unknown';
+      const { daemon, app } = await answered(() => ({ outcome: 'uncertain', code }));
+      let row = 0;
+      for (code of COMPOSER_UNCERTAIN_CODES) {
+        app.send(`text ${code}`);
+        await app.until(() => outcomeOf(app, row) === 'uncertain', code);
+        expect(app.rows[row]?.chatSubmission?.label).toBe(
+          composerOutcomeText({ outcome: 'uncertain', code }),
+        );
+        expect(app.draft).toBe('');
+        await app.until(() => app.readiness?.status === 'needs_reconnect', 'the reconnect state');
+        expect(app.send('more')).toBe(false);
+        expect(daemon.received).toHaveLength(row + 1);
+        await reconnected(app);
+        row += 1;
+      }
+      // Each socket counts its own messages from one.
+      expect(daemon.received.map(({ value }) => (value as { seq: number }).seq)).toEqual(
+        COMPOSER_UNCERTAIN_CODES.map(() => 1),
+      );
+    },
+    TIMEOUT,
+  );
+
+  test('has its own sentence, and so has every delivery', () => {
+    const accepted = COMPOSER_DELIVERIES.map((delivery) =>
+      composerOutcomeText({ outcome: 'accepted', delivery }, 'opencode'),
+    );
+    expect(accepted).toEqual([
+      'Accepted by OpenCode',
+      'Added to the current turn',
+      'Queued. It will be sent when this turn ends.',
+      'Typed into OpenCode',
+    ]);
+    const uncertain = [...COMPOSER_UNCERTAIN_CODES, 'lost_while_queued' as const].map((code) =>
+      composerOutcomeText({ outcome: 'uncertain', code }),
+    );
+    expect(new Set(uncertain).size).toBe(uncertain.length);
+    for (const text of uncertain) expect(text).toContain('before you send again');
+    expect(composerOutcomeText({ outcome: 'uncertain', code: 'partial_input' })).toBe(
+      'Some text may be in the terminal. Check it before you send again.',
+    );
+  });
+
+  test(
+    'a refusal that comes back to a box with newer text stays on its row',
+    async () => {
+      const { daemon, app } = await answered(() => null);
+      app.send('older');
+      await app.until(() => daemon.received.length > 0, 'the message');
+      expect(app.readiness).toMatchObject({ status: 'submitting', forCurrentSession: true });
+      expect(app.send('newer')).toBe(false);
+      expect(app.draft).toBe('newer');
+      daemon.reply({ outcome: 'refused', code: 'busy' });
+      await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
+      expect(app.rows[0]?.content).toBe('older');
+      expect(app.draft).toBe('newer');
+      expect(daemon.received).toHaveLength(1);
+    },
+    TIMEOUT,
+  );
+});
+
+async function reconnected(app: AppClient): Promise<void> {
+  const id = app.connections[0]?.connectionId;
+  if (!id) throw new Error('No connection');
+  app.now().manager.reconnectChat(id);
+  await app.until(() => app.readiness?.status !== 'needs_reconnect', 'the socket to close');
+  await app.ready();
+}
+
+describe('on relay, both ends have to speak the composer', () => {
+  test(
+    'an older session behind a new hub takes the older path, and only that session',
+    async () => {
+      const { fixture, app } = await start({ mode: 'relay', harnesses: ['claude'] });
+      const older = await scripted({
+        harness: 'claude',
+        ack: V097,
+        state: fixture.state,
+        behindHub: true,
+      });
+      const newer = fixture.child('claude');
+      await open(app, fixture, older);
+      await app.ready();
+      expect(app.readiness?.path).toBeUndefined();
+      app.send('hello');
+      await app.until(() => older.received.length > 0, 'the typed message');
+      expect(older.received).toEqual([{ family: 'user_input', value: 'hello' }]);
+      await app.open(newer.sessionId);
+      await app.ready();
+      expect(app.readiness?.path).toBe('unified');
+      app.send('hello');
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+      expect(newer.requests).toMatchObject({ composer: 1, typed: 0 });
+      expect(older.families()).toEqual(['user_input']);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a new session behind an older hub takes the older path, without a composer or image frame',
+    async () => {
+      const { fixture, app } = await start({
+        mode: 'relay',
+        harnesses: ['claude'],
+        hub: {
+          relay: HubRelay,
+          capabilities: DAEMON_CAPABILITIES.filter((name) => name !== 'unified_composer'),
+        },
+      });
+      const child = fixture.child('claude');
+      await open(app, fixture, child);
+      await app.ready();
+      expect(app.readiness?.path).toBeUndefined();
+      expect(app.picker).toBe(false);
+      await app.add('image', PNG);
+      app.send('hello');
+      await app.until(() => child.requests.typed > 0, 'the typed message');
+      expect(child.requests).toMatchObject({ typed: 1, composer: 0, uploads: 0, structured: 0 });
+      expect(app.connections[0]?.status).toBe('connected');
+    },
+    TIMEOUT,
+  );
+});
+
+test('a transcript without a live daemon is read-only, and waits for no ack', () => {
+  const session = {
+    id: crypto.randomUUID(),
+    connectionId: 'host:1' as never,
+    connectionStatus: 'connected',
+    source: 'transcript',
+  } as const;
+  expect(projectComposerReadiness(session, null)).toMatchObject({ status: 'read_only' });
+});
