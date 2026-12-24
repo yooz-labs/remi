@@ -128,7 +128,12 @@ describe('remi serve hub (integration, #542)', () => {
       startedAt: new Date().toISOString(),
       claudeChildPid: process.pid,
     };
-    fs.writeFileSync(path.join(liveDir, `${entry.sessionId}.json`), JSON.stringify(entry));
+    // Write via temp file + rename, matching SessionRegistryFile.register, so
+    // listLive() cannot read a half-written file and unlink it as corrupt JSON.
+    const entryPath = path.join(liveDir, `${entry.sessionId}.json`);
+    const tmpPath = `${entryPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(entry));
+    fs.renameSync(tmpPath, entryPath);
 
     await pollUntil(
       () =>
