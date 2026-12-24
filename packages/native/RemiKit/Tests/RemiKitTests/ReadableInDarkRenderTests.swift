@@ -36,7 +36,9 @@ struct ReadableInDarkRenderTests {
     }
 
     private func draw(_ view: some View, _ look: Look, size: CGSize) -> RenderedView {
-        RenderedView(view.padding(16).frame(maxHeight: .infinity, alignment: .top).dynamicTypeSize(look.typeSize),
+        RenderedView(view.padding(16).frame(maxHeight: .infinity, alignment: .top).dynamicTypeSize(look.typeSize)
+                         // As in the window that a person works in, where buttons have their tint.
+                         .environment(\.controlActiveState, .key),
                      size: size, scheme: look.scheme)
     }
 
@@ -76,9 +78,11 @@ struct ReadableInDarkRenderTests {
         let choice = try #require(view.elements.first { $0.text.hasPrefix("Question cards") && $0.role != NSAccessibility.Role.staticText.rawValue },
                                   "\(view.elements.map { ($0.role, $0.text) })")
         #expect(view.element("Submit")?.isEnabled == false)
+        #expect(try view.contrast(try view.bitmap(), in: choice.frame) >= 4.5)
         choice.press()
         try await view.settle()
         let bitmap = try view.bitmap()
+        #expect(try view.contrast(bitmap, in: choice.frame) >= 4.5)
         try write(bitmap, "question-form-complete-\(look.rawValue)")
         let submit = try #require(view.element("Submit"))
         #expect(submit.isEnabled)

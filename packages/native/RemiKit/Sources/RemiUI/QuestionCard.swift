@@ -294,15 +294,21 @@ private struct QuestionSteps: View {
                     Text(step.text).font(.subheadline.weight(.semibold))
                     if step.allowsMultipleSelection { Text("Select all that apply").font(.caption).foregroundStyle(.secondary) }
                     ForEach(step.options) { option in
-                        Toggle(isOn: selectionBinding(step: step, optionID: option.id)) {
+                        let selection = selectionBinding(step: step, optionID: option.id)
+                        Toggle(isOn: selection) {
                             VStack(alignment: .leading) {
+                                // A chosen button is a wash of the tint, on which the tint itself is
+                                // too faint for text. `.secondary` alone would be a shade of the tint.
                                 Text(option.label).font(.body.weight(.semibold))
+                                    .foregroundStyle(selection.wrappedValue ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.tint))
                                 if let detail = option.detail {
-                                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                                    Text(detail).font(.caption)
+                                        .foregroundStyle(selection.wrappedValue ? Color.primary : .secondary)
                                 }
                             }
                         }
                         .toggleStyle(.button)
+                        .tint(RemiTheme.Color.accentText)
                     }
                     if step.allowsFreeText {
                         TextField(
