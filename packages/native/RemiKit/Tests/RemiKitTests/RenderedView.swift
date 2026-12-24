@@ -96,7 +96,10 @@ import Testing
 
     /// The contrast between the lightest and the darkest point of `frame`, which for a word on a plain
     /// fill is the contrast of the word. Inset, so that the edge and what is behind it do not count.
-    func contrast(_ bitmap: NSBitmapImageRep, in frame: CGRect, inset: CGFloat = 6) -> Double {
+    /// The picture is in the color space of the display, and a color read from it does not say so, so
+    /// the whole picture is converted first.
+    func contrast(_ picture: NSBitmapImageRep, in frame: CGRect, inset: CGFloat = 6) throws -> Double {
+        let bitmap = try #require(picture.converting(to: .sRGB, renderingIntent: .default))
         let scale = CGFloat(bitmap.pixelsWide) / size.width
         let local = window.convertFromScreen(frame).insetBy(dx: inset, dy: inset)
         let columns = Int(max(0, local.minX) * scale)..<max(Int(max(0, local.minX) * scale), Int(min(size.width, local.maxX) * scale))
@@ -104,7 +107,7 @@ import Testing
         var lightest = 0.0, darkest = 1.0
         for y in top..<max(top, bottom) {
             for x in columns {
-                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
                 let luminance = Contrast.luminance(color.redComponent, color.greenComponent, color.blueComponent)
                 lightest = max(lightest, luminance)
                 darkest = min(darkest, luminance)

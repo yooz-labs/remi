@@ -58,7 +58,7 @@ struct ReadableInDarkRenderTests {
         let buttons = view.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.isEnabled && $0.text != "Cancel" }
         #expect(buttons.count == card.model.options.count)
         for button in buttons {
-            let ratio = view.contrast(bitmap, in: button.frame)
+            let ratio = try view.contrast(bitmap, in: button.frame)
             #expect(ratio >= 4.5, "\(button.text) is \(ratio) to 1 in \(look.rawValue)")
         }
         // The answer is the option's own, whatever its color.
@@ -82,7 +82,7 @@ struct ReadableInDarkRenderTests {
         try write(bitmap, "question-form-complete-\(look.rawValue)")
         let submit = try #require(view.element("Submit"))
         #expect(submit.isEnabled)
-        #expect(view.contrast(bitmap, in: submit.frame) >= 4.5)
+        #expect(try view.contrast(bitmap, in: submit.frame) >= 4.5)
         submit.press()
         #expect(answers.forms.map { $0.map(\.optionIDs) } == [[["cards"]]])
     }
@@ -110,6 +110,36 @@ struct ReadableInDarkRenderTests {
         }
     }
 
+    private struct AskingTile: View {
+        @State private var draft = SessionDraft("")
+        @FocusState private var focus: String?
+
+        var body: some View {
+            RemiBoardTile(
+                session: RemiSessionSummary(
+                    id: "asking", machineName: "Studio", name: "Fix empty list", harness: "codex", project: "atlas-web",
+                    status: .needsYou, openQuestionCount: 1, isLive: true, acceptsTypedChat: true),
+                tileKey: "asking", size: .large, isPinned: false, draft: draft, focus: $focus, onOpen: {},
+                onSend: { _ in true }, onTogglePin: {},
+                question: RemiQuestionCard(model: RemiPreviewData.standingGrantQuestion, onAnswer: { _ in }, onSubmit: { _ in }, onCancel: {}))
+            .background(.background)
+        }
+    }
+
+    /// The tile's own tint is behind the card there.
+    @Test(arguments: [Look.light, .dark]) func answersOnABoardTileCanBeRead(_ look: Look) async throws {
+        let view = draw(AskingTile(), look, size: CGSize(width: 420, height: 640))
+        defer { view.close() }
+        try await view.settle()
+        let bitmap = try view.bitmap()
+        try write(bitmap, "board-question-\(look.rawValue)")
+        for option in RemiPreviewData.standingGrantQuestion.options {
+            let button = try #require(view.elements.first { $0.role == NSAccessibility.Role.button.rawValue && $0.text.hasPrefix(option.label) })
+            let ratio = try view.contrast(bitmap, in: button.frame)
+            #expect(ratio >= 4.5, "\(option.label) is \(ratio) to 1 in \(look.rawValue)")
+        }
+    }
+
     @Test(arguments: Look.allCases) func boardTilesAreDrawn(_ look: Look) async throws {
         let view = draw(Tiles(), look, size: CGSize(width: 420, height: look.typeSize.isAccessibilitySize ? 1300 : 800))
         defer { view.close() }
@@ -117,7 +147,7 @@ struct ReadableInDarkRenderTests {
         let bitmap = try view.bitmap()
         try write(bitmap, "board-tiles-\(look.rawValue)")
         let waiting = try #require(view.element("2 questions waiting"), "\(view.elements.map(\.text))")
-        #expect(view.contrast(bitmap, in: waiting.frame, inset: 3) >= 4.5)
+        #expect(try view.contrast(bitmap, in: waiting.frame, inset: 3) >= 4.5)
     }
 }
 #endif

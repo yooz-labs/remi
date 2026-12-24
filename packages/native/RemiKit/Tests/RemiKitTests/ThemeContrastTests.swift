@@ -55,7 +55,6 @@ enum Contrast {
         // The question card, which is `surface` on the page.
         Pair(name: "question text", color: .primary, layers: [Token.surface], need: .text),
         Pair(name: "No and a lasting permission", color: .primary, layers: [Token.surface, Token.elevatedSurface], need: .text),
-        Pair(name: "No on a Board tile", color: .primary, layers: [Token.attentionWash, Token.surface, Token.elevatedSurface], need: .text),
         Pair(name: "too long an answer", color: Token.failure, layers: [Token.surface], need: .text),
         // Washes of the attention color keep the text color.
         Pair(name: "text on a message bubble", color: .primary, layers: [Token.attentionWash], need: .text),
