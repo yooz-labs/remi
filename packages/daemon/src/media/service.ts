@@ -266,8 +266,17 @@ export class ChatMediaService {
     }
   }
 
+  /** Announcing must never end a load, or the process: a live history runs it on its own. */
+  private announce(...batch: Parameters<ChatMediaService['sendItems']>): void {
+    try {
+      this.sendItems(...batch);
+    } catch {
+      this.host.log('[Media] not announced');
+    }
+  }
+
   /** The newest items of `items`, in frames that hold what a frame may. */
-  private announce(
+  private sendItems(
     connection: Connection,
     sessionId: string,
     requestId: string | null,

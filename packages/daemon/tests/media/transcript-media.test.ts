@@ -184,9 +184,22 @@ describe('the images of a history', () => {
     const before = history.says('a');
     history.step([pngOf(png(8, 8))], { timestamp: 'yesterday' });
     const call = history.entries[1] as { timestamp: string };
+    for (const timestamp of [
+      '-000001-01-01T00:00:00.000Z',
+      '+010000-01-01T00:00:00.000Z',
+      null,
+      {},
+    ])
+      history.user([imageBlock(pngOf(png(8, 8)))], { timestamp });
     const { media } = await load(history.text);
-    expect(Date.parse(only(media).at)).toBeGreaterThan(Date.parse(before['timestamp'] as string));
-    expect(only(media).at).toBe(call.timestamp);
+    expect(Date.parse(call.timestamp)).toBeGreaterThan(Date.parse(before['timestamp'] as string));
+    expect(media.items.map((item) => item.at)).toEqual([
+      call.timestamp,
+      call.timestamp,
+      call.timestamp,
+      call.timestamp,
+      call.timestamp,
+    ]);
   });
 
   test('every item fits the contract, also with ids that it does not take', async () => {
@@ -227,6 +240,8 @@ describe('the size of an image', () => {
     history.step([jpegOf(jpeg(300, 200, 90_000))]);
     history.step([jpegOf(jpeg(300, 200, 90_000))], { toolUseResult: says });
     history.step([jpegOf(jpeg(300, 200, 90_000)), pngOf(png(5, 6))], { toolUseResult: says });
+    // A header can say anything. What does not fit the contract is not announced.
+    history.step([pngOf(png(2 ** 32 - 1, 9)), pngOf(png(2 ** 31 - 1, 9))]);
     history.step([jpegOf(jpeg(300, 200, 90_000))], {
       toolUseResult: { file: { dimensions: { displayWidth: 1.5, displayHeight: '2' } } },
     });
@@ -237,6 +252,8 @@ describe('the size of an image', () => {
       [2000, 1500],
       [undefined, undefined],
       [5, 6],
+      [undefined, undefined],
+      [2 ** 31 - 1, 9],
       [undefined, undefined],
     ]);
   });

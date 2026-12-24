@@ -82,18 +82,22 @@ function isHidden(entry: Entry): boolean {
 }
 
 function sizeOf(image: Image, only: boolean, entry: Entry) {
+  const known = (width: unknown, height: unknown) =>
+    [width, height].every(
+      (side) => Number.isInteger(side) && Number(side) > 0 && Number(side) < 2 ** 31,
+    )
+      ? { width: width as number, height: height as number }
+      : null;
   for (const bytes of HEADER_BYTES) {
     const start = Buffer.from(image.data.slice(0, Math.ceil(bytes / 3) * 4), 'base64');
     const header = imageHeader(start);
-    if (header) return { width: header.width, height: header.height };
+    if (header) return known(header.width, header.height);
     if (start.length < bytes) break;
   }
   // `Read` says how large the image is that it gave to the model.
   const file = fields(fields((entry as { toolUseResult?: unknown }).toolUseResult)['file']);
-  const { displayWidth: width, displayHeight: height } = fields(file['dimensions']);
-  const valid = (side: unknown): side is number =>
-    Number.isInteger(side) && (side as number) > 0 && (side as number) < 2 ** 31;
-  return only && valid(width) && valid(height) ? { width, height } : null;
+  const { displayWidth, displayHeight } = fields(file['dimensions']);
+  return only ? known(displayWidth, displayHeight) : null;
 }
 
 export class TranscriptMedia implements HarnessMedia {
@@ -114,9 +118,9 @@ export class TranscriptMedia implements HarnessMedia {
 
   /** Call it before the entry goes to the bridge. Gives the images that are new. Never throws. */
   add(entry: Entry, line: TranscriptLine): readonly ChatMediaItem[] {
-    const time = new Date(entry.timestamp);
-    if (Number.isFinite(time.getTime()) && time.getUTCFullYear() < 10000)
-      this.lastTime = time.toISOString();
+    const time = new Date(typeof entry.timestamp === 'string' ? entry.timestamp : Number.NaN);
+    const year = time.getUTCFullYear();
+    if (year >= 0 && year < 10000) this.lastTime = time.toISOString();
     const images = imagesOf(entry);
     if (images.length === 0 || isHidden(entry)) return [];
     const added = images.map((image): ChatMediaItem => {
