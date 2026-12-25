@@ -61,9 +61,9 @@ struct ChatMediaProtocolTests {
     }
 
     @Test func bindingEqualityIsByteExact() {
-        let composed = ChatMediaBinding(harness: "claude", harnessSessionId: "caf\u{00E9}")
-        let decomposed = ChatMediaBinding(harness: "claude", harnessSessionId: "cafe\u{0301}")
+        let composed = ChatMediaBinding(harness: "claude", harnessSessionId: "item-\u{00E9}")
+        let decomposed = ChatMediaBinding(harness: "claude", harnessSessionId: "item-e\u{0301}")
         #expect(composed != decomposed)
-        #expect(composed == ChatMediaBinding(harness: "claude", harnessSessionId: "caf\u{00E9}"))
+        #expect(composed == ChatMediaBinding(harness: "claude", harnessSessionId: "item-\u{00E9}"))
     }
 }

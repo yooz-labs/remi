@@ -201,7 +201,7 @@ child.adapter.sendRaw = (id: UUID, message: ProtocolMessage) => {
   return originalSendRaw(id, message);
 };
 
-// Write initial history with two real decodable PNGs:
+// Write initial history with two real decodable PNG images:
 // 1) small person image (32x24)
 // 2) larger multi-chunk tool image (280x220, ~185 KiB -> 6 chunks at 32 KiB)
 const history = new History();
