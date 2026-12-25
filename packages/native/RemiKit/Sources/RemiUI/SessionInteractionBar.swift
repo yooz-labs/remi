@@ -359,6 +359,9 @@ public struct RemiSessionInteractionBar: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
+                #if os(macOS)
+                .remiEscapeScope()
+                #endif
             case .liveSubagent:
                 readOnlyLabel(
                     "Subagent conversations are read-only",

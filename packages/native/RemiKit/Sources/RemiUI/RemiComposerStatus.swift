@@ -3,47 +3,50 @@ import SwiftUI
 
 /// Actions for the inline clear-the-computer-draft notice (#2008).
 public struct RemiComposerClearActions: Sendable {
-    public let onAsk: @MainActor () -> Void
-    public let onConfirm: @MainActor () -> Void
-    public let onKeep: @MainActor () -> Void
-    public let onClose: @MainActor () -> Void
+    public let onConfirm: @MainActor (UUID) -> Void
+    public let onClose: @MainActor (UUID) -> Void
 
     public init(
-        onAsk: @escaping @MainActor () -> Void = {},
-        onConfirm: @escaping @MainActor () -> Void = {},
-        onKeep: @escaping @MainActor () -> Void = {},
-        onClose: @escaping @MainActor () -> Void = {}
+        onConfirm: @escaping @MainActor (UUID) -> Void = { _ in },
+        onClose: @escaping @MainActor (UUID) -> Void = { _ in }
     ) {
-        self.onAsk = onAsk
         self.onConfirm = onConfirm
-        self.onKeep = onKeep
         self.onClose = onClose
     }
 
     @MainActor public init(store: MachineStore, machineID: String, sessionID: String) {
         self.init(
-            onAsk: { store.askClearComputerDraft(machineID: machineID, sessionID: sessionID) },
-            onConfirm: { store.confirmClearComputerDraft(machineID: machineID, sessionID: sessionID) },
-            onKeep: { store.keepComputerDraft(machineID: machineID, sessionID: sessionID) },
-            onClose: { store.closeClearComputerDraft(machineID: machineID, sessionID: sessionID) }
+            onConfirm: { store.confirmClearComputerDraft(machineID: machineID, sessionID: sessionID, noticeID: $0) },
+            onClose: { store.closeClearComputerDraft(machineID: machineID, sessionID: sessionID, noticeID: $0) }
         )
     }
 }
 
 /// Inline notice shown above the message box when unsent text at the computer blocked Send (#2008).
-/// Shared by iPhone, iPad and Mac session bars and Board tiles.
+/// Confirmation is local to the view in which the person tapped and bound to the notice's id.
 struct RemiComposerClearNotice: View {
     private enum ClearFocus: Hashable { case keep }
 
+    #if os(macOS)
+    static let defaultMinimumButtonHeight: CGFloat? = nil
+    #else
+    static let defaultMinimumButtonHeight: CGFloat? = RemiTheme.Size.minimumTapTarget
+    #endif
+
     let clear: ComposerClearPresentation
     let actions: RemiComposerClearActions
+    var minimumButtonHeight: CGFloat? = defaultMinimumButtonHeight
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var confirmingNoticeID: UUID?
     @FocusState private var keyboardFocus: ClearFocus?
     @AccessibilityFocusState private var accessibilityFocus: ClearFocus?
 
+    private var isConfirming: Bool { confirmingNoticeID == clear.id && clear.canRetry }
+    private var displayedSentence: String? { isConfirming ? ComposerCopy.clearConfirm : clear.sentence }
+
     var body: some View {
-        if let sentence = clear.sentence {
+        if let sentence = displayedSentence {
             RemiClearWrapLayout(spacing: RemiTheme.Spacing.xs, forceWrap: dynamicTypeSize.isAccessibilitySize) {
                 HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
                     leadingMark
@@ -52,14 +55,23 @@ struct RemiComposerClearNotice: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if clear.phase == .confirm {
-                    clearButton(ComposerCopy.clearConfirmAction, role: .destructive, action: actions.onConfirm)
+                if isConfirming {
+                    clearButton(ComposerCopy.clearConfirmAction, role: .destructive) {
+                        let id = clear.id
+                        confirmingNoticeID = nil
+                        actions.onConfirm(id)
+                    }
                     keepButton
                 } else if !clear.isWaiting {
                     if clear.canRetry {
-                        clearButton(ComposerCopy.clearAction, action: actions.onAsk)
+                        clearButton(ComposerCopy.clearAction) {
+                            confirmingNoticeID = clear.id
+                        }
                     }
-                    clearButton(ComposerCopy.closeAction, action: actions.onClose)
+                    clearButton(ComposerCopy.closeAction) {
+                        confirmingNoticeID = nil
+                        actions.onClose(clear.id)
+                    }
                 }
             }
             .font(.footnote)
@@ -73,24 +85,30 @@ struct RemiComposerClearNotice: View {
                     .allowsHitTesting(false)
             }
             #if os(macOS)
-            .remiEscapeCancels(clear.phase == .confirm, action: actions.onKeep)
+            .remiEscapeCancels(isConfirming) { confirmingNoticeID = nil }
             #endif
-            .onChange(of: clear.phase, initial: true) { _, phase in
-                guard phase == .confirm else { return }
+            .onChange(of: clear) { _, next in
+                if confirmingNoticeID != next.id || !next.canRetry {
+                    confirmingNoticeID = nil
+                }
+            }
+            .onChange(of: isConfirming, initial: true) { _, confirming in
+                guard confirming else { return }
                 keyboardFocus = .keep
                 accessibilityFocus = .keep
                 Task { @MainActor in
+                    guard isConfirming else { return }
                     keyboardFocus = .keep
                     accessibilityFocus = .keep
                 }
             }
-            .onChange(of: clear.sentence, initial: true) { _, next in
+            .onChange(of: displayedSentence, initial: true) { _, next in
                 if let next {
                     AccessibilityNotification.Announcement(next).post()
                 }
             }
             .onDisappear {
-                if clear.phase == .confirm { actions.onKeep() }
+                confirmingNoticeID = nil
             }
         }
     }
@@ -108,9 +126,10 @@ struct RemiComposerClearNotice: View {
     }
 
     private var keepButton: some View {
-        clearButton(ComposerCopy.keepAction, action: actions.onKeep)
+        clearButton(ComposerCopy.keepAction) { confirmingNoticeID = nil }
             #if os(macOS)
             .keyboardShortcut(.cancelAction)
+            .focusable()
             #endif
             .focused($keyboardFocus, equals: .keep)
             .accessibilityFocused($accessibilityFocus, equals: .keep)
@@ -121,14 +140,13 @@ struct RemiComposerClearNotice: View {
             Text(title)
                 .foregroundStyle(role == .destructive ? RemiTheme.Color.failure : .primary)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: minimumButtonHeight, minHeight: minimumButtonHeight)
         }
         .buttonStyle(.bordered)
         #if os(macOS)
-        .controlSize(.small)
-        #else
-        .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
-        .contentShape(.rect)
+        .controlSize(minimumButtonHeight == nil ? .small : .regular)
         #endif
+        .contentShape(.rect)
     }
 }
 

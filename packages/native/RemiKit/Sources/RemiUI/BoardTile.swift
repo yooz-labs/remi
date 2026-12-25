@@ -288,6 +288,9 @@ public struct RemiBoardTile<Question: View>: View {
             }
         }
         .padding(RemiTheme.Spacing.s)
+        #if os(macOS)
+        .remiEscapeScope()
+        #endif
         .modifier(BoardTileSizing(
             placement: extras.placement,
             height: tileHeight,

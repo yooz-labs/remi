@@ -186,7 +186,7 @@ struct MacSessionDetail: View {
             } terminal: {
                 terminalPane
             }
-            .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil && session.composer?.clear?.phase != .confirm) { chosenView = .chat }
+            .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil) { chosenView = .chat }
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .onChange(of: route, initial: true) { old, new in
