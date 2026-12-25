@@ -49,6 +49,7 @@ struct LiveSurface: View {
                 }
                 RemiSessionInteractionBar(
                     draft: fixture.draft(harness), state: .liveMain(promptWaiting: false), composer: fixture.box(harness),
+                    clearComputerDraft: RemiComposerClearActions(store: store, machineID: fixture.machineID, sessionID: fixture.id(harness)),
                     structuredChat: structured, imageAttachment: image,
                     sendController: controller, onSend: send, onInterrupt: nil)
             }
@@ -61,6 +62,7 @@ struct LiveSurface: View {
                 tileKey: harness, size: .large, isPinned: false, entries: entries, draft: fixture.draft(harness), focus: $focus,
                 onOpen: {}, onSend: send, onTogglePin: {},
                 extras: RemiBoardTileExtras(
+                    clearComputerDraft: RemiComposerClearActions(store: store, machineID: fixture.machineID, sessionID: fixture.id(harness)),
                     onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
                     onRemoveImage: { Task { await store.removeImageFromDraft(machineID: fixture.machineID, sessionID: fixture.id(harness)) } }))
         }

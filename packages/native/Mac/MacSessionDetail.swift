@@ -26,6 +26,8 @@ struct MacSessionDetail: View {
     let imageAttachment: MacSessionImageAttachment?
     /// Reconnects structured chat for this session.
     let onComposerReconnect: (() -> Void)?
+    /// Inline clear-the-computer-draft actions (#2008).
+    let clearComputerDraft: RemiComposerClearActions
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
@@ -81,9 +83,11 @@ struct MacSessionDetail: View {
         terminal: RemiSessionTerminal = .none,
         imageAttachment: MacSessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
+        self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
         sessionDraft = draft
         self.onPutBackOutgoing = onPutBackOutgoing
@@ -160,6 +164,7 @@ struct MacSessionDetail: View {
                         draft: draft,
                         state: interactionState,
                         composer: session.composer,
+                        clearComputerDraft: clearComputerDraft,
                         structuredChat: session.structuredChat,
                         onReconnect: onComposerReconnect,
                         atLatest: atLatest || !showsConversation,
@@ -181,7 +186,7 @@ struct MacSessionDetail: View {
             } terminal: {
                 terminalPane
             }
-            .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil) { chosenView = .chat }
+            .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil && session.composer?.clear?.phase != .confirm) { chosenView = .chat }
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .onChange(of: route, initial: true) { old, new in

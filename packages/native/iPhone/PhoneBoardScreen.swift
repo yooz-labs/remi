@@ -49,6 +49,8 @@ struct PhoneBoardScreen: View {
     var onPrepareComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Reconnects structured chat for the card's session.
     var onReconnectComposer: ((RemiSessionSummary) -> Void)? = nil
+    /// Inline clear-the-computer-draft actions for the card's session (#2008).
+    var clearComputerDraft: ((RemiSessionSummary) -> RemiComposerClearActions)? = nil
     /// The session's own draft, shared with its conversation screen.
     var draft: ((RemiSessionSummary) -> SessionDraft)? = nil
     /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
@@ -437,6 +439,7 @@ struct PhoneBoardScreen: View {
                 onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
                 onPrepareComposer: onPrepareComposer.map { prepare in { prepare(session) } },
                 onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } },
+                clearComputerDraft: clearComputerDraft?(session),
                 onPutBackOutgoing: onPutBackOutgoing,
                 onRemoveImage: onRemoveImage.map { remove in { remove(session) } }
             ),

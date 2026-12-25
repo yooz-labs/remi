@@ -84,6 +84,8 @@ public struct RemiBoardTileExtras {
     public var onSubagentControl: ((SubagentControlAction) -> Void)?
     public var onPrepareComposer: (() -> Void)?
     public var onReconnectComposer: (() -> Void)?
+    /// Inline clear-the-computer-draft actions (#2008).
+    public var clearComputerDraft: RemiComposerClearActions?
     /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
     public var onPutBackOutgoing: ((String) -> Void)?
     /// Takes the image off the draft, as on the session screen.
@@ -100,12 +102,14 @@ public struct RemiBoardTileExtras {
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
         onPrepareComposer: (() -> Void)? = nil,
         onReconnectComposer: (() -> Void)? = nil,
+        clearComputerDraft: RemiComposerClearActions? = nil,
         onPutBackOutgoing: ((String) -> Void)? = nil,
         onRemoveImage: (() -> Void)? = nil
     ) {
         self.onSubagentControl = onSubagentControl
         self.onPrepareComposer = onPrepareComposer
         self.onReconnectComposer = onReconnectComposer
+        self.clearComputerDraft = clearComputerDraft
         self.onPutBackOutgoing = onPutBackOutgoing
         self.onRemoveImage = onRemoveImage
         self.sizeChoices = sizeChoices
@@ -271,6 +275,13 @@ public struct RemiBoardTile<Question: View>: View {
             }
             if size.showsComposer {
                 if session.isLive, !session.hasComposer { readOnlyNotice } else {
+                    if let clear = session.composer?.clear {
+                        RemiComposerClearNotice(
+                            clear: clear,
+                            actions: extras.clearComputerDraft ?? RemiComposerClearActions()
+                        )
+                        .padding(.trailing, cornerResizeTrailingInset)
+                    }
                     quickComposer
                     composerStatus
                 }

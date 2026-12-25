@@ -1,6 +1,202 @@
 import RemiKit
 import SwiftUI
 
+/// Actions for the inline clear-the-computer-draft notice (#2008).
+public struct RemiComposerClearActions: Sendable {
+    public let onAsk: @MainActor () -> Void
+    public let onConfirm: @MainActor () -> Void
+    public let onKeep: @MainActor () -> Void
+    public let onClose: @MainActor () -> Void
+
+    public init(
+        onAsk: @escaping @MainActor () -> Void = {},
+        onConfirm: @escaping @MainActor () -> Void = {},
+        onKeep: @escaping @MainActor () -> Void = {},
+        onClose: @escaping @MainActor () -> Void = {}
+    ) {
+        self.onAsk = onAsk
+        self.onConfirm = onConfirm
+        self.onKeep = onKeep
+        self.onClose = onClose
+    }
+
+    @MainActor public init(store: MachineStore, machineID: String, sessionID: String) {
+        self.init(
+            onAsk: { store.askClearComputerDraft(machineID: machineID, sessionID: sessionID) },
+            onConfirm: { store.confirmClearComputerDraft(machineID: machineID, sessionID: sessionID) },
+            onKeep: { store.keepComputerDraft(machineID: machineID, sessionID: sessionID) },
+            onClose: { store.closeClearComputerDraft(machineID: machineID, sessionID: sessionID) }
+        )
+    }
+}
+
+/// Inline notice shown above the message box when unsent text at the computer blocked Send (#2008).
+/// Shared by iPhone, iPad and Mac session bars and Board tiles.
+struct RemiComposerClearNotice: View {
+    private enum ClearFocus: Hashable { case keep }
+
+    let clear: ComposerClearPresentation
+    let actions: RemiComposerClearActions
+
+    @FocusState private var keyboardFocus: ClearFocus?
+    @AccessibilityFocusState private var accessibilityFocus: ClearFocus?
+
+    var body: some View {
+        if let sentence = clear.sentence {
+            RemiClearWrapLayout(spacing: RemiTheme.Spacing.xs) {
+                HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
+                    leadingMark
+                    Text(sentence)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if clear.phase == .confirm {
+                    clearButton(ComposerCopy.clearConfirmAction, role: .destructive, action: actions.onConfirm)
+                    keepButton
+                } else if !clear.isWaiting {
+                    if clear.canRetry {
+                        clearButton(ComposerCopy.clearAction, action: actions.onAsk)
+                    }
+                    clearButton(ComposerCopy.closeAction, action: actions.onClose)
+                }
+            }
+            .font(.footnote)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, RemiTheme.Spacing.s)
+            .padding(.vertical, RemiTheme.Spacing.xs)
+            .background(RemiTheme.Color.elevatedSurface, in: .rect(cornerRadius: RemiTheme.Radius.control))
+            .overlay {
+                RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+                    .stroke(RemiTheme.Color.hairline, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .onChange(of: clear.phase, initial: true) { _, phase in
+                guard phase == .confirm else { return }
+                keyboardFocus = .keep
+                accessibilityFocus = .keep
+                Task { @MainActor in
+                    keyboardFocus = .keep
+                    accessibilityFocus = .keep
+                }
+            }
+            .onChange(of: clear.sentence, initial: true) { _, next in
+                if let next {
+                    AccessibilityNotification.Announcement(next).post()
+                }
+            }
+            .onDisappear {
+                if clear.phase == .confirm { actions.onKeep() }
+            }
+        }
+    }
+
+    @ViewBuilder private var leadingMark: some View {
+        if clear.isWaiting {
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(RemiTheme.Color.caution)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var keepButton: some View {
+        clearButton(ComposerCopy.keepAction, action: actions.onKeep)
+            #if os(macOS)
+            .keyboardShortcut(.cancelAction)
+            #endif
+            .focused($keyboardFocus, equals: .keep)
+            .accessibilityFocused($accessibilityFocus, equals: .keep)
+    }
+
+    private func clearButton(_ title: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            Text(title)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(.bordered)
+        #if os(macOS)
+        .controlSize(.small)
+        #else
+        .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
+        .contentShape(.rect)
+        #endif
+    }
+}
+
+/// Places the sentence beside its buttons when all fit on one line, and otherwise puts the sentence
+/// on top and wraps the buttons across as many lines as needed. Every subview exists once so focus
+/// and accessibility stay stable across width and Dynamic Type changes.
+private struct RemiClearWrapLayout: Layout {
+    let spacing: CGFloat
+
+    private struct Row {
+        var items: [(view: LayoutSubview, size: CGSize)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let rows = computeRows(subviews: subviews, maxWidth: maxWidth)
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * spacing
+        return CGSize(width: proposal.width ?? (rows.map(\.width).max() ?? 0), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(subviews: subviews, maxWidth: bounds.width)
+        var y = bounds.minY
+        for (rowIndex, row) in rows.enumerated() {
+            let pushButtons = rowIndex == 0 && rows.count == 1 && row.items.count > 1
+            let extra = pushButtons ? max(0, bounds.width - row.width) : 0
+            var x = bounds.minX
+            for (itemIndex, item) in row.items.enumerated() {
+                if pushButtons && itemIndex == 1 { x += extra }
+                let itemY = y + (row.height - item.size.height) / 2
+                item.view.place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+                )
+                x += item.size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private func computeRows(subviews: Subviews, maxWidth: CGFloat) -> [Row] {
+        guard !subviews.isEmpty else { return [] }
+        let ideals = subviews.map { view -> (view: LayoutSubview, size: CGSize) in
+            let measured = view.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            return (view, CGSize(width: min(measured.width, maxWidth), height: measured.height))
+        }
+        let singleRowWidth = ideals.reduce(CGFloat(0)) { $0 + $1.size.width }
+            + CGFloat(max(0, ideals.count - 1)) * spacing
+        if singleRowWidth <= maxWidth {
+            return [Row(items: ideals, width: singleRowWidth, height: ideals.map(\.size.height).max() ?? 0)]
+        }
+        var rows: [Row] = [Row(items: [ideals[0]], width: ideals[0].size.width, height: ideals[0].size.height)]
+        var current = Row()
+        for item in ideals.dropFirst() {
+            let nextWidth = current.items.isEmpty ? item.size.width : current.width + spacing + item.size.width
+            if !current.items.isEmpty && nextWidth > maxWidth {
+                rows.append(current)
+                current = Row(items: [item], width: item.size.width, height: item.size.height)
+            } else {
+                current.items.append(item)
+                current.width = nextWidth
+                current.height = max(current.height, item.size.height)
+            }
+        }
+        if !current.items.isEmpty { rows.append(current) }
+        return rows
+    }
+}
+
 /// The line under the message field of a session on the composer contract (ADR 0053). The session
 /// screen, the Mac detail and the Board tile show this one view.
 struct RemiComposerSentence: View {
