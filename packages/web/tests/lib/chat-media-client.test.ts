@@ -282,6 +282,14 @@ describe('capability and transport safeguards', () => {
     await channel.start();
     const [, readyHostChannel] = await Promise.all([connected.promise, hostReady.promise]);
 
+    const waitUntil = async (fn: () => boolean, label: string, ms = 5_000) => {
+      const deadline = Date.now() + ms;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+        await Bun.sleep(5);
+      }
+    };
+
     // 1. Valid chat_media_items frame is delivered to onChatMedia without closing the channel.
     const itemsMsg: ChatMediaResponse = {
       type: 'chat_media_items',
@@ -294,20 +302,21 @@ describe('capability and transport safeguards', () => {
       more: false,
     };
     await readyHostChannel.send(new TextEncoder().encode(encodeChatMediaFrame(itemsMsg)));
-    await Bun.sleep(30);
+    await waitUntil(() => mediaEvents.length === 1, 'chat_media_items');
     expect(mediaEvents).toEqual([itemsMsg]);
     expect(channel.connected).toBe(true);
 
     // 2. A ping behind the announcement is answered automatically with a pong.
     const ping = createPing();
     await readyHostChannel.send(new TextEncoder().encode(serialize(ping)));
-    await Bun.sleep(30);
-    expect(
-      clientReceivedOnHost.some((t) => {
-        const p = JSON.parse(t) as { type?: string; pingId?: string };
-        return p.type === 'pong' && p.pingId === ping.id;
-      }),
-    ).toBe(true);
+    await waitUntil(
+      () =>
+        clientReceivedOnHost.some((t) => {
+          const p = JSON.parse(t) as { type?: string; pingId?: string };
+          return p.type === 'pong' && p.pingId === ping.id;
+        }),
+      'pong reply',
+    );
 
     // 3. sendChatMedia sends a valid request over the encrypted channel.
     const listReq: ChatMediaRequest = {
@@ -318,8 +327,8 @@ describe('capability and transport safeguards', () => {
       before: 'ref1',
     };
     expect(channel.sendChatMedia(listReq)).toBe(true);
-    await Bun.sleep(30);
-    expect(clientReceivedOnHost).toContain(encodeChatMediaFrame(listReq));
+    const encodedListReq = encodeChatMediaFrame(listReq);
+    await waitUntil(() => clientReceivedOnHost.includes(encodedListReq), 'chat_media_list_request');
     expect(errors).toEqual([]);
 
     // 4. A client-direction chat_media request arriving from the host closes the channel with error.
@@ -366,6 +375,14 @@ describe('capability and transport safeguards', () => {
     const [serverSocket] = await Promise.all([serverSocketReady.promise, clientOpen.promise]);
     client.setConnected();
 
+    const waitUntil = async (fn: () => boolean, label: string, ms = 5_000) => {
+      const deadline = Date.now() + ms;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+        await Bun.sleep(5);
+      }
+    };
+
     // Send a request via sendChatMedia
     const req: ChatMediaRequest = {
       type: 'chat_media_list_request',
@@ -375,7 +392,7 @@ describe('capability and transport safeguards', () => {
       before: 'ref0',
     };
     expect(client.sendChatMedia(req)).toBe(true);
-    await Bun.sleep(20);
+    await waitUntil(() => receivedOnServer.length === 1, 'server received request');
     expect(receivedOnServer).toEqual([encodeChatMediaFrame(req)]);
 
     // Receive valid chat_media_items
@@ -390,7 +407,7 @@ describe('capability and transport safeguards', () => {
       more: false,
     };
     serverSocket.send(encodeChatMediaFrame(valid));
-    await Bun.sleep(20);
+    await waitUntil(() => media.length === 1, 'client received response');
     expect(media).toEqual([valid]);
 
     // Malformed chat_media frame closes the socket (1002)
