@@ -39,8 +39,13 @@ struct ChatMediaProtocolTests {
         }
     }
 
-    @Test func featureFlagDefaultsOffAndErrorHoldsNoSecret() throws {
-        #expect(ChatMediaFeature.enabled == false)
+    @Test func featureDefaultsOnForWSSAndErrorHoldsNoSecret() throws {
+        let secure = RemiConnectionConfiguration(url: try #require(URL(string: "wss://127.0.0.1:19910/ws")),
+                                                 clientVersion: "test", clientId: "dev")
+        let plain = RemiConnectionConfiguration(url: try #require(URL(string: "ws://127.0.0.1:19910/ws")),
+                                                clientVersion: "test", clientId: "dev")
+        #expect(secure.advertiseChatMedia)
+        #expect(!plain.advertiseChatMedia)
         let bad = ChatMediaMessage.listRequest(
             ChatMediaListRequest(
                 header: WireHeader(

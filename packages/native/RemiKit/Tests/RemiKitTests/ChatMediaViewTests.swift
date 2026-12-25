@@ -1,0 +1,320 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+import Testing
+@testable import RemiKit
+@testable import RemiUI
+
+@MainActor
+struct ChatMediaViewTests {
+    private let size = CGSize(width: 420, height: 540)
+
+    @Test(arguments: [1, 3, 9])
+    func foldedStepsRenderOneThreeAndNine(count: Int) async throws {
+        let fixture = ChatMediaViewFixture()
+        fixture.announce(fixture.items(count))
+        let view = RenderedView(fixture.chat(), size: size)
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows("3 tool calls"))
+        let firstLabel = count == 1 ? "Image from the agent" : "Image from the agent, 1 of \(count)"
+        let tile = try #require(view.element(firstLabel))
+        #expect(tile.frame.height == (count == 1 ? 112 : 68))
+        #expect(tile.frame.width <= 200)
+        if count == 9 {
+            try await view.press("Show 6 more images")
+            #expect(view.shows("4 of 9"))
+            try await view.press("Next image")
+            #expect(view.shows("5 of 9"))
+            try await view.press("Close")
+            #expect(view.element("Show 6 more images") != nil)
+        } else {
+            #expect(view.element(count == 1 ? firstLabel : "Image from the agent, 3 of 3") != nil)
+            #expect(!view.shows("more images"))
+        }
+    }
+
+    @Test(arguments: ChatMediaRefusalCode.allCases)
+    func refusalCopyAndRetry(code: ChatMediaRefusalCode) async throws {
+        let fixture = ChatMediaViewFixture()
+        fixture.announce(fixture.items(1))
+        let ref = try #require(fixture.snapshot?.items.first?.ref)
+        fixture.fetchRefusal = code
+        fixture.store.loadChatMediaNow(machineID: fixture.key.machineID, sessionID: fixture.key.sessionID, ref: ref)
+        try await fixture.until(seconds: code == .busy ? 30 : 4) { fixture.snapshot?.items.first?.phase.historyIsRefused == true }
+        let view = RenderedView(fixture.chat(), size: size)
+        defer { view.close() }
+        try await view.settle()
+        let text: String
+        switch code {
+        case .gone: text = "This image is no longer in the history."
+        case .unsupported, .tooLarge: text = "This kind of image cannot be shown here."
+        default: text = "Could not load the image."
+        }
+        #expect(view.shows(text))
+        let retryable = ![ChatMediaRefusalCode.gone, .unsupported, .tooLarge].contains(code)
+        #expect((view.element("Try again") != nil) == retryable)
+        if retryable {
+            let initial = fixture.begins
+            try await view.press("Try again")
+            try await fixture.until { fixture.begins > initial }
+        }
+    }
+
+    @Test func oneLineOlderPageAndConversationChange() async throws {
+        let fixture = ChatMediaViewFixture()
+        fixture.announce(fixture.items(3), more: true)
+        let view = RenderedView(fixture.chat(oneLine: true), size: size)
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.element("3 images") != nil)
+        #expect(fixture.begins == 0)
+        try await view.press("Show older images")
+        try await fixture.until { fixture.lists == 1 && fixture.snapshot?.items.count == 4 }
+        #expect(fixture.begins == 0)
+        try await view.press("4 images")
+        try await fixture.until { fixture.begins == 1 }
+        try await view.settle()
+        #expect(view.element("Close") != nil)
+        fixture.rotate()
+        fixture.announce(fixture.items(1))
+        try await view.settle()
+        #expect(view.element("Close") == nil)
+        #expect(view.element("1 image") != nil)
+        #expect(fixture.snapshot?.items.count == 1)
+    }
+
+    @Test func equalUserTextStaysWithItsOwnImage() async throws {
+        let fixture = ChatMediaViewFixture()
+        fixture.store.setChatMediaEager(false)
+        let items = [fixture.image(0, origin: .person, entry: "person-a"),
+                     fixture.image(1, origin: .person, entry: "person-b")]
+        fixture.announce(items)
+        let rows = RemiTranscriptGrouping.rows(for: [.user(id: "person-a", text: "Look here"),
+                                                     .user(id: "person-b", text: "Look here")], pinnedEntryIDs: [])
+        let view = RenderedView(fixture.chat(rows: rows), size: size)
+        defer { view.close() }
+        try await view.settle()
+        func pressImage(at index: Int) throws {
+            let buttons = view.elements.filter { $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue }
+                .sorted { $0.frame.minY > $1.frame.minY }
+            try #require(buttons.count == 2)
+            buttons[index].press()
+        }
+        try pressImage(at: 1)
+        try await fixture.until { fixture.requestedRefs == [items[1].ref] }
+        try await view.press("Close")
+        try pressImage(at: 0)
+        try await fixture.until { fixture.requestedRefs == [items[1].ref, items[0].ref] }
+    }
+
+    @Test func scrollingTwoHundredImagesMeasuresPreviewCosts() async throws {
+        let fixture = ChatMediaViewFixture()
+        let entries = (0..<200).map { RemiTranscriptEntry.agent(id: "entry-\($0)", text: "Look here") }
+        for page in 0..<7 {
+            fixture.announce((0..<32).map { page * 32 + $0 }.filter { $0 < 200 }.map {
+                fixture.image($0, origin: .agent, entry: "entry-\($0)")
+            })
+        }
+        let rows = RemiTranscriptGrouping.rows(for: entries, pinnedEntryIDs: [])
+        let view = RenderedView(fixture.chat(rows: rows), size: size)
+        defer { view.close() }
+        let preview = try #require(ChatMediaViewFixture.artwork(0, side: 512))
+        let cache = ChatMediaPreviewCache()
+        fixture.store.chatMediaPreviewCache = cache
+        let cost = preview.bytesPerRow * preview.height
+        var peak = 0
+        try await view.settle()
+        for index in entries.indices {
+            if index % 4 == 0 { fixture.scrollID = entries[index].id }
+            let ref = fixture.image(index, origin: .agent, entry: entries[index].id).ref
+            let next = try #require(ChatMediaViewFixture.artwork(index, side: 512))
+            cache.store(next, machineID: fixture.key.machineID, sessionID: fixture.key.sessionID, ref: ref)
+            fixture.store.chatMediaPreviewRevisions[fixture.key, default: 0] += 1
+            peak = max(peak, cache.accountedBytes)
+            #expect(peak <= cache.maxBytes)
+            if index % 24 == 0 { try await view.settle() }
+        }
+        let items = try #require(fixture.snapshot?.items)
+        try #require(items.count == 200)
+        #expect(cache.preview(machineID: fixture.key.machineID, sessionID: fixture.key.sessionID, ref: items[0].ref) == nil)
+        #expect(cache.preview(machineID: fixture.key.machineID, sessionID: fixture.key.sessionID, ref: items[199].ref) != nil)
+        #expect(peak == (cache.maxBytes / cost) * cost)
+        print("Chat media scroll: peak cache pixel cost \(peak) bytes across \(items.count) images")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_CHAT_MEDIA_RENDER_DIR"] != nil))
+    func macPictures() async throws {
+        let directory = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["REMI_CHAT_MEDIA_RENDER_DIR"]))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for scheme in [ColorScheme.light, .dark] {
+            let suffix = scheme == .dark ? "dark" : "light"
+            for mode in ["one", "three", "nine", "waiting", "refused", "line", "viewer", "wide-viewer", "settings"] {
+                let fixture = ChatMediaViewFixture()
+                let count = mode == "nine" ? 9 : (["three", "line", "viewer", "wide-viewer"].contains(mode) ? 3 : 1)
+                let items = fixture.items(count)
+                fixture.announce(items, more: mode == "nine")
+                if mode == "refused" {
+                    fixture.fetchRefusal = .unsupported
+                    fixture.store.loadChatMediaNow(machineID: fixture.key.machineID, sessionID: fixture.key.sessionID, ref: items[0].ref)
+                    try await fixture.until { fixture.snapshot?.items[0].phase == .unsupported }
+                } else if mode == "waiting" {
+                    fixture.store.loadChatMediaNow(machineID: fixture.key.machineID, sessionID: fixture.key.sessionID, ref: items[0].ref)
+                    try await fixture.until { fixture.begins == 1 }
+                    try await Task.sleep(for: .milliseconds(410))
+                } else {
+                    let cache = ChatMediaPreviewCache()
+                    fixture.store.chatMediaPreviewCache = cache
+                    for (index, item) in items.enumerated() {
+                        cache.store(try #require(ChatMediaViewFixture.artwork(index)), machineID: fixture.key.machineID,
+                                    sessionID: fixture.key.sessionID, ref: item.ref)
+                    }
+                }
+                let wide = mode == "wide-viewer"
+                let view = RenderedView(Group {
+                    if mode == "settings" { Form { RemiChatMediaSetting() }.padding(20) }
+                    else { fixture.chat(oneLine: mode == "line") }
+                }, size: wide ? CGSize(width: 1020, height: size.height) : size, scheme: scheme)
+                defer { view.close() }
+                try await view.settle()
+                if mode == "viewer" || wide {
+                    try await view.press("Image from the agent, 1 of 3")
+                    #expect(view.shows("Here is what the layout looks like.") == wide)
+                    #expect(view.element("Close") != nil)
+                }
+                let png = try #require(try view.bitmap().representation(using: .png, properties: [:]))
+                try png.write(to: directory.appendingPathComponent("mac-\(mode)-\(suffix).png"))
+            }
+        }
+    }
+}
+
+private extension ChatMediaPhase {
+    var historyIsRefused: Bool { isFinalRefusal || self == .failed }
+}
+
+@MainActor
+@Observable
+private final class ChatMediaViewFixture {
+    let store: MachineStore
+    let key: MachineSessionKey
+    let endpoint = MachineEndpoint(host: "127.0.0.1", port: 19901, secure: true)
+    let generation = UUID()
+    let socket = UUID()
+    var scrollID: String?
+    var fetchRefusal: ChatMediaRefusalCode?
+    var requestedRefs: [String] = []
+    var begins: Int { requestedRefs.count }
+    var lists = 0
+
+    var snapshot: SessionChatMediaSnapshot? {
+        store.chatMedia(machineID: key.machineID, sessionID: key.sessionID)
+    }
+
+    init() {
+        store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        key = MachineSessionKey(machineID: store.machines[0].id, sessionID: UUID().uuidString.lowercased())
+        store.connectionGenerations[endpoint] = generation
+        store.parentByConnection[endpoint] = endpoint
+        store.routeBySession[key] = endpoint
+        store.receive(.chatMediaAdmission(socket: socket, isRelay: false, hub: nil, authorityKey: nil),
+                      from: endpoint, generation: generation)
+        store.receive(.chatMediaSession(sessionID: key.sessionID,
+                                        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["chat_media"]),
+                                        binding: .init(harness: "claude", harnessSessionId: "first"),
+                                        attachState: "attached", socket: socket), from: endpoint, generation: generation)
+        store.ownedChatMediaSend = { [weak self] _, message, shouldSend in
+            guard let self, shouldSend() else { return .cancelled }
+            switch message {
+            case .fetchBegin(let begin):
+                requestedRefs.append(begin.ref)
+                if let fetchRefusal {
+                    let response = ChatMediaMessage.refused(.init(header: header, requestId: begin.header.id,
+                                                                 operation: .fetchBegin, code: fetchRefusal))
+                    Task { send(response) }
+                }
+            case .listRequest(let list):
+                lists += 1
+                Task { announce([image(40)], request: list.header.id) }
+            default: break
+            }
+            return .sent
+        }
+    }
+
+    var header: WireHeader {
+        WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(), sessionId: key.sessionID)
+    }
+
+    func image(_ index: Int, origin: ChatMediaOrigin = .tool, entry: String = "tool-2") -> ChatMediaItem {
+        ChatMediaItem(ref: "view-\(index)", entryUuid: origin == .tool ? "result-\(index)" : entry,
+                      at: WireTimestamp.string(), origin: origin, mediaType: .png, byteLength: 100,
+                      width: 400, height: 300, afterEntryUuid: entry)
+    }
+
+    func items(_ count: Int) -> [ChatMediaItem] { (0..<count).map { image($0) } }
+
+    func send(_ message: ChatMediaMessage) {
+        store.receive(.chatMedia(message, socket: socket), from: endpoint, generation: generation)
+    }
+
+    func announce(_ items: [ChatMediaItem], request: String? = nil, more: Bool = false) {
+        send(.items(.init(header: header, requestId: request, items: items, final: true, more: more)))
+    }
+
+    func rotate() {
+        store.receive(.chatMediaSession(sessionID: key.sessionID,
+                                        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["chat_media"]),
+                                        binding: .init(harness: "claude", harnessSessionId: "second"),
+                                        attachState: "attached", socket: socket), from: endpoint, generation: generation)
+    }
+
+    func until(seconds: Int = 4, _ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+        while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
+        try #require(ready())
+    }
+
+    func chat(rows: [RemiTranscriptRow]? = nil, oneLine: Bool = false) -> some View {
+        let tools = (0..<3).map { RemiTranscriptEntry.tool(id: "tool-\($0)", name: "Read", summary: "") }
+        let entries = tools + [.agent(id: "reply", text: "Here is what the layout looks like.")]
+        return surface(rows ?? RemiTranscriptGrouping.rows(for: entries, pinnedEntryIDs: []))
+            .modifier(RemiChatMediaScreen(store: store, session: key, oneLineOverride: oneLine))
+            .environment(\.scenePhase, .active)
+    }
+
+    private func surface(_ rows: [RemiTranscriptRow]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    RemiTranscriptRowsView(rows: rows, expandedEntryIDs: .constant([])) {
+                        RemiTranscriptEntryView(entry: $0)
+                    }
+                }
+                .padding(16)
+            }
+            .onChange(of: self.scrollID) { _, id in if let id { proxy.scrollTo(id, anchor: .top) } }
+        }
+    }
+
+    static func artwork(_ index: Int, side: Int = 400) -> CGImage? {
+        let height = side * 3 / 4
+        guard let canvas = CGContext(data: nil, width: side, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        let scale = CGFloat(side) / 400
+        canvas.scaleBy(x: scale, y: scale)
+        let colors: [[CGFloat]] = [[0.21, 0.43, 0.56], [0.62, 0.36, 0.25], [0.27, 0.49, 0.36]]
+        let hue = colors[index % colors.count]
+        canvas.setFillColor(red: hue[0], green: hue[1], blue: hue[2], alpha: 1)
+        canvas.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        canvas.setFillColor(red: 0.95, green: 0.94, blue: 0.88, alpha: 1)
+        canvas.fill(CGRect(x: 36, y: 36, width: 328, height: 228))
+        for tick in 0..<8 {
+            canvas.setFillColor(red: hue[0], green: hue[1], blue: hue[2], alpha: 1)
+            canvas.fill(CGRect(x: 58 + tick * 36, y: 55, width: 20, height: 38 + (tick * 23 + index * 14) % 126))
+        }
+        return canvas.makeImage()
+    }
+}
+#endif
