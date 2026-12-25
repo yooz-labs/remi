@@ -52,6 +52,7 @@ import type { DelegatedSession } from '../mcp/delegated-session.ts';
 import type { SubagentHub } from '../mcp/subagent-hub.ts';
 import { mdnsSuppression, mdnsSuppressionMessage } from '../mdns/advertise-decision.ts';
 import type { MdnsPublisher } from '../mdns/mdns-publisher.ts';
+import type { ChatMediaService } from '../media/service.ts';
 import {
   LocalPushForwardService,
   localHubPushForwarder,
@@ -1274,6 +1275,7 @@ interface CreateCleanupRunnerDeps {
     statusBar: StatusBar | null;
   };
   readonly endpoints: {
+    readonly chatMediaService: ChatMediaService | undefined;
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHost | undefined;
@@ -1344,6 +1346,7 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
     deps.endpoints.browserSessionHost?.cancelAll();
     deps.endpoints.browserLinkService?.close();
     terminalViewService.current?.close();
+    deps.endpoints.chatMediaService?.close();
     deps.endpoints.imageInsertionCoordinator?.close();
     deps.endpoints.structuredChatService?.close();
     deps.endpoints.composerService?.close();

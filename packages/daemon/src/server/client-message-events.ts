@@ -39,6 +39,7 @@
  */
 import type {
   AnswerExtras,
+  ChatMediaIngress,
   ChatSubmitRequest,
   ComposerSubmitRequest,
   ConfigReadRequestMessage,
@@ -100,6 +101,8 @@ export function createSessionExtra(
  */
 export interface ClientMessageEventArgs {
   onTerminalView: [ingress: TerminalIngress];
+  /** ADR 0054: a strictly decoded request, or what its refusal needs; authority stays on the host. */
+  onChatMedia: [ingress: ChatMediaIngress];
   onFileDownload: [ingress: Exclude<FileDownloadIngressResult, { kind: 'uncorrelatable' }>];
   onBrowserLinkReceiver: [request: BrowserLinkReceiverRequest];
   onStructuredChat: [request: ChatSubmitRequest];
@@ -206,6 +209,7 @@ export interface ClientMessageEventArgs {
  */
 export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onTerminalView',
+  'onChatMedia',
   'onFileDownload',
   'onBrowserLinkReceiver',
   'onStructuredChat',
@@ -295,6 +299,7 @@ export type ClientMessageEvents = {
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
+            | 'onChatMedia'
         ? void | Promise<void>
         : void;
 };
@@ -326,6 +331,7 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
+            | 'onChatMedia'
         ? void | Promise<void>
         : void;
 };

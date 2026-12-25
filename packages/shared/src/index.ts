@@ -426,6 +426,7 @@ export * from './image-staging.ts';
 // Accepted structural vocabulary; availability still requires the insertion caller gates.
 export * from './image-insertion.ts';
 export {
+  isChatMediaCandidate,
   isFileDownloadCandidate,
   isTerminalViewCandidate,
   isBrowserLinkCandidate,
@@ -445,6 +446,8 @@ export * from './browser-links.ts';
 // Structural file-download vocabulary; host admission and HTTPS/WSS release gates remain required.
 export * from './file-download.ts';
 export * from './file-download-ingress.ts';
+// The images of a session's chat history (ADR 0054). Its messages are outside ProtocolMessageMap.
+export * from './chat-media.ts';
 
 // Structural terminal view contract; no capability or runtime availability implied.
 export type {

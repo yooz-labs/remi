@@ -15,6 +15,7 @@ import type { HarnessRegistry } from '../harness/registry.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
 import type { DelegatedSession } from '../mcp/delegated-session.ts';
+import type { ChatMediaService } from '../media/service.ts';
 import type { NotificationDispatcher } from '../notifications/notification-dispatcher.ts';
 import type { SecurePushRuntime } from '../notifications/secure-push-contexts.ts';
 import { AwakeWiring } from '../power/awake-wiring.ts';
@@ -207,6 +208,7 @@ interface CreateSessionRegistriesDeps {
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
+    readonly chatMediaService: ChatMediaService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHost | undefined;
     readonly composerService: SessionComposerService | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
@@ -431,6 +433,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
         deps.endpoints.browserSessionHost?.retireSession(sessionId, reason !== 'pty_exit');
         deps.endpoints.fileDownloadSessionHost?.retireSession(sessionId);
         terminalViewService.current?.forgetSession(sessionId);
+        deps.endpoints.chatMediaService?.forgetSession(sessionId);
         terminalCaptureHost.retireSession(sessionId);
         void deps.endpoints.fileDownloadSessionHost?.closeSession(sessionId);
         void deps.endpoints.imageStagingService?.invalidateSession(sessionId);

@@ -1,5 +1,6 @@
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
+  CHAT_MEDIA_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
@@ -20,7 +21,7 @@ import type { TranscriptContentMessage } from '@remi/shared';
 import type { ProfileLimitWait } from '@remi/shared';
 import type { ConfigReadRequestMessage } from '@remi/shared';
 import type { ConfigWriteRequestMessage } from '@remi/shared';
-import type { FileDownloadIngressResult } from '@remi/shared';
+import type { ChatMediaIngress, FileDownloadIngressResult } from '@remi/shared';
 import type { ChatSubmitRequest } from '@remi/shared';
 import type { ComposerSubmitRequest, ComposerSubmitResult } from '@remi/shared';
 import type { ImageInsertionIngressResult } from '@remi/shared';
@@ -41,6 +42,7 @@ import { composerResult } from '../harness/submission-sequence.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
 import type { HookServer } from '../hooks/hook-server.ts';
+import type { ChatMediaService } from '../media/service.ts';
 import type { DeviceTokenStore } from '../notifications/device-token-store.ts';
 import type { LocalPushForwardService } from '../notifications/local-push-forward.ts';
 import type { NotificationHostService } from '../notifications/notification-host-service.ts';
@@ -171,6 +173,7 @@ interface CreateConnectionWiringDeps {
   readonly waitForBrowserStartup: (id: string) => Promise<boolean>;
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
+    readonly chatMediaService?: ChatMediaService | undefined;
     readonly composerService: SessionComposerService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
@@ -241,6 +244,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
       deps.endpoints.fileDownloadSessionHost?.invalidateConnection(id);
       deps.endpoints.browserLinkService?.forgetConnection(id);
       terminalViewService.current?.forgetConnection(id);
+      deps.endpoints.chatMediaService?.forgetConnection(id);
       deps.endpoints.structuredChatService?.forgetConnection(id);
       deps.delegation.subagentControlService?.forgetConnection(id);
       forgetConnectionToken(id);
@@ -276,6 +280,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     browserLinkService: BrowserLinkService | undefined;
     browserSessionHost: BrowserLinkSessionHost | undefined;
     fileDownloadSessionHost: FileDownloadSessionHost | undefined;
+    chatMediaService: ChatMediaService | undefined;
   } = {
     nativeAnswerLedger: undefined,
     notificationHostService: undefined,
@@ -287,6 +292,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     browserLinkService: undefined,
     browserSessionHost: undefined,
     fileDownloadSessionHost: undefined,
+    chatMediaService: undefined,
   };
   const terminalViewService: { current?: TerminalViewService } = {};
   const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
@@ -346,6 +352,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
       ? ['terminal_view']
       : []),
+    ...(services.chatMediaService?.isAvailable(id) ? [CHAT_MEDIA_CAPABILITY] : []),
     ...(isNativeImageCaller(id)
       ? canServeNativeImageIngress(id)
         ? [IMAGE_STAGING_CAPABILITY, IMAGE_INSERTION_CAPABILITY, NATIVE_IMAGE_INGRESS_CAPABILITY]
@@ -777,6 +784,8 @@ interface CreateSharedEventsDeps {
   readonly selectedProfile: Profile | undefined;
   readonly sendToConnection: (connectionId: string, message: ProtocolMessage) => boolean;
   readonly serveMode: boolean;
+  /** Whether this process has a session whose harness gives its images (ADR 0054). */
+  readonly servesChatMedia: boolean;
   readonly sessionHandlers: SessionHandlers;
   readonly sessionRegistry: SessionRegistry;
   readonly sessionStore: SessionStore;
@@ -792,6 +801,7 @@ interface CreateSharedEventsDeps {
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
+    readonly chatMediaService: ChatMediaService | undefined;
     readonly composerService: SessionComposerService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
@@ -831,6 +841,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     selectedProfile,
     sendToConnection,
     serveMode,
+    servesChatMedia,
     sessionHandlers,
     sessionRegistry,
     sessionStore,
@@ -881,6 +892,12 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
   let sharedEvents: Partial<AdapterEvents> = {
     onTerminalView: (id: string, ingress: TerminalIngress) =>
       terminalViewService.current?.handle(id, ingress),
+    // Every other process answers `unavailable` itself (`Connection.handleChatMediaFrame`).
+    ...(servesChatMedia && {
+      onChatMedia: inPolicyScope(async (id: UUID, ingress: ChatMediaIngress) =>
+        deps.endpoints.chatMediaService?.handle(id, ingress),
+      ),
+    }),
     ...(deps.endpoints.fileDownloadSessionHost && {
       onFileDownload: async (
         id: UUID,
@@ -1106,6 +1123,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     onDetachSession: (connectionId, sessionId, requestId) => {
       sessionHandlers.onDetachSession(connectionId, sessionId, requestId);
       terminalViewService.current?.forgetSession(sessionId);
+      deps.endpoints.chatMediaService?.forgetConnection(connectionId);
     },
     ...connectionHandlers,
     ...transcriptHandlers,
