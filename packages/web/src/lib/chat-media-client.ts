@@ -26,8 +26,6 @@ import {
   now,
 } from '@remi/shared';
 
-import type { ImageMemoryBudget } from './image-memory-budget';
-
 const DEFAULT_REPLY_TIMEOUT_MS = 15_000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
 const DEFAULT_BUSY_BASE_MS = 50;
@@ -46,9 +44,6 @@ export interface ChatMediaFetched {
   readonly width: number;
   readonly height: number;
   readonly byteLength: number;
-  /** Budget reservation ID held by the transfer; call `claimReservation()` synchronously to keep it. */
-  readonly reservationId: string | null;
-  readonly claimReservation: () => void;
 }
 
 export interface ChatMediaBatchUpdate {
@@ -70,7 +65,6 @@ export interface ChatMediaClientOptions {
   readonly busyBaseMs?: number;
   readonly maxBusyRetries?: number;
   readonly priorityCapMs?: number;
-  readonly budget?: ImageMemoryBudget;
 }
 
 export interface ChatMediaClientEvents {
@@ -123,12 +117,10 @@ interface QueuedFetch {
   readonly ref: string;
   priority: boolean;
   order: number;
-  estimatedBytes: number;
 }
 
 interface ActiveTransfer {
   readonly key: string;
-  readonly reservationId: string;
   readonly sessionId: string;
   readonly ref: string;
   readonly generation: object;
@@ -203,8 +195,6 @@ export class ChatMediaClient {
   private readonly busyBaseMs: number;
   private readonly maxBusyRetries: number;
   private readonly priorityCapMs: number;
-  private readonly budget: ImageMemoryBudget | null;
-  private readonly unsubBudget: (() => void) | null;
 
   private generation: object | null = null;
   private hubAck: HubSupportAck | null = null;
@@ -230,8 +220,6 @@ export class ChatMediaClient {
     this.busyBaseMs = options.busyBaseMs ?? DEFAULT_BUSY_BASE_MS;
     this.maxBusyRetries = options.maxBusyRetries ?? DEFAULT_MAX_BUSY_RETRIES;
     this.priorityCapMs = options.priorityCapMs ?? DEFAULT_PRIORITY_CAP_MS;
-    this.budget = options.budget ?? null;
-    this.unsubBudget = this.budget ? this.budget.onRoomChanged(() => this.pump()) : null;
   }
 
   /** Number of currently active transfers on this connection. */
@@ -340,7 +328,7 @@ export class ChatMediaClient {
     }
   }
 
-  /** Update a session's binding (from `session_rotated` or `session_list_response`). */
+  /** Update a session's binding (from `session_list_response`). */
   bind(sessionId: string, binding: ChatMediaBinding | null): void {
     if (this.disposed) return;
     const route = this.sessions.get(sessionId);
@@ -351,6 +339,23 @@ export class ChatMediaClient {
     if (hadBinding) {
       this.resetConversation(sessionId, route);
     }
+    if (this.canRequest(sessionId)) {
+      this.events.onSessionReady?.(sessionId);
+      this.pump();
+    }
+  }
+
+  /** Handle an explicit `session_rotated`, even when no binding or store entry exists yet. */
+  rotateSession(sessionId: string, nextHarnessSessionId: string, harness?: string): void {
+    if (this.disposed) return;
+    const route = this.sessions.get(sessionId);
+    if (!route) return;
+    if (route.binding?.harnessSessionId === nextHarnessSessionId) return;
+    const nextHarness = route.binding?.harness ?? harness;
+    if (nextHarness) {
+      route.binding = { harness: nextHarness, harnessSessionId: nextHarnessSessionId };
+    }
+    this.resetConversation(sessionId, route);
     if (this.canRequest(sessionId)) {
       this.events.onSessionReady?.(sessionId);
       this.pump();
@@ -438,7 +443,7 @@ export class ChatMediaClient {
   requestFetch(
     sessionId: string,
     ref: string,
-    options: { readonly priority?: boolean; readonly order?: number; readonly estimatedBytes?: number } = {},
+    options: { readonly priority?: boolean; readonly order?: number } = {},
   ): boolean {
     if (this.disposed) return false;
     const route = this.sessions.get(sessionId);
@@ -454,7 +459,6 @@ export class ChatMediaClient {
     if (existing) {
       if (options.priority) existing.priority = true;
       if (options.order !== undefined) existing.order = options.order;
-      if (options.estimatedBytes !== undefined) existing.estimatedBytes = options.estimatedBytes;
       this.pump();
       return true;
     }
@@ -465,7 +469,6 @@ export class ChatMediaClient {
       ref,
       priority: options.priority ?? false,
       order: options.order ?? 0,
-      estimatedBytes: options.estimatedBytes ?? 0,
     });
     this.pump();
     return true;
@@ -556,14 +559,12 @@ export class ChatMediaClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.unsubBudget?.();
     this.generation = null;
     this.hubAck = null;
     this.queue.length = 0;
     for (const transfer of [...this.active.values()]) {
       this.clearTransferTimers(transfer);
       transfer.bytes = null;
-      this.budget?.release(transfer.reservationId);
     }
     this.active.clear();
     for (const route of this.sessions.values()) {
@@ -633,29 +634,8 @@ export class ChatMediaClient {
         this.queue.splice(index, 1);
         continue;
       }
-      const reservationId = `transfer:${item.key}`;
-      if (this.budget) {
-        const needed = Math.max(0, item.estimatedBytes);
-        if (needed > this.budget.limit) {
-          this.queue.splice(index, 1);
-          route.finalRefusals.set(item.ref, 'too_large');
-          this.events.onFetchStatus?.(item.sessionId, item.ref, 'too_large');
-          continue;
-        }
-        // Make room before starting the transfer; if everything held is on screen, wait.
-        if (!this.budget.tryReserve(reservationId, needed, { kind: 'transfer', pinned: true })) {
-          break;
-        }
-      }
       this.queue.splice(index, 1);
-      this.startTransfer(
-        item.sessionId,
-        item.ref,
-        { ...route.binding },
-        reservationId,
-        item.priority,
-        item.order,
-      );
+      this.startTransfer(item.sessionId, item.ref, { ...route.binding }, item.priority, item.order);
     }
   }
 
@@ -724,18 +704,13 @@ export class ChatMediaClient {
     sessionId: string,
     ref: string,
     binding: ChatMediaBinding,
-    reservationId: string,
     priority: boolean,
     order: number,
   ): void {
-    if (!this.generation) {
-      this.budget?.release(reservationId);
-      return;
-    }
+    if (!this.generation) return;
     const key = transferKey(sessionId, ref);
     const transfer: ActiveTransfer = {
       key,
-      reservationId,
       sessionId,
       ref,
       generation: this.generation,
@@ -874,11 +849,13 @@ export class ChatMediaClient {
     ) {
       if (final) {
         this.clearList(route);
-        this.events.onListState?.(sessionId, { loading: false });
       } else {
         this.armListTimer(sessionId, route, route.activeList);
       }
       this.events.onItems?.(sessionId, { kind: 'list', items, final, more, requestId });
+      if (final) {
+        this.events.onListState?.(sessionId, { loading: false });
+      }
       return;
     }
     if (
@@ -917,27 +894,6 @@ export class ChatMediaClient {
       this.abortTransfer(transfer, true, 'failed');
       this.pump();
       return;
-    }
-    if (this.budget) {
-      if (byteLength > this.budget.limit) {
-        this.sessions.get(transfer.sessionId)?.finalRefusals.set(transfer.ref, 'too_large');
-        this.abortTransfer(transfer, true, 'too_large');
-        this.pump();
-        return;
-      }
-      if (!this.budget.tryReserve(transfer.reservationId, byteLength, { kind: 'transfer', pinned: true })) {
-        // Accepted size does not fit right now while on-screen items fill the budget: cancel and wait.
-        this.abortTransfer(transfer, true, 'idle');
-        this.queue.push({
-          key: transfer.key,
-          sessionId: transfer.sessionId,
-          ref: transfer.ref,
-          priority: transfer.priority,
-          order: transfer.order,
-          estimatedBytes: byteLength,
-        });
-        return;
-      }
     }
     let bytes: Uint8Array<ArrayBuffer>;
     try {
@@ -1041,7 +997,6 @@ export class ChatMediaClient {
     this.clearTransferTimers(transfer);
     this.active.delete(transfer.key);
     transfer.bytes = null;
-    let claimed = false;
     this.events.onFetched?.(transfer.sessionId, {
       ref: transfer.ref,
       bytes,
@@ -1049,14 +1004,7 @@ export class ChatMediaClient {
       width: transfer.width,
       height: transfer.height,
       byteLength: transfer.byteLength,
-      reservationId: this.budget ? transfer.reservationId : null,
-      claimReservation: () => {
-        claimed = true;
-      },
     });
-    if (!claimed && this.budget) {
-      this.budget.release(transfer.reservationId);
-    }
     this.pump();
   }
 
@@ -1186,7 +1134,6 @@ export class ChatMediaClient {
         beginId: transfer.beginId,
       });
     }
-    this.budget?.release(transfer.reservationId);
     this.events.onFetchStatus?.(transfer.sessionId, transfer.ref, nextStatus);
   }
 

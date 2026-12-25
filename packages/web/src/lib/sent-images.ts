@@ -7,15 +7,14 @@
  */
 
 import type { ConnectionId } from '@/types';
-import {
-  type ImageMemoryBudget,
-  KEPT_BYTES,
-} from './image-memory-budget';
-
-export { KEPT_BYTES };
 
 /** The long side of a preview in pixels. A smaller image keeps its size. */
 const PREVIEW_SIDE = 640;
+/**
+ * The files that wait here and the previews that were made, in bytes. The oldest goes first. What the
+ * browser itself needs while it decodes an image is not ours to count, and it is not in this.
+ */
+export const KEPT_BYTES = 64 * 1024 * 1024;
 
 /** One image of a message, in the order in which it was sent. */
 export interface SentImage {
@@ -53,19 +52,13 @@ export class SentImages {
 
   private readonly changed: () => void;
   private readonly most: number;
-  private readonly budget: ImageMemoryBudget | null;
   private readonly entries = new Map<string, Entry>();
   /** One at a time: a decoded image is much larger than its file. */
   private work: Promise<void> = Promise.resolve();
 
-  constructor(changed: () => void, most = KEPT_BYTES, budget?: ImageMemoryBudget) {
+  constructor(changed: () => void, most = KEPT_BYTES) {
     this.changed = changed;
-    this.most = budget?.limit ?? most;
-    this.budget = budget ?? null;
-  }
-
-  private budgetKey(id: string): string {
-    return `sent:${id}`;
+    this.most = most;
   }
 
   /** The images of every message that has some here, by request ID. */
@@ -94,17 +87,8 @@ export class SentImages {
       view: { id, phase: 'waiting', url: null, width: 0, height: 0 },
     };
     this.entries.set(id, entry);
-    if (this.budget) {
-      const ok = this.budget.reserveEvicting(this.budgetKey(id), file.size, {
-        kind: 'staged',
-        pinned: false,
-        onEvict: () => this.evictFromBudget(entry),
-      });
-      if (!ok) this.lose(entry);
-    } else {
-      this.trim();
-    }
-    if (this.eager && entry.source) this.make(entry);
+    this.trim();
+    if (this.eager) this.make(entry);
     this.changed();
   }
 
@@ -160,37 +144,12 @@ export class SentImages {
   private async makeNow(id: string): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry?.source) return;
-    if (this.budget) {
-      // Pin while decoding so the file stays accounted and cannot be evicted mid-decode.
-      const ok = this.budget.reserveEvicting(this.budgetKey(id), entry.bytes, {
-        kind: 'decoding',
-        pinned: true,
-      });
-      if (!ok) {
-        this.lose(entry);
-        this.changed();
-        return;
-      }
-    }
     const preview = await makePreview(entry).catch(() => null);
     // It can have left while it was decoded.
     if (this.entries.get(id) !== entry || entry.view.phase !== 'waiting') return;
     if (preview) {
       entry.source = null;
-      const previewBytes = preview.blob.size;
-      if (this.budget) {
-        const ok = this.budget.reserveEvicting(this.budgetKey(id), previewBytes, {
-          kind: 'preview',
-          pinned: false,
-          onEvict: () => this.evictFromBudget(entry),
-        });
-        if (!ok) {
-          this.lose(entry);
-          this.changed();
-          return;
-        }
-      }
-      entry.bytes = previewBytes;
+      entry.bytes = preview.blob.size;
       entry.view = {
         id,
         phase: 'ready',
@@ -198,17 +157,8 @@ export class SentImages {
         width: preview.width,
         height: preview.height,
       };
-      if (!this.budget) this.trim();
+      this.trim();
     } else this.lose(entry);
-    this.changed();
-  }
-
-  private evictFromBudget(entry: Entry): void {
-    if (this.entries.get(entry.id) !== entry) return;
-    if (entry.view.url) URL.revokeObjectURL(entry.view.url);
-    entry.source = null;
-    entry.bytes = 0;
-    entry.view = { id: entry.id, phase: 'lost', url: null, width: 0, height: 0 };
     this.changed();
   }
 
@@ -228,7 +178,6 @@ export class SentImages {
     entry.source = null;
     entry.bytes = 0;
     entry.view = { id: entry.id, phase: 'lost', url: null, width: 0, height: 0 };
-    this.budget?.release(this.budgetKey(entry.id));
   }
 
   private drop(id: string): boolean {

@@ -12,6 +12,8 @@ import {
   serialize,
 } from '@remi/shared';
 
+const MAX_PENDING_PONGS = 64;
+
 function isChatMediaRequest(message: ChatMediaMessage): message is ChatMediaRequest {
   return (
     message.type === 'chat_media_list_request' ||
@@ -408,6 +410,9 @@ export class RelayMachineChannel {
     }
     this.pendingPongs.push(raw);
     this.drainPongs();
+    if (this.pendingPongs.length > MAX_PENDING_PONGS) {
+      this.fail(new Error('Relay pending pong queue limit exceeded.'));
+    }
   }
 
   private drainPongs(): void {
@@ -517,6 +522,7 @@ export class RelayMachineChannel {
   private finish(): Promise<void> {
     if (this.finished) return this.finished;
     this.closing = true;
+    this.pendingPongs.length = 0;
     ++this.generation;
     this.clearTimers();
     this.first?.abort();
