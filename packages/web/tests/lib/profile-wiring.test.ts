@@ -18,7 +18,6 @@ import {
   canStartCreate,
   createInitialProfileSheetState,
   profileSheetReducer,
-  runProfileCreateIfAllowed,
 } from '../../src/lib/profile-sheet-state';
 import type { ProfileSheetState } from '../../src/lib/profile-sheet-state';
 import { applyHelloAckSession, discoveredSessions } from '../../src/lib/session-list-state';
@@ -210,24 +209,6 @@ describe('App profile wiring', () => {
     expect(canStartCreate(state, '/tmp/project', 'work')).toBe(true);
     expect(canStartCreate(state, '/tmp/project', 'codex-only')).toBe(false);
     expect(canStartCreate(state, '/tmp/other-project', 'work')).toBe(false);
-  });
-
-  test('an invalid profile create does not call the request sender', () => {
-    const state = readyProfileState();
-    const frames: ProtocolMessage[] = [];
-    const result = runProfileCreateIfAllowed(state, '/tmp/project', 'codex-only', () =>
-      sendNewSessionRequest(
-        { protocolVersion: 1, capabilities: ['session_profiles'] },
-        (frame) => {
-          frames.push(frame);
-          return true;
-        },
-        '/tmp/project',
-        { profile: 'codex-only' },
-      ),
-    );
-    expect(result).toEqual({ allowed: false });
-    expect(frames).toEqual([]);
   });
 
   test('canStartCreate authorizes agy with default profile when selectedHarness is agy', () => {

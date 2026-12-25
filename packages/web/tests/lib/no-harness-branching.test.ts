@@ -20,7 +20,7 @@ const ALLOWED: Readonly<Record<string, string>> = {
   'components/session/ProfilePicker.tsx': 'profile settings of a new session',
   'components/settings/ProfilesSection.tsx': 'profile settings and their labels',
   'components/settings/UsageSection.tsx': 'usage settings: who reported a number',
-  'hooks/useSessionLifecycleActions.ts': 'profile settings of a new session',
+  'lib/profile-sheet-state.ts': 'default agent for a new session',
   'lib/profile-requests.ts': 'profile settings of a new session',
   'lib/profile-status.ts': 'the Claude status of a profile',
   'lib/file-download.ts': 'which sessions offer files (ADR 0045)',

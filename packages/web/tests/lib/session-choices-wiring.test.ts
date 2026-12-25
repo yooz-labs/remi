@@ -11,6 +11,9 @@ import {
   now,
   serialize,
 } from '@remi/shared';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { NewSessionModal } from '../../src/components/session/NewSessionModal';
 import type { ProfileSheetAction } from '../../src/lib/profile-sheet-state';
 import { activeChoicesKey } from '../../src/lib/profile-sheet-state';
 import { startAppClient } from '../helpers/app-client';
@@ -18,10 +21,14 @@ import { catalog } from '../helpers/session-choices-sheet';
 
 const folder = '/work/atlas';
 const profileId = 'work';
-const profiles = [{ id: profileId, label: 'Work', harnesses: ['claude', 'codex'] as const }];
+const profiles = [
+  { id: profileId, label: 'Work', harnesses: ['claude', 'codex'] as const },
+  { id: 'personal', label: 'Personal', harnesses: ['codex'] as const },
+];
 
 function hub(label: string) {
   const received: ProtocolMessage[] = [];
+  let profileLabel = 'Work';
   let client: Bun.ServerWebSocket<undefined> | undefined;
   const send = (message: ProtocolMessage) => {
     if (!client) throw Error('No client on the fixture socket');
@@ -47,7 +54,9 @@ function hub(label: string) {
         received.push(message);
         if (message.type === 'hello') hello(['claude', 'codex']);
         if (message.type === 'session_profiles_request') {
-          send(createSessionProfilesResponse(message.id, profiles, { id: profileId, source: 'folder' }));
+          send(createSessionProfilesResponse(message.id, profiles.map((profile) =>
+            profile.id === profileId ? { ...profile, label: profileLabel } : profile,
+          ), { id: profileId, source: 'folder' }));
         }
         if (message.type === 'profile_usage_request') {
           send({
@@ -67,6 +76,8 @@ function hub(label: string) {
     port: server.port, send, hello,
     choices: () => received.filter((frame) => frame.type === 'session_choices_request'),
     creates: () => received.filter((frame) => frame.type === 'create_session_request'),
+    renameProfile: (name: string) => { profileLabel = name; },
+    profilesCount: () => received.filter((frame) => frame.type === 'session_profiles_request').length,
     usageCount: () => received.filter((frame) => frame.type === 'profile_usage_request').length,
     dropSocket: () => client?.close(),
     close: () => server.stop(true),
@@ -83,6 +94,20 @@ test('real form hooks own one catalog per admitted hub and keep errors out of ch
     const state = sheet();
     const key = activeChoicesKey(state);
     return key ? state.choices[key] : undefined;
+  };
+  const render = () => {
+    const { profileView, lifecycle } = app.now();
+    return renderToStaticMarkup(createElement(NewSessionModal, {
+      open: sheet().open,
+      onClose: () => {},
+      directories: [],
+      profileState: sheet(),
+      profilesEnabled: profileView.newSessionProfilesEnabled,
+      modelChoicesEnabled: profileView.choicesHub !== undefined,
+      machineLabel: profileView.machineLabel,
+      connectionError: profileView.connectionError,
+      onStartSession: lifecycle.handleStartSessionInDir,
+    }));
   };
   const choose = (directory = folder) => dispatch({ type: 'directory-selected', directory });
 
@@ -138,7 +163,10 @@ test('real form hooks own one catalog per admitted hub and keep errors out of ch
 
     // An unsolicited re-hello on the same socket replaces the omitted harness and asks once.
     first.hello(['codex']);
-    const request = await app.until(() => first.choices()[1], 'fresh catalog after hello');
+    const retired = await app.until(() => first.choices()[1], 'fresh catalog after hello');
+    first.hello(['codex']);
+    const request = await app.until(() => first.choices()[2], 'catalog after same-socket re-hello');
+    first.send(createError('BUSY', 'Previous catalog was refused.', { requestId: retired.id }));
     expect(sheet().selectedHarness).toBe('codex');
     expect(request.harness).toBe('codex');
     second.send(createSessionChoicesResponse(request, { status: 'signed_out', models: [], observedAt: now() }));
@@ -146,14 +174,14 @@ test('real form hooks own one catalog per admitted hub and keep errors out of ch
     first.send(createSessionChoicesResponse(request, { status: 'listed', models: catalog, observedAt: now() }));
     await app.until(() => currentChoices()?.status === 'listed', 'current catalog wins');
 
-    dispatch({ type: 'choice-selected', selection: { model: 'luna', effort: 'high' } });
-    await app.until(() => sheet().selection.effort === 'high', 'selected effort rendered');
     const start = app.now().lifecycle.handleStartSessionInDir;
+    dispatch({ type: 'choice-selected', selection: { model: 'luna', effort: 'high' } });
     start('/work/other', profileId);
     start('/work/other', profileId);
     const create = await app.until(() => first.creates()[0], 'first create request');
     expect(create).toMatchObject({ harness: 'codex', model: 'luna', effort: 'high', profile: profileId });
     expect(first.creates()).toHaveLength(1);
+    expect(dispatch({ type: 'profile-selected', profileId: 'personal' })).toBe(false);
     first.send(createError('BUSY', 'Please try Start again.', { requestId: create.id }));
     await app.until(() => sheet().createError === 'Please try Start again.', 'create error in form');
     expect(sheet()).toMatchObject({
@@ -168,7 +196,7 @@ test('real form hooks own one catalog per admitted hub and keep errors out of ch
       ...createCreateSessionResponse(false, retry.id),
       code: 'CHOICE_UNAVAILABLE',
     });
-    await app.until(() => first.choices().length === 3, 'catalog requested again after refusal');
+    await app.until(() => first.choices().length === 4, 'catalog requested again after refusal');
     expect(sheet().createError).toBe('That model is no longer offered. Pick another one.');
     expect(sheet().selection).toEqual({});
     expect(app.now().session.messages).toHaveLength(0);
@@ -178,18 +206,49 @@ test('real form hooks own one catalog per admitted hub and keep errors out of ch
     first.hello(['codex']);
     await app.until(() => Object.keys(sheet().choices).length === 0, 'idle cache invalidated');
     choose(folder);
-    const afterIdleHello = await app.until(() => first.choices()[3], 'catalog requested after idle hello');
+    const afterIdleHello = await app.until(() => first.choices()[4], 'catalog requested after idle hello');
     first.send(createSessionChoicesResponse(afterIdleHello, { status: 'listed', models: catalog, observedAt: now() }));
     await app.until(() => currentChoices()?.status === 'listed', 'catalog before socket replacement');
+    const beforeReconnect = first.profilesCount();
+    app.now().lifecycle.handleStartSessionInDir(folder, profileId);
+    await app.until(() => first.creates().length === 3, 'start interrupted by socket loss');
     first.dropSocket();
     await app.until(
       () => app.connections.some((entry) => entry.connectionId === studio && entry.status !== 'connected'),
       'original socket closed',
     );
+    const lost = 'The connection to Studio was lost.';
+    await app.until(() => sheet().createError === lost, 'interrupted Start ended');
+    expect(sheet()).toMatchObject({ selectedDirectory: folder, selectedProfile: profileId, create: { status: 'idle' } });
+    expect(render()).toContain(lost);
+    expect(render()).toMatch(/<fieldset disabled=""/);
+    expect(render()).toContain('value="work" selected=""');
+    first.renameProfile('Renamed Work');
     expect(app.direct(first.port)).toBe(studio);
-    await app.until(() => first.choices().length === 5, 'catalog requested on replacement socket');
+    const afterReconnect = await app.until(() => first.choices()[5], 'catalog requested on replacement socket');
+    expect(first.profilesCount()).toBe(beforeReconnect + 1);
     expect(sheet().connectionId).toBe(studio);
+    expect(app.connections[0]?.connectionId).toBe(laptop);
     expect(second.choices()).toHaveLength(0);
+
+    first.send(createSessionChoicesResponse(afterReconnect, { status: 'signed_out', models: [], observedAt: now() }));
+    await app.until(() => currentChoices()?.status === 'signed_out', 'signed-out catalog');
+    expect(render()).toContain('This profile is signed out. Sign in on Studio.');
+    expect(render()).toContain('Renamed Work');
+
+    const chatId = generateId();
+    second.send(createHelloAck('fixture', chatId));
+    await app.until(() => app.now().session.sessions.some((session) => session.id === chatId), 'chat to receive errors');
+    app.now().session.setActiveSessionId(chatId);
+    await app.until(() => app.now().session.activeSessionIdRef.current === chatId, 'chat active');
+    first.send(createError('INTERNAL_ERROR', 'An unrelated operation failed.', { requestId: generateId() }));
+    await app.until(() => app.now().session.messages.some((message) =>
+      message.content.includes('An unrelated operation failed.')), 'unrelated error remains in chat');
+    dispatch({ type: 'close' });
+    await app.until(
+      () => app.now().usageView.usageMachines.find((entry) => entry.connectionId === studio)?.subscribed === false,
+      'closing the form ends the last subscription',
+    );
   } finally {
     try {
       await app.stop();

@@ -108,13 +108,14 @@ describe('profile sheet state', () => {
     expect(refused.createError).toBe('Profile Work was refused.');
   });
 
-  test('a new lookup response resets the selection to its offered default', () => {
+  test('picking a folder again resets the selection to its offered default', () => {
     const previouslySelected = profileSheetReducer(readyState(), {
       type: 'profile-selected',
       profileId: 'default',
     });
     const requestId = generateId();
-    const loading = profileSheetReducer(previouslySelected, {
+    const picked = profileSheetReducer(previouslySelected, { type: 'directory-selected', directory: '/tmp/project' });
+    const loading = profileSheetReducer(picked, {
       type: 'lookup-started',
       directory: '/tmp/project',
       requestId,
@@ -136,7 +137,8 @@ describe('profile sheet state', () => {
     expect(selected).toBe(ready);
 
     const requestId = generateId();
-    const loading = profileSheetReducer(ready, {
+    const picked = profileSheetReducer(ready, { type: 'directory-selected', directory: '/tmp/project' });
+    const loading = profileSheetReducer(picked, {
       type: 'lookup-started',
       directory: '/tmp/project',
       requestId,
@@ -265,7 +267,40 @@ describe('profile sheet state', () => {
       message: PROFILE_CONNECTION_CLOSED,
     });
     expect(disconnected.create).toEqual({ status: 'idle' });
-    expect(disconnected.selectedProfile).toBeNull();
+    expect(disconnected.selectedProfile).toBe('work');
+  });
+
+  test('a hello that omits the current agent uses the same default as opening the form', () => {
+    const admitted = profileSheetReducer(
+      { ...createInitialProfileSheetState(true, 'agy'), connectionId: 'machine:19200' },
+      { type: 'connection-admitted', connectionId: 'machine:19200', harnesses: ['codex', 'claude'] },
+    );
+    expect(admitted.selectedHarness).toBe('claude');
+  });
+
+  test.each([
+    ['stays while it is offered', ['default', 'work'], 'default'],
+    ['is asked for again when it is gone', ['work'], null],
+  ])('after a reconnect the chosen account %s', (_name, offered, expected) => {
+    const connectionId = 'machine:19200';
+    const requestId = generateId();
+    const answer = response(requestId);
+    const state = (
+      [
+        { type: 'profile-selected', profileId: 'default' },
+        { type: 'connection-admitted', connectionId, harnesses: ['claude', 'codex'] },
+        { type: 'lookup-started', directory: '/tmp/project', requestId: generateId(), connectionId },
+        { type: 'connection-lost', connectionId },
+        { type: 'connection-admitted', connectionId, harnesses: ['claude', 'codex'] },
+        { type: 'lookup-started', directory: '/tmp/project', requestId, connectionId },
+        {
+          type: 'lookup-response',
+          response: { ...answer, profiles: answer.profiles.filter(({ id }) => offered.includes(id)) },
+        },
+      ] as const
+    ).reduce(profileSheetReducer, { ...readyState(), connectionId } as ProfileSheetState);
+    expect(state.lookup.status).toBe('ready');
+    expect(state.selectedProfile).toBe(expected);
   });
 
   test('losing a ready lookup connection requires a fresh lookup', () => {
@@ -279,7 +314,7 @@ describe('profile sheet state', () => {
       directory: '/tmp/project',
       message: PROFILE_CONNECTION_CLOSED,
     });
-    expect(disconnected.selectedProfile).toBeNull();
+    expect(disconnected.selectedProfile).toBe('work');
   });
 
   test('connection loss clears a pending create even when the selected directory is null', () => {

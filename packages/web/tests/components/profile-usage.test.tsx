@@ -103,7 +103,7 @@ test('expired, unknown, unreported, billed, blocked, account changed and escaped
   ])
     expect(html).toContain(text);
   expect(html).not.toContain('91% of the 5-hour limit used');
-  expect(html).not.toContain('0% used');
+  expect(html).not.toContain('0% of the 5-hour limit used');
   expect(html).not.toContain('<unsafe>');
 });
 test('refresh outcomes, pending and offline are text', () => {
@@ -132,6 +132,19 @@ test('cooldown, retained reading ages, and null permission are explicit', () => 
     expect(render([{ ...machine, outcomes: { work: outcome } }])).toContain('the numbers are from 1 min ago');
   }
   expect(render([{ ...machine, outcomes: { work: 'unexpected' } }])).toContain('Could not refresh');
+});
+
+test('Settings keeps the weekly and unspecified labels', () => {
+  const [window] = row.windows;
+  if (!window) throw Error('Expected a usage reading');
+  const html = render([{ ...machine, profiles: [{ ...row, windows: [
+    { ...window, lengthMinutes: 10080, resetsAt: nowSeconds - 60 },
+    { ...window, id: 'weekly-unknown', lengthMinutes: 10080, usedPercent: undefined },
+    { ...window, id: 'unknown-length', lengthMinutes: undefined },
+  ] }] }]);
+  expect(html).toContain('Weekly: Reset at');
+  expect(html).toContain('Weekly limit: Usage unknown');
+  expect(html).toContain('Usage window: 91% used');
 });
 
 test('golden fixture Unix-seconds resetsAt renders future countdown and expires at reset time', () => {

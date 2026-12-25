@@ -90,7 +90,7 @@ export async function startAppClient(
   strict = false,
 ) {
   const { container, restore } = installWindow(stored);
-  const { StrictMode, useState } = await import('react');
+  const { StrictMode, useEffect, useState } = await import('react');
   const { createRoot } = await import('react-dom/client');
   const { useConnectionManager } = await import('../../src/hooks');
   const { useChatActions, useChatRefMirrors, useChatState } = await import(
@@ -107,6 +107,7 @@ export async function startAppClient(
   );
 
   let hooks: Hooks | null = null;
+  let mounted = false;
   let box: ReturnType<typeof useStoredDraft> | null = null;
   let showBox: (draftKey: string) => void = () => {};
   /** The text of `InputArea`, with its own hook. */
@@ -169,6 +170,10 @@ export async function startAppClient(
     });
     hooks = { chat, state, session, manager, settings: push.settings, profile, profileView, usageView, lifecycle };
     const [boxKey, setBoxKey] = useState<string | null>(null);
+    useEffect(() => {
+      mounted = true;
+      return () => { mounted = false; };
+    }, []);
     showBox = setBoxKey;
     return boxKey ? <Box draftKey={boxKey} /> : null;
   }
@@ -191,7 +196,7 @@ export async function startAppClient(
       await Bun.sleep(5);
     }
   };
-  await until(() => true, 'the first render');
+  await until(() => mounted, 'the app to mount');
 
   const activeId = (): string => {
     const id = now().session.activeSessionId;
