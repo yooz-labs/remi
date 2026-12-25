@@ -133,7 +133,7 @@ describe('what shows that the text is gone', () => {
     expect(it.pty.input.mayWrite('exit')).toBe(false);
     await it.type('\r');
     await it.took('something else');
-    expect(it.pty.input.mayWrite('exit')).toBe(true);
+    expect(it.pty.input.mayWrite('exit')).toBe(false);
   });
 
   test('not a Ctrl-C, but the report of a later message that Remi sent', async () => {

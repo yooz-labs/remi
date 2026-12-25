@@ -460,8 +460,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         droppedInsertionResults,
         outputBytes: Buffer.byteLength(output),
         containsNewline: /[\r\n]/u.test(output),
-        referenceOnly: /^\x7f @"[^"\r\n]+" $/u.test(output),
-        referenceSubmitted: /^\x7f @"[^"\r\n]+" \r$/u.test(output),
+        referenceOnly: /^\x7f? @"[^"\r\n]+" $/u.test(output),
+        referenceSubmitted: /^\x7f? @"[^"\r\n]+" \r$/u.test(output),
       })}\n`,
     );
   if (line === 'stop') break;

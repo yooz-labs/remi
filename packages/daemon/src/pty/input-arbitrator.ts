@@ -7,11 +7,12 @@
  * kept, in memory only and while it is plain typing, to compare it with the agent's report.
  *
  * **What ends a draft.** Only these, and only for what they prove:
- * - A report of the agent that it took a message, for the oldest Enter that waits for one.
+ * - A report of the agent that it took a message, for the oldest Enter that waits for one. If it is
+ *   exactly what was typed for an Enter, everything before that Enter is gone too (`takeExactEnter`).
  * - Ctrl-C with no prompt up. Claude's documentation says that it "interrupts a running operation"
  *   and "if nothing is running, the first press clears the prompt input". So it counts at the first
  *   press only when the agent is known to rest and no Enter waits, and otherwise at a later one of the
- *   same run (`interrupt`).
+ *   same run (`interrupt`). agy only warns that it will exit, so there it never counts.
  * - Ctrl-U and Backspace with no prompt up, for text that was plainly typed on one line.
  * - The proof that a number key chose the option of a prompt (`noteChosen`).
  *
@@ -71,7 +72,7 @@ const MAX_OVERTAKEN = 32;
 /** The message box is so much narrower than the terminal, at most. */
 const BOX_MARGIN = 12;
 /** Ctrl with a letter that edits the text in the box, and brings none into an empty one. */
-const EDITING_CONTROLS = /^[\x00-\x02\x04\x06\x08\x0b\x0c\x14\x17\x1a]$/;
+const EDITING_CONTROLS = /^[\x00-\x02\x04\x08\x0b\x0c\x14\x17\x1a]$/;
 /** A reply this long has lost its end. What follows may be typing, so it counts as a draft. */
 const MAX_STRING = 64 * 1024;
 
@@ -83,6 +84,7 @@ const LOCK_MODIFIERS = 64 | 128;
 const SHIFT = 1;
 const ALT = 2;
 const CTRL = 4;
+const EXTRA_MODIFIERS = 8 | 16 | 32; // Super, Hyper, Meta.
 /** The protocol's reserved range, for keypad, media and modifier keys. Emoji lie above it. */
 const FUNCTIONAL_KEYS_START = 57344;
 const FUNCTIONAL_KEYS_END = 63743;
@@ -115,6 +117,7 @@ interface InputParser {
   /** Bytes since that introducer. They count as typed if it was no reply. */
   undecided: number;
   readonly decoder: TextDecoder;
+  readonly origin: TerminalInputOrigin;
 }
 
 interface Box {
@@ -153,11 +156,8 @@ interface PendingEnter {
   readonly choice: boolean;
   /** The last of Remi's texts that were in the box before it, by number; 0 for none. */
   readonly after: number;
-  /** Only terminal Enters can prove a draft was replaced without matching its text. */
-  readonly terminal?: boolean;
-  readonly overlaid?: boolean;
-  /** This Enter ran a command that sends no turn report. */
-  readonly command?: boolean;
+  /** Grows with every key and every text of Remi, to tell what came before this Enter. */
+  readonly at: number;
   /** Remi's own message of this Enter, kept only when a text before it needs it as proof. */
   readonly message: string;
 }
@@ -170,7 +170,8 @@ const emptyBox = (): Box => ({
   choice: false,
 });
 
-const newParser = (): InputParser => ({
+const newParser = (origin: TerminalInputOrigin): InputParser => ({
+  origin,
   state: 'ground',
   sequence: '',
   count: 0,
@@ -202,8 +203,12 @@ export class WrapperInputArbitrator {
   private firstAtPrompt = false;
   /** `generation` right after the number key of `Box.choice`. */
   private chosenAt = -1;
-  /** A key was pressed that can open something else than a prompt over the box, such as a search. */
-  private elsewhere = false;
+  /**
+   * When a key was pressed that can open something else than a prompt over the box, such as a search,
+   * and when `uncounted` last grew: in `PendingEnter.at`. 0 for never.
+   */
+  private elsewhere = 0;
+  private uncountedAt = 0;
   /** Enters that may have sent the box and wait for no report. */
   private uncounted = 0;
   /** What Enters before the last clearing Ctrl-C had sent, oldest first. Their reports can be late. */
@@ -219,8 +224,8 @@ export class WrapperInputArbitrator {
   private humanBytes = 0;
   private lastEscapeAt = -1;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
-    local: newParser(),
-    attach: newParser(),
+    local: newParser('local'),
+    attach: newParser('attach'),
   };
   private readonly escapeListeners = new Set<BareEscapeListener>();
   private readonly interruptListeners = new Set<() => void>();
@@ -241,13 +246,15 @@ export class WrapperInputArbitrator {
   }
 
   /**
-   * What Remi writes right before a text. A `!` puts the box of Claude Code and agy into shell mode, and
+   * A prefix for the next text. A `!` puts the box of Claude Code and agy into shell mode, and
    * there Enter runs the text as a command, without a permission check. The mode outlives the text: a
    * clear key can empty the box without leaving the mode. One Backspace in an empty box ends the
    * mode and does nothing in a normal empty box (Claude Code 2.1.358, agy 1.6.4).
    */
   get beforeText(): string {
-    return this.state === 'clean' && !this.mayComeBack && (this.isResting() || this.shell)
+    return this.state === 'clean' &&
+      !this.mayComeBack &&
+      (this.shell || (this.pendingEnters.length === 0 && this.isResting()))
       ? '\x7f'
       : '';
   }
@@ -312,62 +319,64 @@ export class WrapperInputArbitrator {
     if (text === '') return;
     if (parser.introducer !== null && parser.undecided === 0) this.resumeIntroducer(parser, text);
     const between = parser.state === 'ground' || parser.state === 'escape';
-    const bareEscape = between && (text === ESC || isKittyEscape(text));
-    // A prompt signal or turn report may lag the second Escape.
-    const opensMenu = bareEscape && this.lastEscapeAt === this.humanBytes;
-
-    // An earlier write ended in an Escape. Unless this one continues a sequence, that was the key.
-    if (parser.state === 'escape' && !/^[[O\]P_^X]/.test(text)) parser.state = 'ground';
-
-    if (text === ESC && between) {
-      this.human(text);
-      parser.state = 'ground';
-    } else if (between && /^\x1b[^\x1b[\]P_]$/.test(text)) {
+    if (parser.state === 'escape' && !/^[[O\]P_^X]/.test(text)) {
+      this.bareEscape(parser);
+    }
+    if (between && /^\x1b[^\x1b[\]P_]$/.test(text)) {
       // Alt and a key, written alone. Reading on would take what is typed next for a sequence.
       this.human(text);
       parser.state = 'ground';
       this.altKey(text.slice(1));
-    } else {
-      for (const character of text) this.step(parser, character, character === text);
-      if (parser.state === 'csi' && parser.sequence === '') parser.introducer = '[';
-      else if (parser.state === 'string' && parser.count === 0) parser.introducer = parser.sequence;
+      return;
     }
+    for (const character of text) this.step(parser, character, character === text);
+    if (
+      parser.state === 'escape' &&
+      (text === ESC || text.endsWith(ESC + ESC) || this.lastEscapeAt === this.humanBytes)
+    )
+      this.bareEscape(parser);
+    else if (parser.state === 'csi' && parser.sequence === '') parser.introducer = '[';
+    else if (parser.state === 'string' && parser.count === 0) parser.introducer = parser.sequence;
+  }
 
-    if (!bareEscape) return;
+  private escaped(origin: TerminalInputOrigin, followsEscape: boolean): void {
+    const eligible = !this.toPrompt && this.isResting() && this.mayWrite('message');
     this.lastEscapeAt = this.humanBytes;
-    if (opensMenu) this.otherKey();
+    if (followsEscape && eligible) this.otherKey();
+    else if (
+      followsEscape &&
+      (this.toPrompt || this.pendingEnters.length > 0 || this.mayComeBack || this.shell)
+    )
+      this.markDraft();
     this.expectBack();
     for (const listener of [...this.escapeListeners]) listener(origin);
   }
 
-  /**
-   * Remi itself wrote an Enter that sends a message. Whatever a person types after it belongs to the
-   * next one. Not for an Enter that answers a dialog: no submit signal would ever confirm it.
-   */
-  noteEnter(message = ''): void {
-    if (startsWithShellCommand(message)) this.shell = true;
-    this.recordEnter(message, false);
+  private bareEscape(parser: InputParser): void {
+    const followsEscape = this.lastEscapeAt === this.humanBytes;
+    parser.state = 'ground';
+    this.human(ESC);
+    this.escaped(parser.origin, followsEscape);
   }
 
-  private recordEnter(message: string, terminal: boolean): void {
+  /** Record a message Enter. A dialog Enter waits for no submit report. */
+  noteEnter(message = ''): void {
     this.lastWasInterrupt = false;
     this.lastEscapeAt = -1;
+    if (startsWithShellCommand(message)) this.shell = true;
     const { draft, text, choice } = this.current;
-    const after = this.unsent.length > 0 && !this.isPromptUp() ? this.lastUnsent : 0;
+    // An Enter that went to a prompt sent nothing of what was in the box.
+    const after = !this.isPromptUp() ? this.lastUnsent : 0;
     this.pendingEnters.push({
-      draft: draft || this.elsewhere,
+      draft,
       unsure: false,
       text: text === null ? null : text + message,
       choice,
       after,
+      at: this.humanBytes + this.lastUnsent,
       message: after > 0 ? message : '',
-      terminal,
-      overlaid: this.elsewhere,
-      command:
-        text !== null && (text + message === '/model' || startsWithShellCommand(text + message)),
     });
     this.current = emptyBox();
-    if (terminal) this.elsewhere = false;
   }
 
   private isPromptUp(): boolean {
@@ -389,29 +398,30 @@ export class WrapperInputArbitrator {
     }
   }
 
+  private boxLive(): boolean {
+    try {
+      return this.program.boxLive?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * A turn report can retire a terminal Enter without matching the submitted text.
    * Use the oldest Enter that could start that turn, after any known non-reporting commands.
    * A late report or an earlier uncertain Enter cannot prove that a later draft was sent.
    */
-  noteHarnessSubmit(reported?: string, startsTurn = false): void {
-    const enter = this.takeEnter(reported, startsTurn);
-    if (enter === undefined || enter.after === 0) return;
-    const provedTerminal = startsTurn && enter.terminal && !enter.unsure && this.uncounted === 0;
-    if (!provedTerminal) {
-      if (reported === undefined) return;
-      const before = this.unsent.filter((each) => each.number <= enter.after);
-      const texts = [enter.message, ...before.map((each) => each.text)].map(comparable);
-      const seen = comparable(reported);
-      if (!texts.some((text) => text !== '' && seen.includes(text))) return;
-    }
+  noteHarnessSubmit(reported?: string): void {
+    const enter = this.takeEnter(reported);
+    if (enter === undefined || reported === undefined || enter.after === 0) return;
+    const before = this.unsent.filter((each) => each.number <= enter.after);
+    const texts = [enter.message, ...before.map((each) => each.text)].map(comparable);
+    const seen = comparable(reported);
+    if (!texts.some((text) => text !== '' && seen.includes(text))) return;
     this.unsent = this.unsent.filter((each) => each.number > enter.after);
   }
 
-  /**
-   * The tool call of a prompt ran, and nobody but a person at the terminal had answered it. If the last
-   * key was the first one at that prompt, a number, then that key chose the option and is no draft.
-   */
+  /** The prompt's tool ran. A lone number at the prompt was the choice. */
   noteChosen(): void {
     const { text, choice } = this.current;
     const last = choice && text?.length === 1 && this.chosenAt === this.humanBytes;
@@ -419,7 +429,33 @@ export class WrapperInputArbitrator {
     this.isPromptUp();
   }
 
-  private takeEnter(reported: string | undefined, startsTurn: boolean): PendingEnter | undefined {
+  /**
+   * The report is exactly what was typed for one Enter, all of it known. An Enter sends the whole box
+   * and leftover text would be part of the report, so the box held nothing else. Whatever came before
+   * that Enter is gone: older Enters that nobody reported (`/model`, a shell command), an open menu, a
+   * text of Remi that the person had deleted. What came after it stays.
+   *
+   * This is how a box becomes free again that a Ctrl-C does not clear: one short message, plainly typed.
+   *
+   * Known limit: two messages of the same text, where something swallowed the second Enter while the
+   * report of the first was late. The report of the first then counts for the second.
+   */
+  private takeExactEnter(reported: string | undefined): boolean {
+    const seen = comparable(reported ?? '');
+    if (seen === '') return false;
+    const at = this.pendingEnters.findIndex(
+      ({ unsure, text }) => !unsure && text !== null && comparable(text) === seen,
+    );
+    const enter = this.pendingEnters[at];
+    if (enter === undefined) return false;
+    this.pendingEnters.splice(0, at + 1);
+    if (this.elsewhere <= enter.at) this.elsewhere = 0;
+    if (this.uncountedAt <= enter.at) this.uncounted = 0;
+    this.unsent = this.unsent.filter((each) => each.number > enter.after);
+    return true;
+  }
+
+  private takeEnter(reported: string | undefined): PendingEnter | undefined {
     const enters = this.pendingEnters;
     this.isPromptUp();
     const overtaken =
@@ -430,21 +466,13 @@ export class WrapperInputArbitrator {
       this.overtaken.splice(0, overtaken + 1);
       return undefined;
     }
-    if (startsTurn && reported === undefined && this.overtaken.length > 0) return undefined;
+    if (this.takeExactEnter(reported)) return undefined;
     // A number alone chose an option, or was a message of its own. Only then was it reported.
     const first = enters.findIndex(
-      (each) =>
-        !(startsTurn && each.command && !each.unsure) &&
-        (!each.unsure || !isChoiceOnly(each) || isReportOf(each, reported)),
+      (each) => !each.unsure || !isChoiceOnly(each) || isReportOf(each, reported),
     );
     const oldest = enters[first];
     if (oldest === undefined) return undefined;
-    if (startsTurn && oldest.terminal && this.uncounted > 0 && !isReportOf(oldest, reported)) {
-      // Count this report against a possible earlier Enter without touching the terminal draft.
-      this.uncounted -= 1;
-      return undefined;
-    }
-    if (oldest.overlaid && !startsTurn && reported === undefined) return undefined;
     if (!oldest.unsure || isReportOf(oldest, reported)) return enters.splice(0, first + 1).at(-1);
     const certain = enters.findIndex(({ unsure }) => !unsure);
     const later = enters[certain];
@@ -463,10 +491,10 @@ export class WrapperInputArbitrator {
 
   /** Remi wrote this text, and no Enter certainly followed. It is a draft, and more: see `mayWrite`. */
   noteUnsent(text: string, kind: UnsentText['kind'], enterMayHaveArrived = false): void {
-    if (enterMayHaveArrived) this.uncounted += 1;
     this.lastWasInterrupt = false;
     this.lastEscapeAt = -1;
     this.lastUnsent += 1;
+    if (enterMayHaveArrived) this.noteUncounted();
     this.unsent = [...this.unsent, { number: this.lastUnsent, text, kind, cleared: false }];
     if (startsWithShellCommand(text)) this.shell = true;
     this.markDraft(false);
@@ -578,7 +606,8 @@ export class WrapperInputArbitrator {
   private escapeSequence(parser: InputParser, character: string): void {
     switch (character) {
       case ESC:
-        this.human(ESC);
+        this.bareEscape(parser);
+        parser.state = 'escape';
         return;
       case '[':
         parser.state = 'csi';
@@ -652,8 +681,19 @@ export class WrapperInputArbitrator {
       const text = associatedText(typed);
       const [code, shifted, alternate] = key.split(':').map(Number);
       const encodedModifiers = Number(modifier || '1');
+      if (code === 27 && ((encodedModifiers - 1) & ~LOCK_MODIFIERS) === 0 && text.length === 0) {
+        this.escaped(parser.origin, followsEscape);
+        return;
+      }
       // Alt with a printable key can be a shortcut even when Kitty includes text.
       if (
+        ((encodedModifiers - 1) & EXTRA_MODIFIERS) !== 0 &&
+        code !== undefined &&
+        isPrintable(code) &&
+        !isFunctionalKey(code)
+      ) {
+        this.markDraft();
+      } else if (
         ((encodedModifiers - 1) & ALT) !== 0 &&
         code !== undefined &&
         isPrintable(code) &&
@@ -706,13 +746,16 @@ export class WrapperInputArbitrator {
       this.key(String.fromCharCode(code - 96));
       return;
     }
-    if ((modifiers & (ALT | CTRL)) !== 0 && isPrintable(code) && !isFunctionalKey(code)) {
-      this.otherKey(); // Such as undo.
+    if (modifiers === 0 && code >= 57417 && code <= 57424) {
+      // Kitty keypad Left, Right, Up, Down, Page Up, Page Down, Home, End.
+      this.navigationKey(['D', 'C', 'A', 'B', '5', '6', 'H', 'F'][code - 57417] ?? '');
       return;
     }
-    if ((modifiers & ~SHIFT) === 0 && isPrintable(code) && !isFunctionalKey(code)) {
-      if (modifiers === SHIFT && code !== 33) this.markDraft();
-      else this.key(String.fromCodePoint(code));
+    if (isPrintable(code) && !isFunctionalKey(code)) {
+      if ((modifiers & (ALT | CTRL)) !== 0) this.otherKey();
+      else if (modifiers === 0 || (modifiers === SHIFT && code === 33))
+        this.key(String.fromCodePoint(code));
+      else this.markDraft();
       return;
     }
     if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff) {
@@ -741,6 +784,7 @@ export class WrapperInputArbitrator {
         this.interrupt();
         return;
       case '\x05':
+      case '\x06':
         this.navigationKey('F');
         return;
       case '\x15':
@@ -768,11 +812,7 @@ export class WrapperInputArbitrator {
     if (box.text !== null) box.text = box.text.length < MAX_TEXT ? box.text + character : null;
   }
 
-  /**
-   * Ctrl-C. While something runs it interrupts that and leaves the box as it is, and over a search or
-   * the transcript it closes them. So it clears the box only after as many presses in a row as there
-   * can be such things.
-   */
+  /** Count an interrupt for every turn or overlay that could still consume it. */
   private interrupt(): void {
     this.lastWasInterrupt = !this.toPrompt;
     const sent = this.pendingEnters.length + this.uncounted;
@@ -780,16 +820,12 @@ export class WrapperInputArbitrator {
       if (!this.afterInterrupt) {
         this.presses = 0;
         // An interrupted turn makes way for the next queued message, and each has its own.
-        this.pressesNeeded =
-          1 +
-          (this.elsewhere || this.pendingEnters.some((enter) => enter.overlaid) ? 1 : 0) +
-          sent +
-          (this.isResting() ? 0 : 1);
+        this.pressesNeeded = 1 + (this.elsewhere ? 1 : 0) + sent + (this.isResting() ? 0 : 1);
       }
       this.presses += 1;
       if (
         this.program.interruptClears !== false &&
-        (this.program.boxLive?.() ?? true) &&
+        this.boxLive() &&
         this.presses >= this.pressesNeeded
       ) {
         this.unsent = this.unsent.map((each) => ({ ...each, cleared: true }));
@@ -799,7 +835,7 @@ export class WrapperInputArbitrator {
           this.overtaken.push({ text: null, choice: false });
         this.overtaken = this.overtaken.slice(-MAX_OVERTAKEN);
         this.pendingEnters = [];
-        this.elsewhere = false;
+        this.elsewhere = 0;
         this.uncounted = 0;
         this.clears += 1;
         return;
@@ -810,10 +846,7 @@ export class WrapperInputArbitrator {
     for (const listener of [...this.interruptListeners]) listener();
   }
 
-  /**
-   * A turn was stopped. The agent can put its message back, also one that it has not reported yet. For
-   * a message of Remi the driver finds that out, unless it takes the agent to be at rest.
-   */
+  /** An interruption may put an earlier message back into the box. */
   private expectBack(): void {
     const enters = this.pendingEnters;
     const unseen = enters.length > 0 && this.isResting();
@@ -824,9 +857,16 @@ export class WrapperInputArbitrator {
   private deleteToLineStart(): void {
     const { draft, simple, text } = this.current;
     if (!draft) return;
-    if (!this.toPrompt && !this.elsewhere && simple && text !== null && this.fitsOneLine(text))
+    if (
+      !this.toPrompt &&
+      !this.elsewhere &&
+      this.boxLive() &&
+      simple &&
+      text !== null &&
+      this.fitsOneLine(text)
+    )
       this.current = emptyBox();
-    else this.current.text = null;
+    else this.editingKey();
   }
 
   private fitsOneLine(text: string): boolean {
@@ -850,7 +890,7 @@ export class WrapperInputArbitrator {
   /** It can bring text into the box, such as from the history, or open something over it. */
   private otherKey(): void {
     this.recallKey();
-    this.elsewhere = true;
+    this.elsewhere = this.humanBytes + this.lastUnsent;
   }
 
   private altKey(character: string): void {
@@ -869,7 +909,11 @@ export class WrapperInputArbitrator {
 
   private backspace(): void {
     const box = this.current;
-    if (this.beforeText !== '' && !this.toPrompt) this.shell = false;
+    if (!this.boxLive()) {
+      this.editingKey();
+      return;
+    }
+    if (!this.toPrompt && this.mayWrite('message')) this.shell = false;
     if (!box.draft) return;
     // One of these can delete more, or less, than one character of the text.
     if (!box.simple) box.text = null;
@@ -882,21 +926,34 @@ export class WrapperInputArbitrator {
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
-    if (!this.current.draft && !this.elsewhere && this.unsentKind === null) {
+    if (!this.current.draft) {
       // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
-      if (this.mayComeBack) this.uncounted += 1;
+      if (this.mayComeBack) this.noteUncounted();
       return;
     }
     if (!this.toPrompt) {
-      this.recordEnter('', true);
+      this.noteEnter();
     } else if (this.unsentKind !== null) {
       this.current.text = null;
-      this.uncounted += 1;
+      this.noteUncounted();
     } else {
       const { text, choice } = this.current;
-      this.pendingEnters.push({ draft: true, unsure: true, text, choice, after: 0, message: '' });
+      this.pendingEnters.push({
+        draft: true,
+        unsure: true,
+        text,
+        choice,
+        after: 0,
+        at: 0,
+        message: '',
+      });
       this.current = emptyBox();
     }
+  }
+
+  private noteUncounted(): void {
+    this.uncounted += 1;
+    this.uncountedAt = this.humanBytes + this.lastUnsent;
   }
 
   /** Called once for each key, before what the key does. */
@@ -925,12 +982,6 @@ function isReportOf({ text, choice }: Sent, reported: string | undefined): boole
   const seen = comparable(reported);
   if (seen === '') return false;
   return comparable(text) === seen || (choice && comparable(text.slice(1)) === seen);
-}
-
-/** `CSI 27 u`, with or without a plain press event, whatever Caps Lock and Num Lock say. */
-function isKittyEscape(text: string): boolean {
-  const match = /^\x1b\[27(?:;(\d+)(?::1)?)?u$/.exec(text);
-  return match !== null && ((Number(match[1] ?? '1') - 1) & ~LOCK_MODIFIERS) === 0;
 }
 
 function isPrintable(code: number): boolean {

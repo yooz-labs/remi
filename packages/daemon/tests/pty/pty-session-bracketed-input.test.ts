@@ -18,7 +18,7 @@ import {
   type PTYSessionEvents,
 } from '../../src/pty/pty-session.ts';
 
-const paste = (text: string) => `\x7f\x1b[200~${text}\x1b[201~`;
+const paste = (text: string, reset = true) => `${reset ? '\x7f' : ''}\x1b[200~${text}\x1b[201~`;
 /** The answer that U0 sent and that Claude accepted. Written out, so that a changed byte fails. */
 const QUERY_REPLY =
   '\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\';
@@ -311,7 +311,7 @@ describe('submitBracketedInput', () => {
       session.write('X', undefined, 'local'),
     ]);
     expect([first, second]).toEqual(['submitted', 'submitted']);
-    expect(await settled(session)).toBe(`${paste('AAAA\nAAAA')}\r${paste('BBBB\nBBBB')}\rX`);
+    expect(await settled(session)).toBe(`${paste('AAAA\nAAAA')}\r${paste('BBBB\nBBBB', false)}\rX`);
     expect(session.input.state).toBe('draft');
   });
 
@@ -582,3 +582,24 @@ test('Ctrl-C cannot clear a draft before the PTY enables bracketed paste', async
   expect(await settled(session)).toBe('draft\x03');
   expect(session.input.state).toBe('draft');
 });
+
+test.each(['typed', 'bracketed'] as const)(
+  'a %s submit keeps possible shell mode if Enter is refused',
+  async (route) => {
+    const session = await open();
+    await session.write('!ls\x15', undefined, 'local');
+    if (route === 'typed') {
+      await session.submitInput('left', (phase) => phase === 'text');
+    } else {
+      const outcome = await session.submitBracketedInput(
+        'left',
+        (phase, write) => phase === 'text' && always(phase, write),
+      );
+      expect(outcome).toBe('partial');
+    }
+    await session.write('\x03draft', undefined, 'local');
+    expect(session.input.mayWrite('appended')).toBe(false);
+    const left = route === 'typed' ? '\x7fleft' : paste('left');
+    expect(await settled(session)).toBe(`!ls\x15${left}\x03draft`);
+  },
+);

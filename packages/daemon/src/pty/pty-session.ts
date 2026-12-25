@@ -491,11 +491,10 @@ export class PTYSession {
       const wasEmpty = this.input.state === 'clean';
       let tried = false;
       let entered = false;
+      const before = target === 'message' ? this.input.beforeText : '';
       try {
         // Write the text first. A write that fails may have left a part of it.
-        const before = target === 'message' ? this.input.beforeText : '';
         this.termWrite(before + text);
-        if (before !== '') this.input.noteShellReset();
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -510,7 +509,7 @@ export class PTYSession {
         entered = true;
       } finally {
         if (target === 'message') {
-          if (entered) this.noteMessageEnter(text, wasEmpty);
+          if (entered) this.noteMessageEnter(text, wasEmpty, before !== '');
           else this.input.noteUnsent(text, 'message', tried);
         }
       }
@@ -543,7 +542,6 @@ export class PTYSession {
       const paste = this.commitWrite('text', bracketed, commit);
       if (paste === 'not-called') return 'refused';
       if (paste === 'written') {
-        if (before !== '') this.input.noteShellReset();
         let waited = true;
         try {
           await this.submitDelay();
@@ -559,7 +557,7 @@ export class PTYSession {
           enter = this.commitWrite('enter', '\r', commit);
         }
         if (enter === 'written') {
-          this.noteMessageEnter(text, wasEmpty);
+          this.noteMessageEnter(text, wasEmpty, before !== '');
           return 'submitted';
         }
         if (enter === 'failed') {
@@ -637,7 +635,8 @@ export class PTYSession {
     };
   }
 
-  private noteMessageEnter(text: string, wasEmpty: boolean): void {
+  private noteMessageEnter(text: string, wasEmpty: boolean, resetShell: boolean): void {
+    if (resetShell) this.input.noteShellReset();
     // Read again: what an Escape put back may have been found while the text was on its way.
     const alone = wasEmpty && this.input.state === 'clean';
     this.input.noteEnter(text);

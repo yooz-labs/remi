@@ -5,6 +5,7 @@ import { type ProgramSignals, WrapperInputArbitrator } from '../../src/pty/input
 const noPrompt: ProgramSignals = {
   promptUp: () => false,
   atRest: () => true,
+  boxLive: () => true,
   columns: () => 120,
 };
 /** The same, with a prompt while `up` says so. */
@@ -827,40 +828,123 @@ describe('shell-mode review regressions', () => {
     expect(input.beforeText).toBe(BACKSPACE);
   });
 
-  test.each(['/model\r', '!ls\r', '\x12'])(
-    'a terminal turn can retire preceding input (%j)',
+  test.each(['/model\r', '/model choice\r', '!ls\r'])(
+    'exactly reported terminal text can retire preceding input (%j)',
     (before) => {
       const input = typed(before, 'next\r');
       expect(input.state).toBe('draft');
-      input.noteHarnessSubmit(undefined, true);
+      input.noteHarnessSubmit('next');
       expect(input.state).toBe('clean');
     },
   );
 
-  test('a terminal turn proves older unsent text is gone without comparing its words', () => {
-    const input = typed();
-    input.noteUnsent('left', 'message');
-    input.observeWrite('replacement\r', 'local');
-    input.noteHarnessSubmit(undefined, true);
-    expect(may(input)).toEqual([true, true, true]);
+  test('a report of exactly what was typed ends a search and an Enter before it', () => {
+    const input = typed('\x12\r', 'next\r');
+    input.noteHarnessSubmit('next');
+    expect(input.state).toBe('clean');
   });
 
-  test('a report may belong to a failed earlier Enter and leaves the later draft alone', () => {
-    const input = typed();
-    input.noteUnsent('possibly sent', 'message', true);
-    input.observeWrite('first replacement\r', 'local');
-    input.noteHarnessSubmit(undefined, true);
-    expect(may(input)).toEqual(NOBODY);
-    input.noteHarnessSubmit(undefined, true);
-    expect(may(input)).toEqual([true, true, true]);
+  test('it ends a pasted Enter that nobody reported', () => {
+    const input = typed('\x1b[200~!ls\x1b[201~\r', 'next\r');
+    input.noteHarnessSubmit('next');
+    expect(input.state).toBe('clean');
+  });
+  test('text that was left in the box is part of the report, so nothing ends', () => {
+    const input = typed('left', '\x0f', '\r', 'next\r');
+    input.noteHarnessSubmit('leftnext');
+    expect(input.state).toBe('draft');
+  });
+  test('what was typed after that Enter stays', () => {
+    const input = typed('/model\r', 'next\r', 'more');
+    input.noteHarnessSubmit('next');
+    expect(input.state).toBe('draft');
+  });
+  test('the same short message works twice', () => {
+    const input = typed('yes\r');
+    input.noteHarnessSubmit('yes');
+    for (const key of ['/model\r', 'yes\r']) input.observeWrite(key, 'local');
+    input.noteHarnessSubmit('yes');
+    expect(input.state).toBe('clean');
   });
 
-  test('a late report preserves keys, later Enters, and Remi text written after its Enter', () => {
-    const input = typed('one\r', 'two\r', 'three');
-    input.noteHarnessSubmit(undefined, true);
+  test('known limit: a second report of the same text counts for a swallowed Enter', () => {
+    const input = typed('same\r');
+    input.noteHarnessSubmit('same');
+    for (const key of ['\x0f', '\r', 'same\r']) input.observeWrite(key, 'local');
+    input.noteHarnessSubmit('same');
+    expect(input.state).toBe('clean');
+  });
+
+  test('reports do not erase a later overlay or a later write', () => {
+    const input = typed('one\r', 'two\r', '\x0f');
+    input.noteHarnessSubmit('one');
     expect(input.state).toBe('draft');
     input.noteUnsent('new Remi text', 'message');
-    input.noteHarnessSubmit(undefined, true);
+    input.noteHarnessSubmit('two');
     expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('equal reports confirm the oldest Enter one at a time', () => {
+    const input = typed('same\r', 'same\r', 'newer');
+    input.noteHarnessSubmit('same');
+    input.observeWrite('\x15', 'local');
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit('same');
+    expect(input.state).toBe('clean');
+  });
+
+  test('an old report cannot retire a later draft behind a transcript', () => {
+    const input = typed(' !hello\r', 'draft', '\x0f', '\r');
+    input.noteHarnessSubmit('!hello');
+    expect(input.state).toBe('draft');
+  });
+
+  test('a report without text cannot prove an insertion reached an Enter', () => {
+    let prompt = true;
+    const input = new WrapperInputArbitrator(at(() => prompt));
+    input.observeWrite('a\r', 'local');
+    prompt = false;
+    input.noteUnsent('image', 'insertion');
+    input.observeWrite('\x0f\r', 'local');
+    input.noteHarnessSubmit();
+    expect(input.mayWrite('exit')).toBe(false);
+    expect(input.state).toBe('draft');
+  });
+
+  test.each(['\x1b\x1b', '\x1b[27u\x1b[27u'])('coalesced Escapes open a menu (%j)', (keys) => {
+    const input = typed(keys, '\x1b[I');
+    expect(input.state).toBe('draft');
+    const running = new WrapperInputArbitrator({ ...noPrompt, atRest: () => false });
+    running.observeWrite(keys, 'local');
+    expect(running.state).toBe('clean');
+  });
+
+  test.each([
+    '\x1b[57418u',
+    '\x1b[57419u',
+    '\x1b[57424u',
+    '\x1b[33;9u',
+    '\x1b[33;17u',
+    '\x1b[33;33u',
+    '\x06',
+  ])('key %j can leave unknown text in the box', (key) => expect(typed(key).state).toBe('draft'));
+
+  test.each(['\x15', BACKSPACE])('a dead box does not clear with %j', (key) => {
+    const input = new WrapperInputArbitrator({
+      ...noPrompt,
+      boxLive: () => {
+        throw new Error('unavailable');
+      },
+    });
+    input.observeWrite(`a${key}`, 'local');
+    expect(input.state).toBe('draft');
+  });
+
+  test('rest alone does not allow Backspace after an unreported message', () => {
+    const input = typed();
+    input.noteEnter('queued');
+    expect(input.beforeText).toBe('');
+    input.noteHarnessSubmit('queued');
+    expect(input.beforeText).toBe(BACKSPACE);
   });
 });

@@ -261,7 +261,7 @@ First characters, pasted and not submitted, the same in both renderers:
 The captures are in `artifacts/unified-composer-shell/`.
 In Claude Code, Ctrl-C, Ctrl-U, Escape, Ctrl-W, and two Backspaces left the shell prompt active in `shell.txt`.
 A third Backspace returned to the normal prompt in that probe.
-In Antigravity, Ctrl-C left the draft in place and warned that another press exits.
+In `r-agy-a.txt`, Antigravity kept the draft on Ctrl-C and displayed `press ctrl+c again to exit`.
 Ctrl-U emptied the Antigravity shell box, and Backspace returned it to the normal prompt before paste.
 The paste without Backspace stayed in shell mode in `bs-agy.txt`.
 In the Claude Code queue probe, the program handled Enter after the next write, and the Backspace in that write deleted the last letter of the earlier text.

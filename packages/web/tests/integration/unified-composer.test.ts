@@ -350,7 +350,7 @@ test(
     await app.until(() => app.now().state.replyContextsRef.current.size > 0, 'the reply');
     await refusedAs(
       'two',
-      'There is unsent text in the terminal. Send or clear it there first. Your message was not sent.',
+      'There may be unsent text in the terminal. Clear it there, or send a short message there. Your message was not sent.',
     );
     expect(app.now().chat.sessionReplyContext?.content).toBe('quoted');
     expect(await child.written()).toBe('x');
