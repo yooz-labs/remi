@@ -40,6 +40,9 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// The daemon speaks the composer contract (ADR 0053). Listed on every ack of such a daemon, also
     /// for a session that takes no message; `HelloAckMessage.composer` says that.
     case unifiedComposer = "unified_composer"
+    /// The daemon clears unsent terminal text on explicit request (#2008). On Relay, both the hub and
+    /// the session ack must list it.
+    case composerClear = "composer_clear"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -62,6 +65,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .terminalViewRelay: "route terminal views through Relay"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"
+        case .composerClear: "clear unsent text at the computer"
         }
     }
 
