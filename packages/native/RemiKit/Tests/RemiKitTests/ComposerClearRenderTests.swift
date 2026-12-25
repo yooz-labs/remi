@@ -6,7 +6,7 @@ import Testing
 @testable import RemiUI
 
 /// Renders all four states of the clear-the-computer-draft notice at iPhone, iPad and Mac width,
-/// light and dark, plus largest text size, writing PNGs to `REMI_DELIVERY_RENDER_DIR` (#2008).
+/// light and dark, plus largest text size, writing PNG files to `REMI_DELIVERY_RENDER_DIR` (#2008).
 @MainActor @Suite(.serialized)
 struct ComposerClearRenderTests {
     enum Device: String, CaseIterable, Sendable {
