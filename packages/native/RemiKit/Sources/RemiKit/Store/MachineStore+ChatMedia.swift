@@ -1,17 +1,15 @@
 import CoreGraphics
 import Foundation
 
-/// Chat history images state, disk/preview caching, paging, placement, and priority yielding in `MachineStore` (ADR 0054).
-///
-/// Key invariants:
-/// - Single capability switch (`ChatMediaFeature.isEnabled`, off by default in this card).
-/// - Never asks an older hub or session; respects relay (1) vs direct (2) concurrency via `ChatMediaClient`.
-/// - Never reads disk on the main thread, never waits for disk writes before showing an image,
-///   never pauses a fetch for cache eviction, and falls back to memory when disk is full.
-/// - Answers, "No", and messages yield the next chunk read ahead of them on the wire.
-/// - No harness branching; everything is driven by protocol capability and session binding.
+/// Chat history images in `MachineStore` (ADR 0054).
+/// - Off means absent: when `chatMediaEnabled` is false, no client, session object, disk object,
+///   priority hook, or listener is created.
+/// - One `ChatMediaSession` per `{machineKey, endpoint, socket, session, binding}`; any change
+///   closes it and creates a new one, and every post-`await` continuation checks identity (`===`).
+/// - Nothing is "ready": state is `idle`, `loading`, or a refusal. Previews resolve via
+///   `NSCache` -> disk -> fetch; full bytes resolve via disk -> fetch.
 extension MachineStore {
-    struct ChatMediaRouteState {
+    struct ChatMediaRoute {
         let lifetime: UUID
         let connection: UUID
         let socket: UUID
@@ -20,122 +18,124 @@ extension MachineStore {
         let authorityKey: Data?
         let client: ChatMediaClient
         var requestedRelayChildren: Set<String> = []
-        var sessionBindings: [String: ChatMediaBinding] = [:]
     }
 
-    struct ChatMediaActiveListState {
-        var before: String
-        let isGap: Bool
-        var added: Int = 0
-        var oldestAdded: String?
-    }
+    @MainActor
+    final class ChatMediaSession {
+        struct Entry {
+            var item: ChatMediaItem
+            var phase: ChatMediaPhase = .idle
+            var width: Int
+            var height: Int
+            var mediaType: ChatMediaType
+            var loadingSince: Double?
+            var anchorSettled = false
 
-    struct ChatMediaLiveBatchState {
-        let baseLength: Int
-        var refs: [String] = []
-    }
+            init(item: ChatMediaItem) {
+                self.item = item
+                self.width = item.width ?? 0
+                self.height = item.height ?? 0
+                self.mediaType = item.mediaType
+            }
 
-    struct ChatMediaEntry {
-        var item: ChatMediaItem
-        var phase: ChatMediaPhase
-        var width: Int
-        var height: Int
-        var mediaType: ChatMediaType
-        var loadingSince: Double?
-        var anchorSettled: Bool
-        var decodeToken: Int
-        var state: ChatMediaItemState
-
-        init(item: ChatMediaItem) {
-            self.item = item
-            self.phase = .idle
-            self.width = item.width ?? 0
-            self.height = item.height ?? 0
-            self.mediaType = item.mediaType
-            self.loadingSince = nil
-            self.anchorSettled = false
-            self.decodeToken = 0
-            self.state = ChatMediaItemState(
-                ref: item.ref,
-                item: item,
-                phase: .idle,
-                width: item.width ?? 0,
-                height: item.height ?? 0,
-                mediaType: item.mediaType,
-                loadingSince: nil,
-                anchorSettled: false
-            )
+            func view() -> ChatMediaItemState {
+                ChatMediaItemState(ref: item.ref, item: item, phase: phase, width: width, height: height,
+                                   mediaType: mediaType, loadingSince: loadingSince, anchorSettled: anchorSettled)
+            }
         }
 
-        mutating func rebuildState() {
-            state = ChatMediaItemState(
-                ref: item.ref,
-                item: item,
-                phase: phase,
-                width: width,
-                height: height,
-                mediaType: mediaType,
-                loadingSince: loadingSince,
-                anchorSettled: anchorSettled
-            )
+        enum ListWork {
+            case idle
+            case paging(before: String, isGap: Bool, added: Int, oldestAdded: String?)
+            case retryingLoad(requestID: String, timer: Task<Void, Never>)
+            case error
+            var isLoading: Bool { switch self { case .paging, .retryingLoad: true; case .idle, .error: false } }
+            var isError: Bool { if case .error = self { true } else { false } }
         }
-    }
 
-    struct ChatMediaSessionState {
+        struct LoadProgress {
+            var requestId: String?
+            var transcriptDone = false
+            var mediaFinal = false
+            var settled = false
+            var requireVisibleEntry = false
+        }
+
         let key: MachineSessionKey
-        var endpoint: MachineEndpoint
-        var binding: ChatMediaBinding?
-        /// Refs in history order (oldest first, newest last).
+        let machineKey: Data?
+        let endpoint: MachineEndpoint
+        let socket: UUID
+        let binding: ChatMediaBinding?
+        let writeTicket: ChatMediaDiskCache.WriteTicket?
+        private(set) var closed = false
+
         var order: [String] = []
-        var entries: [String: ChatMediaEntry] = [:]
-        /// There are older images before `order.first`. A mid-history gap uses `olderBefore`.
+        var entries: [String: Entry] = [:]
         var hasMore = false
-        var loadingMore = false
-        var moreError = false
-        /// Ref before which `loadOlder` asks when a live burst left a mid-history gap.
         var olderBefore: String?
-        var activeList: ChatMediaActiveListState?
-        var liveBatch: ChatMediaLiveBatchState?
-        var loadSettled = false
-        var transcriptDoneLoadId: String?
-        var mediaFinalLoadId: String?
-        var requireVisibleEntry = false
+        var listWork: ListWork = .idle
+        var liveBatch: (baseLength: Int, refs: [String])?
+        var load = LoadProgress()
         var visible: Set<String> = []
         var openRef: String?
-        var connectionEpoch: Int = 1
-        var openAutoFetchedEpoch: Int = 0
         var leaveTimers: [String: Task<Void, Never>] = [:]
-        /// Holds verified bytes while a disk write is in flight or when disk persistence fails (full disk).
-        var memoryFallback: [String: Data] = [:]
-        var diskLookupInFlight: Set<String> = []
+        var diskLookups: Set<String> = []
+        var bytesWaiters: [String: [CheckedContinuation<Data?, Never>]] = [:]
+
+        init(key: MachineSessionKey, machineKey: Data?, endpoint: MachineEndpoint, socket: UUID,
+             binding: ChatMediaBinding?, writeTicket: ChatMediaDiskCache.WriteTicket?) {
+            self.key = key; self.machineKey = machineKey; self.endpoint = endpoint
+            self.socket = socket; self.binding = binding; self.writeTicket = writeTicket
+        }
+
+        func matches(machineKey: Data?, endpoint: MachineEndpoint, socket: UUID, binding: ChatMediaBinding?) -> Bool {
+            !closed && self.machineKey == machineKey && self.endpoint == endpoint
+                && self.socket == socket && self.binding == binding
+        }
+
+        func cancelTransientWork() {
+            leaveTimers.values.forEach { $0.cancel() }
+            leaveTimers.removeAll()
+            if case .retryingLoad(_, let timer) = listWork { timer.cancel() }
+            listWork = .idle
+            liveBatch = nil
+            diskLookups.removeAll()
+            let waiters = bytesWaiters; bytesWaiters.removeAll()
+            waiters.values.flatMap { $0 }.forEach { $0.resume(returning: nil) }
+            for ref in entries.keys where entries[ref]?.phase == .loading {
+                entries[ref]?.phase = .idle
+                entries[ref]?.loadingSince = nil
+            }
+        }
+
+        func close() {
+            guard !closed else { return }
+            closed = true
+            cancelTransientWork()
+        }
     }
 
-    // MARK: - Feature Toggle & Configuration
+    // MARK: - Gate & Config
 
     var chatMediaEnabled: Bool {
         #if DEBUG
         if let override = ownedChatMediaEnabled { return override }
         #endif
-        return ChatMediaFeature.isEnabled
+        return ChatMediaFeature.enabled
     }
 
-    /// Configures the disk cache used for verified chat images (defaults to `ChatMediaDiskCache.shared`).
     public func configureChatMediaCache(_ cache: ChatMediaDiskCache?, log: ChatMediaLogSink? = nil) {
         chatMediaCache = cache
         chatMediaLog = log
     }
 
-    /// Controls whether visible images load automatically (`true`) or only on explicit tap (`false`).
     public func setChatMediaEager(_ eager: Bool) {
-        guard chatMediaEager != eager else { return }
+        guard chatMediaEnabled, chatMediaEager != eager else { return }
         chatMediaEager = eager
-        if eager {
-            for key in Array(chatMediaSessions.keys) {
-                scheduleVisibleChatMedia(for: key)
-            }
-        } else {
-            for (key, session) in chatMediaSessions {
-                guard let client = chatMediaRoutes[session.endpoint]?.client else { continue }
+        for (key, session) in chatMediaSessions where !session.closed {
+            if eager {
+                scheduleVisibleChatMedia(for: session)
+            } else if let client = chatMediaRoutes[session.endpoint]?.client {
                 for (ref, entry) in session.entries where entry.phase == .idle && session.openRef != ref {
                     client.unrequestFetch(sessionId: key.sessionID, ref: ref)
                 }
@@ -143,8 +143,9 @@ extension MachineStore {
         }
     }
 
-    private var activeChatMediaCache: ChatMediaDiskCache? {
-        if let configured = chatMediaCache { return configured }
+    private func diskCacheIfEnabled() -> ChatMediaDiskCache? {
+        guard chatMediaEnabled else { return nil }
+        if let existing = chatMediaCache { return existing }
         let shared = ChatMediaDiskCache.shared
         chatMediaCache = shared
         return shared
@@ -153,68 +154,66 @@ extension MachineStore {
     // MARK: - Public Read API
 
     public func chatMedia(machineID: String, sessionID: String) -> SessionChatMediaSnapshot? {
-        chatMediaSnapshots[sessionKey(machineID: machineID, sessionID: sessionID)]
+        guard chatMediaEnabled else { return nil }
+        return chatMediaSnapshots[sessionKey(machineID: machineID, sessionID: sessionID)]
     }
 
     public func chatMediaItem(machineID: String, sessionID: String, ref: String) -> ChatMediaItemState? {
-        chatMediaSessions[sessionKey(machineID: machineID, sessionID: sessionID)]?.entries[ref]?.state
+        guard chatMediaEnabled else { return nil }
+        return chatMediaSessions[sessionKey(machineID: machineID, sessionID: sessionID)]?.entries[ref]?.view()
     }
 
     public func chatMediaPreview(machineID: String, sessionID: String, ref: String) -> CGImage? {
+        guard chatMediaEnabled else { return nil }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         return chatMediaPreviewCache.preview(machineID: key.machineID, sessionID: key.sessionID, ref: ref)
     }
 
-    /// Pure placement of announced chat media against rendered transcript rows (Rules E).
-    public func placeChatMedia(
-        machineID: String,
-        sessionID: String,
-        rows: [ChatMediaPlacementRow]
-    ) -> PlacedChatMedia {
+    public func placeChatMedia(machineID: String, sessionID: String, rows: [ChatMediaPlacementRow]) -> PlacedChatMedia {
+        guard chatMediaEnabled else { return .empty }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        let snapshot = chatMediaSnapshots[key]
-        let conversationID = chatMediaSessions[key]?.binding?.harnessSessionId
-            ?? machine(withIdentifier: key.machineID)?
-                .sessions.first(where: { WireGuards.same($0.sessionId, key.sessionID) })?.harnessSessionId
-        return ChatMediaPlacement.place(
-            rows: rows,
-            sessionMedia: snapshot,
-            currentConversationID: conversationID
-        )
+        let conv = chatMediaSessions[key]?.binding?.harnessSessionId
+            ?? machine(withIdentifier: key.machineID)?.sessions.first(where: { WireGuards.same($0.sessionId, key.sessionID) })?.harnessSessionId
+        return ChatMediaPlacement.place(rows: rows, sessionMedia: chatMediaSnapshots[key], currentConversationID: conv)
     }
 
-    /// Loads full verified bytes for sharing, saving, or full-screen display off the main actor.
-    /// Uses in-memory verified bytes if disk write is in flight or failed (full disk); otherwise verifies from disk.
+    /// Reads verified full bytes from disk off-main-actor; on miss/damage/full-disk, fetches on demand.
     public func loadChatMediaBytes(machineID: String, sessionID: String, ref: String) async -> Data? {
+        guard chatMediaEnabled else { return nil }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        if let inMemory = chatMediaSessions[key]?.memoryFallback[ref] {
-            return inMemory
+        guard let session = chatMediaSessions[key], !session.closed else { return nil }
+
+        if let cache = diskCacheIfEnabled(), let machineKey = session.machineKey, let binding = session.binding {
+            let fromDisk = await cache.loadBytes(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref)
+            guard !session.closed, chatMediaSessions[key] === session else { return nil }
+            if let fromDisk { return fromDisk }
         }
-        guard let session = chatMediaSessions[key],
-              let binding = session.binding,
-              let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: session.endpoint),
-              let cache = activeChatMediaCache
-        else { return nil }
-        return await cache.loadBytes(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref)
+
+        guard let entry = session.entries[ref], !entry.phase.isFinalRefusal,
+              let client = chatMediaRoutes[session.endpoint]?.client, client.canRequest(sessionId: key.sessionID) else { return nil }
+
+        return await withCheckedContinuation { continuation in
+            session.bytesWaiters[ref, default: []].append(continuation)
+            let order = session.order.firstIndex(of: ref) ?? 0
+            if !client.requestFetch(sessionId: key.sessionID, ref: ref, priority: true, order: order) {
+                session.bytesWaiters.removeValue(forKey: ref)?.forEach { $0.resume(returning: nil) }
+            }
+        }
     }
 
     // MARK: - Public User Actions
 
-    /// On relay, sends the metadata-only child Hello so the session reports its `chat_media` capability and binding.
     public func prepareChatMedia(machineID: String, sessionID: String) {
         guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let machine = machine(withIdentifier: key.machineID),
-              let session = machine.sessions.first(where: { WireGuards.same($0.sessionId, key.sessionID) }),
-              session.source == "daemon", session.canAttach != false,
+              let listed = machine.sessions.first(where: { WireGuards.same($0.sessionId, key.sessionID) }),
+              listed.source == "daemon", listed.canAttach != false,
               let endpoint = composerEndpoint(for: key, machine: machine), endpoint.relayPin != nil,
               let route = chatMediaRoutes[endpoint], route.hubSupported,
-              route.lifetime == machine.pairingLifetime,
-              route.connection == connectionGenerations[endpoint],
-              route.sessionBindings[key.sessionID] == nil,
-              !route.requestedRelayChildren.contains(key.sessionID),
-              let connection = connections[endpoint]
-        else { return }
+              route.lifetime == machine.pairingLifetime, route.connection == connectionGenerations[endpoint],
+              route.client.binding(for: key.sessionID) == nil, !route.requestedRelayChildren.contains(key.sessionID),
+              let connection = connections[endpoint] else { return }
         chatMediaRoutes[endpoint]?.requestedRelayChildren.insert(key.sessionID)
         let socket = route.socket
         Task { [weak self] in
@@ -225,451 +224,268 @@ extension MachineStore {
     }
 
     public func setChatMediaVisible(machineID: String, sessionID: String, ref: String, visible: Bool) {
+        guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var session = chatMediaSessions[key] else { return }
-        let existingTimer = session.leaveTimers.removeValue(forKey: ref)
+        guard let session = chatMediaSessions[key], !session.closed else { return }
+        let timer = session.leaveTimers.removeValue(forKey: ref)
         if visible {
-            existingTimer?.cancel()
+            timer?.cancel()
             session.visible.insert(ref)
-            chatMediaSessions[key] = session
-            touchChatMediaOnDisk(key: key, ref: ref)
             if chatMediaEager {
-                requestChatMediaIfIdle(key: key, ref: ref, priority: false)
+                ensurePreviewOrFetch(session: session, ref: ref, priority: false, allowFailed: false)
+            } else if chatMediaPreviewCache.preview(machineID: key.machineID, sessionID: key.sessionID, ref: ref) != nil {
+                touchOnDisk(session: session, ref: ref)
             }
         } else {
-            if let existingTimer {
-                session.leaveTimers[ref] = existingTimer
-                chatMediaSessions[key] = session
-                return
-            }
-            guard session.visible.contains(ref) else {
-                chatMediaSessions[key] = session
-                return
-            }
+            if let timer { session.leaveTimers[ref] = timer; return }
+            guard session.visible.contains(ref) else { return }
             let delay = chatMediaLeaveGrace
-            let timer = Task { [weak self] in
+            session.leaveTimers[ref] = Task { [weak self] in
                 do { try await Task.sleep(for: delay) } catch { return }
-                guard let self, !Task.isCancelled else { return }
-                self.finishChatMediaLeave(key: key, ref: ref)
+                guard let self, !Task.isCancelled, !session.closed, self.chatMediaSessions[key] === session else { return }
+                session.leaveTimers[ref] = nil
+                session.visible.remove(ref)
+                if session.openRef != ref {
+                    self.chatMediaRoutes[session.endpoint]?.client.unrequestFetch(sessionId: key.sessionID, ref: ref)
+                }
             }
-            session.leaveTimers[ref] = timer
-            chatMediaSessions[key] = session
         }
-    }
-
-    private func finishChatMediaLeave(key: MachineSessionKey, ref: String) {
-        guard var session = chatMediaSessions[key] else { return }
-        session.leaveTimers[ref] = nil
-        session.visible.remove(ref)
-        let keepOpen = session.openRef == ref
-        let endpoint = session.endpoint
-        chatMediaSessions[key] = session
-        if !keepOpen {
-            chatMediaRoutes[endpoint]?.client.unrequestFetch(sessionId: key.sessionID, ref: ref)
-        }
-        trimChatMediaDiskInBackground()
     }
 
     public func setChatMediaDialogOpen(machineID: String, sessionID: String, ref: String?) {
+        guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var session = chatMediaSessions[key] else { return }
+        guard let session = chatMediaSessions[key], !session.closed, session.openRef != ref else { return }
         let previous = session.openRef
-        guard previous != ref else { return }
         session.openRef = ref
-        let endpoint = session.endpoint
-        if let ref {
-            session.openAutoFetchedEpoch = 0
-            chatMediaSessions[key] = session
-            touchChatMediaOnDisk(key: key, ref: ref)
-            if let entry = chatMediaSessions[key]?.entries[ref], entry.phase == .idle {
-                chatMediaSessions[key]?.openAutoFetchedEpoch = session.connectionEpoch
-                requestChatMediaIfIdle(key: key, ref: ref, priority: true)
-            }
-        } else {
-            chatMediaSessions[key] = session
-            trimChatMediaDiskInBackground()
+        if let previous, !session.visible.contains(previous) {
+            chatMediaRoutes[session.endpoint]?.client.unrequestFetch(sessionId: key.sessionID, ref: previous)
         }
-        if let previous, chatMediaSessions[key]?.visible.contains(previous) != true {
-            chatMediaRoutes[endpoint]?.client.unrequestFetch(sessionId: key.sessionID, ref: previous)
-        }
+        if let ref { ensurePreviewOrFetch(session: session, ref: ref, priority: true, allowFailed: false) }
     }
 
-    /// Explicit user action to load one image (tap to load, open in dialog, or Try again).
-    /// A failed image waits for `retry: true` and never auto-retries on open.
     public func loadChatMediaNow(machineID: String, sessionID: String, ref: String, retry: Bool = false) {
+        guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard let session = chatMediaSessions[key], let entry = session.entries[ref] else { return }
-        switch entry.phase {
-        case .gone, .unsupported, .tooLarge:
-            return
-        case .ready:
-            touchChatMediaOnDisk(key: key, ref: ref)
-            return
-        case .failed:
-            guard retry else { return }
-        case .idle, .loading:
-            break
-        }
-        if session.openRef == ref {
-            chatMediaSessions[key]?.openAutoFetchedEpoch = session.connectionEpoch
-        }
-        if entry.phase == .failed {
-            requestChatMediaAfterDiskCheck(key: key, ref: ref, priority: true, allowFailed: true)
-        } else {
-            requestChatMediaIfIdle(key: key, ref: ref, priority: true)
-        }
+        guard let session = chatMediaSessions[key], !session.closed, let entry = session.entries[ref],
+              !entry.phase.isFinalRefusal, entry.phase != .failed || retry else { return }
+        ensurePreviewOrFetch(session: session, ref: ref, priority: true, allowFailed: retry)
     }
 
-    /// Asks for one page of older images before the mid-history gap or before the oldest item.
     @discardableResult
     public func loadOlderChatMedia(machineID: String, sessionID: String) -> Bool {
+        guard chatMediaEnabled else { return false }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var session = chatMediaSessions[key], !session.loadingMore else { return false }
-        guard session.hasMore || session.olderBefore != nil else { return false }
-        let before = session.olderBefore ?? session.order.first
-        guard let before else {
-            // Refused initial load before any item arrived: retry transcript load.
-            guard loadTranscript(machineID: key.machineID, sessionId: key.sessionID) != nil else { return false }
-            session.loadingMore = true
-            session.moreError = false
-            chatMediaSessions[key] = session
-            publishChatMediaSnapshot(for: key)
+        guard let session = chatMediaSessions[key], !session.closed, !session.listWork.isLoading,
+              session.hasMore || session.olderBefore != nil else { return false }
+
+        guard let before = session.olderBefore ?? session.order.first else {
+            guard let requestID = loadTranscript(machineID: key.machineID, sessionId: key.sessionID) else {
+                session.listWork = .error; publishSnapshot(for: key); return false
+            }
+            let timeout = chatMediaRetryTimeout
+            let timer = Task { [weak self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                guard let self, !session.closed, self.chatMediaSessions[key] === session,
+                      case .retryingLoad(let id, _) = session.listWork, id == requestID else { return }
+                session.listWork = .error
+                self.publishSnapshot(for: key)
+            }
+            session.listWork = .retryingLoad(requestID: requestID, timer: timer)
+            publishSnapshot(for: key)
             return true
         }
+
         guard let client = chatMediaRoutes[session.endpoint]?.client else { return false }
-        let isGap = session.olderBefore != nil
-        session.activeList = ChatMediaActiveListState(before: before, isGap: isGap)
-        chatMediaSessions[key] = session
-        let started = client.requestList(sessionId: key.sessionID, before: before)
-        if !started {
-            chatMediaSessions[key]?.activeList = nil
-        }
-        return started
+        session.listWork = .paging(before: before, isGap: session.olderBefore != nil, added: 0, oldestAdded: nil)
+        if !client.requestList(sessionId: key.sessionID, before: before) { session.listWork = .idle; return false }
+        return true
     }
 
-    /// User cleared messages from the chat view.
     public func clearShownChatMedia(machineID: String, sessionID: String) {
+        guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        for route in chatMediaRoutes.values {
-            route.client.cancelSession(key.sessionID, markLeft: false)
-        }
         chatMediaPreviewCache.removeSession(machineID: key.machineID, sessionID: key.sessionID)
-        guard var session = chatMediaSessions[key] else { return }
-        for timer in session.leaveTimers.values { timer.cancel() }
-        session.leaveTimers.removeAll()
-        session.visible.removeAll()
-        session.openRef = nil
-        session.liveBatch = nil
-        session.activeList = nil
-        session.hasMore = false
-        session.moreError = false
-        session.loadingMore = false
-        session.olderBefore = nil
-        session.loadSettled = false
-        session.transcriptDoneLoadId = nil
-        session.mediaFinalLoadId = nil
-        session.requireVisibleEntry = true
-        session.memoryFallback.removeAll()
-        session.diskLookupInFlight.removeAll()
-        for ref in session.entries.keys {
-            if var entry = session.entries[ref] {
-                entry.decodeToken &+= 1
-                if entry.phase == .ready || entry.phase == .loading {
-                    entry.phase = .idle
-                    entry.loadingSince = nil
-                }
-                entry.anchorSettled = false
-                entry.rebuildState()
-                session.entries[ref] = entry
-            }
-        }
-        chatMediaSessions[key] = session
-        publishChatMediaSnapshot(for: key)
+        guard let session = chatMediaSessions[key], !session.closed else { return }
+        chatMediaRoutes[session.endpoint]?.client.cancelSession(key.sessionID, markLeft: false)
+        session.cancelTransientWork()
+        session.visible.removeAll(); session.openRef = nil
+        session.hasMore = false; session.olderBefore = nil
+        session.load = ChatMediaSession.LoadProgress(requireVisibleEntry: true)
+        for ref in session.entries.keys { session.entries[ref]?.anchorSettled = false }
+        publishSnapshot(for: key)
     }
 
-    /// User left the session view: cancels transfers, clears previews, and marks the route closed.
     public func leaveChatMediaSession(machineID: String, sessionID: String) {
+        guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        for route in chatMediaRoutes.values {
-            route.client.cancelSession(key.sessionID, markLeft: true)
-        }
         chatMediaPreviewCache.removeSession(machineID: key.machineID, sessionID: key.sessionID)
-        guard var session = chatMediaSessions[key] else { return }
-        for timer in session.leaveTimers.values { timer.cancel() }
-        session.leaveTimers.removeAll()
-        session.visible.removeAll()
-        session.openRef = nil
-        session.liveBatch = nil
-        session.activeList = nil
-        session.loadingMore = false
-        session.memoryFallback.removeAll()
-        session.diskLookupInFlight.removeAll()
-        for ref in session.entries.keys {
-            if var entry = session.entries[ref] {
-                entry.decodeToken &+= 1
-                if entry.phase == .ready || entry.phase == .loading {
-                    entry.phase = .idle
-                    entry.loadingSince = nil
-                }
-                entry.rebuildState()
-                session.entries[ref] = entry
-            }
-        }
-        chatMediaSessions[key] = session
-        publishChatMediaSnapshot(for: key)
-        trimChatMediaDiskInBackground()
+        guard let session = chatMediaSessions[key], !session.closed else { return }
+        chatMediaRoutes[session.endpoint]?.client.cancelSession(key.sessionID, markLeft: true)
+        session.cancelTransientWork()
+        session.visible.removeAll(); session.openRef = nil
+        publishSnapshot(for: key)
     }
 
-    /// Re-enters a previously left session.
     public func enterChatMediaSession(machineID: String, sessionID: String) {
+        guard chatMediaEnabled else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        for route in chatMediaRoutes.values {
-            route.client.enterSession(key.sessionID)
-        }
+        guard let endpoint = chatMediaSessions[key]?.endpoint ?? routeBySession[key] else { return }
+        chatMediaRoutes[endpoint]?.client.enterSession(key.sessionID)
     }
 
-    /// Startup cleanup: drops cached files left over from machines that are no longer configured.
-    public func pruneOrphanedChatMediaCache() async {
-        guard let cache = activeChatMediaCache else { return }
+    public func pruneOrphanedChatMediaCache(knownMachineKeys: Set<Data>? = nil) async {
+        guard chatMediaEnabled, let cache = diskCacheIfEnabled() else { return }
+        chatMediaStartupPruned = true
+        await cache.pruneUnknownMachines(knownMachineKeys: knownMachineKeys ?? knownChatMediaMachineKeys())
+    }
+
+    func pruneChatMediaAfterProfileLoad() {
+        guard chatMediaEnabled, !chatMediaStartupPruned, secureProfilesReconciled, secureConflicts.isEmpty else { return }
+        chatMediaStartupPruned = true
         let known = knownChatMediaMachineKeys()
-        await cache.pruneUnknownMachines(knownMachineKeys: known)
+        scheduleDiskOp { await $0.pruneUnknownMachines(knownMachineKeys: known) }
     }
 
-    /// Sign-out: cancels transfers, clears previews and memory state, and wipes the entire disk cache.
     public func signOutChatMedia() async {
-        for route in chatMediaRoutes.values {
+        for (endpoint, route) in chatMediaRoutes {
+            connections[endpoint]?.chatMediaGate.setOnDrained(nil)
             route.client.disconnect()
         }
         chatMediaRoutes.removeAll()
-        chatMediaPriorityReleases.removeAll()
-        for session in chatMediaSessions.values {
-            for timer in session.leaveTimers.values { timer.cancel() }
-        }
+        chatMediaSessions.values.forEach { $0.close() }
         chatMediaSessions.removeAll()
         chatMediaSnapshots.removeAll()
+        chatMediaPreviewRevisions.removeAll()
         chatMediaPreviewCache.removeAll()
-        if let cache = activeChatMediaCache {
+        if let cache = chatMediaCache ?? (chatMediaEnabled ? diskCacheIfEnabled() : nil) {
+            cache.invalidateAll()
             await cache.removeAll()
         }
     }
 
-    /// Waits for any background disk writes/removals scheduled by chat media to complete.
     func waitForChatMediaDiskIdle() async {
         guard chatMediaPendingDiskOps > 0 else { return }
-        await withCheckedContinuation { continuation in
-            chatMediaDiskDrainWaiters.append(continuation)
-        }
+        await withCheckedContinuation { chatMediaDiskDrainWaiters.append($0) }
     }
 
-    // MARK: - Priority Yielding (Answers / "No" / Messages Ahead of Next Chunk Read)
+    // MARK: - Priority Gate
 
-    @discardableResult
-    func beginChatMediaPriority(for endpoint: MachineEndpoint) -> UUID? {
-        guard let route = chatMediaRoutes[endpoint] else { return nil }
-        let token = UUID()
-        let release = route.client.beginPriority()
-        chatMediaPriorityReleases[endpoint, default: [:]][token] = release
-        return token
+    func beginChatMediaPriority(for endpoint: MachineEndpoint) -> Bool {
+        guard chatMediaEnabled, let connection = connections[endpoint] else { return false }
+        connection.chatMediaGate.beginPriority()
+        return true
     }
 
-    func endChatMediaPriority(for endpoint: MachineEndpoint, token: UUID?) {
-        guard let token else { return }
-        guard let release = chatMediaPriorityReleases[endpoint]?.removeValue(forKey: token) else { return }
-        if chatMediaPriorityReleases[endpoint]?.isEmpty == true {
-            chatMediaPriorityReleases[endpoint] = nil
-        }
-        release()
+    func endChatMediaPriority(for endpoint: MachineEndpoint, active: Bool) {
+        guard active else { return }
+        connections[endpoint]?.chatMediaGate.endPriority()
     }
 
-    // MARK: - Connection & Store Lifecycle Hooks
+    // MARK: - Lifecycle Hooks
 
-    func admitChatMedia(
-        on endpoint: MachineEndpoint,
-        socket: UUID,
-        isRelay: Bool,
-        hub: HubSupportAck?,
-        authorityKey: Data?,
-        machine: MachineState
-    ) {
-        guard let connection = connectionGenerations[endpoint] else { return }
+    func admitChatMedia(on endpoint: MachineEndpoint, socket: UUID, isRelay: Bool,
+                        hub: HubSupportAck?, authorityKey: Data?, machine: MachineState) {
+        guard chatMediaEnabled, let connection = connectionGenerations[endpoint] else { return }
         loseChatMediaTransport(endpoint)
         let hubSupported = !isRelay || hub.map { HubSupport.check($0, needs: [.chatMedia]).isSupported } == true
-        let logSink = chatMediaLog
         let machineID = machine.id
         let events = ChatMediaClientEvents(
-            onItems: { [weak self] sessionId, update in
-                self?.handleChatMediaItems(
-                    machineID: machineID,
-                    endpoint: endpoint,
-                    socket: socket,
-                    sessionId: sessionId,
-                    update: update
-                )
-            },
-            onLoadRefused: { [weak self] sessionId, requestId, code in
-                self?.handleChatMediaLoadRefused(
-                    machineID: machineID,
-                    endpoint: endpoint,
-                    socket: socket,
-                    sessionId: sessionId,
-                    requestId: requestId,
-                    code: code
-                )
-            },
-            onListState: { [weak self] sessionId, progress in
-                self?.handleChatMediaListState(
-                    machineID: machineID,
-                    endpoint: endpoint,
-                    socket: socket,
-                    sessionId: sessionId,
-                    progress: progress
-                )
-            },
-            onFetchStatus: { [weak self] sessionId, ref, phase in
-                self?.handleChatMediaFetchStatus(
-                    machineID: machineID,
-                    endpoint: endpoint,
-                    socket: socket,
-                    sessionId: sessionId,
-                    ref: ref,
-                    phase: phase
-                )
-            },
-            onFetched: { [weak self] sessionId, fetched in
-                self?.handleChatMediaFetched(
-                    machineID: machineID,
-                    endpoint: endpoint,
-                    socket: socket,
-                    sessionId: sessionId,
-                    fetched: fetched
-                )
-            },
-            onSessionReset: { [weak self] sessionId, reason in
-                self?.handleChatMediaSessionReset(
-                    machineID: machineID,
-                    endpoint: endpoint,
-                    socket: socket,
-                    sessionId: sessionId,
-                    reason: reason
-                )
-            },
-            onSessionReady: { [weak self] sessionId in
-                let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-                self?.scheduleVisibleChatMedia(for: key)
-                self?.scheduleOpenChatMedia(for: key)
+            onItems: { [weak self] sid, u in self?.handleItems(machineID, endpoint, socket, sid, u) },
+            onLoadRefused: { [weak self] sid, req, code in self?.handleLoadRefused(machineID, endpoint, socket, sid, req, code) },
+            onListState: { [weak self] sid, p in self?.handleListProgress(machineID, endpoint, socket, sid, p) },
+            onFetchStatus: { [weak self] sid, ref, ph in self?.handleFetchStatus(machineID, endpoint, socket, sid, ref, ph) },
+            onFetched: { [weak self] sid, img in self?.handleFetched(machineID, endpoint, socket, sid, img) },
+            onSessionReset: { [weak self] sid, reason in self?.handleSessionReset(machineID, endpoint, socket, sid, reason) },
+            onSessionReady: { [weak self] sid in
+                let key = MachineSessionKey(machineID: machineID, sessionID: sid)
+                guard let session = self?.chatMediaSessions[key], !session.closed else { return }
+                self?.scheduleVisibleChatMedia(for: session)
+                if let openRef = session.openRef {
+                    self?.ensurePreviewOrFetch(session: session, ref: openRef, priority: true, allowFailed: false)
+                }
             }
         )
         let client = ChatMediaClient(
             mode: isRelay ? .relay : .direct,
-            send: { [weak self] message in
-                guard let self else { return false }
+            send: { [weak self] message, shouldSend in
+                guard let self else { return .cancelled }
                 #if DEBUG
-                if let hook = self.ownedChatMediaSend {
-                    return hook(endpoint, message)
-                }
+                if let hook = self.ownedChatMediaSend { return await hook(endpoint, message, shouldSend) }
                 #endif
-                guard let conn = self.connections[endpoint],
-                      self.chatMediaRoutes[endpoint]?.socket == socket
-                else { return false }
-                Task { _ = await conn.sendChatMedia(message, socket: socket) }
-                return true
+                guard let conn = self.connections[endpoint], self.chatMediaRoutes[endpoint]?.socket == socket else { return .failed }
+                return await conn.sendChatMedia(message, socket: socket, shouldSend: shouldSend)
             },
-            events: events,
-            log: logSink
+            isPriorityActive: { [weak self] in self?.connections[endpoint]?.chatMediaGate.isPriorityActive == true },
+            events: events, log: chatMediaLog
         )
-        if isRelay {
-            client.hello(
-                sessionId: nil,
-                ack: hub ?? HubSupportAck(),
-                attachState: nil,
-                binding: nil,
-                generation: socket
-            )
+        connections[endpoint]?.chatMediaGate.setOnDrained { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.chatMediaRoutes[endpoint]?.socket == socket else { return }
+                self.chatMediaRoutes[endpoint]?.client.notifyPriorityDrained()
+            }
         }
-        chatMediaRoutes[endpoint] = ChatMediaRouteState(
-            lifetime: machine.pairingLifetime,
-            connection: connection,
-            socket: socket,
-            isRelay: isRelay,
-            hubSupported: hubSupported,
-            authorityKey: authorityKey,
-            client: client
+        if isRelay {
+            client.hello(sessionId: nil, ack: hub ?? HubSupportAck(), attachState: nil, binding: nil, generation: socket)
+        }
+        chatMediaRoutes[endpoint] = ChatMediaRoute(
+            lifetime: machine.pairingLifetime, connection: connection, socket: socket,
+            isRelay: isRelay, hubSupported: hubSupported, authorityKey: authorityKey, client: client
         )
     }
 
-    func updateChatMediaSession(
-        _ sessionID: String,
-        ack: HubSupportAck?,
-        binding: ChatMediaBinding?,
-        attachState: String?,
-        on endpoint: MachineEndpoint,
-        socket: UUID,
-        machineID: String
-    ) {
-        guard var route = chatMediaRoutes[endpoint], route.socket == socket else { return }
-        route.requestedRelayChildren.remove(sessionID)
-        let previousBinding = route.sessionBindings[sessionID]
-        if let binding {
-            route.sessionBindings[sessionID] = binding
-        } else if ack == nil {
-            route.sessionBindings[sessionID] = nil
-        }
-        chatMediaRoutes[endpoint] = route
-
+    func updateChatMediaSession(_ sessionID: String, ack: HubSupportAck?, binding: ChatMediaBinding?,
+                                attachState: String?, on endpoint: MachineEndpoint, socket: UUID, machineID: String) {
+        guard chatMediaEnabled, let route = chatMediaRoutes[endpoint], route.socket == socket else { return }
+        chatMediaRoutes[endpoint]?.requestedRelayChildren.remove(sessionID)
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
         let machineKey = chatMediaMachineKey(for: machineID, endpoint: endpoint)
-
-        // Conversation change clears older conversations on disk even for unloaded sessions.
-        if let binding, let machineKey, previousBinding != binding {
-            scheduleChatMediaDiskOp { cache in
-                await cache.removeConversation(machineKey: machineKey, sessionId: sessionID, keeping: binding)
-            }
+        if let existing = chatMediaSessions[key],
+           !existing.matches(machineKey: machineKey, endpoint: endpoint, socket: socket, binding: binding) {
+            let rotated = existing.binding != nil && existing.binding != binding
+            replaceSession(key: key, old: existing, removeOldConversation: rotated,
+                           newMachineKey: machineKey, newEndpoint: endpoint, newSocket: socket, newBinding: binding,
+                           preserveItems: !rotated && existing.machineKey == machineKey && existing.binding == binding)
         }
-
         if let ack {
-            route.client.hello(
-                sessionId: sessionID,
-                ack: ack,
-                attachState: attachState,
-                binding: binding,
-                generation: socket
-            )
+            route.client.hello(sessionId: sessionID, ack: ack, attachState: attachState, binding: binding, generation: socket)
         } else {
             route.client.cancelSession(sessionID, markLeft: true)
         }
+    }
 
-        if var session = chatMediaSessions[key] {
-            session.endpoint = endpoint
-            session.binding = binding
-            chatMediaSessions[key] = session
-        }
+    func handleChatMediaSessionRotated(_ message: SessionRotatedMessage, on endpoint: MachineEndpoint, machineID: String) {
+        guard chatMediaEnabled else { return }
+        let key = MachineSessionKey(machineID: machineID, sessionID: message.sessionId)
+        let existing = chatMediaSessions[key]
+        let listedHarness = machine(withIdentifier: machineID)?.sessions.first(where: { WireGuards.same($0.sessionId, message.sessionId) })?.harness
+        let oldBinding = existing?.binding ?? chatMediaRoutes[endpoint]?.client.binding(for: message.sessionId)
+            ?? message.oldClaudeSessionId.flatMap { id in listedHarness.map { ChatMediaBinding(harness: $0, harnessSessionId: id) } }
+        let newBinding = (oldBinding?.harness ?? listedHarness).map { ChatMediaBinding(harness: $0, harnessSessionId: message.newClaudeSessionId) }
+        dropSession(key: key, removeConversation: oldBinding.flatMap { b in chatMediaMachineKey(for: machineID, endpoint: endpoint).map { ($0, b) } })
+        chatMediaRoutes[endpoint]?.client.bind(sessionId: message.sessionId, binding: newBinding)
     }
 
     func receiveChatMedia(_ message: ChatMediaMessage, on endpoint: MachineEndpoint, socket: UUID) {
-        guard let route = chatMediaRoutes[endpoint], route.socket == socket else { return }
+        guard chatMediaEnabled, let route = chatMediaRoutes[endpoint], route.socket == socket else { return }
         route.client.receive(message)
     }
 
+    func noteChatMediaError(_ error: ErrorMessage, on endpoint: MachineEndpoint) {
+        guard chatMediaEnabled else { return }
+        if case .string(let sessionID)? = error.details?["sessionId"] {
+            chatMediaRoutes[endpoint]?.requestedRelayChildren.remove(sessionID)
+        }
+    }
+
     func loseChatMediaTransport(_ endpoint: MachineEndpoint) {
-        chatMediaPriorityReleases[endpoint] = nil
+        guard chatMediaEnabled else { return }
+        connections[endpoint]?.chatMediaGate.setOnDrained(nil)
         guard let route = chatMediaRoutes.removeValue(forKey: endpoint) else { return }
         route.client.disconnect()
-        for (key, var session) in chatMediaSessions where session.endpoint == endpoint {
-            session.connectionEpoch &+= 1
-            session.loadingMore = false
-            session.activeList = nil
-            session.liveBatch = nil
-            session.diskLookupInFlight.removeAll()
-            for ref in session.entries.keys {
-                if var entry = session.entries[ref], entry.phase == .loading {
-                    entry.phase = .idle
-                    entry.loadingSince = nil
-                    entry.rebuildState()
-                    session.entries[ref] = entry
-                }
-            }
-            chatMediaSessions[key] = session
-            publishChatMediaSnapshot(for: key)
+        for (key, session) in chatMediaSessions where session.endpoint == endpoint {
+            session.close()
+            publishSnapshot(for: key, allowClosed: true)
         }
     }
 
@@ -677,641 +493,393 @@ extension MachineStore {
         guard chatMediaEnabled else { return }
         prepareChatMedia(machineID: key.machineID, sessionID: key.sessionID)
         guard let endpoint = routeBySession[key] ?? chatMediaSessions[key]?.endpoint,
-              let route = chatMediaRoutes[endpoint]
-        else { return }
+              let route = chatMediaRoutes[endpoint] else { return }
+        let session = ensureSession(key: key, endpoint: endpoint, socket: route.socket)
+        session.load.requestId = requestID; session.load.transcriptDone = false; session.load.mediaFinal = false
         route.client.noteTranscriptLoad(sessionId: key.sessionID, requestId: requestID)
     }
 
-    func noteChatMediaTranscriptLoadComplete(key: MachineSessionKey, requestID: String?) {
-        guard var session = chatMediaSessions[key] else { return }
-        if let requestID {
-            session.transcriptDoneLoadId = requestID
-            if session.mediaFinalLoadId == requestID {
-                finishChatMediaLoad(&session)
-                chatMediaSessions[key] = session
-                publishChatMediaSnapshot(for: key)
-            } else {
-                chatMediaSessions[key] = session
+    func noteChatMediaTranscriptLoadFinished(key: MachineSessionKey, requestID: String?, completed: Bool) {
+        guard chatMediaEnabled else { return }
+        if !completed {
+            if let session = chatMediaSessions[key],
+               case .retryingLoad(let pendingID, let timer) = session.listWork,
+               requestID == nil || pendingID == requestID {
+                timer.cancel(); session.listWork = .error; publishSnapshot(for: key)
             }
-        } else if session.mediaFinalLoadId != nil {
-            finishChatMediaLoad(&session)
-            chatMediaSessions[key] = session
-            publishChatMediaSnapshot(for: key)
+            return
         }
+        let session: ChatMediaSession
+        if let existing = chatMediaSessions[key], !existing.closed { session = existing }
+        else if let endpoint = routeBySession[key], let route = chatMediaRoutes[endpoint] {
+            session = ensureSession(key: key, endpoint: endpoint, socket: route.socket)
+        } else { return }
+        if let requestID {
+            if session.load.requestId == nil {
+                session.load.requestId = requestID
+                chatMediaRoutes[session.endpoint]?.client.noteTranscriptLoad(sessionId: key.sessionID, requestId: requestID)
+            }
+            guard session.load.requestId == requestID else { return }
+        }
+        session.load.transcriptDone = true
+        if session.load.mediaFinal { finishLoad(session); publishSnapshot(for: key) }
     }
 
-    /// Checks a session list response for conversation rotations (even for sessions not currently open).
     func noteChatMediaSessionList(_ sessions: [DiscoverableSession], endpoint: MachineEndpoint, machineID: String) {
-        let machineKey = chatMediaMachineKey(for: machineID, endpoint: endpoint)
+        guard chatMediaEnabled else { return }
         for row in sessions where row.source == "daemon" {
             guard let harness = row.harness, !harness.isEmpty,
-                  let harnessSessionId = row.harnessSessionId, !harnessSessionId.isEmpty
-            else { continue }
+                  let harnessSessionId = row.harnessSessionId, !harnessSessionId.isEmpty else { continue }
             let binding = ChatMediaBinding(harness: harness, harnessSessionId: harnessSessionId)
             let key = MachineSessionKey(machineID: machineID, sessionID: row.sessionId)
-            if let existing = chatMediaSessions[key]?.binding, existing != binding {
-                if let route = chatMediaRoutes[endpoint] {
-                    route.client.bind(sessionId: row.sessionId, binding: binding)
-                } else {
-                    handleChatMediaSessionReset(
-                        machineID: machineID,
-                        endpoint: endpoint,
-                        socket: UUID(),
-                        sessionId: row.sessionId,
-                        reason: .rotated,
-                        force: true
-                    )
-                }
-            }
-            if let machineKey {
-                scheduleChatMediaDiskOp { cache in
-                    await cache.removeConversation(machineKey: machineKey, sessionId: row.sessionId, keeping: binding)
-                }
-            }
+            guard let existing = chatMediaSessions[key], let oldBinding = existing.binding, oldBinding != binding else { continue }
+            dropSession(key: key, removeConversation: existing.machineKey.map { ($0, oldBinding) })
+            chatMediaRoutes[endpoint]?.client.bind(sessionId: row.sessionId, binding: binding)
         }
     }
 
-    /// Removes all in-memory and on-disk chat media for a forgotten machine (including unloaded sessions).
-    func forgetChatMediaForMachine(
-        machineIDs: Set<String>,
-        endpoints: [MachineEndpoint],
-        machineKeys: Set<Data>
-    ) {
-        var keysToWipe = machineKeys
+    func forgetChatMediaForMachine(machineIDs: Set<String>, endpoints: [MachineEndpoint], machineKeys: Set<Data>) {
+        var keys = machineKeys
         for endpoint in endpoints {
-            if let key = chatMediaRoutes[endpoint]?.authorityKey, key.count == 32 {
-                keysToWipe.insert(key)
-            }
-            loseChatMediaTransport(endpoint)
+            if let k = chatMediaRoutes[endpoint]?.authorityKey, k.count == 32 { keys.insert(k) }
+            if chatMediaEnabled { loseChatMediaTransport(endpoint) }
         }
         for key in Array(chatMediaSessions.keys) where machineIDs.contains(key.machineID) {
-            if let session = chatMediaSessions.removeValue(forKey: key) {
-                for timer in session.leaveTimers.values { timer.cancel() }
-            }
-            chatMediaSnapshots[key] = nil
+            chatMediaSessions.removeValue(forKey: key)?.close()
+            chatMediaSnapshots[key] = nil; chatMediaPreviewRevisions[key] = nil
         }
-        for id in machineIDs {
-            chatMediaPreviewCache.removeMachine(machineID: id)
-        }
-        for machineKey in keysToWipe {
-            scheduleChatMediaDiskOp { cache in
-                await cache.removeMachine(machineKey: machineKey)
-            }
+        machineIDs.forEach { chatMediaPreviewCache.removeMachine(machineID: $0) }
+        guard let cache = chatMediaCache ?? (chatMediaEnabled ? diskCacheIfEnabled() : nil) else { return }
+        for machineKey in keys {
+            cache.invalidateMachine(machineKey: machineKey)
+            scheduleDiskOp { await $0.removeMachine(machineKey: machineKey) }
         }
     }
 
-    /// Removes in-memory state when a single session is killed.
     func forgetChatMediaForSession(_ key: MachineSessionKey) {
-        if let session = chatMediaSessions.removeValue(forKey: key) {
-            for timer in session.leaveTimers.values { timer.cancel() }
-            chatMediaRoutes[session.endpoint]?.client.forgetSession(key.sessionID)
-        }
-        chatMediaSnapshots[key] = nil
-        chatMediaPreviewCache.removeSession(machineID: key.machineID, sessionID: key.sessionID)
+        guard chatMediaEnabled else { return }
+        if let session = chatMediaSessions[key] { chatMediaRoutes[session.endpoint]?.client.forgetSession(key.sessionID) }
+        dropSession(key: key, removeConversation: nil)
     }
 
     // MARK: - Protocol Callbacks
 
-    private func handleChatMediaItems(
-        machineID: String,
-        endpoint: MachineEndpoint,
-        socket: UUID,
-        sessionId: String,
-        update: ChatMediaBatchUpdate
-    ) {
+    private func handleItems(_ machineID: String, _ endpoint: MachineEndpoint, _ socket: UUID,
+                             _ sessionId: String, _ update: ChatMediaBatchUpdate) {
         guard chatMediaRoutes[endpoint]?.socket == socket else { return }
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-        var session = ensureChatMediaSession(key: key, endpoint: endpoint)
-        var frameRefs: [String] = []
-        frameRefs.reserveCapacity(update.items.count)
-
-        for item in update.items {
-            frameRefs.append(item.ref)
-            if var existing = session.entries[item.ref] {
-                existing.item = item
-                existing.rebuildState()
-                session.entries[item.ref] = existing
-            } else {
-                session.entries[item.ref] = ChatMediaEntry(item: item)
-            }
+        let session = ensureSession(key: key, endpoint: endpoint, socket: socket)
+        let frameRefs = update.items.map { item -> String in
+            if session.entries[item.ref] != nil { session.entries[item.ref]?.item = item }
+            else { session.entries[item.ref] = ChatMediaSession.Entry(item: item) }
+            return item.ref
         }
-
         switch update.kind {
         case .live:
-            var batch = session.liveBatch ?? ChatMediaLiveBatchState(baseLength: session.order.count)
+            var batch = session.liveBatch ?? (baseLength: session.order.count, refs: [])
             let prefix = Array(session.order.prefix(batch.baseLength))
-            var seen = Set(prefix)
-            seen.formUnion(batch.refs)
-            let fresh = frameRefs.filter { seen.insert($0).inserted }
-            batch.refs = fresh + batch.refs
+            var seen = Set(prefix).union(batch.refs)
+            batch.refs = frameRefs.filter { seen.insert($0).inserted } + batch.refs
             session.order = prefix + batch.refs
             if update.final {
                 if update.more {
-                    if batch.baseLength > 0, let oldest = batch.refs.first {
-                        session.olderBefore = oldest
-                    } else {
-                        session.hasMore = true
-                    }
+                    if batch.baseLength > 0, let oldest = batch.refs.first { session.olderBefore = oldest }
+                    else { session.hasMore = true }
                 }
                 session.liveBatch = nil
-            } else {
-                session.liveBatch = batch
-            }
+            } else { session.liveBatch = batch }
         case .list:
-            let insertAt = session.activeList.flatMap { session.order.firstIndex(of: $0.before) } ?? 0
-            let added = insertUniqueChatMediaRefs(&session, refs: frameRefs, at: insertAt)
-            if var list = session.activeList {
-                if let oldest = added.first {
-                    list.added += added.count
-                    list.before = oldest
-                    list.oldestAdded = oldest
-                }
+            if case .paging(let before, let isGap, var added, var oldestAdded) = session.listWork {
+                let fresh = insertUnique(session, refs: frameRefs, at: session.order.firstIndex(of: before) ?? 0)
+                if let first = fresh.first { added += fresh.count; oldestAdded = first }
                 if update.final {
-                    session.activeList = nil
-                    session.loadingMore = false
-                    session.moreError = false
-                    let goesOn = update.more && list.added != 0
-                    if list.isGap {
-                        session.olderBefore = goesOn ? list.oldestAdded : nil
-                    } else {
-                        session.hasMore = goesOn
-                    }
-                    if session.loadSettled {
-                        settleAllChatMediaEntries(&session)
-                    }
+                    session.listWork = .idle
+                    let goesOn = update.more && added != 0
+                    if isGap { session.olderBefore = goesOn ? oldestAdded : nil } else { session.hasMore = goesOn }
+                    if session.load.settled { settleAllEntries(session) }
                 } else {
-                    session.activeList = list
+                    session.listWork = .paging(before: oldestAdded ?? before, isGap: isGap, added: added, oldestAdded: oldestAdded)
                 }
-            } else if update.final {
-                session.loadingMore = false
-                session.moreError = false
-                session.hasMore = update.more && !added.isEmpty
-                if session.loadSettled {
-                    settleAllChatMediaEntries(&session)
+            } else {
+                let fresh = insertUnique(session, refs: frameRefs, at: 0)
+                if update.final {
+                    session.listWork = .idle; session.hasMore = update.more && !fresh.isEmpty
+                    if session.load.settled { settleAllEntries(session) }
                 }
             }
         case .load:
-            _ = insertUniqueChatMediaRefs(&session, refs: frameRefs, at: 0)
+            _ = insertUnique(session, refs: frameRefs, at: 0)
             if update.final {
                 session.hasMore = update.more
-                session.moreError = false
-                session.mediaFinalLoadId = update.requestId
-                if let req = update.requestId, session.transcriptDoneLoadId == req {
-                    finishChatMediaLoad(&session)
+                if case .retryingLoad(_, let timer) = session.listWork { timer.cancel(); session.listWork = .idle }
+                if let reqID = update.requestId {
+                    if session.load.requestId == nil { session.load.requestId = reqID }
+                    if session.load.requestId == reqID {
+                        session.load.mediaFinal = true
+                        if session.load.transcriptDone { finishLoad(session) }
+                    }
                 }
             }
         }
-
-        chatMediaSessions[key] = session
-        publishChatMediaSnapshot(for: key)
-        scheduleVisibleChatMedia(for: key)
+        publishSnapshot(for: key)
+        scheduleVisibleChatMedia(for: session)
     }
 
-    private func handleChatMediaLoadRefused(
-        machineID: String,
-        endpoint: MachineEndpoint,
-        socket: UUID,
-        sessionId: String,
-        requestId: String,
-        code: ChatMediaRefusalCode
-    ) {
+    private func handleLoadRefused(_ machineID: String, _ endpoint: MachineEndpoint, _ socket: UUID,
+                                   _ sessionId: String, _ requestId: String, _ code: ChatMediaRefusalCode) {
         guard chatMediaRoutes[endpoint]?.socket == socket else { return }
-        _ = requestId
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-        var session = ensureChatMediaSession(key: key, endpoint: endpoint)
-        session.loadingMore = false
+        let session = ensureSession(key: key, endpoint: endpoint, socket: socket)
+        if case .retryingLoad(_, let timer) = session.listWork { timer.cancel() }
         session.hasMore = code != .gone
-        session.moreError = code != .gone
-        chatMediaSessions[key] = session
-        publishChatMediaSnapshot(for: key)
+        session.listWork = code == .gone ? .idle : .error
+        _ = requestId
+        publishSnapshot(for: key)
     }
 
-    private func handleChatMediaListState(
-        machineID: String,
-        endpoint: MachineEndpoint,
-        socket: UUID,
-        sessionId: String,
-        progress: ChatMediaListProgress
-    ) {
+    private func handleListProgress(_ machineID: String, _ endpoint: MachineEndpoint, _ socket: UUID,
+                                    _ sessionId: String, _ progress: ChatMediaListProgress) {
         guard chatMediaRoutes[endpoint]?.socket == socket else { return }
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-        guard var session = chatMediaSessions[key], session.endpoint == endpoint else { return }
-        session.loadingMore = progress.loading
-        session.moreError = progress.error
-        if progress.gone {
-            if session.olderBefore == nil { session.hasMore = false }
-            session.olderBefore = nil
+        guard let session = chatMediaSessions[key], !session.closed, session.endpoint == endpoint else { return }
+        if progress.gone { if session.olderBefore == nil { session.hasMore = false }; session.olderBefore = nil }
+        if !progress.loading {
+            if case .retryingLoad(_, let timer) = session.listWork { timer.cancel() }
+            session.listWork = progress.error ? .error : .idle
         }
-        if !progress.loading { session.activeList = nil }
-        chatMediaSessions[key] = session
-        publishChatMediaSnapshot(for: key)
+        publishSnapshot(for: key)
     }
 
-    private func handleChatMediaFetchStatus(
-        machineID: String,
-        endpoint: MachineEndpoint,
-        socket: UUID,
-        sessionId: String,
-        ref: String,
-        phase: ChatMediaPhase
-    ) {
+    private func handleFetchStatus(_ machineID: String, _ endpoint: MachineEndpoint, _ socket: UUID,
+                                   _ sessionId: String, _ ref: String, _ phase: ChatMediaPhase) {
         guard chatMediaRoutes[endpoint]?.socket == socket else { return }
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-        guard var session = chatMediaSessions[key], session.endpoint == endpoint,
-              var entry = session.entries[ref]
-        else { return }
-
+        guard let session = chatMediaSessions[key], !session.closed, session.endpoint == endpoint,
+              var entry = session.entries[ref] else { return }
         switch phase {
-        case .ready:
-            return
         case .loading:
-            if entry.phase == .ready { return }
             entry.phase = .loading
             entry.loadingSince = entry.loadingSince ?? ProcessInfo.processInfo.systemUptime
         case .idle:
-            if entry.phase == .ready { return }
-            entry.phase = .idle
-            entry.loadingSince = nil
-        case .gone:
+            entry.phase = .idle; entry.loadingSince = nil
+        case .gone, .unsupported, .tooLarge, .failed:
             chatMediaPreviewCache.remove(machineID: key.machineID, sessionID: key.sessionID, ref: ref)
-            session.memoryFallback[ref] = nil
-            entry.decodeToken &+= 1
-            entry.phase = .gone
-            entry.loadingSince = nil
-            if let binding = session.binding,
-               let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: endpoint) {
-                scheduleChatMediaDiskOp { cache in
-                    await cache.remove(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref)
-                }
+            entry.phase = phase; entry.loadingSince = nil
+            session.bytesWaiters.removeValue(forKey: ref)?.forEach { $0.resume(returning: nil) }
+            if phase == .gone, let machineKey = session.machineKey, let binding = session.binding, let cache = diskCacheIfEnabled() {
+                cache.invalidateRef(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref)
+                scheduleDiskOp { await $0.remove(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref) }
             }
-        case .unsupported:
-            chatMediaPreviewCache.remove(machineID: key.machineID, sessionID: key.sessionID, ref: ref)
-            session.memoryFallback[ref] = nil
-            entry.decodeToken &+= 1
-            entry.phase = .unsupported
-            entry.loadingSince = nil
-        case .tooLarge:
-            chatMediaPreviewCache.remove(machineID: key.machineID, sessionID: key.sessionID, ref: ref)
-            session.memoryFallback[ref] = nil
-            entry.decodeToken &+= 1
-            entry.phase = .tooLarge
-            entry.loadingSince = nil
-        case .failed:
-            chatMediaPreviewCache.remove(machineID: key.machineID, sessionID: key.sessionID, ref: ref)
-            session.memoryFallback[ref] = nil
-            entry.decodeToken &+= 1
-            entry.phase = .failed
-            entry.loadingSince = nil
         }
-
-        entry.rebuildState()
         session.entries[ref] = entry
-        chatMediaSessions[key] = session
-        publishChatMediaSnapshot(for: key)
+        publishSnapshot(for: key)
     }
 
-    private func handleChatMediaFetched(
-        machineID: String,
-        endpoint: MachineEndpoint,
-        socket: UUID,
-        sessionId: String,
-        fetched: ChatMediaVerifiedImage
-    ) {
+    private func handleFetched(_ machineID: String, _ endpoint: MachineEndpoint, _ socket: UUID,
+                               _ sessionId: String, _ fetched: ChatMediaVerifiedImage) {
         guard chatMediaRoutes[endpoint]?.socket == socket else { return }
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-        guard var session = chatMediaSessions[key], session.endpoint == endpoint,
-              var entry = session.entries[fetched.ref]
-        else { return }
-
-        let token = entry.decodeToken &+ 1
-        entry.decodeToken = token
-        entry.phase = .ready
-        entry.width = fetched.width
-        entry.height = fetched.height
-        entry.mediaType = fetched.mediaType
-        entry.loadingSince = nil
-        entry.rebuildState()
+        guard let session = chatMediaSessions[key], !session.closed, session.endpoint == endpoint,
+              session.binding == fetched.binding, var entry = session.entries[fetched.ref] else { return }
+        entry.width = fetched.width; entry.height = fetched.height; entry.mediaType = fetched.mediaType
+        entry.phase = .idle; entry.loadingSince = nil
         session.entries[fetched.ref] = entry
-        // Keep verified bytes in memory immediately so full-disk fallback and immediate reads work without waiting for disk.
-        session.memoryFallback[fetched.ref] = fetched.bytes
-        chatMediaSessions[key] = session
-
-        chatMediaPreviewCache.store(
-            fetched.preview,
-            machineID: key.machineID,
-            sessionID: key.sessionID,
-            ref: fetched.ref
-        )
-        publishChatMediaSnapshot(for: key)
-
-        // Persist to disk in the background without blocking display or the next fetch.
-        guard let binding = session.binding,
-              let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: endpoint)
-        else { return }
+        chatMediaPreviewCache.store(fetched.preview, machineID: key.machineID, sessionID: key.sessionID, ref: fetched.ref)
+        chatMediaPreviewRevisions[key] = (chatMediaPreviewRevisions[key] ?? 0) &+ 1
+        publishSnapshot(for: key)
+        session.bytesWaiters.removeValue(forKey: fetched.ref)?.forEach { $0.resume(returning: fetched.bytes) }
+        guard let machineKey = session.machineKey, let binding = session.binding, let ticket = session.writeTicket else { return }
         let protected = currentProtectedDiskItems()
-        let bytes = fetched.bytes
-        let mediaType = fetched.mediaType
-        let width = fetched.width
-        let height = fetched.height
-        let digest = fetched.digest
-        let ref = fetched.ref
-
-        scheduleChatMediaDiskOp { [weak self] cache in
-            let stored = await cache.store(
-                machineKey: machineKey,
-                sessionId: key.sessionID,
-                binding: binding,
-                ref: ref,
-                bytes: bytes,
-                mediaType: mediaType,
-                width: width,
-                height: height,
-                digest: digest,
-                protectedItems: protected
+        scheduleDiskOp { cache in
+            _ = await cache.store(
+                machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: fetched.ref,
+                bytes: fetched.bytes, mediaType: fetched.mediaType, digest: fetched.digest,
+                ticket: ticket, protectedItems: protected
             )
-            guard stored else { return }
-            await MainActor.run {
-                guard let self,
-                      var current = self.chatMediaSessions[key],
-                      current.entries[ref]?.decodeToken == token
-                else { return }
-                current.memoryFallback[ref] = nil
-                self.chatMediaSessions[key] = current
-            }
         }
     }
 
-    private func handleChatMediaSessionReset(
-        machineID: String,
-        endpoint: MachineEndpoint,
-        socket: UUID,
-        sessionId: String,
-        reason: ChatMediaSessionResetReason,
-        force: Bool = false
-    ) {
-        guard force || chatMediaRoutes[endpoint]?.socket == socket else { return }
+    private func handleSessionReset(_ machineID: String, _ endpoint: MachineEndpoint, _ socket: UUID,
+                                    _ sessionId: String, _ reason: ChatMediaSessionResetReason) {
+        guard chatMediaRoutes[endpoint]?.socket == socket else { return }
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionId)
-        if let session = chatMediaSessions.removeValue(forKey: key) {
-            for timer in session.leaveTimers.values { timer.cancel() }
-            if reason == .rotated,
-               let machineKey = chatMediaMachineKey(for: machineID, endpoint: endpoint) {
-                let keep = chatMediaRoutes[endpoint]?.sessionBindings[sessionId]
-                scheduleChatMediaDiskOp { cache in
-                    await cache.removeConversation(machineKey: machineKey, sessionId: sessionId, keeping: keep)
-                }
-            }
-        }
-        chatMediaSnapshots[key] = nil
-        chatMediaPreviewCache.removeSession(machineID: key.machineID, sessionID: key.sessionID)
+        let removeConv: (Data, ChatMediaBinding)? = (reason == .rotated)
+            ? chatMediaSessions[key].flatMap { s in s.machineKey.flatMap { k in s.binding.map { (k, $0) } } } : nil
+        dropSession(key: key, removeConversation: removeConv)
     }
 
-    // MARK: - Internal Helpers
+    // MARK: - Helpers
 
-    private func ensureChatMediaSession(key: MachineSessionKey, endpoint: MachineEndpoint) -> ChatMediaSessionState {
-        if var existing = chatMediaSessions[key] {
-            existing.endpoint = endpoint
-            if existing.binding == nil {
-                existing.binding = chatMediaRoutes[endpoint]?.sessionBindings[key.sessionID]
-            }
+    private func ensureSession(key: MachineSessionKey, endpoint: MachineEndpoint, socket: UUID) -> ChatMediaSession {
+        let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: endpoint)
+        let binding = chatMediaRoutes[endpoint]?.client.binding(for: key.sessionID)
+        if let existing = chatMediaSessions[key],
+           existing.matches(machineKey: machineKey, endpoint: endpoint, socket: socket, binding: binding) {
             return existing
         }
-        var created = ChatMediaSessionState(key: key, endpoint: endpoint)
-        created.binding = chatMediaRoutes[endpoint]?.sessionBindings[key.sessionID]
-        chatMediaSessions[key] = created
-        return created
+        let old = chatMediaSessions[key]
+        let rotated = old?.binding != nil && old?.binding != binding
+        return replaceSession(
+            key: key, old: old, removeOldConversation: rotated,
+            newMachineKey: machineKey, newEndpoint: endpoint, newSocket: socket, newBinding: binding,
+            preserveItems: !rotated && old?.machineKey == machineKey && (old?.binding == nil || old?.binding == binding)
+        )
     }
 
-    private func insertUniqueChatMediaRefs(
-        _ session: inout ChatMediaSessionState,
-        refs: [String],
-        at index: Int
-    ) -> [String] {
-        var existing = Set(session.order)
-        let fresh = refs.filter { existing.insert($0).inserted }
-        guard !fresh.isEmpty else { return [] }
-        let clamped = max(0, min(index, session.order.count))
-        session.order.insert(contentsOf: fresh, at: clamped)
+    @discardableResult
+    private func replaceSession(
+        key: MachineSessionKey, old: ChatMediaSession?, removeOldConversation: Bool,
+        newMachineKey: Data?, newEndpoint: MachineEndpoint, newSocket: UUID,
+        newBinding: ChatMediaBinding?, preserveItems: Bool
+    ) -> ChatMediaSession {
+        if let old {
+            if removeOldConversation, let k = old.machineKey, let b = old.binding, let cache = diskCacheIfEnabled() {
+                cache.invalidateConversation(machineKey: k, sessionId: key.sessionID, binding: b)
+                scheduleDiskOp { await $0.removeConversation(machineKey: k, sessionId: key.sessionID, binding: b) }
+            }
+            if !preserveItems { chatMediaPreviewCache.removeSession(machineID: key.machineID, sessionID: key.sessionID) }
+            old.close()
+        }
+        let ticket = (newMachineKey != nil && newBinding != nil)
+            ? diskCacheIfEnabled()?.issueTicket(machineKey: newMachineKey!, sessionId: key.sessionID, binding: newBinding!) : nil
+        let fresh = ChatMediaSession(key: key, machineKey: newMachineKey, endpoint: newEndpoint,
+                                     socket: newSocket, binding: newBinding, writeTicket: ticket)
+        if let old, preserveItems {
+            fresh.order = old.order; fresh.entries = old.entries; fresh.hasMore = old.hasMore
+            fresh.olderBefore = old.olderBefore; fresh.load = old.load
+            fresh.visible = old.visible; fresh.openRef = old.openRef
+        }
+        chatMediaSessions[key] = fresh
+        publishSnapshot(for: key)
         return fresh
     }
 
-    private func finishChatMediaLoad(_ session: inout ChatMediaSessionState) {
-        session.loadSettled = true
-        session.requireVisibleEntry = false
-        settleAllChatMediaEntries(&session)
-    }
-
-    private func settleAllChatMediaEntries(_ session: inout ChatMediaSessionState) {
-        for ref in session.entries.keys {
-            if var entry = session.entries[ref], !entry.anchorSettled {
-                entry.anchorSettled = true
-                entry.rebuildState()
-                session.entries[ref] = entry
-            }
+    private func dropSession(key: MachineSessionKey, removeConversation: (Data, ChatMediaBinding)?) {
+        if let (machineKey, binding) = removeConversation, let cache = diskCacheIfEnabled() {
+            cache.invalidateConversation(machineKey: machineKey, sessionId: key.sessionID, binding: binding)
+            scheduleDiskOp { await $0.removeConversation(machineKey: machineKey, sessionId: key.sessionID, binding: binding) }
         }
+        chatMediaSessions.removeValue(forKey: key)?.close()
+        chatMediaSnapshots[key] = nil
+        chatMediaPreviewRevisions[key] = nil
+        chatMediaPreviewCache.removeSession(machineID: key.machineID, sessionID: key.sessionID)
     }
 
-    private func scheduleVisibleChatMedia(for key: MachineSessionKey) {
-        guard chatMediaEager, let session = chatMediaSessions[key] else { return }
-        for ref in session.visible {
-            requestChatMediaIfIdle(key: key, ref: ref, priority: false)
+    private func ensurePreviewOrFetch(session: ChatMediaSession, ref: String, priority: Bool, allowFailed: Bool) {
+        let key = session.key
+        guard !session.closed, let entry = session.entries[ref], !entry.phase.isFinalRefusal,
+              entry.phase != .loading, entry.phase != .failed || allowFailed else { return }
+        if chatMediaPreviewCache.preview(machineID: key.machineID, sessionID: key.sessionID, ref: ref) != nil {
+            touchOnDisk(session: session, ref: ref); return
         }
-    }
-
-    private func scheduleOpenChatMedia(for key: MachineSessionKey) {
-        guard let session = chatMediaSessions[key],
-              let openRef = session.openRef,
-              session.openAutoFetchedEpoch != session.connectionEpoch,
-              let entry = session.entries[openRef],
-              entry.phase == .idle
-        else { return }
-        chatMediaSessions[key]?.openAutoFetchedEpoch = session.connectionEpoch
-        requestChatMediaIfIdle(key: key, ref: openRef, priority: true)
-    }
-
-    private func requestChatMediaIfIdle(key: MachineSessionKey, ref: String, priority: Bool) {
-        requestChatMediaAfterDiskCheck(key: key, ref: ref, priority: priority, allowFailed: false)
-    }
-
-    private func requestChatMediaAfterDiskCheck(
-        key: MachineSessionKey,
-        ref: String,
-        priority: Bool,
-        allowFailed: Bool
-    ) {
-        guard var session = chatMediaSessions[key],
-              let entry = session.entries[ref]
-        else { return }
-        if entry.phase != .idle && !(allowFailed && entry.phase == .failed) { return }
-        guard !session.diskLookupInFlight.contains(ref) else { return }
-
-        let endpoint = session.endpoint
-        let orderIndex = session.order.firstIndex(of: ref) ?? 0
-
-        // Check protected disk cache off the main actor before touching the wire.
-        if let binding = session.binding,
-           let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: endpoint),
-           let cache = activeChatMediaCache {
-            session.diskLookupInFlight.insert(ref)
-            let token = entry.decodeToken
-            chatMediaSessions[key] = session
-
+        guard !session.diskLookups.contains(ref) else { return }
+        if let cache = diskCacheIfEnabled(), let machineKey = session.machineKey, let binding = session.binding {
+            session.diskLookups.insert(ref)
             Task { [weak self] in
-                let loaded = await cache.load(
-                    machineKey: machineKey,
-                    sessionId: key.sessionID,
-                    binding: binding,
-                    ref: ref
-                )
+                let loaded = await cache.loadPreview(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref)
                 await MainActor.run {
-                    guard let self, var current = self.chatMediaSessions[key] else { return }
-                    current.diskLookupInFlight.remove(ref)
-                    guard var currentEntry = current.entries[ref],
-                          currentEntry.decodeToken == token,
-                          (currentEntry.phase == .idle || (allowFailed && currentEntry.phase == .failed))
-                    else {
-                        self.chatMediaSessions[key] = current
-                        return
-                    }
+                    guard let self, !session.closed, self.chatMediaSessions[key] === session else { return }
+                    session.diskLookups.remove(ref)
                     if let loaded {
-                        currentEntry.phase = .ready
-                        currentEntry.width = loaded.width
-                        currentEntry.height = loaded.height
-                        currentEntry.mediaType = loaded.mediaType
-                        currentEntry.loadingSince = nil
-                        currentEntry.rebuildState()
-                        current.entries[ref] = currentEntry
-                        self.chatMediaSessions[key] = current
-                        self.chatMediaPreviewCache.store(
-                            loaded.preview,
-                            machineID: key.machineID,
-                            sessionID: key.sessionID,
-                            ref: ref
-                        )
-                        self.publishChatMediaSnapshot(for: key)
+                        self.chatMediaPreviewCache.store(loaded.preview, machineID: key.machineID, sessionID: key.sessionID, ref: ref)
+                        if var cur = session.entries[ref] {
+                            cur.width = loaded.width; cur.height = loaded.height; cur.mediaType = loaded.mediaType
+                            cur.phase = .idle; cur.loadingSince = nil
+                            session.entries[ref] = cur
+                        }
+                        self.chatMediaPreviewRevisions[key] = (self.chatMediaPreviewRevisions[key] ?? 0) &+ 1
+                        self.publishSnapshot(for: key)
                         return
                     }
-                    self.chatMediaSessions[key] = current
-                    // Still wanted? Ask the client to fetch from the machine.
-                    let stillWanted = priority || current.openRef == ref
-                        || (self.chatMediaEager && current.visible.contains(ref))
-                    guard stillWanted, let client = self.chatMediaRoutes[current.endpoint]?.client else { return }
-                    let currentOrder = current.order.firstIndex(of: ref) ?? orderIndex
-                    client.requestFetch(
-                        sessionId: key.sessionID,
-                        ref: ref,
-                        priority: priority || current.openRef == ref,
-                        order: currentOrder
-                    )
+                    let wanted = priority || session.openRef == ref || (self.chatMediaEager && session.visible.contains(ref))
+                    guard wanted, let client = self.chatMediaRoutes[session.endpoint]?.client else { return }
+                    client.requestFetch(sessionId: key.sessionID, ref: ref,
+                                        priority: priority || session.openRef == ref, order: session.order.firstIndex(of: ref) ?? 0)
                 }
             }
             return
         }
-
-        guard let client = chatMediaRoutes[endpoint]?.client else { return }
-        client.requestFetch(
-            sessionId: key.sessionID,
-            ref: ref,
-            priority: priority || session.openRef == ref,
-            order: orderIndex
+        chatMediaRoutes[session.endpoint]?.client.requestFetch(
+            sessionId: key.sessionID, ref: ref, priority: priority || session.openRef == ref, order: session.order.firstIndex(of: ref) ?? 0
         )
     }
 
-    private func touchChatMediaOnDisk(key: MachineSessionKey, ref: String) {
-        guard let session = chatMediaSessions[key],
-              let binding = session.binding,
-              let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: session.endpoint)
-        else { return }
-        scheduleChatMediaDiskOp { cache in
-            await cache.touch(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref)
-        }
+    private func scheduleVisibleChatMedia(for session: ChatMediaSession) {
+        guard chatMediaEager, !session.closed else { return }
+        for ref in session.visible { ensurePreviewOrFetch(session: session, ref: ref, priority: false, allowFailed: false) }
     }
 
-    private func trimChatMediaDiskInBackground() {
-        let protected = currentProtectedDiskItems()
-        scheduleChatMediaDiskOp { cache in
-            await cache.trim(protectedItems: protected)
-        }
+    private func insertUnique(_ session: ChatMediaSession, refs: [String], at index: Int) -> [String] {
+        var existing = Set(session.order)
+        let fresh = refs.filter { existing.insert($0).inserted }
+        guard !fresh.isEmpty else { return [] }
+        session.order.insert(contentsOf: fresh, at: max(0, min(index, session.order.count)))
+        return fresh
+    }
+
+    private func finishLoad(_ session: ChatMediaSession) {
+        session.load.settled = true; session.load.requireVisibleEntry = false; settleAllEntries(session)
+    }
+
+    private func settleAllEntries(_ session: ChatMediaSession) {
+        for ref in session.entries.keys { session.entries[ref]?.anchorSettled = true }
+    }
+
+    private func touchOnDisk(session: ChatMediaSession, ref: String) {
+        guard let machineKey = session.machineKey, let binding = session.binding else { return }
+        scheduleDiskOp { await $0.touch(machineKey: machineKey, sessionId: session.key.sessionID, binding: binding, ref: ref) }
     }
 
     private func currentProtectedDiskItems() -> Set<ChatMediaDiskCache.ProtectedItem> {
         var result: Set<ChatMediaDiskCache.ProtectedItem> = []
-        for (key, session) in chatMediaSessions {
-            guard let binding = session.binding,
-                  let machineKey = chatMediaMachineKey(for: key.machineID, endpoint: session.endpoint)
-            else { continue }
-            for ref in session.visible {
-                result.insert(.init(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: ref))
-            }
-            if let openRef = session.openRef {
-                result.insert(.init(machineKey: machineKey, sessionId: key.sessionID, binding: binding, ref: openRef))
-            }
+        for (key, session) in chatMediaSessions where !session.closed {
+            guard let k = session.machineKey, let b = session.binding else { continue }
+            for ref in session.visible { result.insert(.init(machineKey: k, sessionId: key.sessionID, binding: b, ref: ref)) }
+            if let open = session.openRef { result.insert(.init(machineKey: k, sessionId: key.sessionID, binding: b, ref: open)) }
         }
         return result
     }
 
-    private func scheduleChatMediaDiskOp(_ operation: @escaping @Sendable (ChatMediaDiskCache) async -> Void) {
-        guard let cache = activeChatMediaCache else { return }
+    private func scheduleDiskOp(_ op: @escaping @Sendable (ChatMediaDiskCache) async -> Void) {
+        guard let cache = chatMediaCache ?? diskCacheIfEnabled() else { return }
         chatMediaPendingDiskOps += 1
         Task { [weak self] in
-            await operation(cache)
+            await op(cache)
             await MainActor.run {
                 guard let self else { return }
                 self.chatMediaPendingDiskOps = max(0, self.chatMediaPendingDiskOps - 1)
                 if self.chatMediaPendingDiskOps == 0, !self.chatMediaDiskDrainWaiters.isEmpty {
-                    let waiters = self.chatMediaDiskDrainWaiters
-                    self.chatMediaDiskDrainWaiters.removeAll()
-                    for waiter in waiters { waiter.resume() }
+                    let waiters = self.chatMediaDiskDrainWaiters; self.chatMediaDiskDrainWaiters.removeAll()
+                    waiters.forEach { $0.resume() }
                 }
             }
         }
     }
 
-    private func publishChatMediaSnapshot(for key: MachineSessionKey) {
-        guard let session = chatMediaSessions[key] else {
-            chatMediaSnapshots[key] = nil
+    private func publishSnapshot(for key: MachineSessionKey, allowClosed: Bool = false) {
+        guard let session = chatMediaSessions[key], allowClosed || !session.closed else {
+            if chatMediaSnapshots[key] != nil { chatMediaSnapshots[key] = nil }
             return
         }
-        let items = session.order.compactMap { session.entries[$0]?.state }
+        let items = session.order.compactMap { session.entries[$0]?.view() }
         let hasMore = session.hasMore || session.olderBefore != nil
-        if items.isEmpty && !hasMore && !session.loadingMore {
-            chatMediaSnapshots[key] = nil
-        } else {
-            chatMediaSnapshots[key] = SessionChatMediaSnapshot(
-                sessionId: key.sessionID,
-                items: items,
-                hasMore: hasMore,
-                hasOlderAtStart: session.hasMore,
-                gapBeforeRef: session.olderBefore,
-                loadingMore: session.loadingMore,
-                moreError: session.moreError,
-                requireVisibleEntry: session.requireVisibleEntry
+        let next: SessionChatMediaSnapshot? = (items.isEmpty && !hasMore && !session.listWork.isLoading) ? nil :
+            SessionChatMediaSnapshot(
+                sessionId: key.sessionID, items: items, hasMore: hasMore, hasOlderAtStart: session.hasMore,
+                gapBeforeRef: session.olderBefore, loadingMore: session.listWork.isLoading,
+                moreError: session.listWork.isError, requireVisibleEntry: session.load.requireVisibleEntry
             )
-        }
+        if chatMediaSnapshots[key] != next { chatMediaSnapshots[key] = next }
     }
 
     func chatMediaMachineKey(for machineID: String, endpoint: MachineEndpoint?) -> Data? {
-        if let endpoint, let key = chatMediaRoutes[endpoint]?.authorityKey, key.count == 32 {
-            return key
-        }
-        if let endpoint, let pin = endpoint.relayPin,
-           let key = try? RelayCrypto.unb64(pin.machinePublicKey), key.count == 32 {
-            return key
-        }
-        if let machine = machine(withIdentifier: machineID) {
-            if let encoded = machine.durableMachinePublicKey,
-               let key = try? RelayCrypto.unb64(encoded), key.count == 32 {
-                return key
-            }
-            for route in machine.routingRoutes {
-                if let pin = route.relayPin,
-                   let key = try? RelayCrypto.unb64(pin.machinePublicKey), key.count == 32 {
-                    return key
-                }
-                if let expected = route.expectedPublicKey,
-                   let key = Data(base64Encoded: expected), key.count == 32 {
-                    return key
-                }
-            }
+        if let endpoint, let k = chatMediaRoutes[endpoint]?.authorityKey, k.count == 32 { return k }
+        if let endpoint, let pin = endpoint.relayPin, let k = try? RelayCrypto.unb64(pin.machinePublicKey), k.count == 32 { return k }
+        guard let machine = machine(withIdentifier: machineID) else { return nil }
+        if let enc = machine.durableMachinePublicKey, let k = try? RelayCrypto.unb64(enc), k.count == 32 { return k }
+        for route in machine.routingRoutes {
+            if let pin = route.relayPin, let k = try? RelayCrypto.unb64(pin.machinePublicKey), k.count == 32 { return k }
+            if let exp = route.expectedPublicKey, let k = Data(base64Encoded: exp), k.count == 32 { return k }
         }
         return nil
     }
@@ -1319,26 +887,13 @@ extension MachineStore {
     func knownChatMediaMachineKeys() -> Set<Data> {
         var keys: Set<Data> = []
         for machine in machines {
-            if let encoded = machine.durableMachinePublicKey,
-               let key = try? RelayCrypto.unb64(encoded), key.count == 32 {
-                keys.insert(key)
-            }
+            if let enc = machine.durableMachinePublicKey, let k = try? RelayCrypto.unb64(enc), k.count == 32 { keys.insert(k) }
             for route in machine.routingRoutes {
-                if let pin = route.relayPin,
-                   let key = try? RelayCrypto.unb64(pin.machinePublicKey), key.count == 32 {
-                    keys.insert(key)
-                }
-                if let expected = route.expectedPublicKey,
-                   let key = Data(base64Encoded: expected), key.count == 32 {
-                    keys.insert(key)
-                }
+                if let pin = route.relayPin, let k = try? RelayCrypto.unb64(pin.machinePublicKey), k.count == 32 { keys.insert(k) }
+                if let exp = route.expectedPublicKey, let k = Data(base64Encoded: exp), k.count == 32 { keys.insert(k) }
             }
         }
-        for route in chatMediaRoutes.values {
-            if let key = route.authorityKey, key.count == 32 {
-                keys.insert(key)
-            }
-        }
+        for route in chatMediaRoutes.values { if let k = route.authorityKey, k.count == 32 { keys.insert(k) } }
         return keys
     }
 }

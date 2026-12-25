@@ -313,7 +313,7 @@ extension MachineStore {
         let socket = state.controller.generation
         let origin = OutgoingOrigin(endpoint: endpoint, connection: state.connection, socket: socket)
         var requestID: String?
-        let priorityToken = beginChatMediaPriority(for: endpoint)
+        let priorityActive = beginChatMediaPriority(for: endpoint)
         let refusal = state.controller.submit(content, in: structuredChatContext(for: key, on: endpoint),
                                                timeout: structuredChatTimeout) { request in
             requestID = request.header.id
@@ -321,7 +321,7 @@ extension MachineStore {
                                  scope: scope, relayAwaitsAcceptance: false, delivery: .structuredPending)
         } send: { [weak self] submission in
             let result = await connection.sendStructuredChat(submission, generation: socket)
-            await self?.endChatMediaPriority(for: endpoint, token: priorityToken)
+            await self?.endChatMediaPriority(for: endpoint, active: priorityActive)
             if result == .deviceKeyUnproven {
                 await self?.refuseStructuredChat(submission.request.header.id, in: groupID, origin: origin, .deviceKeyUnproven)
             }
@@ -332,7 +332,7 @@ extension MachineStore {
             if case .accepted = outcome { self?.reconcileAcceptedOutgoing(for: key) }
         }
         if let refusal {
-            endChatMediaPriority(for: endpoint, token: priorityToken)
+            endChatMediaPriority(for: endpoint, active: priorityActive)
             let reason = switch refusal {
             case .malformed: "Enter nonblank Codex chat text of at most 16 KiB without null characters."
             case .busy: "A Codex message is still awaiting a result."
@@ -446,8 +446,8 @@ extension MachineStore {
         // direct WSS Claude child binding, and expiry right before the socket write. Returning
         // true transfers draft ownership to this retained row; it is not an acceptance claim and
         // never triggers a retry.
-        let priorityToken = beginChatMediaPriority(for: endpoint)
-        defer { endChatMediaPriority(for: endpoint, token: priorityToken) }
+        let priorityActive = beginChatMediaPriority(for: endpoint)
+        defer { endChatMediaPriority(for: endpoint, active: priorityActive) }
         let sendResult = await connection.sendChat(message, origin: chat.socket, imageSendPermit: imageSendPermit)
         finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: sendResult)
         return recordOutgoingSendResult(sendResult, groupID: groupID, messageID: message.id, origin: origin)

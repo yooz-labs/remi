@@ -231,6 +231,10 @@ extension MachineStore {
             else { machines[index].appendPairingHint(hint) }
         }
         machines[index].preserveNavigationID(navigationID)
+        if let previous = machines[index].durableMachinePublicKey.flatMap({ try? RelayCrypto.unb64($0) }),
+           previous != authority {
+            forgetChatMediaForMachine(machineIDs: [machines[index].id], endpoints: [], machineKeys: [previous])
+        }
         machines[index].bindAuthenticatedPublicKey(authority)
         machines[index].activate(endpoint)
         let generation = UUID()
@@ -311,6 +315,7 @@ extension MachineStore {
         let endpoints = parentByConnection.compactMap { connection, parent in
             configuredRoutes.contains(where: { $0.id == parent.id }) ? connection : nil
         }
+        let activeChatMediaKeys = Set(endpoints.compactMap { chatMediaRoutes[$0]?.authorityKey }.filter { $0.count == 32 })
         for child in endpoints {
             if let generation = connectionGenerations[child] {
                 for key in outgoingByGroup.keys {
@@ -387,7 +392,7 @@ extension MachineStore {
         for route in endpoints {
             helloAcksByEndpoint[route] = nil
         }
-        var chatMediaKeysToWipe: Set<Data> = []
+        var chatMediaKeysToWipe = activeChatMediaKeys
         if let encoded = removedMachine?.durableMachinePublicKey,
            let key = try? RelayCrypto.unb64(encoded), key.count == 32 {
             chatMediaKeysToWipe.insert(key)

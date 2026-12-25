@@ -296,7 +296,7 @@ extension MachineStore {
         /// The draft as this message left it: still holding the text, or emptied once it was taken.
         var left = intent.revision
         var taken = false
-        let priorityToken = beginChatMediaPriority(for: endpoint)
+        let priorityActive = beginChatMediaPriority(for: endpoint)
         let refusal = controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
                                         binding: binding, timeout: composerTimeout) { request in
             requestID = request.header.id
@@ -304,7 +304,7 @@ extension MachineStore {
                                  scope: scope, relayAwaitsAcceptance: false, delivery: .composerPending, hasImage: image != nil)
         } send: { [weak self] submission in
             let result = await connection.sendComposer(submission, socket: socket)
-            await self?.endChatMediaPriority(for: endpoint, token: priorityToken)
+            await self?.endChatMediaPriority(for: endpoint, active: priorityActive)
             return result
         } settled: { [weak self] settlement in
             guard let self else { return }
@@ -325,7 +325,7 @@ extension MachineStore {
             // The list names the conversation of now, for the next explicit send.
             if refusal == .refused(.bindingChanged) { self.requestSessions(from: endpoint) }
         }
-        if refusal != nil { endChatMediaPriority(for: endpoint, token: priorityToken) }
+        if refusal != nil { endChatMediaPriority(for: endpoint, active: priorityActive) }
         return refusal
     }
 

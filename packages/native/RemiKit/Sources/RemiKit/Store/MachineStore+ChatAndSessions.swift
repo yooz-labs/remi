@@ -111,9 +111,7 @@ extension MachineStore {
             transcriptLoadedOn[key] = generation
         }
         transcriptsLoading.remove(key)
-        if completed {
-            noteChatMediaTranscriptLoadComplete(key: key, requestID: completedRequestID)
-        }
+        noteChatMediaTranscriptLoadFinished(key: key, requestID: completedRequestID, completed: completed)
     }
 
     /// Whether the key is a session of its machine's own daemon (listed with source "daemon").

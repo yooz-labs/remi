@@ -89,8 +89,11 @@ extension MachineStore {
         }
         if !secureConflicts.isEmpty {
             secureProfileIssue = secureConflictIssue
-        } else if secureSaveDirty || secureProfileRecords != snapshot.profiles {
-            persistSecureProfiles()
+        } else {
+            if secureSaveDirty || secureProfileRecords != snapshot.profiles {
+                persistSecureProfiles()
+            }
+            pruneChatMediaAfterProfileLoad()
         }
     }
 

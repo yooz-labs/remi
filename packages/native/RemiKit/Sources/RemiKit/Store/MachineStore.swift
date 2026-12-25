@@ -153,19 +153,22 @@ public final class MachineStore {
 
     /// Observable snapshots of announced chat media per session (ADR 0054).
     public internal(set) var chatMediaSnapshots: [MachineSessionKey: SessionChatMediaSnapshot] = [:]
-    @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRouteState] = [:]
-    @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSessionState] = [:]
+    /// Bumps when a preview image is stored in `NSCache` for a session so views re-read it.
+    public internal(set) var chatMediaPreviewRevisions: [MachineSessionKey: UInt64] = [:]
+    @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRoute] = [:]
+    @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSession] = [:]
     @ObservationIgnored var chatMediaCache: ChatMediaDiskCache?
     @ObservationIgnored var chatMediaPreviewCache = ChatMediaPreviewCache()
     @ObservationIgnored var chatMediaLog: ChatMediaLogSink?
     @ObservationIgnored var chatMediaEager = true
     @ObservationIgnored var chatMediaLeaveGrace: Duration = .milliseconds(300)
-    @ObservationIgnored var chatMediaPriorityReleases: [MachineEndpoint: [UUID: @MainActor () -> Void]] = [:]
+    @ObservationIgnored var chatMediaRetryTimeout: Duration = .seconds(15)
+    @ObservationIgnored var chatMediaStartupPruned = false
     @ObservationIgnored var chatMediaPendingDiskOps = 0
     @ObservationIgnored var chatMediaDiskDrainWaiters: [CheckedContinuation<Void, Never>] = []
     #if DEBUG
     @ObservationIgnored var ownedChatMediaEnabled: Bool?
-    @ObservationIgnored var ownedChatMediaSend: (@MainActor (MachineEndpoint, ChatMediaMessage) -> Bool)?
+    @ObservationIgnored var ownedChatMediaSend: (@MainActor (MachineEndpoint, ChatMediaMessage, @escaping @Sendable () -> Bool) async -> ChatMediaSendOutcome)?
     #endif
 
     /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
@@ -944,6 +947,8 @@ public final class MachineStore {
             )
         case .chatMedia(let message, let socket):
             receiveChatMedia(message, on: endpoint, socket: socket)
+        case .sessionRotated(let message):
+            handleChatMediaSessionRotated(message, on: endpoint, machineID: machines[index].id)
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
@@ -1077,7 +1082,13 @@ public final class MachineStore {
                 retireChildrenWithOldAuthority(parent: parent, key: nil,
                     parentEpoch: directParentHelloFences[parent]?.snapshot().0, machineIndex: index)
             }
-            if let authority { machines[index].bindAuthenticatedPublicKey(authority) }
+            if let authority {
+                if let previous = machines[index].durableMachinePublicKey.flatMap({ try? RelayCrypto.unb64($0) }),
+                   previous != authority {
+                    forgetChatMediaForMachine(machineIDs: [machines[index].id], endpoints: [], machineKeys: [previous])
+                }
+                machines[index].bindAuthenticatedPublicKey(authority)
+            }
             outgoingAuthenticatedAuthorities[machines[index].pairingLifetime] = authority
             _ = ensureOutgoingScope(for: machines[index])
             publishPolicy(machineIndex: index)
@@ -1446,6 +1457,7 @@ public final class MachineStore {
                 }
             }
         case .error(let error, let socket):
+            noteChatMediaError(error, on: endpoint)
             if let route = currentUsageRoute(), receiveProfileUsageError(error, on: route) { return }
             if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }
             // The attached session ended under this socket (M2).

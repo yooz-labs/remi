@@ -762,11 +762,11 @@ extension MachineStore {
             }
         }
         let route = routeBySession[key]
-        let priorityToken = route.flatMap { beginChatMediaPriority(for: $0) }
+        let priorityActive = route.map { beginChatMediaPriority(for: $0) } ?? false
         Task {
             defer {
-                if let route, let priorityToken {
-                    self.endChatMediaPriority(for: route, token: priorityToken)
+                if let route {
+                    self.endChatMediaPriority(for: route, active: priorityActive)
                 }
             }
             do { try await connection.send(response) }
@@ -812,8 +812,8 @@ extension MachineStore {
                 throw CancellationError()
             }
         }
-        let priorityToken = beginChatMediaPriority(for: route)
-        defer { endChatMediaPriority(for: route, token: priorityToken) }
+        let priorityActive = beginChatMediaPriority(for: route)
+        defer { endChatMediaPriority(for: route, active: priorityActive) }
         return await withTaskCancellationHandler {
             var attempted = false
             do {
