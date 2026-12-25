@@ -90,6 +90,28 @@ describe('profile usage transactions', () => {
     expect(first.read('work').codex).toBeUndefined();
   });
 
+  test('a later reset alone drops the percentage of the period before', () => {
+    const store = new UsageStore(scratch());
+    const read = () => store.read('work').codex?.primary;
+    store.mergeCodexRead('work', 0, 10, 'a'.repeat(64), {
+      primary: {
+        usedPercent: { value: 96, observedAt: 10 },
+        resetsAt: { value: 100, observedAt: 10 },
+      },
+    });
+    store.mergeCodexUpdate('work', 0, { primary: { resetsAt: { value: 100, observedAt: 11 } } });
+    expect(read()?.usedPercent?.value).toBe(96);
+    store.mergeCodexUpdate('work', 0, { primary: { resetsAt: { value: 200, observedAt: 12 } } });
+    expect(read()).toEqual({ resetsAt: { value: 200, observedAt: 12 } });
+    store.mergeCodexUpdate('work', 0, {
+      primary: {
+        usedPercent: { value: 3, observedAt: 13 },
+        resetsAt: { value: 300, observedAt: 13 },
+      },
+    });
+    expect(read()?.usedPercent?.value).toBe(3);
+  });
+
   test('two processes merge independent fields without lost writes', async () => {
     const home = scratch();
     const store = new UsageStore(home);

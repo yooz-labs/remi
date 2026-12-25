@@ -289,6 +289,16 @@ function mergeWindow(
     const previous = old?.[name];
     if (next && (!previous || next.observedAt > previous.observedAt)) merged[name] = next;
   }
+  // A later reset starts a new period, and an older percentage is about the one before (#1790).
+  if (
+    old?.resetsAt &&
+    merged.resetsAt &&
+    merged.resetsAt.value > old.resetsAt.value &&
+    merged.usedPercent &&
+    merged.usedPercent.observedAt < merged.resetsAt.observedAt
+  )
+    // biome-ignore lint/performance/noDelete: the snapshot has no undefined fields
+    delete merged.usedPercent;
   return merged;
 }
 function mergeCodex(old: StoredCodex, patch: CodexPatch): StoredCodex {
