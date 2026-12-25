@@ -88,6 +88,9 @@ export interface PTYSessionConfig {
 
   /** Whether nothing runs in the program, so that a Ctrl-C clears its box. Left out, something may. */
   readonly atRest?: () => boolean;
+
+  /** False when a Ctrl-C never clears the program's box. */
+  readonly interruptClears?: boolean;
 }
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
@@ -174,7 +177,9 @@ export class PTYSession {
   readonly createdAt: Timestamp;
 
   private state: SessionState = 'created';
-  private readonly config: Required<Omit<PTYSessionConfig, 'promptUp' | 'atRest'>>;
+  private readonly config: Required<
+    Omit<PTYSessionConfig, 'promptUp' | 'atRest' | 'interruptClears'>
+  >;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
 
@@ -214,6 +219,7 @@ export class PTYSession {
     this.input = new WrapperInputArbitrator({
       promptUp: config.promptUp,
       atRest: config.atRest,
+      interruptClears: config.interruptClears,
       columns: () => this.columns,
     });
     this.events = events;
@@ -430,9 +436,10 @@ export class PTYSession {
         throw new Error(`Cannot write to session in state: ${this.state}`);
       }
       if (!guard()) return false;
+      const before = this.input.beforeText;
       // Before the write, because a write that fails may have left a part of the text.
       this.input.noteUnsent(text, 'insertion');
-      this.termWrite(text);
+      this.termWrite(before + text);
       return true;
     });
   }
@@ -483,7 +490,7 @@ export class PTYSession {
       let entered = false;
       try {
         // Write the text first. A write that fails may have left a part of it.
-        this.termWrite(text);
+        this.termWrite(target === 'message' ? this.input.beforeText + text : text);
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -526,7 +533,8 @@ export class PTYSession {
     if (UNSAFE_IN_PASTE.test(body)) return 'refused';
     return this.enqueueWrite(async () => {
       const wasEmpty = this.input.state === 'clean';
-      const paste = this.commitWrite('text', `\x1b[200~${body}\x1b[201~`, commit);
+      const bracketed = `${this.input.beforeText}\x1b[200~${body}\x1b[201~`;
+      const paste = this.commitWrite('text', bracketed, commit);
       if (paste === 'not-called') return 'refused';
       if (paste === 'written') {
         let waited = true;

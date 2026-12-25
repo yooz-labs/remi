@@ -51,6 +51,8 @@ export interface ProgramSignals {
   readonly promptUp?: (() => boolean) | undefined;
   /** Nothing is running in the program. */
   readonly atRest?: (() => boolean) | undefined;
+  /** False for a program that leaves its box as it is on Ctrl-C and only warns that it will exit. */
+  readonly interruptClears?: boolean | undefined;
   /** The width of the terminal. */
   readonly columns?: (() => number) | undefined;
 }
@@ -171,6 +173,11 @@ export class WrapperInputArbitrator {
   /** What was typed since the last Enter. */
   private current = emptyBox();
   /**
+   * The box may be in shell mode, which outlives its text: a `!` was typed, or text came in that is not
+   * known, since the box was last known to be out of it.
+   */
+  private shell = false;
+  /**
    * The Enters that no submit signal has confirmed yet, oldest first: a person's, when something was
    * typed before it, and every one with which Remi sent a message.
    */
@@ -213,9 +220,21 @@ export class WrapperInputArbitrator {
 
   /** The one question before the first byte of a text and its Enter, inside the queued write. */
   mayWrite(writer: BoxWriter): boolean {
-    if (writer === 'appended') return this.unsentKind !== 'message';
+    // Added to a draft in shell mode, the text would run as a command.
+    if (writer === 'appended')
+      return this.unsentKind !== 'message' && !(this.shell && this.state === 'draft');
     if (this.state === 'draft' || this.mayComeBack) return false;
     return writer === 'message' || this.unsent.length === 0;
+  }
+
+  /**
+   * What Remi writes right before a text. A `!` puts the box of Claude Code and agy into shell mode, and
+   * there Enter runs the text as a command, without a permission check. The mode outlives the text: a
+   * Ctrl-C, Ctrl-U or Escape empties the box and leaves the mode. One Backspace in an empty box ends it,
+   * and does nothing otherwise (Claude Code 2.1.358, agy 1.6.4).
+   */
+  get beforeText(): string {
+    return this.state === 'clean' ? '\x7f' : '';
   }
 
   get state(): DraftState {
@@ -296,6 +315,8 @@ export class WrapperInputArbitrator {
    */
   noteEnter(message = ''): void {
     this.lastWasInterrupt = false;
+    // `beforeText` went ahead of it.
+    if (this.state === 'clean') this.shell = false;
     const { draft, text, choice } = this.current;
     // An Enter that went to a prompt sent nothing of what was in the box.
     const after = this.unsent.length > 0 && !this.isPromptUp() ? this.lastUnsent : 0;
@@ -398,6 +419,7 @@ export class WrapperInputArbitrator {
 
   /** Remi wrote this text, and no Enter certainly followed. It is a draft, and more: see `mayWrite`. */
   noteUnsent(text: string, kind: UnsentText['kind'], enterMayHaveArrived = false): void {
+    if (this.state === 'clean') this.shell = false;
     if (enterMayHaveArrived) this.uncounted += 1;
     this.lastWasInterrupt = false;
     this.lastUnsent += 1;
@@ -570,6 +592,7 @@ export class WrapperInputArbitrator {
     if (isPaste) {
       parser.state = 'paste';
       parser.sequence = '';
+      this.shell = true;
       this.markDraft();
       return;
     }
@@ -648,6 +671,7 @@ export class WrapperInputArbitrator {
         return;
       case '\x16': // Ctrl-V pastes, also an image
       case '\x19': // Ctrl-Y puts deleted text back
+        this.shell = true;
         this.markDraft();
         return;
     }
@@ -662,6 +686,7 @@ export class WrapperInputArbitrator {
       this.chosenAt = this.humanBytes;
     }
     box.draft = true;
+    if (character === '!') this.shell = true;
     box.characters += 1;
     if (!SIMPLE_CHARACTER.test(character)) box.simple = false;
     if (box.text !== null) box.text = box.text.length < MAX_TEXT ? box.text + character : null;
@@ -682,7 +707,7 @@ export class WrapperInputArbitrator {
         this.pressesNeeded = 1 + (this.elsewhere ? 1 : 0) + sent + (this.isResting() ? 0 : 1);
       }
       this.presses += 1;
-      if (this.presses >= this.pressesNeeded) {
+      if (this.program.interruptClears !== false && this.presses >= this.pressesNeeded) {
         this.unsent = this.unsent.map((each) => ({ ...each, cleared: true }));
         this.current = emptyBox();
         this.overtaken.push(...this.pendingEnters);
@@ -735,6 +760,7 @@ export class WrapperInputArbitrator {
     if (!this.toPrompt) this.markDraft();
     this.current.draft = true;
     this.current.simple = false;
+    this.shell = true;
   }
 
   /** It can bring text into the box, such as from the history, or open something over it. */
@@ -757,6 +783,7 @@ export class WrapperInputArbitrator {
 
   private backspace(): void {
     const box = this.current;
+    if (this.state === 'clean' && !this.toPrompt) this.shell = false;
     if (!box.draft) return;
     // One of these can delete more, or less, than one character of the text.
     if (!box.simple) box.text = null;

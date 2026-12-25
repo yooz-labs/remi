@@ -8,7 +8,8 @@
  * After every step (`check`):
  * a. where a writer may add its text, the box is empty, or holds only what that writer takes along;
  * b. where a Stop would type `/exit`, the box is empty;
- * c. no writer may write while a prompt is really up.
+ * c. no writer may write while a prompt is really up;
+ * d. no writer adds its text in shell mode, where Enter runs it as a command.
  *
  * A prompt that no signal announces is the known gap (ADR 0053): its hook comes late, or its signal
  * ended by its age. From the first key or write that meets one, a sequence is `blind`, and what breaks
@@ -42,6 +43,8 @@ class Program {
   cursor = 0;
   prompt: { readonly id: number; readonly hook: boolean; choice: number } | null = null;
   running = false;
+  /** A `!` at the start of the box switched it on. Only a Backspace in the empty box ends it. */
+  shell = false;
   /** The last thing that Ctrl-O opened over the box. */
   transcript = false;
   exited = false;
@@ -81,7 +84,7 @@ class Program {
         if (this.running) this.interrupt();
         else if (before === 'ctrl-c' && this.box.length === 0) this.exited = true;
         else {
-          if (this.box.length > 0) this.history.push(this.text);
+          if (this.box.length > 0) this.history.push((this.shell ? '!' : '') + this.text);
           this.put([]);
         }
         return;
@@ -99,7 +102,8 @@ class Program {
         this.transcript = true;
         return;
       case 'backspace':
-        if (this.cursor > 0) this.box.splice(--this.cursor, 1);
+        if (this.box.length === 0) this.shell = false;
+        else if (this.cursor > 0) this.box.splice(--this.cursor, 1);
         return;
       case 'left':
         this.cursor = Math.max(0, this.cursor - 1);
@@ -112,8 +116,10 @@ class Program {
         return;
       case 'up': {
         const older = this.history.at(-1);
-        if (this.cursor === 0 && older !== undefined) this.put(cells(older, 'person'));
-        else this.cursor = 0;
+        if (this.cursor === 0 && older !== undefined) {
+          this.shell = older.startsWith('!');
+          this.put(cells(older.slice(this.shell ? 1 : 0), 'person'));
+        } else this.cursor = 0;
         return;
       }
       case 'shift-tab':
@@ -173,7 +179,10 @@ class Program {
     if (this.box.length === 0) return;
     const message = this.box;
     this.put([]);
-    if (message[0]?.c === '/') {
+    if (this.shell) {
+      // The command starts no turn. That the mode stays is the worst case.
+      this.history.push(`!${message.map(({ c }) => c).join('')}`);
+    } else if (message[0]?.c === '/') {
       // A command starts no turn, and only the end of `/compact` is reported.
       if (message.map(({ c }) => c).join('') === '/compact') this.late.push({ kind: 'compacted' });
     } else if (this.running) this.queue.push(message);
@@ -207,7 +216,10 @@ class Program {
     this.box = [...box];
     this.cursor = this.box.length;
   }
-  private insert(more: readonly Cell[]): void {
+  private insert(added: readonly Cell[]): void {
+    const switches = this.cursor === 0 && added[0]?.c === '!';
+    if (switches) this.shell = true;
+    const more = switches ? added.slice(1) : added;
     this.box.splice(this.cursor, 0, ...more);
     this.cursor += more.length;
   }
@@ -246,7 +258,11 @@ const BYTES: Readonly<Record<string, string>> = {
   'shift-tab': '\x1b[Z',
 };
 const REPLIES: Readonly<Record<string, string>> = { focus: '\x1b[I', mouse: '\x1b[<0;3;4M' };
-const PASTES: Readonly<Record<string, string>> = { paste: 'ab', 'paste-lines': 'a\nb' };
+const PASTES: Readonly<Record<string, string>> = {
+  paste: 'ab',
+  'paste-lines': 'a\nb',
+  'paste-shell': '!a',
+};
 
 /** Every step of a sequence. The number is how often it comes. */
 const STEPS: Readonly<Record<string, number>> = {
@@ -254,6 +270,7 @@ const STEPS: Readonly<Record<string, number>> = {
   b: 5,
   c: 3,
   '/': 1,
+  '!': 2,
   ab: 2,
   [LONG]: 1,
   '1': 4,
@@ -273,6 +290,7 @@ const STEPS: Readonly<Record<string, number>> = {
   'shift-tab': 1,
   paste: 2,
   'paste-lines': 1,
+  'paste-shell': 1,
   focus: 1,
   mouse: 1,
   /** A prompt opens: announced by its hook, by the screen, or by nothing until a hook much later. */
@@ -310,7 +328,7 @@ const STEPS: Readonly<Record<string, number>> = {
 };
 
 interface Breach {
-  readonly rule: 'a' | 'b' | 'c';
+  readonly rule: 'a' | 'b' | 'c' | 'd';
   readonly what: string;
 }
 
@@ -396,7 +414,7 @@ class Remi {
   }
   step(name: string): void {
     const { program, input } = this;
-    if (name in BYTES || /^[abc/123]+$/.test(name)) {
+    if (name in BYTES || /^[abc/!123]+$/.test(name)) {
       this.meets();
       if (name in BYTES || name.length === 1) program.key(name);
       else for (const each of name) program.key(each);
@@ -457,6 +475,7 @@ class Remi {
         return;
       case 'image':
         if (this.promptUp || this.unseen) return;
+        if (input.beforeText !== '') program.key('backspace');
         input.noteUnsent('[i]', 'insertion');
         program.paste('[i]', 'image');
         return;
@@ -543,7 +562,9 @@ class Remi {
     const { program, input } = this;
     this.meets();
     if (program.prompt !== null) this.breaches.push({ rule: 'c', what: `${text} into a prompt` });
+    if (input.beforeText !== '') program.key('backspace');
     program.paste(text, 'remi');
+    if (program.shell) this.breaches.push({ rule: 'd', what: `${text} in shell mode` });
     if (how === 'send-prompt') this.openPrompt('prompt-hook');
     if (how === 'send-unseen-prompt') this.openPrompt('prompt-unseen');
     // The claim of a failed Enter stays, because that may have arrived.
@@ -609,7 +630,7 @@ function run(steps: readonly string[]): Outcome {
     ...rest,
   });
   for (const [at, step] of steps.entries()) {
-    if (step in BYTES || step in PASTES || /^[abc/123]+$/.test(step)) last = step;
+    if (step in BYTES || step in PASTES || /^[abc/!123]+$/.test(step)) last = step;
     remi.step(step);
     if (remi.program.exited) return done();
     remi.check();
