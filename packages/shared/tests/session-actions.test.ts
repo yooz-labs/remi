@@ -66,6 +66,20 @@ test('context usage has independent validation and subscription', () => {
     controls,
   } as const;
   const response = createSessionListResponse([row], 'request');
+  for (const message of [ack, response]) {
+    const valid = serialize(message);
+    for (const malformed of [
+      valid.replace('"usedTokens":12', '"usedTokens":1,"usedTokens":12'),
+      valid.replace('"usedTokens":12', '"usedTokens":12,"extra":0'),
+      valid.replace('"contextUsage":', '"contextUsage":null,"contextUsage":'),
+    ]) {
+      const decoded = deserialize(malformed);
+      expect(decoded?.type).toBe(message.type);
+      const observation = decoded?.type === 'session_list_response' ? decoded.sessions[0] : decoded;
+      expect(observation).toMatchObject({ controls });
+      expect(observation).not.toHaveProperty('contextUsage');
+    }
+  }
   expect(forSessionControlsClient(response, ['session_context_usage'])).toMatchObject({
     sessions: [{ contextUsage }],
   });

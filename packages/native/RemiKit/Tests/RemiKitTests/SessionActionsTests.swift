@@ -9,6 +9,21 @@ import Testing
         #expect(result.kind == .brief)
         #expect(result.text == "Directory: /fixture")
         #expect(result.omissions == [.branch])
+        let boundary = String(repeating: "é", count: 8192)
+        let largest = try SessionActionResult.decode(
+            FixtureConformanceTests.edited("handoff_brief_result", ["brief": boundary])
+        )
+        #expect(largest.text == boundary)
+        for code in ["not_attached", "unavailable", "busy", "stale_binding", "unknown"] {
+            let refusal = try FixtureConformanceTests.edited("handoff_brief_result", [
+                "outcome": "refused", "code": code, "brief": nil, "omitted": nil,
+            ])
+            if code == "unknown" {
+                #expect(throws: WireFrameError.self) { try SessionActionResult.decode(refusal) }
+            } else {
+                #expect(try SessionActionResult.decode(refusal).code == code)
+            }
+        }
         let bad = [
             try FixtureConformanceTests.edited("handoff_brief_result", ["brief": String(repeating: "é", count: 8193)]),
             try FixtureConformanceTests.edited("handoff_brief_result", ["omitted": ["branch", "branch"]]),
@@ -30,6 +45,36 @@ import Testing
         #expect(ack.contextUsage == nil)
         #expect(ack.controls?.model.id == "fixture")
     }
+    @Test func contextBoundariesAndStrictWireMembers() throws {
+        let valid: [String: Int64] = ["usedTokens": 0, "windowTokens": 1, "observedAt": 9_007_199_254_740_991]
+        let decoder = JSONDecoder()
+        let data = try JSONSerialization.data(withJSONObject: valid)
+        #expect(try decoder.decode(SessionContextUsage.self, from: data).observedAt == valid["observedAt"])
+        let invalidReports: [(String, Any)] = [
+            ("usedTokens", -1), ("usedTokens", 9_007_199_254_740_992 as Int64),
+            ("usedTokens", 1.5), ("usedTokens", true),
+            ("windowTokens", 0), ("observedAt", 0), ("extra", 1),
+        ]
+        for (member, invalid) in invalidReports {
+            var report: [String: Any] = valid
+            report[member] = invalid
+            let bad = try JSONSerialization.data(withJSONObject: report)
+            #expect(throws: (any Error).self) { try decoder.decode(SessionContextUsage.self, from: bad) }
+        }
+        let hello = try FixtureConformanceTests.edited("hello_ack_profile", ["contextUsage": valid])
+        let text = String(decoding: hello, as: UTF8.self)
+        #expect(try decoder.decode(HelloAckMessage.self, from: SessionContextUsage.checkedFrame(hello)).contextUsage != nil)
+        for (from, to) in [
+            (#""usedTokens""#, #""usedTokens":42,"usedTokens""#),
+            (#""contextUsage""#, #""contextUsage":null,"contextUsage""#),
+        ] {
+            let duplicate = Data(text.replacingOccurrences(of: from, with: to).utf8)
+            let ack = try decoder.decode(HelloAckMessage.self, from: SessionContextUsage.checkedFrame(duplicate))
+            #expect(ack.contextUsage == nil)
+            #expect(ack.sessionId != nil)
+        }
+    }
+
 }
 
 @MainActor @Suite struct SessionActionsStoreTests {
@@ -69,6 +114,16 @@ import Testing
         store.receive(.composerAttachment(sessionID: sessionID, ComposerAttachment(legacy), socket: socket),
                       from: endpoint, generation: generation)
         #expect(!store.sessionActions(machineID: machineID, sessionID: sessionID).compact)
+        for (capability, compact) in [("session_compaction", true), ("handoff_brief", false)] {
+            var single = try #require(JSONSerialization.jsonObject(with: helloData) as? [String: Any])
+            single["capabilities"] = [capability]
+            let ack = try decoder.decode(HelloAckMessage.self, from: JSONSerialization.data(withJSONObject: single))
+            store.receive(.composerAttachment(sessionID: sessionID, ComposerAttachment(ack), socket: socket),
+                          from: endpoint, generation: generation)
+            let actions = store.sessionActions(machineID: machineID, sessionID: sessionID)
+            #expect(actions.compact == compact)
+            #expect(actions.brief != compact)
+        }
         store.receive(.composerAttachment(sessionID: sessionID, ComposerAttachment(hello), socket: socket),
                       from: endpoint, generation: generation)
         #expect(store.sessionActions(machineID: machineID, sessionID: sessionID).brief)
@@ -76,8 +131,32 @@ import Testing
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let listing = { try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() }
-        let before = try listing()
+        let suite = "remi.session-actions.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("fixture baseline", forKey: "test")
+        store.restoreDismissedUsageNotices(from: defaults)
+        store.restoreProfileStatus(from: ProfileStatusCache(directory: directory.appendingPathComponent("profiles")))
+        store.configureChatMediaCache(ChatMediaDiskCache(directory: directory.appendingPathComponent("media")))
+        let sentinels = ["NATIVE_BRIEF_SENTINEL", "NATIVE_SUMMARY_SENTINEL"]
+        func persisted() throws -> [String: Data] {
+            var files = ["defaults": try PropertyListSerialization.data(
+                fromPropertyList: defaults.persistentDomain(forName: suite) ?? [:], format: .binary, options: 0
+            )]
+            for path in try FileManager.default.subpathsOfDirectory(atPath: directory.path) {
+                let url = directory.appendingPathComponent(path)
+                if let data = try? Data(contentsOf: url) { files[path] = data }
+            }
+            for (path, bytes) in files {
+                for sentinel in sentinels {
+                    #expect(!path.contains(sentinel))
+                    #expect(bytes.range(of: Data(sentinel.utf8)) == nil)
+                    #expect(bytes.range(of: try #require(sentinel.data(using: .utf16BigEndian))) == nil)
+                }
+            }
+            return files
+        }
+        let before = try persisted()
         for kind in [SessionActionKind.compact, .brief] {
             store.startSessionAction(kind, machineID: machineID, sessionID: sessionID)
             store.startSessionAction(kind, machineID: machineID, sessionID: sessionID)
@@ -98,17 +177,81 @@ import Testing
             #expect(store.sessionActions(machineID: machineID, sessionID: sessionID).sheet?.text == nil)
             try receive(sessionID, socket)
             #expect(store.sessionActions(machineID: machineID, sessionID: sessionID).sheet?.text == sentinel)
-            #expect(try listing() == before)
+            #expect(try persisted() == before)
             store.dismissSessionActions(machineID: machineID, sessionID: sessionID)
             try receive(sessionID, socket)
             #expect(store.sessionActionSheets.isEmpty)
             #expect(store.sessionActionPresentations.isEmpty)
-            #expect(try listing() == before)
+            #expect(try persisted() == before)
         }
+        let sessionKey = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        store.routeBySession[sessionKey] = endpoint
+        let report = try decoder.decode(SessionContextUsage.self, from: Data(
+            #"{"usedTokens":20,"windowTokens":100,"observedAt":1000}"#.utf8
+        ))
+        func noteUsage() {
+            store.receive(.sessionContextUsage(sessionID: sessionID, usage: report),
+                          from: endpoint, generation: generation)
+            #expect(store.sessionContextReports[sessionKey] == report)
+        }
+        noteUsage()
+        store.startSessionAction(.brief, machineID: machineID, sessionID: sessionID)
+        let rotation = try decoder.decode(SessionRotatedMessage.self,
+            from: FixtureConformanceTests.fixture("session_rotated"))
+        store.receive(.sessionRotated(rotation), from: endpoint, generation: generation)
+        #expect(store.sessionContextReports[sessionKey] == nil)
+        #expect(store.sessionActionPending.isEmpty)
+        #expect(store.sessionActions(machineID: machineID, sessionID: sessionID).sheet == nil)
+        noteUsage()
+        store.receive(.composerAttachment(sessionID: sessionID, nil, socket: socket),
+                      from: endpoint, generation: generation)
+        #expect(store.sessionContextReports[sessionKey] == nil)
+        noteUsage()
+        store.loseComposerTransport(endpoint)
+        #expect(store.sessionContextReports[sessionKey] == nil)
         if let output = ProcessInfo.processInfo.environment["REMI_SESSION_ACTIONS_ARTIFACTS"] {
-            let receipt = "Isolated Swift fixture directory\nbefore: \(before)\nafter: \(try listing())\nBoth sentinel results removed on dismissal; late results ignored.\n"
+            let receipt = "Isolated store defaults and cache roots\nbefore: \(before.keys.sorted())\nafter: \(try persisted().keys.sorted())\nBoth sentinel results removed on dismissal; late results ignored.\n"
             try receipt.write(to: URL(fileURLWithPath: output).appendingPathComponent("container.txt"),
                               atomically: true, encoding: .utf8)
+        }
+    }
+
+    @Test func relayNeedsHubCapabilityAsWellAsAttachedChildCapability() throws {
+        let key = Data(repeating: 12, count: 32)
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(key))
+        let endpoint = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(),
+                                 clientVersion: "test", clientId: "session-actions-relay-test")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+        let generation = try #require(store.connectionGenerations[endpoint])
+        let socket = UUID()
+        let sessionID = "fixture-session-id"
+        let decoder = JSONDecoder()
+        let child = try decoder.decode(HelloAckMessage.self, from: FixtureConformanceTests.edited("hello_ack_profile", [
+            "sessionId": sessionID, "attachState": "attached", "harness": "codex",
+            "harnessSessionId": "thread", "capabilities": ["session_compaction", "handoff_brief"],
+        ]))
+        for supported in [false, true] {
+            let hub = try decoder.decode(HelloAckMessage.self, from: FixtureConformanceTests.edited("hello_ack_profile", [
+                "sessionId": nil, "capabilities": supported ? ["session_actions_relay"] : [],
+            ]))
+            store.receive(.hello(hub, authorityPublicKey: key), from: endpoint, generation: generation)
+            let machineID = try #require(store.machines.first?.id)
+            store.machines[0].sessions = [DiscoverableSession(
+                sessionId: sessionID, name: "Fixture", projectPath: "/fixture", status: "idle",
+                lastActivity: nil, source: "daemon", lastMessage: nil, harness: "codex", canAttach: true,
+                wsPort: nil, claudeSessionId: nil, transcriptPath: nil, canResume: false,
+                machineId: machineID, harnessSessionId: "thread"
+            )]
+            store.routeBySession[MachineSessionKey(machineID: machineID, sessionID: sessionID)] = endpoint
+            store.receive(.composerAdmission(socket: socket, hub: HubSupportAck(hub)), from: endpoint, generation: generation)
+            store.receive(.composerAttachment(sessionID: sessionID, ComposerAttachment(child), socket: socket),
+                          from: endpoint, generation: generation)
+            let actions = store.sessionActions(machineID: machineID, sessionID: sessionID)
+            #expect(actions.compact == supported)
+            #expect(actions.brief == supported)
         }
     }
 
@@ -134,6 +277,61 @@ import RemiUI
 import SwiftUI
 
 @MainActor @Suite struct SessionActionsRenderTests {
+    @Test func menuAndContextLabelRenderOffscreen() async throws {
+        let report = try JSONDecoder().decode(SessionContextUsage.self, from: Data(
+            #"{"usedTokens":12,"windowTokens":100,"observedAt":1000}"#.utf8
+        ))
+        var pressed: [SessionActionKind] = []
+        let actions = SessionActionPresentation(compact: true, brief: true, compacting: true, notice: nil, sheet: nil)
+        let view = RenderedView(VStack {
+            RemiSessionActionMenu(actions: actions, start: { pressed.append($0) })
+            RemiSessionContextLabel(report)
+        }, size: CGSize(width: 320, height: 240), scheme: .light)
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.element("Compacting…") != nil)
+        try view.pressNow("Handoff brief")
+        #expect(pressed == [.brief])
+        #expect(view.shows("Context used"))
+        #expect(view.shows("12 of 100 tokens"))
+        _ = try view.bitmap()
+    }
+
+    @Test func switchingMachinesWithTheSameSessionIDDismissesThePreviousSheet() async throws {
+        let store = MachineStore(endpoints: [
+            MachineEndpoint(host: "192.0.2.81", port: 28440),
+            MachineEndpoint(host: "192.0.2.82", port: 28440),
+        ], identity: ClientIdentity(), clientVersion: "test", clientId: "session-actions-switch")
+        let session = "same-session"
+        let firstMachine = store.machines[0].id
+        let secondMachine = store.machines[1].id
+        let first = MachineSessionKey(machineID: firstMachine, sessionID: session)
+        let second = MachineSessionKey(machineID: secondMachine, sessionID: session)
+        let sheet = SessionActionSheet(id: "brief", title: "Handoff brief", text: "Fixture", status: nil, omissions: [])
+        store.sessionActionSheets[first] = sheet
+        store.sessionActionSheets[second] = sheet
+
+        struct SwitchingView: View {
+            let store: MachineStore
+            let first: String
+            let second: String
+            let session: String
+            @State private var switched = false
+
+            var body: some View {
+                Button("Switch machine") { switched = true }
+                    .remiSessionActionSheet(store: store, machineID: switched ? second : first,
+                                            sessionID: session, conversation: "same-binding")
+            }
+        }
+        let view = RenderedView(SwitchingView(store: store, first: firstMachine, second: secondMachine, session: session),
+                                size: CGSize(width: 320, height: 240))
+        defer { view.close() }
+        try await view.press("Switch machine")
+        #expect(store.sessionActionSheets[first] == nil)
+        #expect(store.sessionActionSheets[second] == sheet)
+    }
+
     @Test func sheetsRenderOffscreenAtPhoneTabletAndMacWidths() async throws {
         let brief = SessionActionSheet(id: "brief", title: "Handoff brief",
             text: "Directory: /fixture/atlas\nBranch: feature/empty-list\nChanged entries: 2\n\nLatest final answer\n" +

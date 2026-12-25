@@ -500,7 +500,7 @@ export function createCodexSession(
   };
 
   const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
-  let unconfirmedCompaction: string | null = null;
+  let unconfirmedCompaction: { threadId: string; dispatchedAt: number } | null = null;
   let modernCompactionObserved = false;
   const completedCompactions = new Set<string>();
   let activeCompaction: {
@@ -517,6 +517,7 @@ export function createCodexSession(
     const threadId = record['threadId'];
     if (typeof threadId !== 'string' || link.tracker?.role(threadId) !== 'main') return;
     const waiter = activeCompaction;
+    const unconfirmed = unconfirmedCompaction?.threadId === threadId ? unconfirmedCompaction : null;
     if (method === 'item/completed') {
       const item = record['item'] as { type?: unknown; id?: unknown } | null;
       if (
@@ -534,17 +535,18 @@ export function createCodexSession(
       }
       completedCompactions.add(item.id);
       const completedAt = record['completedAtMs'];
+      const dispatchedAt = unconfirmed?.dispatchedAt ?? waiter?.dispatchedAt;
       if (
-        waiter?.dispatchedAt != null &&
+        dispatchedAt != null &&
         typeof completedAt === 'number' &&
-        (!Number.isSafeInteger(completedAt) || completedAt < waiter.dispatchedAt)
+        (!Number.isSafeInteger(completedAt) || completedAt < dispatchedAt)
       )
         return;
     } else if (modernCompactionObserved) {
       // Older app-servers send only the deprecated notification, without an item id.
       return;
     }
-    if (threadId === unconfirmedCompaction) {
+    if (unconfirmed) {
       unconfirmedCompaction = null;
       return;
     }
@@ -583,7 +585,10 @@ export function createCodexSession(
         controls.ready();
       } else if (event.type === 'disconnected') {
         if (activeCompaction?.dispatchedAt != null)
-          unconfirmedCompaction = activeCompaction.threadId;
+          unconfirmedCompaction = {
+            threadId: activeCompaction.threadId,
+            dispatchedAt: activeCompaction.dispatchedAt,
+          };
         activeCompaction?.settle({ outcome: 'not_confirmed' });
         deps.onContextUsage?.(sessionId, undefined);
         controls.disconnected();
@@ -954,7 +959,7 @@ export function createCodexSession(
           reason: 'Codex session is not ready for compaction.',
         };
       }
-      if (activeCompaction !== null || trackedId === unconfirmedCompaction) {
+      if (activeCompaction !== null || trackedId === unconfirmedCompaction?.threadId) {
         return {
           outcome: 'refused',
           code: 'already_running',
@@ -1027,7 +1032,8 @@ export function createCodexSession(
             reason: 'Codex rejected the compaction request.',
           };
         }
-        unconfirmedCompaction = targetThreadId;
+        if (waiter.dispatchedAt !== null)
+          unconfirmedCompaction = { threadId: targetThreadId, dispatchedAt: waiter.dispatchedAt };
         return {
           outcome: 'not_confirmed',
           reason: 'Codex app-server disconnected or timed out during compaction.',
@@ -1036,7 +1042,8 @@ export function createCodexSession(
       if (!settled) {
         const timeoutMs = request.timeoutMs ?? deps.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
         timer = setTimeout(() => {
-          unconfirmedCompaction = targetThreadId;
+          if (waiter.dispatchedAt !== null)
+            unconfirmedCompaction = { threadId: targetThreadId, dispatchedAt: waiter.dispatchedAt };
           waiter.settle({
             outcome: 'not_confirmed',
             reason:

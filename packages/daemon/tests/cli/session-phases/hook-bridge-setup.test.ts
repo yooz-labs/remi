@@ -328,7 +328,11 @@ describe('setupHookBridge', () => {
       /** The subagent alert feed (#1155). */
       subagentAlerts?: SubagentAlertSink;
       /** Observe-only PostCompact callback (#1751). */
-      onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+      onPostCompact?: (event: {
+        binding: string;
+        trigger: string;
+        compactSummary?: string;
+      }) => void;
       /** Reported Claude starts (U1a). */
       onSessionStart?: (event: { source: string | undefined; newStart: boolean }) => void;
     } = {},
@@ -5453,7 +5457,7 @@ describe('setupHookBridge', () => {
     test('live HookServer answers 200 {} immediately, admits matching session, ignores foreign, delivers compactSummary', async () => {
       const port = await reserveRange(1, 50, '127.0.0.1');
       const server = new HookServer({ port });
-      const received: Array<{ trigger: string; compactSummary?: string }> = [];
+      const received: Array<{ binding: string; trigger: string; compactSummary?: string }> = [];
       const claudeID = generateId();
       bindingStore.preAssign({
         remiSessionId: SID,
@@ -5528,7 +5532,7 @@ describe('setupHookBridge', () => {
         expect(await matchResp.json()).toEqual({});
         expect(elapsedMs).toBeLessThan(1000);
         expect(received).toEqual([
-          { trigger: 'manual', compactSummary: 'Compacted context summary.' },
+          { binding: claudeID, trigger: 'manual', compactSummary: 'Compacted context summary.' },
         ]);
       } finally {
         server.stop();

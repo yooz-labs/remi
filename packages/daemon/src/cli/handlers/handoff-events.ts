@@ -16,6 +16,7 @@ import type { BriefHistory, RegisteredHarnessSession } from '../../harness/types
 import type { SessionRegistry } from '../../session/session-registry.ts';
 import type { SessionComposerService } from './composer-events.ts';
 
+const SAFE_GIT_PATH = '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
 const MAX_GIT_BYTES = 64 * 1024;
 const EXCERPT_BYTES = 2 * 1024;
 const noHistory: BriefHistory = { users: [], truncated: true };
@@ -52,14 +53,17 @@ function git(
 ): Promise<string | undefined> {
   if (!cwd || budget.signal.aborted || budget.usedBytes >= MAX_GIT_BYTES)
     return Promise.resolve(undefined);
+  const executable = Bun.which('git', { PATH: SAFE_GIT_PATH });
+  if (!executable) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     const child = spawn(
-      '/usr/bin/git',
+      executable,
       ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', ...args],
       {
         cwd,
         env: {
-          PATH: '/usr/bin:/bin',
+          PATH: SAFE_GIT_PATH,
+          HOME: process.env['HOME'],
           LC_ALL: 'C',
           GIT_TERMINAL_PROMPT: '0',
           GIT_OPTIONAL_LOCKS: '0',
@@ -69,13 +73,19 @@ function git(
           ...env,
         },
         stdio: ['ignore', 'pipe', 'ignore'],
+        detached: true,
       },
     );
     const buffers: Buffer[] = [];
     let failed = false;
     const stop = () => {
       failed = true;
-      child.kill('SIGKILL');
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
     };
     budget.signal.addEventListener('abort', stop, { once: true });
     child.stdout.on('data', (buffer: Buffer) => {
@@ -214,8 +224,9 @@ export async function buildHandoff(
 
 export function createHandoffHandler(
   sessions: SessionRegistry,
-  harnessFor: (id: UUID) => RegisteredHarnessSession | undefined,
+  harnessFor: (id: UUID) => Pick<RegisteredHarnessSession, 'readBrief'> | undefined,
   capture: SessionComposerService['captureSessionAction'],
+  deadlineMs = 5000,
 ) {
   const reading = new Set<UUID>();
   const connections = new Set<UUID>();
@@ -234,39 +245,44 @@ export function createHandoffHandler(
         sessionId,
         ...outcome,
       });
-    const authority = capture(connection, sessionId);
-    const session = sessions.getSessionForConnection(connection);
-    if (!authority || !session) return reply({ outcome: 'refused', code: 'not_attached' });
-    const harness = harnessFor(sessionId);
-    const reader = harness?.readBrief;
-    if (!reader) {
-      authority.commit(() => reply({ outcome: 'refused', code: 'unavailable' }));
-      return;
-    }
-    if (connections.has(connection) || reading.has(sessionId)) {
-      authority.commit(() => reply({ outcome: 'refused', code: 'busy' }));
-      return;
-    }
-    connections.add(connection);
-    reading.add(sessionId);
-    const stop = new AbortController();
-    const watch = setInterval(() => {
-      if (!authority.current()) stop.abort();
-    }, 50);
-    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]);
+    let authority: ReturnType<typeof capture> = null;
+    const refuse = (code: 'unavailable' | 'not_attached' | 'busy') => {
+      const result = () => reply({ outcome: 'refused', code });
+      if (authority) authority.commit(result);
+      else result();
+    };
     try {
-      const result = await buildHandoff(
-        session.workingDirectory,
-        (abort) => reader(authority.binding, abort),
-        signal,
-      );
-      authority.commit(() => reply(result));
+      authority = capture(connection, sessionId);
+      const session = sessions.getSessionForConnection(connection);
+      if (!authority || session?.sessionId !== sessionId) return refuse('not_attached');
+      const { binding, current, commit } = authority;
+      const reader = harnessFor(sessionId)?.readBrief;
+      if (!reader) return refuse('unavailable');
+      if (connections.has(connection) || reading.has(sessionId)) return refuse('busy');
+
+      connections.add(connection);
+      reading.add(sessionId);
+      const stop = new AbortController();
+      const watch = setInterval(() => {
+        if (!current()) stop.abort();
+      }, 50);
+      const deadline = setTimeout(() => stop.abort(), deadlineMs);
+      try {
+        const result = await Promise.race([
+          buildHandoff(session.workingDirectory, (signal) => reader(binding, signal), stop.signal),
+          new Promise<never>((_, reject) => {
+            stop.signal.addEventListener('abort', () => reject(stop.signal.reason), { once: true });
+          }),
+        ]);
+        commit(() => reply(result));
+      } finally {
+        clearTimeout(deadline);
+        clearInterval(watch);
+        connections.delete(connection);
+        reading.delete(sessionId);
+      }
     } catch {
-      authority.commit(() => reply({ outcome: 'refused', code: 'unavailable' }));
-    } finally {
-      clearInterval(watch);
-      connections.delete(connection);
-      reading.delete(sessionId);
+      refuse('unavailable');
     }
   };
 }

@@ -1,9 +1,15 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { type SessionActionsView, omissionLabels } from '@/hooks/useSessionActions';
 
 export function SessionActionSheet({ actions }: { readonly actions: SessionActionsView }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const sheet = actions.sheet;
+  const [copyStatus, setCopyStatus] = useState<{ requestId: string; message: string }>();
+  useEffect(() => {
+    if (!copyStatus) return;
+    const timer = setTimeout(() => setCopyStatus(undefined), 3000);
+    return () => clearTimeout(timer);
+  }, [copyStatus]);
   useEffect(() => {
     const element = dialog.current;
     if (!element || !sheet?.requestId) return;
@@ -11,10 +17,25 @@ export function SessionActionSheet({ actions }: { readonly actions: SessionActio
     element.showModal();
     return () => {
       element.close();
+      setCopyStatus(undefined);
       if (focused instanceof HTMLElement && focused.isConnected) focused.focus();
     };
   }, [sheet?.requestId]);
   if (!sheet) return null;
+  async function copy(requestId: string, text: string) {
+    const element = dialog.current;
+    let message = 'Could not copy to clipboard.';
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        message = 'Copied to clipboard.';
+      }
+    } catch {
+      // The clipboard can be denied even when the API is available.
+    }
+    if (element?.open && dialog.current === element)
+      setCopyStatus({ requestId, message });
+  }
   return (
     <dialog
       ref={dialog}
@@ -48,8 +69,9 @@ export function SessionActionSheet({ actions }: { readonly actions: SessionActio
             <button
               type="button"
               className="min-h-10 rounded-lg border border-[var(--color-border)] px-3 py-2"
-              onClick={() => { void navigator.clipboard.writeText(sheet.text ?? '').catch(() => {}); }}
+              onClick={() => { void copy(sheet.requestId, sheet.text ?? ''); }}
             >Copy</button>
+            {copyStatus?.requestId === sheet.requestId && <p role="status">{copyStatus.message}</p>}
           </div>
         )}
       </div>

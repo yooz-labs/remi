@@ -92,3 +92,16 @@ describe('every hello_ack the daemon sends lists its capabilities (#1237)', () =
     expect(offences("createHelloAck('1.0.0', id, { capabilities, harnesses: h() });")).toEqual([]);
   });
 });
+
+test('both verified binding-commit hellos retain session context and composer model selection', () => {
+  const source = stripComments(readFileSync(join(SRC, 'cli/session-runtime.ts'), 'utf8'));
+  for (const handler of ['afterCommit', 'afterHarnessIdentityCommit']) {
+    const start = source.indexOf(`${handler}: (`);
+    const call = source.indexOf('createConnectionHello(', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(call).toBeGreaterThan(start);
+    const { args } = callArguments(source, call + 'createConnectionHello'.length);
+    expect(args[0]).toContain('contextUsage:');
+    expect(args[0]).toContain('composerModelSelection:');
+  }
+});

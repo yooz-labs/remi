@@ -104,7 +104,7 @@ describe('the web hello opts into the Board wire', () => {
       clientCapabilities: WEB_CLIENT_CAPABILITIES,
     });
     expect(isValidMessage(hello)).toBe(true);
-    expect(hello.clientCapabilities).toEqual(['chat_acceptance', 'subagent_board', 'chat_media', 'session_controls']);
+    expect(hello.clientCapabilities).toEqual(['session_context_usage', 'chat_acceptance', 'subagent_board', 'chat_media', 'session_controls']);
   });
 });
 

@@ -265,7 +265,8 @@ describe('an older client of this daemon', () => {
       expect(composer).toEqual({ input: true, attachments: true });
       expect(terminalUnavailable).toBe('off');
       expect(capabilities).toContain('composer_clear');
-      const added = ['unified_composer', 'chat_media', 'composer_clear'];
+      expect(capabilities).toContain('handoff_brief');
+      const added = ['unified_composer', 'chat_media', 'composer_clear', 'handoff_brief'];
       expect(capabilities.filter((name: string) => !added.includes(name))).toEqual(
         previous.capabilities,
       );

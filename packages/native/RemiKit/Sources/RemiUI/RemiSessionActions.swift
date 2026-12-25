@@ -129,8 +129,8 @@ private struct SessionActionSheetModifier: ViewModifier {
             }
             .onDisappear(perform: dismiss)
             .onChange(of: conversation) { _, _ in dismiss() }
-            .onChange(of: sessionID) { previous, _ in
-                store?.dismissSessionActions(machineID: machineID, sessionID: previous)
+            .onChange(of: MachineSessionKey(machineID: machineID, sessionID: sessionID)) { previous, _ in
+                store?.dismissSessionActions(machineID: previous.machineID, sessionID: previous.sessionID)
             }
     }
 

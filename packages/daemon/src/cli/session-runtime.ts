@@ -384,6 +384,9 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               acceptsTypedChat: sessionAcceptsChat,
                               chatMode: sessionChatModeFor,
                               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
+                              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
+                              composerModelSelection: (connId, sid) =>
+                                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
                               terminalUnavailable: (sid) =>

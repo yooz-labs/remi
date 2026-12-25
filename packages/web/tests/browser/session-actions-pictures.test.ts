@@ -49,6 +49,12 @@ capture('renders session actions and verifies dismissal and explicit Copy', asyn
             } else {
               await page.getByText('Context used', { exact: true }).waitFor();
             }
+            if (state === 'ready') {
+              await compact.focus();
+              await page.keyboard.press('Escape');
+              expect(await menu.evaluate((element) => document.activeElement === element)).toBe(true);
+              await menu.click();
+            }
             await page.screenshot({ path: join(output, `${width}-${theme}-${state}.png`) });
             if (state === 'summary' || state === 'brief') {
               const bench = () => page.evaluate(async () => ({
@@ -63,7 +69,17 @@ capture('renders session actions and verifies dismissal and explicit Copy', asyn
               expect(before.databases).toEqual([]);
               expect(before.cache).toEqual([]);
               expect(await page.getByRole('dialog').evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth)).toBe(true);
-              await page.getByRole('button', { name: 'Copy', exact: true }).click();
+              const copy = page.getByRole('button', { name: 'Copy', exact: true });
+              await copy.click();
+              await page.getByRole('dialog').getByRole('status').getByText('Copied to clipboard.').waitFor();
+              await page.evaluate(() => {
+                navigator.clipboard.writeText = async () => { throw new Error('Denied'); };
+              });
+              await copy.click();
+              await page.getByRole('dialog').getByRole('status').getByText('Could not copy to clipboard.').waitFor();
+              await page.evaluate(() => { Reflect.deleteProperty(navigator.clipboard, 'writeText'); });
+              await copy.click();
+              await page.getByRole('dialog').getByRole('status').getByText('Could not copy to clipboard.').waitFor();
               await page.keyboard.press('Escape');
               expect(await page.getByRole('dialog').count()).toBe(0);
               expect(await page.getByText(/_SENTINEL/).count()).toBe(0);

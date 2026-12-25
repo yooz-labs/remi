@@ -573,10 +573,40 @@ describe('Claude session compaction integration (#1751)', () => {
       await peer.send(compact);
       expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
       expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('/compact\n');
+      const childConnection = [...(registry.getSession(sessionId)?.attachedConnections ?? [])][0];
+      if (!childConnection) throw new Error('Missing verified child connection');
       await peer.send(createDetachSession(sessionId));
       await peer.send(createCompactRequest(sessionId));
       expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
       expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('/compact\n');
+      await waitFor(() => !registry.getSessionForConnection(childConnection), 'child detach');
+      await peer.send(createHello('reattached', 'test', { resumeSessionId: sessionId }));
+      expect(await peer.next()).toMatchObject({ type: 'hello_ack', sessionId });
+      registry.attachConnection(sessionId, childConnection);
+      adapter.sendRaw(
+        childConnection,
+        createHelloAck('owned', sessionId, {
+          attachState: 'attached',
+          capabilities: ['session_compaction', 'handoff_brief'],
+          binding: {
+            identity: { harness: 'claude', harnessSessionId: claudeId },
+            transcriptPath: null,
+          },
+        }),
+      );
+      expect(await peer.next()).toMatchObject({ type: 'hello_ack', sessionId });
+      const reattached = generateId();
+      await peer.send({
+        type: 'handoff_brief_request',
+        id: reattached,
+        timestamp: now(),
+        sessionId,
+      });
+      expect(await peer.next()).toMatchObject({
+        type: 'handoff_brief_result',
+        requestId: reattached,
+        outcome: 'ready',
+      });
       if (process.env['REMI_SESSION_ACTIONS_ARTIFACTS'])
         fs.appendFileSync(
           path.join(process.env['REMI_SESSION_ACTIONS_ARTIFACTS'], 'daemon-ledger.txt'),

@@ -1193,7 +1193,7 @@ public actor RemiConnection {
         decoder: JSONDecoder = JSONDecoder(),
         acceptIdentity: (MachineDescriptor?) -> Bool = { _ in true }
     ) throws -> RemiInboundEvent? {
-        let message = try decoder.decode(HelloAckMessage.self, from: data)
+        let message = try decoder.decode(HelloAckMessage.self, from: SessionContextUsage.checkedFrame(data))
         guard let child = try relayChildStructuredAttachment(
             from: message,
             parentSessionID: parentSessionID,
@@ -2256,7 +2256,7 @@ public actor RemiConnection {
                 throw RemiConnectionError.unsignedSecureHello
             }
             initialDirectHelloPending = false
-            let message = try decoder.decode(HelloAckMessage.self, from: data)
+            let message = try decoder.decode(HelloAckMessage.self, from: SessionContextUsage.checkedFrame(data))
             // Legacy machine Hellos can name the machine's own session. Only a different,
             // explicitly requested session on an admitted channel is a structured child.
             if configuration.relayPin != nil, applicationAdmitted,
@@ -2298,6 +2298,9 @@ public actor RemiConnection {
             if LegacyComposer.sendsStructured(message.harness), let session = message.sessionId { knownCodexSessions.insert(session) }
             eventHandler(.hello(message, authorityPublicKey: authority))
             admitComposer(message, newSocket: newSocket)
+            if let sessionID = message.sessionId, message.attachState == "attached" {
+                eventHandler(.sessionContextUsage(sessionID: sessionID, usage: message.contextUsage))
+            }
             admitChatMedia(message, authority: authority, newSocket: newSocket)
             if authority != nil {
                 if structuredChatGeneration == nil {
@@ -2348,7 +2351,7 @@ public actor RemiConnection {
                 eventHandler(.hubConfigWrite(response))
             }
         case "session_list_response":
-            let message = try decoder.decode(SessionListResponse.self, from: data)
+            let message = try decoder.decode(SessionListResponse.self, from: SessionContextUsage.checkedFrame(data))
             guard acceptMachineIdentity(descriptor: message.machine, sessions: message.sessions) else { return }
             if configuration.relayPin != nil, chatSocketAuthenticated {
                 relayChatAcceptanceSessions = Set(message.sessions.compactMap { session in
@@ -2436,9 +2439,10 @@ public actor RemiConnection {
             let message = try decoder.decode(SessionUpdateMessage.self, from: data)
             if message.session.endedAt != nil { retireAttachments(message.session.id) }
             eventHandler(.sessionUpdate(message))
-        case "session_rotated" where chatMediaGate != nil:
+        case "session_rotated":
             let message = try decoder.decode(SessionRotatedMessage.self, from: data)
             eventHandler(.sessionRotated(message))
+            publishComposerAttachment(message.sessionId, nil)
         case "detach_session_ack":
             let message = try decoder.decode(DetachSessionAckMessage.self, from: data)
             if message.success { retireAttachments(message.sessionId) }

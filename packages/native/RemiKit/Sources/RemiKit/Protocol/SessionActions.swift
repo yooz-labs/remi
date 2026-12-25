@@ -6,9 +6,37 @@ public struct SessionContextUsage: Codable, Sendable, Equatable {
     public let windowTokens: Int64
     public let observedAt: Int64
 
-    enum CodingKeys: String, CodingKey { case usedTokens, windowTokens, observedAt }
+    enum CodingKeys: String, CodingKey, CaseIterable { case usedTokens, windowTokens, observedAt }
+
+    private struct Member: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    /// Foundation's decoder discards duplicate names. Validate original wire bytes before
+    /// decoding observations, keeping the legacy hello or census usable if a report is ambiguous.
+    static func checkedFrame(_ data: Data) throws -> Data {
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return data }
+        let rows = root["sessions"] as? [[String: Any]]
+        guard root["contextUsage"] != nil || rows?.contains(where: { $0["contextUsage"] != nil }) == true else {
+            return data
+        }
+        if (try? WireJSON.parse(data, maxBytes: 1024 * 1024, maxNodes: 32768)) != nil { return data }
+        root.removeValue(forKey: "contextUsage")
+        if var entries = rows {
+            for index in entries.indices { entries[index].removeValue(forKey: "contextUsage") }
+            root["sessions"] = entries
+        }
+        return try JSONSerialization.data(withJSONObject: root)
+    }
 
     public init(from decoder: Decoder) throws {
+        let members = try decoder.container(keyedBy: Member.self)
+        guard Set(members.allKeys.map(\.stringValue)) == Set(CodingKeys.allCases.map(\.rawValue)) else {
+            throw WireFrameError.invalid("session action")
+        }
         let values = try decoder.container(keyedBy: CodingKeys.self)
         usedTokens = try values.decode(Int64.self, forKey: .usedTokens)
         windowTokens = try values.decode(Int64.self, forKey: .windowTokens)

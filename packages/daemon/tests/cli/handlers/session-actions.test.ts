@@ -2,8 +2,13 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildHandoff } from '../../../src/cli/handlers/handoff-events.ts';
+import { type HandoffBriefRequest, type HandoffBriefResult, generateId, now } from '@remi/shared';
+import { MessageAPI } from '../../../src/api/message-api.ts';
+import { buildHandoff, createHandoffHandler } from '../../../src/cli/handlers/handoff-events.ts';
 import { readClaudeBrief } from '../../../src/harness/claude-brief.ts';
+import type { RegisteredHarnessSession } from '../../../src/harness/types.ts';
+import { SessionRegistry } from '../../../src/session/session-registry.ts';
+import { headlessLaunch } from '../../helpers/headless-launch.ts';
 
 import './compact-events.test.ts';
 import '../../integration/claude-compaction.test.ts';
@@ -16,7 +21,12 @@ test('bound brief is deterministic, omits unsafe history and counts a Git rename
       const result = Bun.spawnSync({
         cmd: ['/usr/bin/git', ...args],
         cwd: directory,
-        env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+        env: {
+          HOME: process.env['HOME'],
+          PATH: '/usr/bin:/bin',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        },
       });
       expect(result.exitCode).toBe(0);
     }
@@ -97,7 +107,12 @@ test('handoff Git status never runs repository filters or rewrites the borrowed 
       const result = Bun.spawnSync({
         cmd: ['/usr/bin/git', ...args],
         cwd: directory,
-        env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+        env: {
+          HOME: process.env['HOME'],
+          PATH: '/usr/bin:/bin',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        },
       });
       expect(result.exitCode).toBe(0);
     }
@@ -133,5 +148,82 @@ test('handoff Git status never runs repository filters or rewrites the borrowed 
     expect(await readFile(index)).toEqual(before);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('handoff refuses unattached and unavailable readers, correlates busy and drops revoked work', async () => {
+  const sessions = new SessionRegistry();
+  const connection = generateId();
+  const sessionId = generateId();
+  const launch = headlessLaunch();
+  const replies: HandoffBriefResult[] = [];
+  let live = true;
+  let crash = false;
+  let reader: RegisteredHarnessSession['readBrief'];
+  const handler = createHandoffHandler(
+    sessions,
+    () => {
+      if (crash) throw new Error('reader lookup failed');
+      return reader ? { readBrief: reader } : undefined;
+    },
+    () => ({
+      binding: 'current',
+      current: () => live,
+      commit: (reply) => {
+        if (!live) return false;
+        reply();
+        return true;
+      },
+    }),
+    500,
+  );
+  const request = (): HandoffBriefRequest => ({
+    type: 'handoff_brief_request',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+  });
+  const run = (message = request()) =>
+    handler(connection, message, (result) => replies.push(result));
+  try {
+    await run();
+    expect(replies.at(-1)).toMatchObject({ code: 'not_attached' });
+    sessions.registerSession(sessionId, '', launch, new MessageAPI({ sessionId }, {}));
+    sessions.attachConnection(sessionId, connection);
+    await run();
+    expect(replies.at(-1)).toMatchObject({ code: 'unavailable' });
+    crash = true;
+    await run();
+    expect(replies.at(-1)).toMatchObject({ code: 'unavailable' });
+    crash = false;
+
+    const started = Promise.withResolvers<AbortSignal>();
+    reader = async (binding, signal) => {
+      expect(binding).toBe('current');
+      started.resolve(signal);
+      return new Promise(() => {});
+    };
+    const revoked = request();
+    const pending = run(revoked);
+    const signal = await started.promise;
+    await run();
+    expect(replies.at(-1)).toMatchObject({ code: 'busy' });
+    live = false;
+    await pending;
+    expect(signal.aborted).toBe(true);
+    expect(replies.some((result) => result.requestId === revoked.id)).toBe(false);
+
+    live = true;
+    const deadline = request();
+    await run(deadline);
+    expect(replies.at(-1)).toMatchObject({ requestId: deadline.id, code: 'unavailable' });
+    reader = async () => ({ users: ['new request'], truncated: false });
+    await run();
+    expect(replies.at(-1)).toMatchObject({
+      outcome: 'ready',
+      brief: expect.stringContaining('new request'),
+    });
+  } finally {
+    await sessions.shutdown();
   }
 });

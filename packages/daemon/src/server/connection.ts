@@ -495,6 +495,7 @@ export class Connection {
       message.type !== 'native_answer' &&
       message.type !== 'subagent_control_request' &&
       message.type !== 'compact_request' &&
+      message.type !== 'handoff_brief_request' &&
       this.messageTracker.checkAndMark(message.id)
     ) {
       if (message.type === 'answer') {
@@ -1347,6 +1348,7 @@ export class Connection {
   }
 
   private readonly compactRequests = new Set<string>();
+  private readonly handoffRequests = new Set<string>();
 
   private handleCompactRequest(message: CompactRequestMessage): void {
     if (!this.isConnected) {
@@ -1377,9 +1379,15 @@ export class Connection {
     }
     this.compactRequests.add(message.id);
     this.sendAck(message.id, 'delivered');
-    void Promise.resolve(
-      this.events.onCompactRequest(message.sessionId, message.id, message.instructions),
-    ).catch(() => {});
+    const handle = this.events.onCompactRequest;
+    void Promise.resolve()
+      .then(() => handle(message.sessionId, message.id, message.instructions))
+      .catch((err) => {
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+        this.send(
+          createCompactResult(message.id, message.sessionId, 'failed', { code: 'unavailable' }),
+        );
+      });
   }
 
   private handleHandoffBrief(message: HandoffBriefRequest): void {
@@ -1399,10 +1407,35 @@ export class Connection {
       });
       return;
     }
+    if (
+      message.id.length > 128 ||
+      this.handoffRequests.has(message.id) ||
+      this.handoffRequests.size >= 256
+    ) {
+      this.send(
+        createError('REQUEST_REFUSED', 'Handoff request already used or capacity reached', {
+          requestId: message.id,
+        }),
+      );
+      return;
+    }
+    this.handoffRequests.add(message.id);
     this.sendAck(message.id, 'delivered');
-    void Promise.resolve(this.events.onHandoffBrief(message, (result) => this.send(result))).catch(
-      () => {},
-    );
+    const handle = this.events.onHandoffBrief;
+    void Promise.resolve()
+      .then(() => handle(message, (result) => this.send(result)))
+      .catch((err) => {
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+        this.send({
+          type: 'handoff_brief_result',
+          id: generateId(),
+          timestamp: now(),
+          requestId: message.id,
+          sessionId: message.sessionId,
+          outcome: 'refused',
+          code: 'unavailable',
+        });
+      });
   }
 
   private async handleNativeAnswer(message: NativeAnswerMessage): Promise<void> {

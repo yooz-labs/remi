@@ -187,9 +187,10 @@ export class ComposerRoutes {
 
   bind(sessionId: string, binding: ComposerBinding): void {
     const entry = this.entries.get(sessionId);
-    if (entry && !entry.left && !sameComposerBinding(entry.route.binding, binding))
+    if (entry && !entry.left && !sameComposerBinding(entry.route.binding, binding)) {
+      const { attachment: _attachment, ...previous } = entry;
       this.entries.set(sessionId, {
-        ...entry,
+        ...previous,
         route: this.decided(entry.ack, {
           ...entry.route,
           binding,
@@ -199,6 +200,7 @@ export class ComposerRoutes {
           modelSelection: undefined,
         }),
       });
+    }
   }
 
   /** The session ended, or this connection left it. Its path stays until a full table forgets it. */

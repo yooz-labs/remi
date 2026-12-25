@@ -2337,11 +2337,23 @@ export function deserialize(data: string): ProtocolMessage | null {
       parseStrictJson(data, 128 * 1024, 64);
       return isHandoffMessage(parsed) ? parsed : null;
     }
+    const usageRows =
+      record?.['type'] === 'hello_ack'
+        ? [record]
+        : record?.['type'] === 'session_list_response' && Array.isArray(record['sessions'])
+          ? record['sessions'].map(choiceRecord)
+          : [];
+    if (usageRows.some((row) => row && Object.hasOwn(row, 'contextUsage'))) {
+      try {
+        parseStrictJson(data, 1024 * 1024, 32768);
+      } catch {
+        // An ambiguous frame cannot supply context observations. Keep its session metadata.
+        for (const row of usageRows) if (row) Reflect.deleteProperty(row, 'contextUsage');
+      }
+    }
     if (
       record?.['type'] === 'hello_ack' &&
-      (!hasUniqueRootKeys(data, ['contextUsage']) ||
-        !isWireId(record['sessionId']) ||
-        !isContextUsage(record['contextUsage']))
+      (!isWireId(record['sessionId']) || !isContextUsage(record['contextUsage']))
     )
       Reflect.deleteProperty(record, 'contextUsage');
     if (

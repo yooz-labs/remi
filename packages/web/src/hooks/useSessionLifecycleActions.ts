@@ -162,10 +162,10 @@ export function useSessionConnectionEffects({
         const connStatus = connMap.get(s.connectionId);
         if (
           (connStatus === 'disconnected' || connStatus === 'error') &&
-          s.connectionStatus !== 'disconnected'
+          (s.connectionStatus !== 'disconnected' || s.contextUsage !== undefined)
         ) {
           changed = true;
-          return { ...s, connectionStatus: 'disconnected' as const, questionPending: false };
+          return { ...s, connectionStatus: 'disconnected' as const, questionPending: false, contextUsage: undefined };
         }
         if (connStatus === 'connected' && s.connectionStatus === 'disconnected') {
           changed = true;

@@ -503,6 +503,31 @@ describe('Codex session compaction (#1751)', () => {
     });
   }, 15000);
 
+  test('a stale completion cannot unlock compaction after its outcome becomes unknown', async () => {
+    const { server, sessionId, connId, mainThreadId, compactCalls, sent, handlers } =
+      await bootCodex({ compactTimeoutMs: 120 });
+    await handlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sent.at(-1)?.message).toMatchObject({ outcome: 'not_confirmed' });
+    const emit = (id: string, completedAtMs: number) =>
+      server.emit(
+        itemCompletedFrame(mainThreadId, { id, type: 'contextCompaction' }, { completedAtMs }),
+        { broadcast: true },
+      );
+    emit('stale-after-timeout', Date.now() - 60_000);
+    await sleep(50);
+    await handlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sent.at(-1)?.message).toMatchObject({ outcome: 'refused', code: 'already_running' });
+    expect(compactCalls).toHaveLength(1);
+
+    emit('current-after-timeout', Date.now());
+    await sleep(50);
+    const pending = handlers.onCompactRequest(connId, sessionId, generateId());
+    await until(() => compactCalls.length === 2, 'the confirmed thread can compact again');
+    emit('next-compaction', Date.now());
+    await pending;
+    expect(sent.at(-1)?.message).toMatchObject({ outcome: 'completed' });
+  }, 15_000);
+
   test('refuses prompt_up while a Codex approval is held and never calls thread/compact/start', async () => {
     const { server, registry, sessionId, connId, mainThreadId, compactCalls, sent, handlers } =
       await bootCodex();

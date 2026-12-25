@@ -13,6 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type CompactResultMessage,
+  type HandoffBriefRequest,
   type ProtocolMessage,
   type UUID,
   createCompactRequest,
@@ -20,6 +21,7 @@ import {
   createIdentity,
   deserialize,
   generateId,
+  now,
   serialize,
   unlockIdentity,
 } from '@remi/shared';
@@ -646,6 +648,88 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       expect(launch.runtime.closeCalls).toBe(0);
     } finally {
       await headlessRegistry.shutdown();
+    }
+  });
+
+  test('both Direct action ledgers refuse repeats and new requests past 256', async () => {
+    const port = await reserveRange(1, 50, '127.0.0.1');
+    const compact: UUID[] = [];
+    const handoff: UUID[] = [];
+    const errors: Error[] = [];
+    const adapter = new WebSocketAdapter(
+      { port, host: '127.0.0.1' },
+      {
+        onCompactRequest: async (_connection, _session, request) => {
+          compact.push(request);
+          if (compact.length === 1) throw 'compact error';
+        },
+        onHandoffBrief: async (_connection, request) => {
+          handoff.push(request.id);
+          if (handoff.length === 1) throw new Error('handoff error');
+        },
+        onError: (_connection, error) => errors.push(error),
+      },
+    );
+    await adapter.start();
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const messages: ProtocolMessage[] = [];
+    try {
+      socket.onmessage = (event) => {
+        const message = deserialize(String(event.data));
+        if (message) messages.push(message);
+      };
+      await new Promise<void>((resolve, reject) => {
+        socket.onopen = () => resolve();
+        socket.onerror = reject;
+      });
+      socket.send(serialize(createHello(generateId(), 'test')));
+      await waitFor(() => messages.some((message) => message.type === 'ack'), 'hello ack');
+      const brief = (): HandoffBriefRequest => ({
+        type: 'handoff_brief_request',
+        id: generateId(),
+        timestamp: now(),
+        sessionId,
+      });
+      for (const [create, dispatched] of [
+        [() => createCompactRequest(sessionId), compact],
+        [brief, handoff],
+      ] as const) {
+        const first = create();
+        const last = create();
+        socket.send(serialize(first));
+        socket.send(serialize(first));
+        for (let count = 1; count < 256; count++) socket.send(serialize(create()));
+        socket.send(serialize(last));
+        await waitFor(
+          () =>
+            messages.some(
+              (message) => message.type === 'error' && message.details?.['requestId'] === last.id,
+            ),
+          'capacity refusal',
+        );
+        expect(dispatched).toHaveLength(256);
+        expect(dispatched.filter((id) => id === first.id)).toHaveLength(1);
+        for (const request of [first, last]) {
+          expect(messages).toContainEqual(
+            expect.objectContaining({
+              type: 'error',
+              details: { requestId: request.id },
+              code: 'REQUEST_REFUSED',
+            }),
+          );
+        }
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            type: first.type === 'compact_request' ? 'compact_result' : 'handoff_brief_result',
+            requestId: first.id,
+            code: 'unavailable',
+          }),
+        );
+      }
+      expect(errors.map((error) => error.message)).toEqual(['compact error', 'handoff error']);
+    } finally {
+      socket.close();
+      await adapter.stop();
     }
   });
 

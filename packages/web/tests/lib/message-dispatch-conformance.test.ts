@@ -197,7 +197,10 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
 
   test('App wires the exhaustive dispatcher and the dispatcher validates nested replay messages', () => {
     expect(APP_SOURCE).toMatch(/const handleMessage = useProtocolMessageHandler\(/);
-    expect(APP_SOURCE).toContain('onMessage: handleMessage');
+    expect(APP_SOURCE).toMatch(
+      /onMessage: \(id, message\) => \{\s*if \(message.type === 'compact_result' \|\| message.type === 'handoff_brief_result'\) \{\s*sessionActionResult.current\(id, message\);\s*return;\s*\}\s*handleMessage\(id, message\);/,
+    );
+    expect(DISPATCH_SWITCH).toMatch(/case 'handoff_brief_result':[\s\S]*?case 'compact_result':\s*break;/);
     expect(DISPATCH_SOURCE).toContain('switch (message.type) {');
     expect(DISPATCH_SWITCH).toMatch(/default:\s*assertNever\(message\);/);
     const replay = DISPATCH_SWITCH.slice(
@@ -217,7 +220,9 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
     // `inReplay=true` (the case right after `question_snapshot`) --
     // the risk this suite exists to guard is nested delivery fidelity, which
     // an empty array can't exercise. Build a realistic non-empty batch here.
-    const nested: ProtocolMessage[] = [loadFixture('question'), loadFixture('session_update')];
+    const nested: ProtocolMessage[] = [
+      loadFixture('question'), loadFixture('session_update'), loadFixture('handoff_brief_result'),
+    ];
     const batch: ProtocolMessage = {
       type: 'replay_batch',
       id: generateId(),
@@ -235,8 +240,10 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
     const got = received.slice(before).find((m) => m.id === batch.id);
     expect(got?.type).toBe('replay_batch');
     if (got?.type !== 'replay_batch') throw new Error('unreachable');
-    expect(got.messages).toHaveLength(2);
-    expect(got.messages.map((m) => m.type)).toEqual(['question', 'session_update']);
+    expect(got.messages).toHaveLength(3);
+    expect(got.messages.map((m) => m.type)).toEqual(['question', 'session_update', 'handoff_brief_result']);
+    expect(isValidMessage(got.messages[2])).toBe(true);
+    expect(isValidMessage({ ...got.messages[2], brief: 'é'.repeat(8193) })).toBe(false);
     expect(got.messages.map((m) => m.id)).toEqual(nested.map((m) => m.id));
   });
 

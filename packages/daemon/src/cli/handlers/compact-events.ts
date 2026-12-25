@@ -63,7 +63,7 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
       requestId: UUID,
       instructions?: string,
     ): Promise<void> => {
-      const authority = deps.capture?.(connectionId, sessionId);
+      let authority: ReturnType<NonNullable<CompactEventDeps['capture']>>;
       const send = (message: ProtocolMessage): void => {
         if (authority) authority.commit(() => deps.send(connectionId, message));
         else deps.send(connectionId, message);
@@ -76,6 +76,7 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
       };
 
       try {
+        authority = deps.capture?.(connectionId, sessionId) ?? null;
         if (instructions !== undefined) {
           if (instructions.length > MAX_COMPACT_INSTRUCTIONS_LENGTH) {
             replyRefused('rejected', 'Compaction instructions exceed the 2000-character limit.');

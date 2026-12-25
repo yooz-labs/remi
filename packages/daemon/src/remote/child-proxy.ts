@@ -764,6 +764,11 @@ export class ChildProxy {
               const previous = current.hello;
               current.hello = incoming;
               if (
+                incoming.attachState === 'attached' &&
+                (incoming.harnessSessionId ?? incoming.claudeSessionId)
+              )
+                current.actionDetached = false;
+              if (
                 previous &&
                 (previous.harness !== incoming.harness ||
                   previous.harnessSessionId !== incoming.harnessSessionId)
@@ -812,7 +817,11 @@ export class ChildProxy {
             const child = this.children.get(sessionId);
             if (child?.hello) {
               child.actionDetached = true;
-              const { composerModelSelection: _selection, ...hello } = child.hello;
+              const {
+                composerModelSelection: _selection,
+                contextUsage: _usage,
+                ...hello
+              } = child.hello;
               child.hello = {
                 ...hello,
                 capabilities: child.hello.capabilities?.filter(
@@ -827,15 +836,20 @@ export class ChildProxy {
             }
           }
           if (incoming.type === 'session_rotated') {
+            if (incoming.sessionId !== sessionId) return;
             this.forgetSession(sessionId, 'binding_changed');
             const child = this.children.get(sessionId);
-            if (
-              child?.hello &&
-              incoming.sessionId === sessionId &&
-              child.hello.harnessSessionId !== incoming.newClaudeSessionId
-            ) {
+            if (child?.hello) {
+              const {
+                contextUsage: _usage,
+                harnessSessionId: _binding,
+                claudeSessionId: _claudeBinding,
+                transcriptPath: _path,
+                composerModelSelection: _selection,
+                ...hello
+              } = child.hello;
               child.hello = {
-                ...child.hello,
+                ...hello,
                 capabilities: child.hello.capabilities?.filter(
                   (name) =>
                     name !== SESSION_COMPACTION_CAPABILITY && name !== HANDOFF_BRIEF_CAPABILITY,
@@ -862,7 +876,11 @@ export class ChildProxy {
                   ),
                 }),
                 ...(row?.controls && { controls: row.controls }),
-                ...(!changedBinding && row?.contextUsage && { contextUsage: row.contextUsage }),
+                ...(!child.actionDetached &&
+                  !changedBinding &&
+                  row?.contextUsage && {
+                    contextUsage: row.contextUsage,
+                  }),
               };
             }
             const list = this.lists.get(incoming.requestId);

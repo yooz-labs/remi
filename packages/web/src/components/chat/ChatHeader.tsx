@@ -81,8 +81,9 @@ export function ChatHeader({
   const { host, project, branch } = splitSessionName(session);
   const state = sessionPillState(session);
   const harness = harnessLabel(session.harness);
+  const contextUsage = session.connectionStatus === 'connected' ? session.contextUsage : undefined;
   const hasMenuActions =
-    sessionActions?.compact || sessionActions?.brief || session.contextUsage || onCopyConversation || onClearMessages || onExportText || onDetach || onEndSession;
+    sessionActions?.compact || sessionActions?.brief || contextUsage || onCopyConversation || onClearMessages || onExportText || onDetach || onEndSession;
 
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
@@ -98,7 +99,9 @@ export function ChatHeader({
   useEffect(() => {
     if (!menuOpen) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeMenu();
+      if (e.key !== 'Escape') return;
+      if (menuRef.current?.contains(document.activeElement)) menuButton.current?.focus();
+      closeMenu();
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
@@ -238,13 +241,13 @@ export function ChatHeader({
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 top-full z-40 mt-1 w-48 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] py-1 shadow-lg">
-              {session.contextUsage && (
+            <div className="absolute right-0 top-full z-40 mt-1 min-w-48 max-w-[calc(100vw-1.5rem)] whitespace-normal [overflow-wrap:anywhere] overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] py-1 shadow-lg">
+              {contextUsage && (
                 <div className="px-3 py-2 text-sm">
                   <div>Context used</div>
-                  <div>{session.contextUsage.usedTokens.toLocaleString()} of {session.contextUsage.windowTokens.toLocaleString()} tokens</div>
-                  <time title={new Date(session.contextUsage.observedAt).toLocaleString()}>
-                    Reported {Math.max(0, Math.floor((Date.now() - session.contextUsage.observedAt) / 60_000))} min ago
+                  <div>{contextUsage.usedTokens.toLocaleString()} of {contextUsage.windowTokens.toLocaleString()} tokens</div>
+                  <time title={new Date(contextUsage.observedAt).toLocaleString()}>
+                    Reported {Math.max(0, Math.floor((Date.now() - contextUsage.observedAt) / 60_000))} min ago
                   </time>
                 </div>
               )}

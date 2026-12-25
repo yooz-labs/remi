@@ -64,7 +64,7 @@ export function useSessionActions(
   const [notice, setNotice] = useState<string>();
   const [, redraw] = useState(0);
   const pending = useRef(new Map<string, Pending>());
-  const presentation = useRef<string | undefined>(undefined);
+  const presentation = useRef<Pick<Pending, 'id' | 'kind'> | undefined>(undefined);
   const active = useRef(scope);
   const selected = useRef(selectedSessionId);
   const dismiss = () => { presentation.current = undefined; setSheet(undefined); };
@@ -72,7 +72,9 @@ export function useSessionActions(
   useLayoutEffect(() => {
     const previous = active.current;
     const sameSelection = selected.current === selectedSessionId;
-    const retired = sameSelection && previous && previous.attachment !== scope?.attachment;
+    const changedRoute = previous?.attachment !== scope?.attachment ||
+      previous?.sessionId !== scope?.sessionId || previous?.connectionId !== scope?.connectionId;
+    const retired = sameSelection && previous && changedRoute;
     let lost = false;
     if (retired) {
       for (const [id, entry] of pending.current) {
@@ -84,9 +86,12 @@ export function useSessionActions(
     }
     active.current = scope;
     selected.current = selectedSessionId;
-    presentation.current = undefined;
-    setSheet(undefined);
-    setNotice(lost ? 'Compaction could not be confirmed.' : undefined);
+    const shown = presentation.current;
+    if (!sameSelection || changedRoute || (shown && !scope?.[shown.kind])) {
+      presentation.current = undefined;
+      setSheet(undefined);
+      setNotice(lost ? 'Compaction could not be confirmed.' : undefined);
+    }
   }, [scope?.attachment, scope?.sessionId, scope?.connectionId, scope?.compact, scope?.brief, selectedSessionId]);
   useLayoutEffect(() => () => {
     for (const request of pending.current.values()) clearTimeout(request.timer);
@@ -97,7 +102,7 @@ export function useSessionActions(
     clearTimeout(request.timer);
     pending.current.delete(request.id);
     redraw((count) => count + 1);
-    return active.current?.attachment === request.attachment && presentation.current === request.id;
+    return active.current?.attachment === request.attachment && presentation.current?.id === request.id;
   }
 
   function start(kind: Pending['kind']) {
@@ -111,7 +116,7 @@ export function useSessionActions(
       ? createCompactRequest(current.sessionId)
       : { type: 'handoff_brief_request', id: generateId(), timestamp: now(), sessionId: current.sessionId };
     const { id } = request;
-    presentation.current = id;
+    presentation.current = { id, kind };
     if (kind === 'brief') setSheet({ title: 'Handoff brief', requestId: id, status: 'Reading handoff brief…' });
     const entry = {
       ...current, kind, id,
@@ -125,7 +130,7 @@ export function useSessionActions(
     redraw((count) => count + 1);
     if (!send(current.connectionId, current.attachment, request)) {
       settle(entry);
-      dismiss();
+      setSheet(undefined);
       setNotice(kind === 'compact' ? 'Compaction could not be confirmed.' : 'The handoff brief is unavailable.');
     }
   }

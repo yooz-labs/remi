@@ -1024,6 +1024,9 @@ public final class MachineStore {
         case .chatMedia(let message, let socket):
             receiveChatMedia(message, on: endpoint, socket: socket, machineID: machines[index].id)
         case .sessionRotated(let message):
+            let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)
+            sessionContextReports[key] = nil
+            retireSessionActions { target, candidate in candidate == key && target.endpoint == endpoint }
             let previousBinding = currentOwnImageBinding(
                 sessionID: message.sessionId,
                 on: endpoint,
