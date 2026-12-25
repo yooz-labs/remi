@@ -4,6 +4,11 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Chat and Terminal in the Mac, iPhone and iPad apps:** Every live session has one switch, "Chat" and "Terminal", and "Both" where there is room.
+  - **The terminal also comes over the relay.** With the relay paired, it shows while chat runs on a plain direct connection, and chat stays where it is. A picture never travels over plain `ws://`.
+  - **It is view only,** asked for only while it is on screen, and hidden when the app is not in front. You can still write and send from the message box below it.
+  - **Without a picture the app says why,** in one sentence with one step, such as the two lines to copy when terminal viewing is off on the computer.
+  - **To turn it on,** set `terminal_view = true` under `[daemon.panes]` on the computer, then restart the hub and your sessions. It stays off by default.
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
   Remi reads the phone's permission while other sessions use the file.
   If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.

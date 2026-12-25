@@ -120,10 +120,10 @@ ADR 0047 and ADR 0048 remains unchanged:
   endpoints, plain `ws://`, unsigned/unauthenticated connections, mismatched
   child session acks, uncommitted Codex bindings and relay connections never
   advertise or admit it.
-- On the native client, `RemiPaneAvailability` checks each session's own
+- On the native client, `MachineStore.terminalRoute` checks each session's own
   admitted child route `hello_ack` and `PaneTransportPolicy.current`, N1
   `SecureDirectAdmission` validates and revalidates root/child ownership and key
-  pinning across `MachineStore` and `MachinePanes`, and `RemiConnection`
+  pinning in `MachineStore`, and `RemiConnection`
   enforces outgoing frame classification at the actor boundary before any byte
   touches the socket or relay channel.
 - File download UI and sends, image sends, relay pane operations, Mac pane
@@ -145,7 +145,11 @@ ADR 0047 and ADR 0048 remains unchanged:
 This replaces the Runtime boundary's B4 routing guard and real-caller prerequisite,
 and the signed-WSS amendment's statement that Relay never advertises or admits terminal views.
 The lead approved advertising the additive daemon routing capability before a real caller.
-No application calls the capability yet. T1b adds the native caller.
+The Mac, iPhone and iPad apps call it (T1b), also from a second relay channel beside a plain direct chat.
+That channel sends no message and no answer, so it takes no chat sequence.
+A session that shows its terminal to nobody names one closed reason in `hello_ack.terminalUnavailable`
+(`off`, `not_captured`, `no_terminal`, `no_place`).
+The field is about the session, not about the connection's right to a picture, and grants nothing.
 
 The eight frames and protocol version 1 stay in use.
 A Relay client checks `terminal_view_relay` on the hub's machine ack and

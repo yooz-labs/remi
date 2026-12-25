@@ -4,7 +4,10 @@ The daemon implements strict terminal open/read/close on signed public WSS and
 verified Relay child connections. Attached session daemons advertise `terminal_view`
 when startup `[daemon.panes].terminal_view = true` (default `false`) and a live capture
 is available. Fully enrolled Relay devices also need the machine hub's
-`terminal_view_relay` capability. T1b adds the native Relay caller.
+`terminal_view_relay` capability. The Mac, iPhone and iPad apps call both ways; over the
+relay they do so also while their chat runs on a plain direct connection.
+A session that shows its terminal to nobody says why in `hello_ack.terminalUnavailable`:
+`off`, `not_captured`, `no_terminal` or `no_place` (`TerminalViewService.whyUnavailable`).
 Input stays in chat and approval controls. The terminal service exposes normalized
 snapshots without input or resize.
 

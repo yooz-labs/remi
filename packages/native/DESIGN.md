@@ -77,7 +77,7 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
   The drawer's Manage button and the problem lines open it.
 - **The session:** transcript and cards, with a composer.
   It opens at its latest message and has no back button; the drawer is the way out.
-  A session has a pane: chat, and a terminal or files once a hub capability and route back them (see Panes).
+  A live session shows Chat or Terminal, or both where there is room (see Panes).
   No control is drawn for a pane that cannot work.
 - **In a session the navigation bar minimizes on scroll** on iOS 27 and later, for sighted people at standard text sizes, to give the transcript reading room.
   It returns on a scroll up.
@@ -91,21 +91,30 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
 
 ## Panes: terminal and files
 
-- **Status today: direct terminal offered only behind startup opt-in over signed WSS; files and relay panes stay hidden.**
-  `[daemon.panes].terminal_view` defaults to `false`; when set to `true` at
-  daemon startup on a signed public WSS machine, attached Claude and Codex
-  child sessions advertise `terminal_view` through their per-route `hello_ack`
-  and N1 `SecureDirectAdmission`, while UIKit hides the terminal view before
-  app-switcher background capture. Plain `ws://`, unauthenticated TLS, hub
-  roots, relay connections, `file_download` UI/sends, image sends, PTY input
-  and remote resize stay hidden and blocked.
-- A session has panes beyond chat: a read-only terminal and a file download.
-  When offered, each is in the session actions menu and in a segmented switcher.
-  With none offered, no switcher and no menu entries are drawn, as before.
-- The terminal is a monochrome, monospaced grid of the screen the machine reports, with a block cursor, escaped text, and sideways scrolling at large text sizes.
-  It is read only and says so; answering and typing stay in chat.
-  A refused, expired or interrupted view says why in plain words and offers Try again.
-  After an interruption or expiry the last screen stays, dimmed, under the status line; leaving the pane, a refusal, and removing the machine clear it.
+- **One switch, Chat and Terminal,** in the bar of every live session, on Mac, iPhone and iPad.
+  It is always in the same place and never disabled.
+  Its two parts are symbols while the session is narrower than 600 points and words from there on.
+  From 900 points it has a third part, Both: the conversation at 420 to 480 points beside the terminal.
+  The width is the session's own, never the device's.
+  A finished session has no terminal and no switch.
+- **The message box stays** in every choice, with its draft; a person can send from Terminal.
+  The conversation keeps its reading position.
+- **The terminal is the screen the machine reports,** read only, monochrome, with a block cursor and escaped text.
+  Its text is 13 points and shrinks to 11 so that the columns fit; below that it scrolls sideways.
+  "View only" stands above it in small letters.
+- **A picture travels over the relay or a signed `wss://` connection,** never over plain `ws://`.
+  When chat runs on plain `ws://`, the app opens the paired relay beside it for the picture only.
+- **It is asked for only while it is on screen.**
+  Leaving closes the view at once.
+  When the app is not in front, the place is empty, also in the app switcher.
+- **While a connection comes back** the last picture stays, dimmed, with its age, for ten seconds at most.
+  It goes at once when the permission, the route or the conversation is another one.
+- **No picture has one reason** (`TerminalReason`): a title, one sentence, one action.
+  A config key appears only as the lines to copy.
+  A reason that the app cannot prove is "Terminal is not available for this session" with "Open Chat".
+- **A waiting question** shows one line above the message box while the conversation is not on screen.
+  Its "Answer" goes to the card in Chat; the terminal itself answers nothing.
+- **Files stay hidden** (`PaneTransportPolicy.current.directFileDownload` is false).
 - Files are downloaded by typing a path relative to the session workspace; there is no folder browser.
   The sheet shows the escaped name and size, progress, and "Verified" once every byte matched its checksum.
   The machine's offered name must equal the requested file's name, or the download stops.
