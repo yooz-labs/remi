@@ -52,6 +52,28 @@ API-key profiles are billed per request.
 Refresh is available when the hub reports a refresh source, including while a profile is waiting for its first reading.
 The last readings stay visible while the request runs and if it fails.
 
+### Usage on sessions, and the warning
+
+The iPhone, iPad and Mac apps say something about usage outside the Profiles screen only when there is something to notice.
+- **Near a limit.** A Board tile and a session row show a gauge and, for example, "Weekly 91%" while the largest current window of the session's profile is at or above the warning threshold and its reset is still ahead.
+  A profile that is used with both Claude Code and Codex has the windows of both; the largest one counts, whichever agent the session runs.
+  A window without a reset time and the "Other limits reported by Codex" never count.
+  On a narrow tile the marker is left out first; VoiceOver still reads it.
+- **Waiting.** While the machine lists a session with `limitWait`, its row, tile and header say "Waiting for the usage reset; Claude Code continues at 7:00 PM" in place of the marker.
+  Only a session list carries `limitWait`, and the host sends no list when a wait begins or ends.
+  The apps ask for the list again when a waiting session changes its status; a wait that begins while the app stays connected shows with the next list.
+- **The profile badge** in a session's header opens the usage of that profile, as a sheet at compact width and a popover elsewhere.
+- **The Inbox** has one quiet row for each profile near its limit.
+  It never counts as waiting; dismissing it hides it on that device until the window has a later reset.
+
+A session list on the screen asks each machine for usage once for each connection, and only a machine that lists `profile_usage` and proved its key.
+Nothing asks by a timer.
+
+The **Usage warning** switch in the iPhone's Preferences and the Mac's Settings is on by default and is sent with the device's push registration.
+The notification has the host's own title and body, no category and no actions.
+It names its machine and not its profile, so a tap opens the usage of all profiles of that machine.
+Like every sealed notice it can be opened for five minutes; after that the app says that it is no longer available.
+
 The local usage observer keeps a separate Claude and Codex partition per profile under `<remi home>/profile-usage`, with individual observation times. Claude's installed status line records only the reported five-hour and seven-day numeric windows; it does not fetch usage. An unchanged status-line replay retains its original capture time, and a missing or malformed window stays absent. A configured API-key Claude profile is billed per request and does not ingest these windows. The built-in profile has no configured billing expectation. A Claude authentication change clears that profile's Claude observation; Claude account equality remains unknown. The writer token is visible to same-user processes, which could use it to write false readings (#1252). A symlinked ancestor of the remi home disables recording and produces a specific local diagnostic.
 
 An existing custom `statusLine` is left unchanged. To opt in, the owner may change their own `settings.json` command to run the generated script with `--wrap`, for example `<remi home>/statusline.sh --wrap /bin/sh -c 'user-owned command'`. Quote the script path for the shell when the home path contains spaces or shell characters. The wrapper passes the original input bytes to that command and preserves its output, error output and exit status; it does not save the input or command. If the recorder is unavailable, the custom command still runs. The recorder is bounded to two seconds, so a slow recording can be dropped. A concurrent fresh writer drops the contending reading; a stale writer lock is reclaimed without allowing that older writer to replace the new reading. Recording requires a session launched by remi with its session-specific destination. A rotation in the same process retains that writer and any pending authentication fence; replacing or retiring the runtime invalidates it.
@@ -69,8 +91,9 @@ Failed refreshes preserve the prior values and their ages.
 At a main turn end, a warning can alert once per profile, window and reset period.
 Without a reset time, a new below-threshold observation rearms the warning.
 Older registrations receive their existing kinds. The warning requires explicit `pushPrefs.usageWarning: true`.
-The web client sends this preference on plaintext legacy registrations to daemons advertising `profile_usage`; its sealed registration omits it until the native receiver (A3) affirms support.
-Native display and continuation actions ship in separate slices.
+The web client sends this preference on plaintext legacy registrations to daemons advertising `profile_usage`; its sealed registration omits it.
+The native apps send it on their sealed registration, the only push registration they have.
+Continuation actions ship in a separate slice.
 
 Q7 in ADR 0051 permits the same warning text on the plaintext legacy path until legacy push retires.
 The profile label, harness, window, percentage, and reset time are visible to the Worker and Apple on that path.
