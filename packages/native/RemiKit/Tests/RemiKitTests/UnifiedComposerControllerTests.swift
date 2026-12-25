@@ -153,6 +153,180 @@ import Testing
         #expect(HarnessLabel.name("somebody-elses-agent") == "somebody-elses-a")
         #expect(HarnessLabel.name("a\u{202E}b\nc") == PushDisplayTextProbe.escaped("a\u{202E}b") + "\\u000Ac")
     }
+
+    // MARK: - Clear the computer draft (#2008)
+
+    @MainActor private final class ClearLog {
+        var sent: [ComposerClearRequest] = []
+        var settled: [(ComposerClearOutcome, Bool)] = []
+    }
+
+    private func clearResult(
+        _ outcome: ComposerClearOutcome, to request: ComposerClearRequest,
+        session: String? = nil, sequence: UInt32? = nil, requestID: String? = nil
+    ) throws -> ComposerClearResult {
+        let value = ComposerClearResult(
+            header: WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                               sessionId: session ?? self.session),
+            sequence: sequence ?? request.sequence,
+            requestID: requestID ?? request.header.id,
+            outcome: outcome)
+        guard case .result(let decoded) = try ComposerClearFrame.decode(Data(ComposerClearFrame.result(value).encode().utf8)) else {
+            throw WireFrameError.invalid("composer_clear")
+        }
+        return decoded
+    }
+
+    private func startClear(
+        on controller: UnifiedComposerController, _ log: ClearLog,
+        sessionID: String? = nil, timeout: Duration = .seconds(5),
+        answer: RemiConnection.ChatSendResult = .handedOff
+    ) -> ComposerClearOutcome? {
+        controller.clear(sessionID: sessionID ?? session, binding: binding, timeout: timeout) { submission in
+            await MainActor.run { log.sent.append(submission.request) }
+            return answer
+        } settled: { outcome, disconnected in
+            log.settled.append((outcome, disconnected))
+        }
+    }
+
+    @Test func clearSentencesAndRetryFlagsMatchWebWordForWord() {
+        #expect(ComposerCopy.computerDraft == "There is unsent text at the computer.")
+        #expect(ComposerCopy.clearConfirm == "Text typed at the computer will be lost.")
+        #expect(ComposerCopy.clearingComputerDraft == "Clearing the message box at the computer.")
+        #expect(ComposerCopy.clearAction == "Clear it...")
+        #expect(ComposerCopy.clearConfirmAction == "Clear")
+        #expect(ComposerCopy.keepAction == "Keep")
+        #expect(ComposerCopy.closeAction == "Close")
+
+        let expected: [(ComposerClearOutcome, String?, Bool)] = [
+            (.cleared, nil, false),
+            (.uncertain, "Check the computer to see whether its message box cleared.", true),
+            (.refused(.busy), "Wait until the agent is idle before clearing its message box.", true),
+            (.refused(.promptUp), "Answer the waiting prompt before clearing the message box.", true),
+            (.refused(.tooSoon), "Wait five seconds after Ctrl-C before trying again.", true),
+            (.refused(.notNeeded), "The message box at the computer is already empty.", false),
+            (.refused(.unsupported), "This agent does not support clearing its message box remotely.", false),
+            (.refused(.unavailable), "The message box at the computer is unavailable.", false),
+        ]
+        #expect(ComposerClearRefusal.allCases.count == 6)
+        for (outcome, sentence, retries) in expected {
+            #expect(ComposerCopy.sentence(outcome) == sentence, "\(outcome)")
+            let presentation = ComposerClearPresentation(phase: .finished(outcome))
+            #expect(presentation.sentence == sentence, "\(outcome)")
+            #expect(presentation.canRetry == retries, "\(outcome)")
+        }
+        #expect(ComposerClearPresentation(phase: .offer).canRetry)
+        #expect(!ComposerClearPresentation(phase: .confirm).canRetry)
+        #expect(!ComposerClearPresentation(phase: .waiting).canRetry)
+    }
+
+    @Test func clearUsesItsOwnPerSessionSequenceAndResetsOnNewSocket() async throws {
+        let controller = UnifiedComposerController(socket: UUID()), sendLog = Log(), clearLog = ClearLog()
+        let otherSession = UUID().uuidString.lowercased()
+        // Advance submit sequence first; clear still starts at 1.
+        #expect(submit("hello", on: controller, sendLog) == nil)
+        controller.receive(try result(.refused(.tuiBusy), to: sendLog.sent[0]), socket: controller.socket)
+        #expect(sendLog.sent.map(\.sequence) == [1])
+
+        #expect(startClear(on: controller, clearLog) == nil)
+        try await until { clearLog.sent.count == 1 }
+        controller.receiveClear(try clearResult(.refused(.busy), to: clearLog.sent[0]), socket: controller.socket)
+        #expect(startClear(on: controller, clearLog) == nil)
+        try await until { clearLog.sent.count == 2 }
+        controller.receiveClear(try clearResult(.cleared, to: clearLog.sent[1]), socket: controller.socket)
+        #expect(clearLog.sent.map(\.sequence) == [1, 2])
+
+        // Another session on the same socket starts its own clear sequence at 1.
+        #expect(startClear(on: controller, clearLog, sessionID: otherSession) == nil)
+        try await until { clearLog.sent.count == 3 }
+        #expect(clearLog.sent[2].sequence == 1)
+        controller.receiveClear(try clearResult(.cleared, to: clearLog.sent[2], session: otherSession), socket: controller.socket)
+
+        // A new socket starts at 1 again.
+        let fresh = UnifiedComposerController(socket: UUID()), freshLog = ClearLog()
+        #expect(startClear(on: fresh, freshLog) == nil)
+        try await until { freshLog.sent.count == 1 }
+        #expect(freshLog.sent[0].sequence == 1)
+    }
+
+    @Test func clearResultOfAnotherSocketSessionRequestOrSequenceChangesNothing() async throws {
+        let controller = UnifiedComposerController(socket: UUID()), clearLog = ClearLog()
+        #expect(startClear(on: controller, clearLog) == nil)
+        try await until { clearLog.sent.count == 1 }
+        let request = clearLog.sent[0]
+
+        controller.receiveClear(try clearResult(.cleared, to: request), socket: UUID())
+        controller.receiveClear(try clearResult(.cleared, to: request, session: UUID().uuidString.lowercased()), socket: controller.socket)
+        controller.receiveClear(try clearResult(.cleared, to: request, sequence: 2), socket: controller.socket)
+        controller.receiveClear(try clearResult(.cleared, to: request, requestID: UUID().uuidString.lowercased()), socket: controller.socket)
+        #expect(clearLog.settled.isEmpty && controller.isClearing)
+
+        controller.receiveClear(try clearResult(.cleared, to: request), socket: controller.socket)
+        #expect(clearLog.settled.count == 1 && clearLog.settled[0].0 == .cleared && !controller.isClearing)
+    }
+
+    @Test func clearBlocksConcurrentClearAndSubmitWithoutBlockingAfterUncertain() async throws {
+        let controller = UnifiedComposerController(socket: UUID()), sendLog = Log(), clearLog = ClearLog()
+        #expect(startClear(on: controller, clearLog) == nil)
+        try await until { clearLog.sent.count == 1 }
+        // Two quick clear requests or a send while clearing are refused without sending.
+        #expect(startClear(on: controller, clearLog) == .refused(.busy))
+        #expect(submit("blocked while clearing", on: controller, sendLog) == .clearing)
+        #expect(clearLog.sent.count == 1 && sendLog.sent.isEmpty)
+
+        // Lost socket settles the clear as uncertain without locking out future explicit actions on a new socket.
+        controller.transportLost()
+        #expect(clearLog.settled.count == 1 && clearLog.settled[0].0 == .uncertain && clearLog.settled[0].1 == true)
+        #expect(controller.block == nil)
+
+        // Timeout also settles as uncertain and does not block the socket for the next explicit action.
+        let timed = UnifiedComposerController(socket: UUID()), timedLog = ClearLog()
+        #expect(startClear(on: timed, timedLog, timeout: .milliseconds(60)) == nil)
+        try await until { !timedLog.settled.isEmpty }
+        #expect(timedLog.settled[0].0 == .uncertain && timedLog.settled[0].1 == false)
+        #expect(timed.block == nil)
+        #expect(submit("explicit send after uncertain clear", on: timed, sendLog) == nil)
+        #expect(sendLog.sent.count == 1)
+        // While a send is open, a clear is refused with busy.
+        #expect(startClear(on: timed, timedLog) == .refused(.busy))
+    }
+
+    @Test func clearPresentationDisablesSendOnlyWhileWaitingAndReplacesRefusalSentence() {
+        let waiting = ComposerPresentation(
+            state: .ready, notice: .refused(.tuiBusy), clear: ComposerClearPresentation(phase: .waiting))
+        #expect(!waiting.allowsSend("hello"))
+        #expect(waiting.sentence == nil)
+
+        for phase in [
+            ComposerClearPresentation.Phase.offer,
+            .confirm,
+            .finished(.refused(.busy)),
+            .finished(.uncertain),
+        ] {
+            let box = ComposerPresentation(state: .ready, notice: .refused(.tuiBusy), clear: ComposerClearPresentation(phase: phase))
+            #expect(box.allowsSend("hello"), "\(phase)")
+            #expect(box.sentence == nil, "\(phase)")
+        }
+
+        // Without clear capability, the existing tui_busy sentence stays.
+        let fallback = ComposerPresentation(state: .ready, notice: .refused(.tuiBusy))
+        #expect(fallback.sentence == ComposerCopy.sentence(.tuiBusy))
+        #expect(fallback.allowsSend("hello"))
+    }
+
+    @Test func terminalOnlyConnectionNeverSendsComposerClear() async throws {
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Data(repeating: 7, count: 32)))
+        let config = RemiConnectionConfiguration.terminalPictures(
+            over: pin, url: try #require(pin.clientURL), clientVersion: "test", clientId: "test", expectedMachineID: nil)
+        let connection = RemiConnection(configuration: config, identity: ClientIdentity(), stateHandler: { _ in }, eventHandler: { _ in })
+        let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(), sessionId: session)
+        let request = ComposerClearRequest(header: header, sequence: 1, binding: binding)
+        let frame = try ComposerClearFrame.request(request).encode()
+        let submission = UnifiedComposerController.ClearSubmission(request: request, frame: frame, permit: StructuredChatSendPermit())
+        let result = await connection.sendComposerClear(submission, socket: UUID())
+        #expect(result == .notInvoked)
+    }
 }
 
 private enum PushDisplayTextProbe {
