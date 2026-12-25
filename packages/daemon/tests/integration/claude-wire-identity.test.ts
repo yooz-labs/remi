@@ -214,7 +214,8 @@ describe('a Claude daemon on the wire (#1179)', () => {
       const ack = received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
       expect(ack?.protocolVersion).toBe(1);
       // A Claude daemon serves the images of its history (ADR 0054), here to this computer. With its
-      // hook server it also lists chat_acceptance (#1818) and session_compaction (#1751).
+      // hook server it lists chat_acceptance (#1818). The live, bound attachment advertises
+      // session_compaction and handoff_brief (#1791).
       expect(ack?.capabilities).toEqual([
         'workspaces',
         'session_profiles',
@@ -224,6 +225,7 @@ describe('a Claude daemon on the wire (#1179)', () => {
         'chat_media',
         'chat_acceptance',
         'session_compaction',
+        'handoff_brief',
         'composer_clear',
       ]);
     } finally {

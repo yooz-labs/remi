@@ -142,8 +142,9 @@ describe('a Codex daemon on the wire (#1179)', () => {
       expect('claudeSessionId' in (ack as object)).toBe(false);
       // Only the fake `codex` is on this PATH.
       expect(ack?.harnesses).toEqual(['codex']);
-      // A Codex session daemon advertises session_compaction (#1751).
-      expect(ack?.capabilities).toContain('session_compaction');
+      // S6 requires a bound thread before advertising either session action (#1791).
+      expect(ack?.capabilities).not.toContain('session_compaction');
+      expect(ack?.capabilities).not.toContain('handoff_brief');
     } finally {
       early.ws.close();
     }
@@ -171,6 +172,8 @@ describe('a Codex daemon on the wire (#1179)', () => {
       expect(ack?.harness).toBe('codex');
       expect(ack?.harnessSessionId).toBe(tuiId);
       expect('claudeSessionId' in (ack as object)).toBe(false);
+      expect(ack?.capabilities).toContain('session_compaction');
+      expect(ack?.capabilities).toContain('handoff_brief');
     } finally {
       later.ws.close();
     }
