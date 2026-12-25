@@ -206,6 +206,7 @@ struct SessionScreen: View {
                                 harness: session.harness,
                                 status: session.status,
                                 profile: session.profileBadge,
+                                controls: session.controls,
                                 profileUsage: profileUsage,
                                 usage: session.usage
                             )
@@ -865,6 +866,8 @@ private struct SessionIdentityHeader: View {
     let status: RemiSessionStatus
     /// The session's profile (#1788); nil when its machine lacks `session_profiles`.
     var profile: RemiSessionProfileBadge?
+    /// Configured model and optional effort reported by the session (ADR 0056).
+    var controls: SessionControls?
     /// What a tap on the profile opens; nil where the machine reports no usage.
     var profileUsage: RemiSessionProfileUsage?
     var usage: SessionUsageSignal?
@@ -890,6 +893,8 @@ private struct SessionIdentityHeader: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                RemiSessionModelHeader(controls: controls)
+                    .foregroundStyle(.secondary)
             }
             .layoutPriority(1)
 

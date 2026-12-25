@@ -253,12 +253,27 @@ public final class MachineStore {
     /// The profile each session is known to run in (#1788), from the machine's current census,
     /// or from its create result or attach until a census lists it. Never from a guess.
     public internal(set) var sessionProfileRecords: [MachineSessionKey: SessionProfileRecord] = [:]
+    /// The latest model and effort reported for each session (ADR 0056), from its `hello_ack`
+    /// or live daemon row. Absent means "Model not reported".
+    public internal(set) var sessionControlsBySession: [MachineSessionKey: SessionControls] = [:]
+    /// The `controls` carried by the first admitted session-bearing `hello_ack` per session
+    /// (distinct from `session_list_response` rows).
+    @ObservationIgnored var firstSessionHelloControlsBySession: [MachineSessionKey: SessionControls?] = [:]
+    @ObservationIgnored var pendingSessionChoices: [String: PendingSessionChoices] = [:]
+    @ObservationIgnored var sessionChoicesTimeout: Duration = .seconds(15)
     /// Per machine (`MachineState.id`): whether a profile other than the default is shared.
     public internal(set) var accountProfileSharing: [String: AccountProfileSharing] = [:]
     /// The socket generation and admission whose `hello_ack` set each route's `helloAck` (#1788).
-    /// A new admission on the same connection (a reconnect) gets a new id, so a lookup or create
-    /// bound to the old one can never match.
-    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:]
+    /// A new admission on the same connection (a reconnect) gets a new id, and replacing or
+    /// clearing an entry synchronously revokes its `ProfileRouteAdmissionToken` so a queued
+    /// relay or direct write can never enter the socket after the route changed.
+    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:] {
+        didSet {
+            for (endpoint, oldAdmission) in oldValue where profileAdmissions[endpoint]?.id != oldAdmission.id {
+                oldAdmission.token.revoke()
+            }
+        }
+    }
     @ObservationIgnored var pendingProfileLookups: [String: PendingAccountProfileLookup] = [:]
     @ObservationIgnored var pendingProfileCreates: [String: PendingAccountProfileCreate] = [:]
     /// Bounded waits for a lookup and a profile create. Tests shorten them.
@@ -1178,6 +1193,7 @@ public final class MachineStore {
             )
             // The session itself can name another conversation before the list does.
             if let sessionID = acknowledgment.sessionId {
+                noteSessionControls(acknowledgment.controls, machineIndex: index, sessionID: sessionID)
                 terminalFactsChanged(MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
             }
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
@@ -1202,8 +1218,17 @@ public final class MachineStore {
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
                 failProfileStatusRequests { $0.machineID == admittedMachine }
+                failSessionChoicesRequests { $0.machineID == admittedMachine }
                 dropProfileStatusOfAnotherKey(machineIndex: index)
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
+                sessionControlsBySession = sessionControlsBySession.filter { $0.key.machineID != admittedMachine }
+                firstSessionHelloControlsBySession = firstSessionHelloControlsBySession.filter { $0.key.machineID != admittedMachine }
+                if let sessionID = acknowledgment.sessionId {
+                    firstSessionHelloControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = acknowledgment.controls
+                    if let controls = acknowledgment.controls {
+                        sessionControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = controls
+                    }
+                }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
                 machines[index].harnesses = acknowledgment.harnesses ?? NewSessionDraft.defaultHarnesses
                 if machines[index].capabilities.contains("workspaces") {
@@ -1291,6 +1316,7 @@ public final class MachineStore {
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
             if activeOrigin && currentParentSocket {
                 applyProfileCensus(response.sessions, from: endpoint, machineIndex: index)
+                applyControlsCensus(response.sessions, machineIndex: index)
                 if helloAcksByEndpoint[endpoint]?.socketEpoch == callbackEpoch {
                     helloAcksByEndpoint[endpoint]?.socket.listedSessions = Dictionary(
                         response.sessions.filter { $0.source == "daemon" }.map {
@@ -1333,6 +1359,8 @@ public final class MachineStore {
                     }
                     noteSubagentChanges(from: rowsBeforeRetire, machineIndex: index)
                     for key in retiredChildren {
+                        sessionControlsBySession[key] = nil
+                        firstSessionHelloControlsBySession[key] = nil
                         forgetChatMediaForSession(key)
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
@@ -1446,6 +1474,14 @@ public final class MachineStore {
         case .sessionProfiles(let response):
             receiveProfileLookupResponse(response, from: endpoint, generation: generation,
                                          machineIndex: index, currentParentSocket: currentParentSocket)
+        case .sessionChoices(let response):
+            receiveSessionChoicesResponse(response, from: endpoint, generation: generation,
+                                          machineIndex: index, currentParentSocket: currentParentSocket)
+        case .sessionChoicesUnreadable(let requestID):
+            receiveSessionChoicesUnreadable(requestID: requestID, from: endpoint, generation: generation,
+                                            machineIndex: index)
+        case .sessionControls(let sessionID, let controls):
+            noteSessionControls(controls, machineIndex: index, sessionID: sessionID)
         case .profileStatus(let reply):
             receiveProfileStatus(reply, from: endpoint, generation: generation,
                                  machineIndex: index, currentParentSocket: currentParentSocket)
@@ -1480,6 +1516,8 @@ public final class MachineStore {
                     ?? routeBySession[killedKey]?.id
                 machines[index].sessions.removeAll { $0.sessionId == sessionId }
                 sessionProfileRecords[killedKey] = nil
+                sessionControlsBySession[killedKey] = nil
+                firstSessionHelloControlsBySession[killedKey] = nil
                 machines[index].sessionActivity[sessionId] = nil
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
@@ -1524,6 +1562,7 @@ public final class MachineStore {
             noteChatMediaError(error, on: endpoint)
             if let route = usageRoute(), receiveProfileUsageError(error, on: route) { return }
             if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }
+            if receiveSessionChoicesError(error, from: endpoint, generation: generation, machineIndex: index) { return }
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)

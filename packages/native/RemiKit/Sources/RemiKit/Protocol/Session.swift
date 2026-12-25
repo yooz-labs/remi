@@ -62,6 +62,9 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// while the session is a live delegated worker, so its presence alone marks a worker whose
     /// parent is hidden.
     public var humanActive: Bool?
+    /// Configured model and optional effort reported by the session (ADR 0056). Nil when absent
+    /// or unreadable.
+    public var controls: SessionControls?
     /// The harness's own wait for a usage reset (#1790); absent when the session does not wait.
     public var limitWait: ProfileLimitWait?
 
@@ -69,7 +72,7 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         case sessionId, name, projectPath, status, lastActivity, source, lastMessage, harness
         case canAttach, chatAcceptance, wsPort, claudeSessionId, transcriptPath, canResume
         case machineId, harnessSessionId, profile, acceptsTypedChat, chatMode
-        case parentSessionId, humanActive, limitWait
+        case parentSessionId, humanActive, controls, limitWait
     }
 
     public init(
@@ -94,6 +97,7 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         chatMode: SessionChatMode? = nil,
         parentSessionId: String? = nil,
         humanActive: Bool? = nil,
+        controls: SessionControls? = nil,
         limitWait: ProfileLimitWait? = nil
     ) {
         self.sessionId = sessionId
@@ -117,6 +121,7 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         self.chatMode = chatMode
         self.parentSessionId = parentSessionId
         self.humanActive = humanActive
+        self.controls = controls
         self.limitWait = limitWait
     }
 
@@ -144,6 +149,8 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
             .flatMap(SessionChatMode.init(rawValue:))
         parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)
         humanActive = try values.decodeIfPresent(Bool.self, forKey: .humanActive)
+        // Malformed or unknown controls decode as nil ("not reported"), never failing the row.
+        controls = (try? values.decodeIfPresent(SessionControls.self, forKey: .controls)) ?? nil
         // An unreadable wait hides the sentence, never the session.
         limitWait = try? values.decodeIfPresent(ProfileLimitWait.self, forKey: .limitWait)
     }

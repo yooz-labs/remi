@@ -262,6 +262,13 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case createSessionResponse(CreateSessionResponseMessage)
     /// The answer to a `session_profiles_request` (#1749, #1788).
     case sessionProfiles(SessionProfilesResponseMessage)
+    /// The answer to a `session_choices_request` (ADR 0056).
+    case sessionChoices(SessionChoicesResponseMessage)
+    /// A `session_choices_response` whose shape this app could not read; carries its requestId so the
+    /// waiting request settles as unavailable without closing the socket.
+    case sessionChoicesUnreadable(requestID: String)
+    /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
+    case sessionControls(sessionID: String, controls: SessionControls?)
     /// The answer to a profile status, check, settings or guide request (#1789).
     case profileStatus(ProfileStatusReply)
     case profileUsageResponse(ProfileUsageResponseMessage)
@@ -923,6 +930,14 @@ public actor RemiConnection {
         let expiresAt: Date
     }
 
+    /// Revocable permit carried by profile/session-control frames all the way to the final
+    /// synchronous seal/write boundary so a route switch or capability change while waiting in the
+    /// relay queue never sends on the retired route or without `session_controls`.
+    struct ProfileSendGate: Sendable {
+        let admissionToken: ProfileRouteAdmissionToken
+        let requiresSessionControls: Bool
+    }
+
     /// `notInvoked` and `deviceKeyUnproven` both prove that nothing was written.
     enum ChatSendResult: Sendable { case handedOff, notInvoked, deviceKeyUnproven, uncertain }
     private struct DeviceKeyUnproven: Error {}
@@ -935,11 +950,13 @@ public actor RemiConnection {
         let structuredPermit: StructuredChatSendPermit?
         let composer: UnifiedComposerController.Submission?
         let composerClear: UnifiedComposerController.ClearSubmission?
+        let profileGate: ProfileSendGate?
         var invoked = false
         init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
              legacySession: String? = nil, structuredSession: String? = nil, structuredThread: String? = nil,
              structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil,
-             composerClear: UnifiedComposerController.ClearSubmission? = nil) {
+             composerClear: UnifiedComposerController.ClearSubmission? = nil,
+             profileGate: ProfileSendGate? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
             self.legacySession = legacySession
@@ -948,6 +965,7 @@ public actor RemiConnection {
             self.structuredPermit = structuredPermit
             self.composer = composer
             self.composerClear = composerClear
+            self.profileGate = profileGate
         }
 
         /// The session that a message of the older path goes to.
@@ -980,10 +998,14 @@ public actor RemiConnection {
 
     /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
     /// the admitted socket `origin` names (`chatOrigin()`, captured when the caller checked the
-    /// route), fenced exactly as chat is: a replaced or unadmitted socket sends nothing and gives
-    /// `.notInvoked`; a throw after the socket was called gives `.uncertain`.
-    func sendOnce<T: Encodable & Sendable>(_ message: T, origin: UUID) async -> ChatSendResult {
-        let attempt = ChatAttempt(origin: origin)
+    /// route), fenced exactly as chat is: a replaced, unadmitted or revoked route sends nothing
+    /// and gives `.notInvoked`; a throw after the socket was called gives `.uncertain`.
+    func sendOnce<T: Encodable & Sendable>(
+        _ message: T,
+        origin: UUID,
+        profileGate: ProfileSendGate? = nil
+    ) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: origin, profileGate: profileGate)
         do {
             try await deliver(try encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
             #if DEBUG
@@ -1218,6 +1240,9 @@ public actor RemiConnection {
             }
         } else if chatSocketID != attempt.origin {
             throw RelayFailure.closed
+        }
+        if let gate = attempt.profileGate {
+            try validateProfileCapability(gate)
         }
         if let session = attempt.legacySession, knownCodexSessions.contains(session) { throw RelayFailure.closed }
         if let permit = attempt.imageSendPermit {
@@ -1628,6 +1653,13 @@ public actor RemiConnection {
         }
     }
 
+    private func validateProfileCapability(_ gate: ProfileSendGate) throws {
+        guard gate.requiresSessionControls else { return }
+        guard let hello = admittedHello,
+              HubSupport.check(HubSupportAck(hello), needs: [HubCapability.sessionControls]).isSupported
+        else { throw RelayFailure.closed }
+    }
+
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
                          chatAttempt: ChatAttempt? = nil, imageAttempt: ImageBeginAttempt? = nil,
                          panePolicy: PaneTransportPolicy = .current,
@@ -1669,25 +1701,60 @@ public actor RemiConnection {
                 // before sealing consumes its sequence, outside the transport-failure catch.
                 try validateChatOrigin(chatAttempt)
                 try enterImageAttempt(imageAttempt)
-                let frame: Data
-                do { frame = try channel.seal(data) }
-                catch {
-                    if channel.closed {
-                        retireChatOrigin()
-                        socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation, reason: Data("closed".utf8))
+                if let gate = chatAttempt?.profileGate {
+                    do {
+                        // Hold the revocable admission lock across capability check, relay seal,
+                        // invocation mark, and non-blocking socket enqueue so a main-actor route
+                        // switch cannot revoke the admission between check and send.
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            do {
+                                try gate.admissionToken.withActiveLock {
+                                    try self.validateProfileCapability(gate)
+                                    let frame = try channel.seal(data)
+                                    chatAttempt?.invoked = true
+                                    socket.send(.data(frame)) { error in
+                                        if let error { continuation.resume(throwing: error) }
+                                        else { continuation.resume() }
+                                    }
+                                }
+                            } catch {
+                                continuation.resume(throwing: error)
+                            }
+                        }
+                    } catch {
+                        if chatAttempt?.invoked == true {
+                            channel.fail()
+                            retireChatOrigin()
+                            socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
+                                reason: Data("closed".utf8))
+                        } else if channel.closed {
+                            retireChatOrigin()
+                            socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
+                                reason: Data("closed".utf8))
+                        }
+                        throw error
                     }
-                    throw error
-                }
-                do {
-                    // No await separates the queue-time origin check, seal and invocation.
-                    chatAttempt?.invoked = true
-                    try await socket.send(.data(frame))
-                } catch {
-                    channel.fail()
-                    retireChatOrigin()
-                    socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
-                        reason: Data("closed".utf8))
-                    throw error
+                } else {
+                    let frame: Data
+                    do { frame = try channel.seal(data) }
+                    catch {
+                        if channel.closed {
+                            retireChatOrigin()
+                            socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation, reason: Data("closed".utf8))
+                        }
+                        throw error
+                    }
+                    do {
+                        // No await separates the queue-time origin check, seal and invocation.
+                        chatAttempt?.invoked = true
+                        try await socket.send(.data(frame))
+                    } catch {
+                        channel.fail()
+                        retireChatOrigin()
+                        socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
+                            reason: Data("closed".utf8))
+                        throw error
+                    }
                 }
             }
             sendTail = Task { _ = try? await job.value }
@@ -1704,8 +1771,25 @@ public actor RemiConnection {
             // The actor rechecks the concrete socket, key, binding and ticket at the last
             // synchronous boundary. A cancellation after entry is an uncertain effect.
             try enterImageAttempt(imageAttempt)
-            chatAttempt?.invoked = true
-            try await socket.send(.data(data))
+            if let gate = chatAttempt?.profileGate {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    do {
+                        try gate.admissionToken.withActiveLock {
+                            try self.validateProfileCapability(gate)
+                            chatAttempt?.invoked = true
+                            socket.send(.data(data)) { error in
+                                if let error { continuation.resume(throwing: error) }
+                                else { continuation.resume() }
+                            }
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            } else {
+                chatAttempt?.invoked = true
+                try await socket.send(.data(data))
+            }
         }
     }
 
@@ -2126,6 +2210,7 @@ public actor RemiConnection {
                 publishStructuredAttachment(child.sessionID, child.attachment)
                 publishComposerAttachment(child.sessionID, ComposerAttachment(message))
                 publishChatMediaSession(child.sessionID, message)
+                eventHandler(.sessionControls(sessionID: child.sessionID, controls: message.controls))
                 return
             }
             guard acceptMachineIdentity(descriptor: message.machine) else { return }
@@ -2253,6 +2338,14 @@ public actor RemiConnection {
             eventHandler(.sessionProfiles(
                 try decoder.decode(SessionProfilesResponseMessage.self, from: data)
             ))
+        case "session_choices_response":
+            if let response = SessionChoicesResponseMessage.decode(from: data) {
+                eventHandler(.sessionChoices(response))
+            } else if let requestID = SessionChoicesResponseMessage.unreadableRequestID(from: data) {
+                eventHandler(.sessionChoicesUnreadable(requestID: requestID))
+            } else {
+                eventHandler(.unsupported(type: envelope.type))
+            }
         case "profile_status_response", "profile_settings_response", "profile_guide_response":
             if let reply = ProfileStatusReply.decode(type: envelope.type, from: data) {
                 eventHandler(.profileStatus(reply))
@@ -2424,7 +2517,11 @@ public actor RemiConnection {
         terminalOnly: Bool = false
     ) -> [String] {
         guard !terminalOnly else { return [] }
-        var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
+        var capabilities = [
+            HubCapability.chatAcceptance.rawValue,
+            SubagentBoard.capability,
+            HubCapability.sessionControls.rawValue,
+        ]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
         if advertiseChatMedia { capabilities.append(HubCapability.chatMedia.rawValue) }
         return capabilities
