@@ -161,7 +161,7 @@ public final class MachineStore {
     @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRoute] = [:]
     @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSession] = [:]
     @ObservationIgnored var chatMediaClearedBindings: [MachineSessionKey: ChatMediaBinding] = [:]
-    @ObservationIgnored var chatMediaCache = ChatMediaFeature.enabled ? ChatMediaDiskCache.appCache() : nil
+    @ObservationIgnored var chatMediaCache: ChatMediaDiskCache?
     @ObservationIgnored var chatMediaPreviewCache: ChatMediaPreviewCache?
     @ObservationIgnored var chatMediaLog: ChatMediaLogSink?
     @ObservationIgnored var chatMediaEager = true

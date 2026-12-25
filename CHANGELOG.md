@@ -4,6 +4,9 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Chat history images on iPhone, iPad and Mac:** Claude history shows images under the steps and messages they came from on supporting WSS and relay connections.
+  Tap a preview to zoom, use **Show older images** for another page, or choose **One line** in **Images in chat** to load previews only on demand.
+
 - **Clear unsent text at the computer on iPhone, iPad and Mac (#2008):** When unsent text at the computer blocks a message on a supporting session daemon (and on Relay, a supporting hub), the apps offer **Clear it...** above the message box with an inline confirmation.
   Remi keeps your draft and attached image intact for your next Send and never sends automatically.
 - **Model and effort on the web:** Choose a profile, model and effort when starting a session on a supporting hub, and see the agent's latest reported model and effort in the session header.

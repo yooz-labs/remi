@@ -1,6 +1,6 @@
 # ADR 0054: The images of a chat history
 
-**Status:** Accepted (owner approval of the plan, 2026-12-24); the contract, the daemon and the hub are implemented for Claude; no client asks for images yet
+**Status:** Accepted (2026-12-24). Since this decision was recorded, web and native clients have opted in on supported routes, and native apps can keep a protected, backup-excluded cache of up to 200 MiB that is cleared per machine on removal.
 **Date:** 2026-12-24
 **Owner:** Yahya
 **Builds on:** ADR 0011 (verify before you describe), 0032 (harness seam), 0034 (relay v2), 0035 (capabilities), 0041 (image staging), 0045 (file download), 0047 (terminal view), 0053 (composer)

@@ -4,32 +4,79 @@ import Darwin
 import Foundation
 import os
 
-/// Bounded 48 MB `NSCache` of small ImageIO previews for on-screen chat images (ADR 0054).
+/// Bounded 48 MiB `NSCache` of small ImageIO previews for on-screen chat images (ADR 0054).
 public final class ChatMediaPreviewCache: @unchecked Sendable {
     public static let defaultMaxBytes = 48 * 1024 * 1024
 
     public let maxBytes: Int
     private let cache = NSCache<NSString, CGImage>()
+    // NSCache also responds to memory pressure, but its cost limit is advisory.
+    // Account for every insertion and evict explicitly to make the byte ceiling strict.
+    private struct Budget: Sendable {
+        var cost: [String: Int] = [:]
+        var recency: [String] = []
+        var bytes = 0
+
+        mutating func remove(_ key: String) {
+            bytes -= cost.removeValue(forKey: key) ?? 0
+            recency.removeAll { $0 == key }
+        }
+    }
+    private let budget = OSAllocatedUnfairLock(initialState: Budget())
 
     public init(maxBytes: Int = defaultMaxBytes) {
-        self.maxBytes = maxBytes
-        cache.totalCostLimit = maxBytes
+        self.maxBytes = max(0, maxBytes)
+        cache.totalCostLimit = self.maxBytes
     }
 
+    var accountedBytes: Int { budget.withLock { $0.bytes } }
+
     public func preview(machineID: String, sessionID: String, ref: String) -> CGImage? {
-        cache.object(forKey: Self.key(machineID, sessionID, ref) as NSString)
+        let key = Self.key(machineID, sessionID, ref)
+        return budget.withLock { budget in
+            let image = cache.object(forKey: key as NSString)
+            if image != nil {
+                budget.recency.removeAll { $0 == key }
+                budget.recency.append(key)
+            } else {
+                budget.remove(key)
+            }
+            return image
+        }
     }
 
     public func store(_ image: CGImage, machineID: String, sessionID: String, ref: String) {
         let key = Self.key(machineID, sessionID, ref)
-        cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
+        let (cost, overflow) = image.bytesPerRow.multipliedReportingOverflow(by: image.height)
+        budget.withLock { budget in
+            budget.remove(key)
+            cache.removeObject(forKey: key as NSString)
+            guard !overflow, cost <= maxBytes else { return }
+            while budget.bytes > maxBytes - cost, let oldest = budget.recency.first {
+                budget.remove(oldest)
+                cache.removeObject(forKey: oldest as NSString)
+            }
+            cache.setObject(image, forKey: key as NSString, cost: cost)
+            budget.cost[key] = cost
+            budget.bytes += cost
+            budget.recency.append(key)
+        }
     }
 
     public func remove(machineID: String, sessionID: String, ref: String) {
-        cache.removeObject(forKey: Self.key(machineID, sessionID, ref) as NSString)
+        let key = Self.key(machineID, sessionID, ref)
+        budget.withLock { budget in
+            budget.remove(key)
+            cache.removeObject(forKey: key as NSString)
+        }
     }
 
-    func removeAll() { cache.removeAllObjects() }
+    func removeAll() {
+        budget.withLock { budget in
+            budget = Budget()
+            cache.removeAllObjects()
+        }
+    }
 
     private static func key(_ machineID: String, _ sessionID: String, _ ref: String) -> String {
         "\(machineID)\0\(sessionID)\0\(ref)"

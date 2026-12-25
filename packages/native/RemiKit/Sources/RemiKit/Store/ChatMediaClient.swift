@@ -516,7 +516,7 @@ public final class ChatMediaClient {
         route.ack = ack
         route.binding = binding
         route.attachState = attachState
-        route.left = false
+        // A repeated Hello on the same socket does not reopen a departed screen.
         sessions[sessionId] = route
 
         if route.attachState == "queued" {
@@ -529,13 +529,16 @@ public final class ChatMediaClient {
         pump()
     }
 
-    public func enterSession(_ sessionId: String) {
-        guard !disposed, let route = sessions[sessionId], route.left else { return }
+    @discardableResult
+    public func enterSession(_ sessionId: String) -> Bool {
+        guard !disposed, let route = sessions[sessionId], route.left else { return false }
         route.left = false
         if canRequest(sessionId: sessionId) {
             events.onSessionReady?(sessionId)
             pump()
+            return true
         }
+        return false
     }
 
     public func bind(sessionId: String, binding: ChatMediaBinding?) {
