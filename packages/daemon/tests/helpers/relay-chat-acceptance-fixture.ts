@@ -262,7 +262,7 @@ export async function relayChatAcceptanceFixture(
     // External input only: the real daemon writes the PTY, and its hook bridge settles the result.
     writeFileSync(
       join(bin, 'claude'),
-      '#!/bin/sh\nstty -echo\nexec /usr/bin/tee -a "$REMI_FIXTURE_INPUT" >/dev/null\n',
+      '#!/bin/sh\nstty -echo erase undef\nexec /usr/bin/tee -a "$REMI_FIXTURE_INPUT" >/dev/null\n',
       { mode: 0o700 },
     );
     const env = {
@@ -489,7 +489,7 @@ export async function relayChatAcceptanceFixture(
           () => {
             // The PTY can split writes; only a complete recorded line proves Enter reached it.
             const lines = readFileSync(terminalInput, 'utf8').split(/\r?\n/).slice(0, -1);
-            return lines.includes(text);
+            return lines.includes(`\x7f${text}`);
           },
           4000,
           'input and Enter in real Claude daemon PTY',

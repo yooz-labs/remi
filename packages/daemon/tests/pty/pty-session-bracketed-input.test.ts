@@ -18,7 +18,7 @@ import {
   type PTYSessionEvents,
 } from '../../src/pty/pty-session.ts';
 
-const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+const paste = (text: string) => `\x7f\x1b[200~${text}\x1b[201~`;
 /** The answer that U0 sent and that Claude accepted. Written out, so that a changed byte fails. */
 const QUERY_REPLY =
   '\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\';
@@ -327,10 +327,10 @@ describe('submitBracketedInput', () => {
     expect(session.input.state).toBe('clean');
   });
 
-  test('submitInput keeps its bytes and writes no paste', async () => {
+  test('submitInput resets a clean box and writes no paste', async () => {
     const session = await open();
     await session.submitInput('/exit');
-    expect(await settled(session)).toBe('/exit\r');
+    expect(await settled(session)).toBe('\x7f/exit\r');
   });
 
   test('submitInput waits for a submit signal for a message, not for a dialog answer', async () => {
@@ -343,7 +343,7 @@ describe('submitBracketedInput', () => {
       await session.write('hello\r', undefined, 'local');
       session.input.noteHarnessSubmit();
       expect([target, session.input.state]).toEqual([target, after]);
-      expect(await settled(session)).toBe('1\rhello\r');
+      expect(await settled(session)).toBe(`${target === 'message' ? '\x7f' : ''}1\rhello\r`);
     }
   });
 

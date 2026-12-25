@@ -525,6 +525,7 @@ import UniformTypeIdentifiers
             #expect(afterSend["inputs"] as? Int == 1)
             #expect(afterSend["emptyInputs"] as? Int == 1)
             #expect(afterSend["containsNewline"] as? Bool == true)
+            #expect(afterSend["referenceSubmitted"] as? Bool == true)
 
             // Repeat empty and nonempty Send while `.sendRequested` must both be blocked until confirmed Clear Status.
             let sentTwice = await store.sendChat(

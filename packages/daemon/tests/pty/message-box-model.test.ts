@@ -475,7 +475,10 @@ class Remi {
         return;
       case 'image':
         if (this.promptUp || this.unseen) return;
-        if (input.beforeText !== '') program.key('backspace');
+        if (input.beforeText !== '') {
+          program.key('backspace');
+          input.noteShellReset();
+        }
         input.noteUnsent('[i]', 'insertion');
         program.paste('[i]', 'image');
         return;

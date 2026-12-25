@@ -688,3 +688,57 @@ describe('WrapperInputArbitrator', () => {
     expect(may(back)).toEqual([false, true, false]);
   });
 });
+
+describe('shell mode', () => {
+  test.each(['\x03', '\x15'])('a cleared shell line needs Backspace (%j)', (clear) => {
+    const input = typed('!ab');
+    expect(may(input)).toEqual(NOBODY);
+    expect(input.beforeText).toBe('');
+    input.observeWrite(clear, 'local');
+    expect(input.beforeText).toBe(BACKSPACE);
+    expect(may(input)).toEqual([true, true, true]);
+    input.observeWrite('mine', 'local');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test.each(['!', '\x1b[200~!ab\x1b[201~', '\x1b[A', '\x16', '\x19'])(
+    'older chat refuses a draft that may be in shell mode (%j)',
+    (key) => {
+      const input = typed(key);
+      expect(may(input)).toEqual(NOBODY);
+      input.observeWrite('\x03', 'local');
+      input.observeWrite(BACKSPACE, 'local');
+      input.observeWrite('mine', 'attach');
+      expect(may(input)).toEqual([false, true, false]);
+      expect(input.beforeText).toBe('');
+    },
+  );
+
+  test.each(['\x1b', '\x17'])('an ambiguous clear does not let older chat append (%j)', (clear) => {
+    const input = typed('!ab', clear);
+    expect(may(input)).toEqual(NOBODY);
+    expect(input.beforeText).toBe('');
+  });
+
+  test('a draft that may return makes Backspace unsafe', () => {
+    const input = typed('!ab', '\x15');
+    input.setMayComeBack(true);
+    expect(input.beforeText).toBe('');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('an insertion whose write is uncertain does not prove the shell box was reset', () => {
+    const input = typed('!ab', '\x15');
+    input.noteUnsent(' @"/a" ', 'insertion');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('agy Ctrl-C preserves a shell draft', () => {
+    const input = new WrapperInputArbitrator({ ...noPrompt, interruptClears: false });
+    for (const key of ['!ab', '\x03', '\x03']) input.observeWrite(key, 'local');
+    expect(input.state).toBe('draft');
+    expect(input.beforeText).toBe('');
+    expect(input.clears).toBe(0);
+    expect(may(input)).toEqual(NOBODY);
+  });
+});

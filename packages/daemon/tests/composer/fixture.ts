@@ -51,7 +51,8 @@ export const uncertain = (code: 'delivery_unknown' | 'partial_input'): InputOutc
   outcome: 'uncertain',
   code,
 });
-export const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+/** Exact bytes of a composer paste into a clean box, before Enter. */
+export const paste = (text: string) => `\x7f\x1b[200~${text}\x1b[201~`;
 /** What Codex is sent for one message, as `written` shows it. */
 export const turn = (method: 'turn/start' | 'turn/steer', text: string) =>
   `${method} ${JSON.stringify([{ type: 'text', text }])}`;
@@ -206,13 +207,25 @@ export class Fixtures {
   }
 
   /** A session whose program runs and takes a paste, but has not said that it is ready. */
-  async launch(name: HarnessName, options: { localTerminal?: boolean } = {}): Promise<Launched> {
+  async launch(
+    name: HarnessName,
+    options: { localTerminal?: boolean; shellBox?: boolean } = {},
+  ): Promise<Launched> {
     const directory = path.join(this.root, `s${this.count++}`);
     const work = path.join(directory, 'work');
     const inert = path.join(directory, 'inert');
     const bin = path.join(directory, 'bin');
     for (const each of [work, inert, bin]) fs.mkdirSync(each, { recursive: true });
-    fs.writeFileSync(path.join(bin, name), INERT, { mode: 0o755 });
+    let program = INERT;
+    if (options.shellBox) {
+      fs.symlinkSync(process.execPath, path.join(inert, 'bun'));
+      fs.copyFileSync(
+        path.join(import.meta.dir, 'shell-box-fixture.ts'),
+        path.join(inert, 'box.ts'),
+      );
+      program = INERT.replace('cat <&3 >> "$d/input" &', '"$d/bun" "$d/box.ts" "$d" <&3 &');
+    }
+    fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
     Bun.spawnSync(['/usr/bin/mkfifo', path.join(inert, 'print')]);
     process.env['PATH'] = `${bin}:/usr/bin:/bin`;
     process.env['INERT_DIR'] = inert;

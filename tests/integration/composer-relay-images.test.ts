@@ -231,7 +231,7 @@ describe('authority that ends', () => {
         await client.until(() => child.results[0], 'the outcome');
         expect(child.results[0]).toMatchObject({ outcome: 'uncertain', code: 'partial_input' });
         const bytes = await child.written();
-        expect(bytes).toContain('look @"');
+        expect(bytes).toMatch(/^\x7f\x1b\[200~look @"[^"\r\n]+" \x1b\[201~$/u);
         expect(bytes).not.toContain('\r');
         await client.until(() => client.closed, 'the channel to end');
         expect(answersTo(client, request.id)).toEqual([]);
