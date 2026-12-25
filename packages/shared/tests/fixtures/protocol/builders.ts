@@ -74,6 +74,8 @@ import {
   createReplayBatch,
   createResumeSessionRequest,
   createResumeSessionResponse,
+  createSessionChoicesRequest,
+  createSessionChoicesResponse,
   createSessionHistoryRequest,
   createSessionHistoryResponse,
   createSessionListRequest,
@@ -694,6 +696,24 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
       [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] }],
       { id: 'default', source: 'built_in' },
     ),
+  session_choices_request: () => createSessionChoicesRequest('work', 'codex'),
+  session_choices_response: () =>
+    createSessionChoicesResponse(
+      { id: REQUEST_ID, profileId: 'work', harness: 'codex' },
+      {
+        status: 'listed',
+        observedAt: FIXED_TIME,
+        models: [
+          {
+            id: 'fixture-model',
+            label: 'Fixture model',
+            efforts: ['low', 'xhigh'],
+            defaultEffort: 'low',
+            isDefault: true,
+          },
+        ],
+      },
+    ),
   profile_status_request: () => createProfileStatusRequest(),
   profile_check_request: () => createProfileCheckRequest('work'),
   profile_status_response: () =>
@@ -936,6 +956,71 @@ const variants: Record<
   string,
   { type: keyof ProtocolMessageMap; build: () => ProtocolMessageMap[keyof ProtocolMessageMap] }
 > = {
+  create_session_request_controls: {
+    type: 'create_session_request',
+    build: () =>
+      createCreateSessionRequest('/Users/fixture/project', {
+        profile: 'work',
+        harness: 'codex',
+        model: 'fixture-model',
+        effort: 'xhigh',
+      }),
+  },
+  create_session_response_choice_unavailable: {
+    type: 'create_session_response',
+    build: () =>
+      createCreateSessionResponse(
+        false,
+        REQUEST_ID,
+        undefined,
+        'Choice unavailable',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'CHOICE_UNAVAILABLE',
+      ),
+  },
+  hello_ack_controls: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        harness: 'codex',
+        controls: { model: { id: 'fixture-model', label: 'Fixture model' }, effort: 'xhigh' },
+      }),
+  },
+  session_list_response_controls: {
+    type: 'session_list_response',
+    build: () =>
+      createSessionListResponse(
+        [{ ...FIXED_DISCOVERABLE_SESSION, controls: { model: { id: 'fixture-model' } } }],
+        REQUEST_ID,
+      ),
+  },
+  session_choices_response_signed_out: {
+    type: 'session_choices_response',
+    build: () =>
+      createSessionChoicesResponse(
+        { id: REQUEST_ID, profileId: 'work', harness: 'codex' },
+        { status: 'signed_out', models: [], observedAt: FIXED_TIME },
+      ),
+  },
+  session_choices_response_not_offered: {
+    type: 'session_choices_response',
+    build: () =>
+      createSessionChoicesResponse(
+        { id: REQUEST_ID, profileId: 'work', harness: 'agy' },
+        { status: 'not_offered', models: [], observedAt: FIXED_TIME },
+      ),
+  },
+  session_choices_response_unavailable: {
+    type: 'session_choices_response',
+    build: () =>
+      createSessionChoicesResponse(
+        { id: REQUEST_ID, profileId: 'work', harness: 'codex' },
+        { status: 'unavailable', models: [], observedAt: FIXED_TIME },
+      ),
+  },
   create_session_request_profile: {
     type: 'create_session_request',
     build: () => createCreateSessionRequest('/Users/fixture/project', { profile: 'work' }),

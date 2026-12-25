@@ -1,0 +1,17 @@
+{
+  "type": "hello_ack",
+  "id": "a14c3aa7-580c-4c30-9073-4e2a9971a673",
+  "timestamp": "2026-12-25T06:51:06.537Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": "fixture-session-id",
+  "harness": "codex",
+  "controls": {
+    "model": {
+      "id": "fixture-model",
+      "label": "Fixture model"
+    },
+    "effort": "xhigh"
+  },
+  "capabilities": []
+}
