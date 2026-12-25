@@ -42,7 +42,7 @@ export function ComposerModelChip({
   }, [open]);
   const reported = controls ? reportedControlsLabel(controls) : 'Model unreported';
   if (!picker)
-    return <span title={reported} className="min-w-0 max-w-full truncate text-xs text-[var(--color-text-secondary)]">{reported}</span>;
+    return <span title={reported} className="block min-w-0 max-w-full truncate text-xs text-[var(--color-text-secondary)]">{reported}</span>;
 
   const effort = picker.selection.effort;
   const selection = picker.selection.model && picker.label && (effort ? `${picker.label} · ${effortLabel(effort)}` : picker.label);

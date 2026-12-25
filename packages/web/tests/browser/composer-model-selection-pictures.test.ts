@@ -70,6 +70,41 @@ render('composer model chip and fixed-profile picker in both themes and widths',
             }
           }
         }
+        if (width === 390) {
+          const longModel = 'claude-sonnet-5-6-with-an-unusually-long-readonly-model-identifier-for-truncation-check';
+          await page.goto(
+            `${browser.origin}/tests/browser/composer-model-selection-harness.html?state=claude&theme=light&model=${encodeURIComponent(longModel)}`,
+          );
+          const chip = page.locator(`span[title="${longModel}"]`);
+          const attach = page.getByRole('button', { name: 'Attach', exact: true });
+          const send = page.getByRole('button', { name: /Send message/ });
+          await chip.waitFor();
+          await attach.waitFor();
+          await send.waitFor();
+          expect(await page.getByRole('button', { name: /Choose model/ }).count()).toBe(0);
+          const chipBounds = await chip.boundingBox();
+          const attachBounds = await attach.boundingBox();
+          const sendBounds = await send.boundingBox();
+          if (!chipBounds || !attachBounds || !sendBounds) throw new Error('Missing long read-only composer controls');
+          expect(attachBounds.x + attachBounds.width).toBeLessThanOrEqual(chipBounds.x);
+          expect(chipBounds.x + chipBounds.width).toBeLessThanOrEqual(sendBounds.x);
+          expect(sendBounds.x + sendBounds.width).toBeLessThanOrEqual(width);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+          const metrics = await chip.evaluate((node) => {
+            const style = getComputedStyle(node);
+            return {
+              display: style.display,
+              overflowX: style.overflowX,
+              textOverflow: style.textOverflow,
+              clientWidth: node.clientWidth,
+              scrollWidth: node.scrollWidth,
+            };
+          });
+          expect(metrics.display).toBe('block');
+          expect(metrics.overflowX).toBe('hidden');
+          expect(metrics.textOverflow).toBe('ellipsis');
+          expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth);
+        }
       } finally {
         await close();
       }

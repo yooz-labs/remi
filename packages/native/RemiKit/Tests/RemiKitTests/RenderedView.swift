@@ -13,6 +13,8 @@ import Testing
         let text: String
         /// What a toggle says of its state.
         let value: String
+        /// The accessibility hint, if any.
+        let hint: String
         let frame: CGRect
         let isEnabled: Bool
         let isFocused: Bool
@@ -73,6 +75,7 @@ import Testing
                 text: !label.isEmpty ? label : !title.isEmpty ? title : Self.value(node, "accessibilityValue") as? String ?? "",
                 value: Self.value(node, "accessibilityValue").map { "\($0)" }
                     ?? Self.value(node, "accessibilityValueDescription") as? String ?? "",
+                hint: Self.value(node, "accessibilityHelp") as? String ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true,
                 isFocused: Self.value(node, "isAccessibilityFocused") as? Bool ?? false,

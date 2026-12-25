@@ -224,7 +224,10 @@ struct ComposerModelSelectionTests {
                     try await view.settle()
                     if state == "picker" {
                         #expect(view.element("New session on another profile") != nil)
-                        #expect(view.element("Profile · \(target.profileLabel)")?.isEnabled == true)
+                        let profile = try #require(view.element("Profile · \(target.profileLabel)"))
+                        #expect(profile.role == "AXButton")
+                        #expect(profile.hint == "Opens profile usage")
+                        #expect(profile.isEnabled)
                         #expect(view.shows("Probe B"))
                     } else {
                         let send = try #require(view.element("Send message"))
