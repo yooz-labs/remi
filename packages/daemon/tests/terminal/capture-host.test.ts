@@ -213,6 +213,7 @@ test('a predating PTY has no fabricated launch capture', async () => {
     await f.ready();
     expect(await f.host.prepare(f.sessionId, f.pty)).toBe(false);
     expect(f.host.contextFor(f.sessionId)).toBeNull();
+    expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
     expect(fs.existsSync(join(f.home, 'terminal-view'))).toBe(false);
     await f.pty.close(1000);
     expect(f.inputReceipt().inputBytes).toBe(0);
@@ -272,8 +273,12 @@ test('unsupported output retires capture while original PTY output continues', a
     await f.pty.start();
     await f.ready();
     (await take(f, 'FIRST')).release();
+    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
     await f.command('output', '\x1bPqowned unsupported\x1b\\AFTER');
     await until(() => f.host.contextFor(f.sessionId) === null);
+    expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
+    f.host.retireSession(f.sessionId);
+    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
     await until(() => f.output.join('').includes('AFTER'));
     await until(() => ledgerRows(f.home).length === 0);
     await f.pty.close(1000);
@@ -291,6 +296,7 @@ test('full home budget disables optional capture and preserves agent output', as
     expect(f.host.contextFor(f.sessionId)).toBeNull();
     await until(() => f.output.join('').includes('FIRST'));
     expect(ledgerRows(f.home)).toHaveLength(8);
+    expect(f.host.whyMissing(f.sessionId)).toBe('no_place');
     await f.pty.close(1000);
     expect(f.inputReceipt().inputBytes).toBe(0);
     for (const reservation of reservations) ledger.release(reservation);

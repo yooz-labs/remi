@@ -35,7 +35,7 @@ native targets now, not planned behavior.
 | Machine problem rows and recovery notes | No | Yes | Built, not run | Mac sidebar uses `RemiMachineStripPresentation` (problem rows, unique labels for same-named machines, accessibility labels) and `RemiMachineRecoveryState` copy. The recovery actions stay in the sessions column. |
 | Menu bar commands | N/A | N/A | Built, not run | Go menu (Inbox, Next and Previous Needs You, Previous and Next Session, Previous and Next Machine, Reconnect) and Find in Conversation. |
 | Window state restoration | No | Partial | Partial | Mac restores column layout and per-session unsent drafts per window with scene storage; machine and session selection already persisted. The Inbox view itself is not restored. |
-| Read-only terminal view | Web has terminal-era surfaces | Built, gated direct WSS (OG-VIS pending) | Built, gated direct WSS (OG-VIS and OG-DIRECT-TERMINAL pending) | iPhone/iPad and Mac screens share the strict controller, monochrome grid (`RemiTerminalScreenView` with UIKit and AppKit resign/hide/window-minimization concealment), and explicit secure (WSS) profile entry (#1639, #1641). Offered only on an admitted signed direct WSS child (`SecureDirectAdmission`, per-route `hello_ack`) when startup `[daemon.panes].terminal_view = true` (default `false`); Mac routes through `RemiMacPaneSessionCoordinator` and `RemiMacTerminalViewerRegistry` so route/machine switches close and discard old pane state only when the last window viewer leaves, Escape returns to Chat locally, and zero terminal key events reach the PTY. Relay terminal, file downloads, PTY input and remote resize remain disabled; `OG-VIS`, `OG-TRUST` and `OG-DIRECT-TERMINAL` remain pending. |
+| Read-only terminal view | Web has terminal-era surfaces | Built, off by default (OG-VIS pending) | Built, off by default (OG-VIS and OG-DIRECT-TERMINAL pending) | One switch, Chat and Terminal (and Both from 900 points), for every live session, from shared views (`RemiSessionViewSwitch`, `RemiTerminalPaneView`). The picture comes over signed direct WSS, or over the relay that the device is paired with, also while chat runs on plain `ws://` (`MachineStore+Terminal.swift`, `TerminalRelayLink`). It needs `[daemon.panes].terminal_view = true` on the computer (default `false`) and, on the relay, a hub with `terminal_view_relay`. Without a picture the place says one closed reason (`TerminalReason`). No terminal key events and no resize leave the app. Scrolling back is not built. |
 | File download by path | Web has terminal-era surfaces | Built, unreachable | Disabled | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. Signed direct WSS transport shipped (#1862), while `file_download` remains off (`PaneTransportPolicy.current.directFileDownload == false` and daemon non-advertisement). There is no directory browsing in the protocol. Mac keeps file controls disabled. |
 | Direct Claude image paste and attach (#1313) | Web direct staging and insertion | Built, gated direct WSS (OG-VIS and OG-DIRECT-IMAGE pending) | Built, gated direct WSS (OG-VIS and OG-DIRECT-IMAGE pending) | iPhone, iPad, and Mac sessions support explicit `PhotosPicker`, user-selected read-only file picker (Mac adds `com.apple.security.files.user-selected.read-only` per J11), explicit drag-and-drop (Mac), and explicit Pasteboard image input (including Command-V with supported image-only clipboard types on Mac) for signed direct WSS Claude children when startup `[daemon.panes].native_images = true` (default `false`) and the child echoes `native_image_ingress`, `image_staging` and `image_insertion`. Applies J12 normalization (HEIC to JPEG, bounded downscale to fit 10 MiB / 8,192 px / 32M pixels, location metadata removal), iOS `FileProtectionType.complete` and backup exclusion on app-managed copies, app-only Keychain witness (`WhenUnlockedThisDeviceOnly`), explicit Add to draft without Enter, visible original expiry and a once-only image-only Send claim. On iPhone/iPad, Board tiles do not own transfers and the shared `BoardTile` component can show availability or open the owning session; on Mac, Board tiles do not wire per-session image availability yet and Mac image attachment entry is through the session's Chat pane. Codex, relay (R2), `OG-VIS` and installed/device `OG-DIRECT-IMAGE` remain separate gates. |
 | Diffs | Web has terminal-era surfaces | No | No | Out of scope X5 (#1245). |
@@ -115,33 +115,25 @@ Limitations found:
   sidebar only names the state.
 - The `remi pair` QR flow is still iPhone only.
 
-## Direct terminal pane (#1641)
+## Terminal pane (#1641, T1b)
 
-- **Direct-first qualification (`2026-12-10`):** `HubCapability.terminalView` is
-  advertised on attached session daemons (Claude and Codex) only over signed
-  public WSS when `[daemon.panes].terminal_view = true` (default `false`, read
-  at startup only).
-- **Admission and actor guards:** `MachineStore` and `MachinePanes` key every
-  route by endpoint/generation, require a matching-session child `hello_ack`,
-  check N1 `SecureDirectAdmission`, serialize sends, conceal terminal snapshots
-  on UIKit and AppKit background/resign/hide/window-minimization transitions (`RemiTerminalScreenView`), keep the
-  last dimmed screen in memory only on transient disconnect or expiry, and
-  clear/retire views on leave, non-expiry refusal, capability withdrawal,
-  detach/rebind, auth rejection, Forget, suspension or key rotation.
-  `RemiConnection` classifies outgoing frames before any write, refusing plain
-  `ws://`, unsigned `wss://`, relay pane traffic, `file_fetch_*` and `image_*`.
-- **Mac wiring (M1, #1641):** `MacLiveRootView` reconciles and persists N1
-  secure (WSS) profiles, exposes the explicit secure toggle in
-  `MacAddMachineSheet` and secure-only layer choices in `MacPreferencesView`,
-  and hands session-qualified `MacSessionPanes` to `MacSessionDetail`.
-  `RemiSessionPaneRouter` closes and discards previous terminal state when
-  switching machines, sessions, or route generations; `MacSessionTerminalPane`
-  stays non-focusable with Escape returning to Chat locally and zero PTY input;
-  file controls stay disabled.
-- **What remains separate:** UI previews and device/Mac visuals (`OG-VIS`),
-  two-machine system-trusted WSS execution (`OG-TRUST`), installed Mac Release
-  verification (`OG-DIRECT-TERMINAL`), and encrypted relay terminal routing
-  (R1) remain separate gates.
+- **The host decides.**
+  Attached session daemons advertise `terminal_view` on signed public WSS and on verified Relay children when `[daemon.panes].terminal_view = true` (default `false`, read at startup only).
+  When a session shows its terminal to nobody, its own `hello_ack` says why (`terminalUnavailable`).
+- **The route** is `MachineStore.terminalRoute`: signed `wss://` for a secure profile, otherwise the paired relay.
+  A plain direct connection never carries a picture: `RemiConnection.terminalCarrierBlock` refuses the frames in both directions, whatever the store asks for.
+- **A second connection, no second owner.**
+  `TerminalRelayLink` opens the relay beside a plain direct chat.
+  Its connection can send only its Hello, terminal requests and pongs, so chat keeps its one connection, order and drafts.
+  It closes twenty seconds after the last look, with the background, and when something else needs the device's one channel to that computer.
+  Whoever needs that channel, such as an answer from a notification, has it at once: the terminal's connection gives way without a goodbye.
+- **Lifetime.**
+  Views count who looks (one viewer per pane and window); the last one closes the view at once.
+  Every frame is checked again against the connection, the admission and the conversation that the view was opened with.
+  Pictures are kept in memory only, for ten seconds at most after the last answer.
+  `MachineStore.shownPicture` alone decides whether one may be shown.
+  A connection carries one read at a time over all its sessions, and a Close is followed until the host has confirmed it.
+- **What remains separate:** device and Mac visuals (`OG-VIS`), two-machine system-trusted WSS (`OG-TRUST`), and the installed Mac Release (`OG-DIRECT-TERMINAL`).
 
 ## Direct Claude image paste and attach (#1313)
 

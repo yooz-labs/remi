@@ -194,10 +194,8 @@ struct DeliverySourceTests {
         #expect(row.harness == (mode == "codex-hello" ? nil : "codex"))
         #expect(row.acceptsTypedChat == (secure ? true : nil))
         #expect(store.nativeChatHarness(machineID: machine.id, session: row) == "codex")
-        let inputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: session)
-        let panes = RemiPaneAvailability(ack: inputs.ack, isConnected: inputs.isConnected,
-            terminalBlock: inputs.terminalBlock, filesBlock: inputs.filesBlock)
-        #expect(panes.terminal.isAvailable == secure)
+        let terminalIsReady = store.terminalIsReady(machineID: machine.id, sessionID: session)
+        #expect(terminalIsReady == secure)
         let key = store.sessionKey(machineID: machine.id, sessionID: session)
         let connection = try #require(store.connection(for: key))
         let origin = try #require(await connection.chatOrigin())
@@ -209,7 +207,7 @@ struct DeliverySourceTests {
         let stats = try await peer.readJSONObject()
         #expect(stats["inputs"] as? Int == 0)
         #expect(stats["outputBytes"] as? Int == 0)
-        print("C0-NATIVE direct \(mode): signed route, Terminal \(panes.terminal.isAvailable), \(stats["inputs"] ?? "?") legacy inputs")
+        print("C0-NATIVE direct \(mode): signed route, Terminal \(terminalIsReady), \(stats["inputs"] ?? "?") legacy inputs")
     }
 
     @MainActor
@@ -241,11 +239,7 @@ struct DeliverySourceTests {
         #expect(store.composerReadiness(machineID: machine.id, session: row)
             == .readOnly(chatMode: .readOnly, routeMode: .direct))
         #expect(!store.nativeChatAvailable(machineID: machine.id, session: row))
-        let inputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: session)
-        let panes = RemiPaneAvailability(ack: inputs.ack, isConnected: inputs.isConnected,
-            terminalBlock: inputs.terminalBlock, filesBlock: inputs.filesBlock)
-        #expect(panes.terminal.isAvailable)
-        #expect(panes.terminalUnavailableReason(isLiveSession: true) == nil)
+        #expect(store.terminalIsReady(machineID: machine.id, sessionID: session))
         #expect(await !store.sendChat(machineID: machine.id, sessionId: session, content: "owned unsent agy draft"))
         #expect(store.outgoingMessages(machineID: machine.id, sessionID: session).isEmpty)
         try await peer.writeLine("stats")

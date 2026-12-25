@@ -778,6 +778,6 @@ struct ComposerReadinessTests {
 
     @Test func codexReadOnlyNoticeNeverClaimsWebOnlyAvailability() {
         #expect(!RemiReadOnlyChat.notice(harness: "codex").contains("Remi Web"))
-        #expect(!RemiReadOnlyChat.notice(harness: "codex", terminalAvailable: true).contains("Remi Web"))
+        #expect(!RemiReadOnlyChat.notice(harness: "codex").contains("Remi Web"))
     }
 }

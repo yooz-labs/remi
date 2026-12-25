@@ -4,7 +4,10 @@ The daemon implements strict terminal open/read/close on signed public WSS and
 verified Relay child connections. Attached session daemons advertise `terminal_view`
 when startup `[daemon.panes].terminal_view = true` (default `false`) and a live capture
 is available. Fully enrolled Relay devices also need the machine hub's
-`terminal_view_relay` capability. T1b adds the native Relay caller.
+`terminal_view_relay` capability. The Mac, iPhone and iPad apps call both ways; over the
+relay they do so also while their chat runs on a plain direct connection.
+A session that shows its terminal to nobody says why in `hello_ack.terminalUnavailable`:
+`off`, `not_captured`, `no_terminal` or `no_place` (`TerminalViewService.whyUnavailable`).
 Input stays in chat and approval controls. The terminal service exposes normalized
 snapshots without input or resize.
 
@@ -18,6 +21,9 @@ On Relay, the hub owns one snapshot lane, validates both directions, and queues
 up to eight control replies or reservations. Busy grant locks are retried before
 counter assignment. A missing device pong blocks new reads on that channel while
 chat and approvals continue. A matching late pong restores the lane.
+A read that finds the lane taken for 1.5 seconds has the hub ask once more with a new
+challenge behind the same snapshot, so a lost pong costs no channel; any matching pong is
+the same proof. Without a read nothing is sent.
 
 The home ledger reserves 4 MiB per complete stack, at most eight models and
 32 MiB per home under [ADR0048](../.context/decisions/0048-terminal-stack-budget-and-policy.md).

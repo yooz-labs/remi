@@ -1,6 +1,7 @@
 /** Read-only views on signed direct WSS and verified Relay children. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
+  TerminalUnavailable,
   TerminalViewBinding,
   TerminalViewMessage,
   TerminalViewRefusalCode,
@@ -40,6 +41,8 @@ export interface TerminalViewServiceHost {
   readonly runtimeFor: (sessionId: string) => object | undefined;
   /** Startup pane kill switch (#1641); defaults true for standalone fixture callers. */
   readonly enabled?: () => boolean;
+  /** The person's setting alone, so an ack does not blame it for disabled authentication (T1b). */
+  readonly turnedOff?: () => boolean;
 }
 interface Authority {
   readonly connection: Connection;
@@ -116,6 +119,19 @@ export class TerminalViewService {
 
   private get isEnabled(): boolean {
     return !this.closed && (this.host.enabled?.() ?? true);
+  }
+
+  /**
+   * Why nobody can see this session's terminal, for its `hello_ack` (T1b). It names only what this
+   * process knows for sure, and nothing about the connection that asks.
+   */
+  whyUnavailable(sessionId: string): TerminalUnavailable | undefined {
+    const session = this.host.sessions.getSession(sessionId);
+    if (this.closed || !session?.runtime.isRunning) return undefined;
+    if (session.terminal === undefined) return 'no_terminal';
+    if (this.host.turnedOff?.() === true) return 'off';
+    if (this.host.capture.contextFor(sessionId)) return undefined;
+    return this.host.capture.whyMissing(sessionId);
   }
 
   private direct(id: string): Connection | undefined {

@@ -68,7 +68,8 @@ import Testing
             let own = Element(
                 role: Self.value(node, "accessibilityRole") as? String ?? "",
                 text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
-                value: Self.value(node, "accessibilityValue").map { "\($0)" } ?? "",
+                value: Self.value(node, "accessibilityValue").map { "\($0)" }
+                    ?? Self.value(node, "accessibilityValueDescription") as? String ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true, node: node)
             let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
@@ -87,6 +88,62 @@ import Testing
     func press(_ label: String) async throws {
         try await settle()
         try pressNow(label)
+        try await settle()
+    }
+
+    /// The Escape key, on its way through the app as a person's would be.
+    func pressEscape(modifiers: NSEvent.ModifierFlags = [], inAnotherWindow: Bool = false) throws {
+        NSApp.sendEvent(try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: inAnotherWindow ? 0 : window.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)))
+    }
+
+    /// Gives the field with this prompt the focus, as a click into it does.
+    func focus(prompt: String) throws {
+        func find(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable, field.placeholderString == prompt { return field }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        #expect(window.makeFirstResponder(try #require(find(host), "No field \(prompt)")))
+        #expect(window.firstResponder is NSTextView)
+    }
+
+    /// The focus goes to something at the top of the window that takes no text, as after a click on a
+    /// session in the sidebar.
+    func focusList() {
+        final class List: NSView { override var acceptsFirstResponder: Bool { true } }
+        let list = List(frame: NSRect(x: 0, y: host.isFlipped ? 0 : host.bounds.maxY - 20, width: 80, height: 20))
+        list.clipsToBounds = true  // else it counts as visible all over the window
+        host.addSubview(list)
+        #expect(window.makeFirstResponder(list))
+        #expect(window.firstResponder === list, "\(String(describing: window.firstResponder))")
+    }
+
+    /// Puts text into the message box that an input method has not committed yet.
+    func composeText(_ text: String) throws -> NSTextView {
+        func find(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        func findText(_ view: NSView) -> NSTextView? { view as? NSTextView ?? view.subviews.lazy.compactMap(findText).first }
+        let target: NSView = try #require(find(host) ?? findText(host))
+        #expect(window.makeFirstResponder(target))
+        let editor = try #require(window.firstResponder as? NSTextView)
+        editor.setMarkedText(text, selectedRange: NSRange(location: 0, length: 1), replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(editor.hasMarkedText())
+        return editor
+    }
+
+    /// Chooses a part of the one segmented control, as a click on it does. An accessibility press on such
+    /// a part leaves the main run loop stopped, which ends the whole test process with success.
+    func choose(segment: Int) async throws {
+        func find(_ view: NSView) -> NSSegmentedControl? {
+            view as? NSSegmentedControl ?? view.subviews.lazy.compactMap(find).first
+        }
+        try await settle()
+        let control = try #require(find(host))
+        control.selectedSegment = segment
+        #expect(control.sendAction(control.action, to: control.target))
         try await settle()
     }
 

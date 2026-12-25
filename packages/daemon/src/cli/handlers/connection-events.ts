@@ -23,6 +23,7 @@ import type {
   HarnessId,
   MachineDescriptor,
   SessionChatMode,
+  TerminalUnavailable,
   UUID,
 } from '@remi/shared';
 
@@ -73,6 +74,8 @@ export interface ConnectionHandlerDeps {
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   /** What this connection may send through the composer (`SessionComposerService.supportFor`). */
   composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
+  /** Why nobody can see this session's terminal (`TerminalViewService.whyUnavailable`, T1b). */
+  terminalUnavailable?: ((sessionId: UUID) => TerminalUnavailable | undefined) | undefined;
   /**
    * M2: a hosted delegated worker's Board fields, named on every ack for that session, as on its
    * session-list entry. Undefined for every other session.
@@ -136,6 +139,7 @@ export function createConnectionHello(
     | 'acceptsTypedChat'
     | 'chatMode'
     | 'composer'
+    | 'terminalUnavailable'
     | 'subagentBoard'
   >,
   connectionId: UUID,
@@ -159,6 +163,7 @@ export function createConnectionHello(
     acceptsTypedChat,
     chatMode,
     composer: sessionId === null ? undefined : deps.composer?.(connectionId, sessionId),
+    terminalUnavailable: sessionId === null ? undefined : deps.terminalUnavailable?.(sessionId),
     daemonVersion: deps.remiVersion,
     harnesses: machine?.harnesses ?? deps.harnesses(),
     capabilities: selectedCapabilities,
