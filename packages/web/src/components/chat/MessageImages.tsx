@@ -17,6 +17,24 @@ import {
   viewerStep,
 } from './message-images-layout';
 
+/** What the modal image viewer needs for one image (either sent on this page or from history). */
+export interface ViewerImage {
+  readonly id: string;
+  readonly phase:
+    | 'idle'
+    | 'waiting'
+    | 'loading'
+    | 'ready'
+    | 'lost'
+    | 'gone'
+    | 'unsupported'
+    | 'too_large'
+    | 'failed';
+  readonly url: string | null;
+  readonly width: number;
+  readonly height: number;
+}
+
 /** What the chat needs to show the images that this page sent. */
 export interface SentImagesProps {
   readonly view: 'previews' | 'line';
@@ -37,8 +55,8 @@ interface MessageImagesProps {
 
 export const imageCountText = (count: number) => (count === 1 ? '1 image' : `${count} images`);
 
-const nameOf = (position: number, total: number) =>
-  total === 1 ? 'Your image' : `Your image, ${position + 1} of ${total}`;
+const nameOf = (position: number, total: number, prefix = 'Your image') =>
+  total === 1 ? prefix : `${prefix}, ${position + 1} of ${total}`;
 
 /**
  * A button that opens an image. When it goes away with the focus on it, the focus moves to what is
@@ -162,15 +180,24 @@ export function ImageViewer({
   images,
   total,
   start,
+  labelPrefix = 'Your image',
   returnTo,
+  onSelect,
+  onRetry,
   onClose,
 }: {
-  readonly images: readonly SentImage[];
+  readonly images: readonly ViewerImage[];
   readonly total: number;
   /** The ID of the image to begin with. */
   readonly start: string;
+  /** Screen-reader name prefix ("Your image" for sent images, "Image" for history images). */
+  readonly labelPrefix?: string;
   /** Where the focus goes afterwards: the first of these that is still there, or the message box. */
   readonly returnTo: ReadonlyArray<HTMLElement | null>;
+  /** Called when an image becomes the active image in the dialog (e.g. to start loading it). */
+  readonly onSelect?: (id: string) => void;
+  /** Retry a retryable load failure from inside the dialog. */
+  readonly onRetry?: (id: string) => void;
   readonly onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -191,10 +218,13 @@ export function ImageViewer({
     images.findIndex(({ id }) => id === shownId),
   );
   const image = images[position];
-  const name = nameOf(position, total);
+  const name = nameOf(position, total, labelPrefix);
   const go = (key: string) => {
     const next = images[viewerStep(key, position, images.length)];
-    if (next) setShownId(next.id);
+    if (next && next.id !== shownId) {
+      setShownId(next.id);
+      onSelect?.(next.id);
+    }
   };
   const step = (key: string, label: string, Icon: typeof ChevronLeft) => (
     <button
@@ -208,6 +238,17 @@ export function ImageViewer({
       <Icon aria-hidden="true" className="size-6" />
     </button>
   );
+
+  const fallback = (() => {
+    if (!image || image.phase === 'lost') return { text: 'This image cannot be shown any more.', retry: false };
+    if (image.phase === 'idle' || image.phase === 'waiting' || image.phase === 'loading')
+      return { text: 'Opening the image…', retry: false };
+    if (image.phase === 'gone')
+      return { text: 'This image is no longer in the history.', retry: false };
+    if (image.phase === 'unsupported' || image.phase === 'too_large')
+      return { text: 'This kind of image cannot be shown here.', retry: false };
+    return { text: 'Could not load the image.', retry: true };
+  })();
 
   return (
     <dialog
@@ -248,9 +289,20 @@ export function ImageViewer({
               className="max-h-full max-w-full rounded-lg object-contain"
             />
           ) : (
-            <p role="status" className="text-sm text-white/80">
-              {image?.phase === 'waiting' ? 'Opening the image…' : 'This image cannot be shown any more.'}
-            </p>
+            <div className="flex flex-col items-center gap-3">
+              <p role="status" className="text-sm text-white/80">
+                {fallback.text}
+              </p>
+              {fallback.retry && image && onRetry && (
+                <button
+                  type="button"
+                  onClick={() => onRetry(image.id)}
+                  className="rounded-lg bg-white/15 px-4 py-2 text-sm font-medium text-white hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                >
+                  Try again
+                </button>
+              )}
+            </div>
           )}
         </div>
         {images.length > 1 && (

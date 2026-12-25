@@ -4,6 +4,9 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **The agent's images and your own images after reload (web):** In a Claude session that supports chat history images, the web chat now shows the images the agent looked at or made as small previews under the step they belong to, and shows your own images in your messages again after a page reload, over both direct connections and the relay.
+  Images load on screen only (newest first, one at a time over the relay and two direct), wait behind messages and answers, verify their length and SHA-256 before decoding, and live in memory only up to 64 MB.
+  Older images load on demand via "Show older images", "One line" loads nothing before a tap, and older hubs or sessions keep working unchanged ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **Native profile manager on iPhone, iPad and Mac (`#1789`):** Machines whose `hello_ack` advertises `profile_status` now expose a read-only profile manager in the iPhone and iPad Machines sheet (side by side at regular width) and on Mac in Settings, the machine context menu ("Profiles and Usage…") and the Go menu ("Show Profiles and Usage", Option-Command-P).
   Each profile row shows every agent's sign-in state on one compact line with its own symbol and check age, marks non-current or offline checks as "when last checked", supports inline non-blocking Check beside Sign-in (up to 130 seconds) following the hub's interval, lists up to 5 tappable sessions on the profile plus overflow count, displays read-only settings and Claude/Codex rules in plain words, and offers hub-generated commands for Add, Sign in, Rename, Remove and List with Copy inside the command box (suppressing Copy on hidden, format or control characters).
   Both apps restore the last-known profile list on launch (complete file protection, backup excluded, email-shaped labels replaced by id) with an explicit Offline label at readable contrast, and clear both disk and open manager state on Forget or removal; the new-session sheet asks for fresh status on open, shows selected-agent sign-in guidance with retry, and disables Create only on a current signed-out or wrong-credential result while leaving stale, failed or unknown results enabled; session lists and the Board add a neutral profile filter chip and profile-label search without affecting Inbox or notifications.
@@ -11,7 +14,7 @@ All notable changes to Remi are documented here.
 - **Images from the chat history, for clients to come:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
   The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
   They come only from the session's own history, never from a path, and are never in a push notification or a log.
-  No app asks for them yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
+  The web app now asks for them; native apps do not yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
   Remi reads the phone's permission while other sessions use the file.
   If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.
