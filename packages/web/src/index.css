@@ -395,3 +395,20 @@ pre {
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+.session-model-picker {
+  color-scheme: dark;
+}
+
+html[data-theme="light"] .session-model-picker {
+  color-scheme: light;
+}
+
+.session-model-search::-webkit-search-cancel-button {
+  appearance: none;
+  width: 0.75rem;
+  height: 0.75rem;
+  background:
+    linear-gradient(45deg, transparent 44%, currentColor 44% 56%, transparent 56%),
+    linear-gradient(-45deg, transparent 44%, currentColor 44% 56%, transparent 56%);
+}

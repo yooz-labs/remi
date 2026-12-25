@@ -56,10 +56,13 @@ The shared vectors are in `packages/shared/tests/fixtures/composer-clear/vectors
 Use this pair only when the attached session ack lists `composer_clear` and, on Relay, the hub ack lists it.
 An uncertain result can mean that Ctrl-C reached the terminal.
 The next clear or Send is a new action by the person.
+The web client and the Mac, iPhone and iPad apps offer it.
 - `queued` is provisional: one later result with the same request id and sequence settles it. No shipped session queues.
 - A code that is not in the lists needs a new capability.
 
 `session_profiles_request` accepts an optional `directory`. The response has `requestId`, `profiles` (id, label and harnesses), optional `default` (id and source), and optional `refused` (`directory_invalid` or `profiles_invalid`). `create_session_request.profile` chooses a profile. A visible configured session can carry `{id, label, state?}` as `profile` on `hello_ack`, `create_session_response`, and session list entries; those additive fields are sent without a capability check. An absent profile denotes the built-in default or an older daemon; clients check the capability to distinguish them. The `removed` state remains reserved but this build does not emit it.
+
+The web advertises `session_controls` in its hello, requests choices for the selected profile and agent in the new-session form, and shows the latest reported controls in the session header.
 
 ## The decision object (#1235, ADR 0038)
 

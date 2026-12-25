@@ -5,6 +5,7 @@
  */
 
 import type { ImageUploadState } from '@/components/chat/ImageUpload';
+import type { SessionControls } from '@remi/shared';
 import type { HarnessId, SessionChatMode, SessionProfileRef } from '@remi/shared';
 import type { QuestionResolvedMessage } from '@remi/shared/protocol.ts';
 import type { AgentStatus, MessageState, Timestamp, UUID } from '@remi/shared/types.ts';
@@ -298,6 +299,7 @@ export interface UISession {
   readonly harness?: HarnessId;
   /** Visible configured profile associated with this session, when present. */
   readonly profile?: SessionProfileRef;
+  readonly controls?: SessionControls | undefined;
   /** Whether the profile identity belongs on the card, header, or neither. */
   readonly profileDisplay?: 'hidden' | 'header' | 'card';
   /** Current harness thread, kept separate from the Claude-specific identity. */

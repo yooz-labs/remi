@@ -15,7 +15,9 @@ enum ImageIngressPreflight {
     static let paneTypePrefixes = ["session_terminal_", "file_fetch_"]
     private static let imageTypePrefixLimit = imageTypePrefixes.map { $0.utf8.count }.max() ?? 0
     private static let structuredChatPrefix = Array("chat_submit_".utf8)
-    private static let composerPrefix = Array("composer_submit_".utf8)
+    private static let composerTypePrefixes = ["composer_submit_", "composer_clear_"]
+    private static let composerPrefixes = composerTypePrefixes.map { Array($0.utf8) }
+    private static let composerPrefixLimit = composerTypePrefixes.map { $0.utf8.count }.max() ?? 0
     private static let chatMediaPrefix = Array("chat_media_".utf8)
     private static let maxTypeCaptureBytes = 64
 
@@ -24,7 +26,9 @@ enum ImageIngressPreflight {
     }
 
     static func isStructuredChatType(_ type: String) -> Bool { type.hasPrefix("chat_submit_") }
-    static func isComposerType(_ type: String) -> Bool { type.hasPrefix("composer_submit_") }
+    static func isComposerType(_ type: String) -> Bool {
+        composerTypePrefixes.contains { type.hasPrefix($0) }
+    }
     static func isChatMediaType(_ type: String) -> Bool { type.hasPrefix("chat_media_") }
 
     static func isPaneType(_ type: String) -> Bool {
@@ -160,7 +164,7 @@ enum ImageIngressPreflight {
                 ImageIngressPreflight.imageTypePrefixLimit,
                 ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0,
                 ImageIngressPreflight.structuredChatPrefix.count,
-                ImageIngressPreflight.composerPrefix.count,
+                ImageIngressPreflight.composerPrefixLimit,
                 ImageIngressPreflight.chatMediaPrefix.count
             )
             skipDocumentBOM()
@@ -397,8 +401,9 @@ enum ImageIngressPreflight {
                    result.prefix == ImageIngressPreflight.structuredChatPrefix {
                     sawStructuredChatType = true
                 }
-                if readingInboundType, result.length == ImageIngressPreflight.composerPrefix.count,
-                   result.prefix == ImageIngressPreflight.composerPrefix {
+                if readingInboundType, ImageIngressPreflight.composerPrefixes.contains(where: {
+                    result.length == $0.count && result.prefix == $0
+                }) {
                     sawComposerType = true
                 }
                 if chatMediaEnabled, readingInboundType, result.length == ImageIngressPreflight.chatMediaPrefix.count,

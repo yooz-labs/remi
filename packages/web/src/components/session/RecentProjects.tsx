@@ -12,7 +12,6 @@ import { useState } from 'react';
 interface RecentProjectsProps {
   readonly directories: readonly RecentDirectory[];
   readonly onStartSession: (directory: string) => void;
-  readonly profilesEnabled?: boolean;
   readonly disabled?: boolean;
   readonly onPathEdit?: () => void;
 }
@@ -32,7 +31,6 @@ function formatAge(timestamp: string): string {
 export function RecentProjects({
   directories,
   onStartSession,
-  profilesEnabled = false,
   disabled = false,
   onPathEdit,
 }: RecentProjectsProps) {
@@ -101,7 +99,6 @@ export function RecentProjects({
           onKeyDown={(e) => {
             if (!disabled && e.key === 'Enter' && customPath.trim()) {
               onStartSession(customPath.trim());
-              if (!profilesEnabled) setCustomPath('');
             }
           }}
           placeholder="Custom path..."
@@ -112,7 +109,6 @@ export function RecentProjects({
           onClick={() => {
             if (!disabled && customPath.trim()) {
               onStartSession(customPath.trim());
-              if (!profilesEnabled) setCustomPath('');
             }
           }}
           disabled={disabled || !customPath.trim()}

@@ -147,7 +147,6 @@ function App() {
   } = profile;
   const { showConnectModal, setShowConnectModal, setModalConnectionId, openConnectModal } = modal;
 
-  const { usageMachines, profileStatusMachines } = useProfileSettingsViews({ profile, manager });
   protocol.connectionModeRef.current = getConnectionMode;
   protocol.directConnectionUrlRef.current = getDirectConnectionUrl;
   protocol.getSessionIdRef.current = getSessionId;
@@ -174,8 +173,13 @@ function App() {
     protocol,
     push,
   });
-  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus } =
+  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub, connectionError, machineLabel } =
     useProfilePanelState({ manager, profile });
+  const { usageMachines, profileStatusMachines, formUsage: hubUsage } = useProfileSettingsViews({
+    profile,
+    manager,
+    usageConnectionId: profileSheetState.open ? choicesHub?.connectionId : undefined,
+  });
 
   // Get active session. Derive connectionStatus from live connection state
   // at render time to avoid stale status from session_list_response merge timing.
@@ -231,7 +235,6 @@ function App() {
     handleBulletExpand,
     handleResumeSession,
     handleOpenNewSession,
-    handleRequestSessionProfiles,
     handleStartSessionInDir,
     handleKillSession,
     handleEndSession,
@@ -646,13 +649,16 @@ function App() {
         onClose={() => dispatchProfileSheet({ type: 'close' })}
         directories={recentDirectories}
         harnesses={newSessionHarnesses}
-        selectedHarness={profileSheetState.selectedHarness}
-        onSelectHarness={(harness) => dispatchProfileSheet({ type: 'harness-selected', harness })}
         profilesEnabled={newSessionProfilesEnabled}
         profileState={profileSheetState}
         profileStatusMachine={newSessionProfileStatus}
+        modelChoicesEnabled={choicesHub !== undefined}
+        machineLabel={machineLabel}
+        connectionError={connectionError}
+        profileUsage={hubUsage?.subscribed
+          ? hubUsage.profiles.find((row) => row.id === profileSheetState.selectedProfile)
+          : undefined}
         onProfileAction={dispatchProfileSheet}
-        onRequestProfiles={handleRequestSessionProfiles}
         onStartSession={handleStartSessionInDir}
       />
     </>

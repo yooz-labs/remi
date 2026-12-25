@@ -98,7 +98,7 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
     handler.onProfileUsageRequest(connectionId, requests[0]!.id, () => true);
     await waitFor(() => render().includes('Machine only'));
     expect(render()).not.toContain('Secret profile');
-    expect(render()).toContain('20% used');
+    expect(render()).toContain('20% of the 5-hour limit used');
     expect(render()).toContain('1 min ago');
     expect(render()).toContain(
       `Resets ${new Date(resetsAtSeconds * 1000).toLocaleString()} (in 1 hr)`,

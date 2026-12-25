@@ -33,6 +33,8 @@ struct SessionScreen: View {
     let imageAttachment: SessionImageAttachment?
     /// Reconnects structured chat for this session.
     let onComposerReconnect: (() -> Void)?
+    /// Inline clear-the-computer-draft actions (#2008).
+    let clearComputerDraft: RemiComposerClearActions
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
     let profileUsage: RemiSessionProfileUsage?
@@ -92,10 +94,12 @@ struct SessionScreen: View {
         initialView: RemiSessionView = .chat,
         imageAttachment: SessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
         profileUsage: RemiSessionProfileUsage? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
+        self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
         self.profileUsage = profileUsage
         self.panes = panes
@@ -342,6 +346,7 @@ struct SessionScreen: View {
                     draft: draft,
                     state: interactionState,
                     composer: session.composer,
+                    clearComputerDraft: clearComputerDraft,
                     structuredChat: session.structuredChat,
                     onReconnect: onComposerReconnect,
                     atLatest: atLatest || shown == .terminal,

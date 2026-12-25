@@ -259,3 +259,150 @@ public enum ComposerPath: String, Sendable, Equatable {
         HubSupport.check(ack, needs: [HubCapability.unifiedComposer]).isSupported
     }
 }
+
+/// Nothing was cleared. The list is closed: a new code needs a new capability (#2008).
+public enum ComposerClearRefusal: String, Sendable, Equatable, CaseIterable {
+    case busy
+    case promptUp = "prompt_up"
+    case tooSoon = "too_soon"
+    case notNeeded = "not_needed"
+    case unsupported
+    case unavailable
+}
+
+public enum ComposerClearOutcome: Sendable, Equatable {
+    case cleared
+    case refused(ComposerClearRefusal)
+    case uncertain
+}
+
+public struct ComposerClearRequest: Sendable, Equatable {
+    public let header: WireHeader
+    public let sequence: UInt32
+    public let binding: ComposerBinding
+
+    public init(header: WireHeader, sequence: UInt32, binding: ComposerBinding) {
+        self.header = header
+        self.sequence = sequence
+        self.binding = binding
+    }
+}
+
+public struct ComposerClearResult: Sendable, Equatable {
+    public let header: WireHeader
+    public let sequence: UInt32
+    public let requestID: String
+    public let outcome: ComposerClearOutcome
+
+    public init(header: WireHeader, sequence: UInt32, requestID: String, outcome: ComposerClearOutcome) {
+        self.header = header
+        self.sequence = sequence
+        self.requestID = requestID
+        self.outcome = outcome
+    }
+}
+
+/// Strict codec for `composer_clear_request` and `composer_clear_result` (#2008).
+/// Runs the shared corpus `packages/shared/tests/fixtures/composer-clear/vectors.json`.
+public enum ComposerClearFrame: Sendable, Equatable {
+    case request(ComposerClearRequest)
+    case result(ComposerClearResult)
+
+    public static let capability = HubCapability.composerClear.rawValue
+    public static let frameBytes = ComposerFrame.frameBytes
+    static let requestType = "composer_clear_request"
+    static let resultType = "composer_clear_result"
+    private static let malformed = WireFrameError.invalid("composer_clear")
+
+    public static func isSupported(route: ComposerPath.Route, hub: HubSupportAck?, session: HubSupportAck?) -> Bool {
+        guard ComposerPath.choose(route: route, hub: hub, session: session) == .unified, let session else { return false }
+        if route == .relay {
+            guard let hub, HubSupport.check(hub, needs: [HubCapability.composerClear]).isSupported else { return false }
+        }
+        return HubSupport.check(session, needs: [HubCapability.composerClear]).isSupported
+    }
+
+    public static func decode(_ data: Data) throws -> Self {
+        let value = try WireJSON.parse(data, maxBytes: frameBytes, maxNodes: 512)
+        switch wireType(value) {
+        case requestType: return .request(try decodeRequest(value))
+        case resultType: return .result(try decodeResult(value))
+        default: throw malformed
+        }
+    }
+
+    private static func sequence(_ fields: WireFields) throws -> UInt32 {
+        UInt32(try fields.integer("seq", in: 1...Int(UInt32.max)))
+    }
+
+    private static func decodeRequest(_ value: WireJSON) throws -> ComposerClearRequest {
+        let fields = try WireFields(value, keys: wireKeys(response: false, ["seq", "binding"]))
+        let binding = try WireFields(fields.raw("binding"), keys: ["harness", "harnessSessionId"])
+        let harness = try binding.string("harness")
+        guard WireGuards.isHarnessName(harness) else { throw malformed }
+        let harnessSessionID: String?
+        switch try binding.raw("harnessSessionId") {
+        case .null: harnessSessionID = nil
+        case .string(let text):
+            guard WireGuards.isHarnessSessionId(text) else { throw malformed }
+            harnessSessionID = text
+        default: throw malformed
+        }
+        return .init(
+            header: try fields.header(), sequence: try sequence(fields),
+            binding: .init(harness: harness, harnessSessionID: harnessSessionID))
+    }
+
+    private static func decodeResult(_ value: WireJSON) throws -> ComposerClearResult {
+        let keys = wireKeys(response: true, ["seq", "outcome"])
+        let fields: WireFields
+        let outcome: ComposerClearOutcome
+        switch value.objectValue?.value(for: "outcome") {
+        case .string("cleared"):
+            fields = try WireFields(value, keys: keys)
+            outcome = .cleared
+        case .string("uncertain"):
+            fields = try WireFields(value, keys: keys)
+            outcome = .uncertain
+        case .string("refused"):
+            fields = try WireFields(value, keys: keys + ["code"])
+            outcome = try .refused(fields.oneOf("code", ComposerClearRefusal.self))
+        default:
+            throw malformed
+        }
+        return try .init(
+            header: fields.header(), sequence: sequence(fields), requestID: fields.uuid4("requestId"),
+            outcome: outcome)
+    }
+
+    /// The frame's text. A value that its own decoder would refuse throws.
+    public func encode() throws -> String {
+        let value: WireJSON
+        switch self {
+        case .request(let request):
+            let binding = WireJSON.object(WireObject(members: [
+                .init(key: "harness", value: .string(request.binding.harness)),
+                .init(key: "harnessSessionId", value: request.binding.harnessSessionID.map(WireJSON.string) ?? .null),
+            ]))
+            value = wireObject(
+                type: Self.requestType, header: request.header,
+                [("seq", .number(Double(request.sequence))), ("binding", binding)])
+        case .result(let result):
+            let fields: [(String, WireJSON)]
+            switch result.outcome {
+            case .cleared:
+                fields = [("outcome", .string("cleared"))]
+            case .uncertain:
+                fields = [("outcome", .string("uncertain"))]
+            case .refused(let code):
+                fields = [("outcome", .string("refused")), ("code", .string(code.rawValue))]
+            }
+            value = wireObject(
+                type: Self.resultType, header: result.header, requestId: result.requestID,
+                [("seq", .number(Double(result.sequence)))] + fields)
+        }
+        let frame = value.serialized()
+        do { _ = try Self.decode(Data(frame.utf8)) } catch { throw Self.malformed }
+        return frame
+    }
+}

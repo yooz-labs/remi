@@ -216,6 +216,10 @@ extension MachineStore {
             latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
+        if composerClearStates[key]?.isWaiting == true { return false }
+        if case .disconnectedUncertain = composerClearStates[key] {
+            composerClearStates[key] = nil
+        }
         switch composerPath(for: key, machine: machine) {
         case .legacy: return await sendLegacyChat(intent, machine: machine, claudeSessionId: claudeSessionId)
         case .unified: return await sendComposer(intent)

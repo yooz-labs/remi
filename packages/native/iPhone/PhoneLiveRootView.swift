@@ -489,6 +489,7 @@ struct PhoneLiveRootView: View {
             onDismissNotice: dismissNotice,
             onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
+            clearComputerDraft: { RemiComposerClearActions(store: store, machineID: $0.machineID, sessionID: $0.id) },
             draft: draft(of:),
             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
             onRemoveImage: { session in
@@ -1190,6 +1191,7 @@ struct PhoneLiveRootView: View {
             panes: panes(for: session),
             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? imageAttachment(for: session) : nil,
             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
+            clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
             onSubagentControl: { requestSubagentControl(session, $0) },
             profileUsage: RemiSessionProfileUsage(store: store, session: session)
         )
