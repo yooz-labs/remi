@@ -20,8 +20,15 @@ struct NoHarnessBranchingTests {
     private static let hostFamily = "the host serves this frame family for these harnesses only (ADR 0045, 0047)"
     private static let offered = "what a machine offers for a new session when it does not say"
     private static let kit = "RemiKit/Sources/RemiKit/", ui = "RemiKit/Sources/RemiUI/"
+    private static let usageCopy = "names the source reported on the usage wire, independent of a session's harness"
+    private static let usagePresentation = kit + "Store/ProfileUsagePresentation.swift"
 
     static let exemptions = [
+        Exemption(file: usagePresentation, code: "case .claude:", why: usageCopy),
+        Exemption(file: usagePresentation, code: "case .codex:", why: usageCopy),
+        Exemption(file: usagePresentation, code: #"inlineSource = "Codex""#, why: usageCopy),
+        Exemption(file: usagePresentation, code: "row.refreshSource?.known == .claude", why: usageCopy),
+        Exemption(file: usagePresentation, code: "$0.source.known == .claude", why: usageCopy),
         Exemption(file: kit + "Store/LegacyComposer.swift", why: olderPath),
         Exemption(file: kit + "Protocol/HarnessLabel.swift", why: "names a harness on screen, and says which one a small card leaves out"),
         Exemption(file: ui + "PreviewData.swift", why: "previews"),
