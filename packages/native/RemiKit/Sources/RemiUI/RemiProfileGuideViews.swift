@@ -50,6 +50,7 @@ public struct RemiProfileCommandStep: View {
     @Environment(\.remiCommandPasteboard) private var pasteboard
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.remiProfileTouchTargetFloor) private var enforceTouchTarget
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var copied = false
 
     public init(_ step: ProfileGuideStep, number: Int? = nil) {
@@ -86,7 +87,11 @@ public struct RemiProfileCommandStep: View {
             .padding(.leading, RemiTheme.Spacing.xs)
             .padding(.trailing, canCopy ? 0 : RemiTheme.Spacing.xs)
 
-        return HStack(alignment: .top, spacing: RemiTheme.Spacing.xs) {
+        // Beside large text the buttons would leave the command a strip of a few letters.
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: RemiTheme.Spacing.xs))
+        return layout {
             Group {
                 if canCopy {
                     baseText.textSelection(.enabled)
@@ -135,6 +140,7 @@ public struct RemiProfileCommandStep: View {
                     .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
                     .contentShape(.rect)
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("Share command")
             #endif
         }
