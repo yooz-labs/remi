@@ -257,6 +257,15 @@ First characters, pasted and not submitted, the same in both renderers:
 | `!` | **switches the box to shell mode**, also when text follows, so Enter would run it as a command |
 | `#` | plain text |
 
+**Addendum, December 24, 2026 (Claude Code 2.1.358 and Antigravity 1.6.4).**
+The screen captures are in `artifacts/unified-composer-shell/`.
+A leading `!` switches the box into shell mode.
+In Claude Code, Ctrl-C, Ctrl-U, Escape, and Ctrl-W can empty the box while shell mode stays active.
+In Antigravity, Ctrl-C leaves the draft in place and warns that another press exits.
+One Backspace in the empty shell box returns it to the normal message box.
+Backspace in a normal empty box has no effect.
+Without the reset, text pasted into the empty shell box stays in shell mode and Enter would submit it as a command.
+
 ### E7
 
 **What is the first positive signal that a turn ended after Escape?**

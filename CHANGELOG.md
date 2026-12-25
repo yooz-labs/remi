@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Claude Code shell mode:** Remi now resets the empty message box before sending text.
+  This also affected 0.9.7, where an empty box still in shell mode could run an incoming message as a command without asking.
 - **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
   - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
   - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.
