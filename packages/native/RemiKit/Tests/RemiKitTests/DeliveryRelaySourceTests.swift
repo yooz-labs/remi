@@ -9,10 +9,14 @@ private final class DeliveryRelayProbe {
     var helloCount = 0
     var lists = 0
     var errorSessions: Set<String> = []
+    var attached: Set<String> = []
+    var generations: [UUID] = []
     func receive(_ event: RemiInboundEvent) {
         switch event {
         case .hello: helloCount += 1
         case .sessions: lists += 1
+        case .structuredChatAdmission(let generation, _): generations.append(generation)
+        case .composerAttachment(let session, let attachment, _): if attachment != nil { attached.insert(session) }
         case .error(let error, _):
             if case .string(let session)? = error.details?["sessionId"] { errorSessions.insert(session) }
         default: break
@@ -147,27 +151,31 @@ struct DeliveryRelaySourceTests {
             try await until("replacement relay hello") { probe.helloCount == 2 }
             let replacement = try #require(await active.chatOrigin())
             #expect(replacement != oldOrigin)
+            // An older session, whose own greeting lets the app send to it, so that only the origin differs.
+            let sessionID = try #require(ready["olderSession"] as? String)
+            try await until("the replacement's admission") { probe.generations.count == 2 }
+            #expect(await active.attachRelayStructuredChat(sessionID: sessionID, generation: probe.generations[1]))
+            try await until("the older session's greeting") { probe.attached.contains(sessionID) }
             let stale = UserInputMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
-                sessionId: UUID().uuidString.lowercased(), content: "must never reach relay ingress", claudeSessionId: nil)
+                sessionId: sessionID, content: "must never reach relay ingress", claudeSessionId: nil)
             #expect(await active.sendChat(stale, origin: oldOrigin) == .notInvoked)
             #expect(await active.chatOrigin() == replacement)
             let current = UserInputMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
-                sessionId: UUID().uuidString.lowercased(), content: "owned inert input to an absent session", claudeSessionId: nil)
-            // No acknowledgment chose the older path for this session, so nothing of it is sent
-            // either. What an older session gets over the relay is in UnifiedComposerSourceTests.
-            #expect(await active.sendChat(current, origin: replacement) == .notInvoked)
-            // Neither may end the replacement, or leave a gap in what it counts.
+                sessionId: sessionID, content: "owned inert input to an absent session", claudeSessionId: nil)
+            #expect(await active.sendChat(current, origin: replacement) == .handedOff)
+            // The real hub refuses its absent child after admitting the frame. The replacement
+            // must still decrypt the response and a later census, with no sequence gap or reset.
+            try await until("current input reaches real relay") { probe.errorSessions.contains(current.sessionId) }
             let beforeLists = probe.lists
             try await active.send(SessionListRequestMessage(id: UUID().uuidString.lowercased(),
                 timestamp: Date().ISO8601Format(), includeExternal: false))
             try await until("replacement relay remains usable") { probe.lists > beforeLists }
             #expect(await active.chatOrigin() == replacement)
             #expect(probe.helloCount == 2)
-            #expect(probe.errorSessions.isEmpty)
             try await process.writeLine("stats")
             let stats = try await line()
-            #expect(stats["inputs"] as? [String] == [])
-            print("Owned relay stale-origin control: no ingress, unchanged replacement socket; log \(log.path)")
+            #expect(stats["inputs"] as? [String] == [current.id])
+            print("Owned relay stale-origin control: one current ingress, no stale ingress, unchanged replacement socket; log \(log.path)")
             await stop()
         } catch { await stop(); throw error }
     }
