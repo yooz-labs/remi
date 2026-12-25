@@ -258,13 +258,15 @@ First characters, pasted and not submitted, the same in both renderers:
 | `#` | plain text |
 
 **Addendum, December 24, 2026 (Claude Code 2.1.358 and Antigravity 1.6.4).**
-The screen captures are in `artifacts/unified-composer-shell/`.
-A leading `!` switches the box into shell mode.
-In Claude Code, Ctrl-C, Ctrl-U, Escape, and Ctrl-W can empty the box while shell mode stays active.
-In Antigravity, Ctrl-C leaves the draft in place and warns that another press exits.
-One Backspace in the empty shell box returns it to the normal message box.
-Backspace in a normal empty box has no effect.
-Without the reset, text pasted into the empty shell box stays in shell mode and Enter would submit it as a command.
+The captures are in `artifacts/unified-composer-shell/`.
+In Claude Code, Ctrl-C, Ctrl-U, Escape, Ctrl-W, and two Backspaces left the shell prompt active in `shell.txt`.
+A third Backspace returned to the normal prompt in that probe.
+In Antigravity, Ctrl-C left the draft in place and warned that another press exits.
+Ctrl-U emptied the Antigravity shell box, and Backspace returned it to the normal prompt before paste.
+The paste without Backspace stayed in shell mode in `bs-agy.txt`.
+In the Claude Code queue probe, the program handled Enter after the next write, and the Backspace in that write deleted the last letter of the earlier text.
+Fourteen later Backspaces in the empty box left the queued message intact.
+See `bs-claude.txt`, `bs-agy.txt`, `shell.txt`, `keys.txt`, and `queue-probe.txt`.
 
 ### E7
 
