@@ -300,6 +300,7 @@ export function useSessionLifecycleActions({
     | 'requestSessionHistory'
     | 'requestSessionProfiles'
     | 'requestNewSession'
+    | 'clearChatMediaMessages'
   >;
   modal: Pick<ReturnType<typeof useConnectModalState>, 'setModalConnectionId'>;
   session: Pick<
@@ -347,6 +348,7 @@ export function useSessionLifecycleActions({
     requestSessionHistory,
     requestSessionProfiles,
     requestNewSession,
+    clearChatMediaMessages,
   } = manager;
   const { setModalConnectionId } = modal;
   const {
@@ -858,8 +860,9 @@ export function useSessionLifecycleActions({
   const handleClearMessages = useCallback(() => {
     if (activeSessionId) {
       setMessages((prev) => prev.filter((m) => m.sessionId !== activeSessionId));
+      clearChatMediaMessages(activeSessionId);
     }
-  }, [activeSessionId]);
+  }, [activeSessionId, clearChatMediaMessages]);
 
   const handleDetach = useCallback(() => {
     if (!activeSessionId) return;

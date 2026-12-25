@@ -13,6 +13,7 @@ import { splitSessionName } from '@/lib/session-display';
 import type { ConnectionId, ConnectionState, UIDelegation, UISession } from '@/types';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
+  CHAT_MEDIA_CAPABILITY,
   SUBAGENT_BOARD_CAPABILITY,
   hubSupport,
   type SubagentAttentionMessage,
@@ -24,11 +25,13 @@ import {
 
 /**
  * Push features the web client opts into in every `hello.clientCapabilities`: `chat_acceptance`
- * for Claude prompt acceptance (`user_input_result`, #1818), and `subagent_board` for the Board.
+ * for Claude prompt acceptance (`user_input_result`, #1818), `subagent_board` for the Board,
+ * and `chat_media` for chat history images (ADR 0054; RelayMachineChannel decodes the family).
  */
 export const WEB_CLIENT_CAPABILITIES: readonly string[] = [
   CHAT_ACCEPTANCE_CAPABILITY,
   SUBAGENT_BOARD_CAPABILITY,
+  CHAT_MEDIA_CAPABILITY,
 ];
 
 /** How long a take-over waits for its `subagent_control_result` before it reads the state again. */

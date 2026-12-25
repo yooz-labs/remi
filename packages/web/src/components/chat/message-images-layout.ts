@@ -5,8 +5,8 @@ import type { SentImage } from '@/lib/sent-images';
 const SINGLE = { width: 200, height: 112 };
 export const STRIP_HEIGHT = 68;
 export const STRIP_GAP = 8;
-/** The tile that says how many more there are. */
-export const MORE_WIDTH = 68;
+/** The tile that says how many more there are (at least 44px touch target). */
+export const MORE_WIDTH = 56;
 /** The least that a finger can hit. */
 const LEAST = 44;
 const WIDEST = 160;
@@ -31,14 +31,27 @@ export function tileWidth({ width, height }: Size): number {
   return within((width / height) * STRIP_HEIGHT, LEAST, WIDEST);
 }
 
-/** How many of these tiles go into one row, with the "+N" tile when it is not all of them. */
+/** How many of these tiles go into one row, with the "+N" tile when it is not all of them. Linear in count. */
 export function tilesThatFit(widths: readonly number[], room: number): number {
-  const row = (count: number) =>
-    widths.slice(0, count).reduce((sum, width) => sum + width, 0) + STRIP_GAP * (count - 1);
-  if (row(widths.length) <= room) return widths.length;
-  let count = widths.length - 1;
-  while (count > 1 && row(count) + STRIP_GAP + MORE_WIDTH > room) count--;
-  return count;
+  const n = widths.length;
+  if (n === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    total += (widths[i] ?? 0) + (i > 0 ? STRIP_GAP : 0);
+  }
+  if (total <= room) return n;
+  let used = 0;
+  let fit = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const next = used + (i > 0 ? STRIP_GAP : 0) + (widths[i] ?? 0);
+    if (next + STRIP_GAP + MORE_WIDTH <= room) {
+      used = next;
+      fit = i + 1;
+    } else {
+      break;
+    }
+  }
+  return Math.max(1, fit);
 }
 
 /** The image that a key moves to. It stops at both ends, and other keys do not move. */

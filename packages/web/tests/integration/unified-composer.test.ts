@@ -1658,8 +1658,11 @@ test(
           capabilities: [...COMPOSER_CAPABILITIES],
         }),
       );
-    for (let n = 2; n <= 64; n++) hello(n);
-    await app.until(() => routes().length === 64, 'a full table');
+    // In small groups: the hub drops what does not fit into its send queue of 64.
+    for (let n = 2; n <= 64; n++) {
+      hello(n);
+      if (n % 16 === 0) await app.until(() => routes().length === n, 'a full table');
+    }
     // What the hub sends when a session's own connection closes.
     hub.tell?.(
       createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
