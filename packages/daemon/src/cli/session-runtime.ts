@@ -295,6 +295,13 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     machine: machineDescriptor,
     broadcast: (message: ProtocolMessage) => deps.registry.broadcast(message),
   });
+  function publishSessionList(): void {
+    try {
+      remotePolicy.run(() => broadcastSessionList(sessionListBroadcastDeps()));
+    } catch (error) {
+      logError(`[SessionList] Could not broadcast: ${errorToString(error)}`);
+    }
+  }
   function publishSessionControls(id: UUID, controls: SessionControls | undefined): void {
     const session = sessionRegistry.getSession(id);
     if (!session || JSON.stringify(session.controls) === JSON.stringify(controls)) return;
@@ -608,5 +615,6 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     transcriptIndex,
     pendingCodexBindingPush,
     publishSessionControls,
+    publishSessionList,
   };
 }

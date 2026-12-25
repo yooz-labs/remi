@@ -11,19 +11,32 @@ import SwiftUI
 /// the profile's settings changed after the session started.
 public struct RemiSessionProfileHeader: View {
     private let badge: RemiSessionProfileBadge
+    private let usage: RemiSessionProfileUsage?
 
-    public init(badge: RemiSessionProfileBadge) { self.badge = badge }
+    /// With `usage` the badge opens the usage of the profile.
+    public init(badge: RemiSessionProfileBadge, usage: RemiSessionProfileUsage? = nil) {
+        self.badge = badge
+        self.usage = usage
+    }
+
+    private var label: some View {
+        Label {
+            Text(verbatim: badge.headerText)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "person.crop.square")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(badge.accessibilityLabel)
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-            Label {
-                Text(verbatim: badge.headerText)
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "person.crop.square")
+            if let usage {
+                RemiProfileUsageBadge(usage: usage) { label }
+            } else {
+                label
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(badge.accessibilityLabel)
             if let note = badge.changedNote {
                 Text(verbatim: note)
                     .foregroundStyle(.secondary)

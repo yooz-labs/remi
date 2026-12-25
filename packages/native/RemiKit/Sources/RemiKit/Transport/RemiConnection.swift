@@ -151,7 +151,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
     /// A secure profile's socket (#1641): only `wss://` is dialed, with the session's normal OS
     /// certificate and hostname validation, and admission needs a signed Hello on that socket.
     public let secureTransport: Bool
-    /// Explicit chat media capability opt-in; defaults to `ChatMediaFeature.enabled` (`false`).
+    /// Explicit chat media capability opt-in; enabled only on the encrypted relay or WSS.
     public let advertiseChatMedia: Bool
     /// A relay channel beside a direct connection, for terminal pictures alone (ADR 0047). It asks for
     /// nothing else, sends nothing else, and drops everything else that arrives, so chat, answers and
@@ -174,7 +174,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         directHelloTimeout: Duration = .seconds(5),
         directRetryPolicy: DirectRetryPolicy = .runtime,
         secureTransport: Bool = false,
-        advertiseChatMedia: Bool = ChatMediaFeature.enabled
+        advertiseChatMedia: Bool = false
     ) {
         self.init(url: url, clientVersion: clientVersion, clientId: clientId, deviceId: deviceId,
             expectedServerFingerprint: expectedServerFingerprint, expectedServerPublicKey: expectedServerPublicKey,
@@ -218,7 +218,8 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         self.directHelloTimeout = min(.seconds(30), max(.milliseconds(100), directHelloTimeout))
         self.directRetryPolicy = directRetryPolicy
         self.secureTransport = secureTransport && relayPin == nil
-        self.advertiseChatMedia = advertiseChatMedia
+        self.advertiseChatMedia = advertiseChatMedia && !terminalOnly
+            && (relayPin != nil || url.scheme?.lowercased() == "wss")
     }
 
     func admittedConfiguration() -> Self {
@@ -2458,7 +2459,7 @@ public actor RemiConnection {
     /// still needs a signed direct route), plus `native_image_ingress` where the app may carry images.
     static func helloCapabilities(
         advertiseNativeImages: Bool,
-        advertiseChatMedia: Bool = ChatMediaFeature.enabled,
+        advertiseChatMedia: Bool = false,
         terminalOnly: Bool = false
     ) -> [String] {
         guard !terminalOnly else { return [] }

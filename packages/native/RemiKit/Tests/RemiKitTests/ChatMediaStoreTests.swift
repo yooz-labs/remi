@@ -100,16 +100,16 @@ struct ChatMediaStoreTests {
         }
     }
 
-    // MARK: - Finding 1: Off means absent (no options passed)
+    // MARK: - Off means absent
 
-    @Test func defaultOffCreatesNothingAndIgnoresUnsolicitedFrames() async throws {
-        // Normal MachineStore & normal RemiConnectionConfiguration with NO options passed.
+    @Test func disabledCreatesNothingAndIgnoresUnsolicitedFrames() async throws {
         let ep = MachineEndpoint(host: "127.0.0.1", port: 19910, expectedPublicKey: Data(repeating: 0x11, count: 32).base64EncodedString(), secure: true)
         let store = MachineStore(endpoints: [ep], identity: ClientIdentity(), clientVersion: "0.9.9-test", clientId: "dev")
-        let config = RemiConnectionConfiguration(url: try #require(ep.webSocketURL), clientVersion: "0.9.9-test", clientId: "dev")
-        #expect(ChatMediaFeature.enabled == false)
+        store.ownedChatMediaEnabled = false
+        let config = RemiConnectionConfiguration(url: try #require(ep.webSocketURL), clientVersion: "0.9.9-test",
+                                                  clientId: "dev", advertiseChatMedia: false)
         #expect(config.advertiseChatMedia == false)
-        #expect(!RemiConnection.helloCapabilities(advertiseNativeImages: false).contains("chat_media"))
+        #expect(!RemiConnection.helloCapabilities(advertiseNativeImages: false, advertiseChatMedia: false).contains("chat_media"))
 
         let gen = UUID(), socket = UUID(), key = Data(repeating: 0x11, count: 32)
         store.connectionGenerations[ep] = gen
@@ -195,8 +195,8 @@ struct ChatMediaStoreTests {
         let rotated = try #require(store.chatMediaSessions[key])
         #expect(rotated !== before)
         #expect(rotated.binding.harnessSessionId == "conv-gamma")
-        #expect(rotated.visible == ["r2"])
-        #expect(rotated.openRef == "r2")
+        #expect(rotated.visible.isEmpty)
+        #expect(rotated.openRef == nil)
 
         // Post-await identity (===) check on loadChatMediaBytes: rotate mid-fetch -> returns nil, never conv1 bytes.
         let socket3 = UUID()
@@ -676,6 +676,81 @@ struct ChatMediaStoreTests {
         #expect(await cache.entryCount() == 0)
     }
 
+    @Test func closingViewerLeavesACoalescedReadRunning() async throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let machineKey = Data(repeating: 0x65, count: 32)
+        let cache = ChatMediaDiskCache(directory: dir)
+        let (store, ep, machineID, gen, socket) = try makeStore(machineKey: machineKey, cache: cache)
+        admitDirectSession(store: store, endpoint: ep, generation: gen, socket: socket,
+                           machineKey: machineKey, sessionId: sessionA, binding: conv1)
+        store.receive(.chatMedia(.items(.init(header: header(sessionA), requestId: nil,
+            items: [makeItem(ref: "r")], final: true, more: false)), socket: socket), from: ep, generation: gen)
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionA)
+        let session = try #require(store.chatMediaSessions[key])
+        // A retained preview lets the viewer open without starting a separate disk lookup for it.
+        let bytes = ChatMediaClientTests.makeValidPNG()
+        let image = try await Task.detached {
+            try ChatMediaVerifier.decodeAndPreview(bytes: bytes, mediaType: .png).preview
+        }.value
+        store.storePreview(image, key: key, ref: "r")
+        let ticket = try #require(session.writeTicket)
+        #expect(await cache.store(machineKey: machineKey, sessionId: sessionA, binding: conv1, ref: "r",
+                                  bytes: bytes, mediaType: .png, digest: ChatMediaVerifier.sha256Base64URL(bytes),
+                                  ticket: ticket))
+        store.setChatMediaDialogOpen(machineID: machineID, sessionID: sessionA, ref: "r")
+        let viewer = Task { await store.loadChatMediaBytes(machineID: machineID, sessionID: sessionA, ref: "r", whileOpen: true) }
+        let other = Task { await store.loadChatMediaBytes(machineID: machineID, sessionID: sessionA, ref: "r") }
+        await Task {
+            #expect(session.bytesWaiters["r"]?.count == 2)
+            store.setChatMediaDialogOpen(machineID: machineID, sessionID: sessionA, ref: nil)
+        }.value
+        #expect(await viewer.value == nil)
+        #expect(await other.value == bytes)
+    }
+
+    @Test(arguments: [true, false])
+    func reentryReloadsOnceWhenTheRouteBecomesReady(queued: Bool) async throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ChatMediaDiskCache(directory: dir)
+        let machineKey = Data(repeating: 0x65, count: 32)
+        let (store, ep, machineID, gen, socket) = try makeStore(machineKey: machineKey, cache: cache)
+        store.connections[ep] = RemiConnection(
+            configuration: .init(url: try #require(ep.webSocketURL), clientVersion: "test", clientId: "test"),
+            identity: ClientIdentity(), stateHandler: { _ in }, eventHandler: { _ in })
+        var loads: [TranscriptLoadRequestMessage] = []
+        store.ownedTranscriptSend = { loads.append($0) }
+        admitDirectSession(store: store, endpoint: ep, generation: gen, socket: socket,
+                           machineKey: machineKey, sessionId: sessionA, binding: conv1)
+        func hello(_ attach: String, binding: ChatMediaBinding?) {
+            store.receive(.chatMediaSession(sessionID: sessionA,
+                ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["chat_media"]),
+                binding: binding, attachState: attach, socket: socket), from: ep, generation: gen)
+        }
+        store.leaveChatMediaSession(machineID: machineID, sessionID: sessionA)
+        hello(queued ? "queued" : "attached", binding: queued ? conv1 : nil)
+        store.enterChatMediaSession(machineID: machineID, sessionID: sessionA)
+        #expect(!store.isLoadingTranscript(machineID: machineID, sessionID: sessionA))
+        if queued {
+            hello("attached", binding: conv1)
+        } else {
+            store.noteChatMediaSessionList([DiscoverableSession(
+                sessionId: sessionA, name: "s", projectPath: "/tmp", status: "active", lastActivity: nil,
+                source: "daemon", lastMessage: nil, harness: conv1.harness, canAttach: true, wsPort: ep.port,
+                claudeSessionId: nil, transcriptPath: nil, canResume: nil, machineId: nil, harnessSessionId: conv1.harnessSessionId
+            )], endpoint: ep, machineID: machineID)
+        }
+        #expect(store.isLoadingTranscript(machineID: machineID, sessionID: sessionA))
+        hello("attached", binding: conv1)
+        await until { !loads.isEmpty }
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionA)
+        let request = try #require(loads.first)
+        #expect(loads.map(\.sessionId) == [sessionA])
+        #expect(store.chatMediaSessions[key]?.load.requestId == request.id)
+        store.finishTranscriptLoad(key)
+    }
+
     @Test func goneDuringVerifiedPreviewReadKeepsRefRefusedAndDeletesOnlyItsFile() async throws {
         let dir = tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -731,8 +806,41 @@ struct ChatMediaStoreTests {
         #expect(await cache.loadBytes(machineKey: machineKey, sessionId: sessionA, binding: conv1, ref: "stays") == bytes)
     }
 
+    @Test func onlyVisibleImagesAtMostOneMiBLoadWithoutATap() async throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let machineKey = Data(repeating: 0x15, count: 32)
+        let (store, ep, machineID, generation, socket) = try makeStore(
+            machineKey: machineKey, cache: ChatMediaDiskCache(directory: dir)
+        )
+        admitDirectSession(store: store, endpoint: ep, generation: generation, socket: socket,
+                           machineKey: machineKey, sessionId: sessionA, binding: conv1)
+        var requested: Set<String> = []
+        store.ownedChatMediaSend = { _, message, shouldSend in
+            guard shouldSend() else { return .cancelled }
+            if case .fetchBegin(let begin) = message { requested.insert(begin.ref) }
+            return .sent
+        }
+        store.receive(.chatMedia(.items(ChatMediaItems(header: header(sessionA), requestId: nil, items: [
+            makeItem(ref: "on-screen", byteLength: 1_048_576),
+            makeItem(ref: "large", byteLength: 1_048_577),
+            makeItem(ref: "off-screen")
+        ], final: true, more: false)), socket: socket), from: ep, generation: generation)
+        #expect(requested.isEmpty)
+        store.setChatMediaVisible(machineID: machineID, sessionID: sessionA, ref: "large", visible: true)
+        store.setChatMediaVisible(machineID: machineID, sessionID: sessionA, ref: "on-screen", visible: true)
+        await until { requested.contains("on-screen") }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(requested == ["on-screen"])
+        store.loadChatMediaNow(machineID: machineID, sessionID: sessionA, ref: "large")
+        await until { requested.contains("large") }
+        #expect(requested == ["on-screen", "large"])
+        store.leaveChatMediaSession(machineID: machineID, sessionID: sessionA)
+        #expect(store.chatMedia(machineID: machineID, sessionID: sessionA) == nil)
+    }
+
     @Test func priorityIsReleasedOnTheConnectionThatTookIt() throws {
-        let endpoint = MachineEndpoint(host: "127.0.0.1", port: 19966)
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: 19966, secure: true)
         let identity = ClientIdentity()
         let store = MachineStore(endpoints: [endpoint], identity: identity, clientVersion: "test", clientId: "test")
         let configuration = RemiConnectionConfiguration(url: try #require(endpoint.webSocketURL),

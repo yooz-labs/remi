@@ -30,9 +30,9 @@ import {
 import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const [mode, device, ...flags] = process.argv.slice(2);
-if ((mode !== 'direct-tls' && mode !== 'relay') || !device) {
+if ((mode !== 'direct' && mode !== 'direct-tls' && mode !== 'relay') || !device) {
   throw new Error(
-    'Usage: chat-media-source-fixture.ts (direct-tls|relay) DEVICE_PUBLIC_KEY [old-hub] [old-session]',
+    'Usage: chat-media-source-fixture.ts (direct|direct-tls|relay) DEVICE_PUBLIC_KEY [old-hub] [old-session]',
   );
 }
 

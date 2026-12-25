@@ -41,6 +41,8 @@ struct MacLiveRootView: View {
     @State private var dismissedNotificationPermission = false
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
+    /// The usage that a warning or an Inbox notice opened.
+    @State private var openedUsage: OpenedUsage?
     @State private var notificationDestination: RemiNavigationDestination?
     @State private var pendingResume: ResumeSessionKey?
     @State private var relayNotifications = NativeRelayNotifications.shared
@@ -134,13 +136,17 @@ struct MacLiveRootView: View {
                                 questions: allQuestions,
                                 sessions: allSessions,
                                 machines: machineSummaries,
+                                usageNotices: store.profileUsageNotices,
                                 canCreateSession: !sessionCreationMachines.isEmpty,
                                 onAnswer: answerFromInbox,
                                 onSubmit: submitFromInbox,
                                 onCancel: cancelFromInbox,
                                 onOpen: openFromInbox,
+                                onOpenUsage: { openedUsage = .init(machineID: $0.machineID, profileID: $0.profileID) },
+                                onDismissUsage: store.dismissUsageNotice,
                                 onNewSession: { presentNewSession() }
                             )
+                            .remiAsksForUsage(of: store, isShown: columnVisibility != .detailOnly)
                         } else if let responder = localDiscovery.responder,
                                   case .saved(let id, .waitingForApproval, _) = store.localHubMatch(responder),
                                   id == selectedMachineID {
@@ -158,8 +164,10 @@ struct MacLiveRootView: View {
                                 onRetryConnection: store.retryConnection,
                                 onNewSession: { presentNewSession() },
                                 onNewSessionHere: { presentNewSession(repository: $0) },
-                                onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) }
+                                onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) },
+                                usageAction: usageAction
                             )
+                            .remiAsksForUsage(of: store, isShown: columnVisibility != .detailOnly)
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 380, ideal: 480, max: 620)
@@ -198,6 +206,7 @@ struct MacLiveRootView: View {
                         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
                         MacSessionDetail(
                             session: session,
+                            chatMediaStore: store,
                             transcript: transcript(machineID: session.machineID, sessionID: session.id),
                             questions: questions(for: session.id),
                             views: store.sessionViewsBySession[viewsKey] ?? [],
@@ -268,8 +277,10 @@ struct MacLiveRootView: View {
                             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? sessionImageAttachment(for: session) : nil,
                             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
                             clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
-                            onSubagentControl: { requestSubagentControl(session, $0) }
+                            onSubagentControl: { requestSubagentControl(session, $0) },
+                            profileUsage: RemiSessionProfileUsage(store: store, session: session)
                         )
+                        .remiAsksForUsage(of: store)
                         .task(id: session.key) {
                             store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id)
                         }
@@ -324,6 +335,7 @@ struct MacLiveRootView: View {
             // and never written through the legacy store (#1641).
             store.reconcileSecureProfiles(from: .shared)
             store.restoreProfileStatus(from: .shared)
+            store.restoreDismissedUsageNotices(from: .standard)
             restoreColumnLayout()
             reconcileNavigation()
             await notificationPermission.refresh()
@@ -492,6 +504,16 @@ struct MacLiveRootView: View {
             navigateToNotification(.init(machineID: destination.machineID, sessionID: destination.sessionID))
             relayNotifications.consumeNotificationSessionNavigation(destination)
             relayNotifications.closeNotification()
+        }
+        .onChange(of: relayNotifications.notificationUsageNavigation, initial: true) { _, machineID in
+            guard let machineID else { return }
+            openedUsage = .init(machineID: machineID, profileID: nil)
+            relayNotifications.consumeNotificationUsageNavigation()
+        }
+        .remiKeepsUsageSignalsCurrent(in: store)
+        .sheet(item: $openedUsage) { usage in
+            RemiMachineUsageView(store: store, machineID: usage.machineID, profileID: usage.profileID)
+                .frame(minWidth: 480, minHeight: 400)
         }
         .sheet(isPresented: $relayNotifications.presentsRelayNotification, onDismiss: relayNotifications.closeNotification) {
             RelayNotificationPanel(store: store, onClose: relayNotifications.closeNotification) { destination in
@@ -727,6 +749,12 @@ struct MacLiveRootView: View {
         }.map(\.id))
     }
 
+    private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
+        RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
+            openedUsage = .init(machineID: machineID, profileID: profileID)
+        }
+    }
+
     private var boardDetail: some View {
         MacCommandCenter(
             sessions: allSessions,
@@ -747,8 +775,10 @@ struct MacLiveRootView: View {
             onRemoveImage: { session in
                 Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
             },
+            usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
+        .remiAsksForUsage(of: store)
         .navigationTitle("Board")
         .toolbar {
             ToolbarItem {
@@ -786,7 +816,7 @@ struct MacLiveRootView: View {
     }
 
     private var inboxRow: some View {
-        let count = RemiInboxPresentation.waitingCount(questions: allQuestions)
+        let count = RemiInboxPresentation.waitingCount(in: store)
         return Label("Inbox", systemImage: "tray")
             .badge(count)
             .tag(RemiMacSidebarSelection.inbox)
@@ -1257,6 +1287,7 @@ struct MacLiveRootView: View {
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
                     controls: store.sessionControls(machineID: machine.id, sessionID: session.sessionId),
+                    usage: store.sessionUsageSignal(machineID: machine.id, session: session),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,
                     chatMode: session.chatMode,
@@ -1448,6 +1479,8 @@ private struct MacSessionsColumn: View {
     let onNewSession: () -> Void
     let onNewSessionHere: (String) -> Void
     let onTerminate: (RemiSessionSummary) -> Void
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
 
     var body: some View {
         Group {
@@ -1462,7 +1495,8 @@ private struct MacSessionsColumn: View {
                         selection: $selection,
                         onResume: onResume,
                         onNewSessionHere: onNewSessionHere,
-                        onTerminate: onTerminate
+                        onTerminate: onTerminate,
+                        usageAction: usageAction
                     )
                 }
             } else if let machine {
@@ -1491,6 +1525,7 @@ private struct MacSessionList: View {
     let onResume: (RemiSessionSummary) -> Void
     let onNewSessionHere: (String) -> Void
     let onTerminate: (RemiSessionSummary) -> Void
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     @State private var searchText = ""
     @State private var scope = RemiSessionScope.all
     @State private var profileFilter = RemiProfileFilterState()
@@ -1720,6 +1755,7 @@ private struct MacSessionList: View {
                     }
                     .disabled(session.isResuming)
                 }
+                if let showUsage = usageAction(session) { RemiShowUsageButton(action: showUsage) }
                 Button("Copy directory", systemImage: "folder") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(session.projectPath, forType: .string)
@@ -2014,13 +2050,8 @@ private struct MacCompactSessionRow: View {
                 .foregroundStyle(.secondary)
 
                 // Its own line: a short label shows whole, a long one is cut at its end.
-                if let profile = session.profileBadge?.rowText {
-                    Text(verbatim: profile)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .truncationMode(.tail)
-                }
+                RemiSessionProfileLine(profile: session.profileBadge?.rowText, usage: session.usage)
+                    .font(.caption2.weight(.semibold))
 
                 if let resumeError = session.resumeError {
                     Text(resumeError)
@@ -2054,6 +2085,7 @@ private struct MacCompactSessionRow: View {
     private var accessibilityLabel: String {
         var parts = [session.name, RemiHarnessDisplay.name(session.harness), statusLabel]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
+        if let usage = session.usage { parts.append(usage.accessibilityLabel) }
         if let lastMessage = session.lastMessage, !lastMessage.isEmpty {
             parts.append(lastMessage)
         }
@@ -2783,6 +2815,13 @@ private var workspacePreviewSessions: [RemiSessionSummary] {
     return draft
 }
 #endif
+
+private struct OpenedUsage: Identifiable {
+    let machineID: String
+    /// Nil shows every profile of the machine.
+    let profileID: String?
+    var id: String { "\(machineID)|\(profileID ?? "")" }
+}
 
 /// The state a grace-period task is keyed on, so it restarts when a machine connects,
 /// disconnects, or a grace period ends.

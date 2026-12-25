@@ -5,6 +5,7 @@ import UIKit
 
 struct SessionScreen: View {
     let session: RemiSessionSummary
+    let chatMediaStore: MachineStore?
     let transcript: [RemiTranscriptEntry]
     let questions: [RemiQuestionCardModel]
     let views: [SessionViewMeta]
@@ -37,6 +38,7 @@ struct SessionScreen: View {
     let clearComputerDraft: RemiComposerClearActions
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
+    let profileUsage: RemiSessionProfileUsage?
 
     /// What the person chose; `shown` is what the present width can show of it.
     @State private var chosenView: RemiSessionView
@@ -68,6 +70,7 @@ struct SessionScreen: View {
 
     init(
         session: RemiSessionSummary,
+        chatMediaStore: MachineStore? = nil,
         transcript: [RemiTranscriptEntry],
         questions: [RemiQuestionCardModel],
         views: [SessionViewMeta] = [],
@@ -94,15 +97,18 @@ struct SessionScreen: View {
         imageAttachment: SessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
         clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
-        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
+        self.profileUsage = profileUsage
         self.panes = panes
         self.imageAttachment = imageAttachment
         _chosenView = State(initialValue: initialView)
         self.session = session
+        self.chatMediaStore = chatMediaStore
         self.transcript = transcript
         self.questions = questions
         self.views = views
@@ -200,7 +206,9 @@ struct SessionScreen: View {
                                 harness: session.harness,
                                 status: session.status,
                                 profile: session.profileBadge,
-                                controls: session.controls
+                                controls: session.controls,
+                                profileUsage: profileUsage,
+                                usage: session.usage
                             )
 
                             subagentHeader
@@ -355,6 +363,9 @@ struct SessionScreen: View {
         } terminal: {
             terminalPane
         }
+        .remiChatMedia(store: chatMediaStore,
+                       session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
+                       showing: shown != .terminal && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .sheet(isPresented: $isShowingFiles) { FilesPane(panes: panes) }
         .phoneImageAttachmentPickers(
@@ -857,6 +868,9 @@ private struct SessionIdentityHeader: View {
     var profile: RemiSessionProfileBadge?
     /// Configured model and optional effort reported by the session (ADR 0056).
     var controls: SessionControls?
+    /// What a tap on the profile opens; nil where the machine reports no usage.
+    var profileUsage: RemiSessionProfileUsage?
+    var usage: SessionUsageSignal?
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -871,7 +885,12 @@ private struct SessionIdentityHeader: View {
                     harness: RemiHarnessDisplay.name(harness)
                 )
                 if let profile {
-                    RemiSessionProfileHeader(badge: profile)
+                    RemiSessionProfileHeader(badge: profile, usage: profileUsage)
+                        .foregroundStyle(.secondary)
+                }
+                if let usage, usage.isWait {
+                    RemiSessionUsageLabel(usage)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 RemiSessionModelHeader(controls: controls)

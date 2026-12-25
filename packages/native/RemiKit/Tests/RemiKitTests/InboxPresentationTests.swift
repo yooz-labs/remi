@@ -204,16 +204,21 @@ import Testing
         #expect(RemiInboxPresentation.activeSessionCount(sessions: [session("1", machine: "a"), session("2", machine: "zz")], machines: machines) == 0)
     }
 
-    @Test func waitingCountSpansMachinesAndSkipsNotes() {
-        let cards = [
-            card("q1", machine: "m1"),
-            card("q2", machine: "m2", state: .sending),
-            card("q3", machine: "m2", state: .resolvedElsewhere(nil)),
-            card("q4", machine: "m1", state: .stale),
-        ]
-        #expect(RemiInboxPresentation.waitingCount(questions: cards) == 2)
-        #expect(RemiInboxPresentation.waitingCount(questions: []) == 0)
+    #if DEBUG
+    @MainActor @Test func waitingCountSpansMachinesAndSkipsNotes() throws {
+        let machines = try SessionUsageMachines([.init(), .init()])
+        defer { machines.close() }
+        #expect(RemiInboxPresentation.waitingCount(in: machines.store) == 0)
+        try machines.ask("s1")
+        try machines.ask("s2")
+        try machines.ask("s1", on: 1)
+        #expect(RemiInboxPresentation.waitingCount(in: machines.store) == 3)
+        try machines.resolve("s2")
+        #expect(machines.store.recentlyResolvedQuestions.count == 1, "It stays as a note")
+        #expect(RemiInboxPresentation.waitingCount(in: machines.store) == 2)
     }
+    #endif
+
 
     @Test func inboxAccessibilityLabelNamesTheCount() {
         #expect(RemiInboxPresentation.inboxAccessibilityLabel(waitingCount: 0) == "Inbox, nothing needs you")

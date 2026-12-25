@@ -5,6 +5,7 @@ import SwiftUI
 
 struct MacSessionDetail: View {
     let session: RemiSessionSummary
+    let chatMediaStore: MachineStore?
     let transcript: [RemiTranscriptEntry]
     let questions: [RemiQuestionCardModel]
     let views: [SessionViewMeta]
@@ -30,6 +31,7 @@ struct MacSessionDetail: View {
     let clearComputerDraft: RemiComposerClearActions
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
+    let profileUsage: RemiSessionProfileUsage?
 
     /// Only where no session store gives one, as in a preview.
     @State private var ownDraft = SessionDraft()
@@ -61,6 +63,7 @@ struct MacSessionDetail: View {
 
     init(
         session: RemiSessionSummary,
+        chatMediaStore: MachineStore? = nil,
         transcript: [RemiTranscriptEntry],
         questions: [RemiQuestionCardModel],
         views: [SessionViewMeta] = [],
@@ -84,17 +87,20 @@ struct MacSessionDetail: View {
         imageAttachment: MacSessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
         clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
-        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
+        self.profileUsage = profileUsage
         sessionDraft = draft
         self.onPutBackOutgoing = onPutBackOutgoing
         self.route = route
         self.terminal = terminal
         self.imageAttachment = imageAttachment
         self.session = session
+        self.chatMediaStore = chatMediaStore
         self.transcript = transcript
         self.questions = questions
         self.views = views
@@ -136,6 +142,7 @@ struct MacSessionDetail: View {
         VStack(spacing: 0) {
             MacSessionToolbarHeader(
                 session: session,
+                profileUsage: profileUsage,
                 offeredViews: width.offered(isLive: session.isLive),
                 usesWords: width.usesWords,
                 selectedView: Binding(get: { shown }, set: { chosenView = $0 }),
@@ -188,6 +195,9 @@ struct MacSessionDetail: View {
             }
             .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil) { chosenView = .chat }
         }
+        .remiChatMedia(store: chatMediaStore,
+                       session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
+                       showing: showsConversation && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .onChange(of: route, initial: true) { old, new in
             // A connection that comes back keeps the view; another session starts with its conversation.
@@ -844,6 +854,7 @@ private struct MacConversationEmptyState: View {
 private struct MacSessionToolbarHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: RemiSessionSummary
+    let profileUsage: RemiSessionProfileUsage?
     let offeredViews: [RemiSessionView]
     let usesWords: Bool
     @Binding var selectedView: RemiSessionView
@@ -894,7 +905,12 @@ private struct MacSessionToolbarHeader: View {
             }
 
             if let profile = session.profileBadge {
-                RemiSessionProfileHeader(badge: profile)
+                RemiSessionProfileHeader(badge: profile, usage: profileUsage)
+                    .foregroundStyle(.secondary)
+            }
+            if let usage = session.usage, usage.isWait {
+                RemiSessionUsageLabel(usage)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             RemiSessionModelHeader(controls: session.controls)

@@ -10,6 +10,8 @@ enum PhoneShellSheet: Identifiable {
     case preferences
     case machines
     case messageOutcomes
+    /// The usage of a machine's profiles, or of one of them.
+    case usage(machineID: String, profileID: String?)
     /// A relay notification question. One presentation with the others: two `.sheet`
     /// modifiers on one host cannot both be up.
     case relayNotification
@@ -21,6 +23,7 @@ enum PhoneShellSheet: Identifiable {
         case .preferences: "preferences"
         case .machines: "machines"
         case .messageOutcomes: "messageOutcomes"
+        case .usage(let machineID, let profileID): "usage|\(machineID)|\(profileID ?? "")"
         case .relayNotification: "relayNotification"
         }
     }
@@ -168,6 +171,7 @@ struct PhoneLiveRootView: View {
         .task {
             store.reconcileSecureProfiles(from: .shared)
             store.restoreProfileStatus(from: .shared)
+            store.restoreDismissedUsageNotices(from: .standard)
         }
         // Retries a failed read (for example before first unlock) and any unsaved change.
         .onChange(of: scenePhase) { _, phase in
@@ -206,6 +210,12 @@ struct PhoneLiveRootView: View {
             relayNotifications.consumeNotificationSessionNavigation(destination)
             relayNotifications.closeNotification()
         }
+        .onChange(of: relayNotifications.notificationUsageNavigation, initial: true) { _, machineID in
+            guard let machineID else { return }
+            activeSheet = .usage(machineID: machineID, profileID: nil)
+            relayNotifications.consumeNotificationUsageNavigation()
+        }
+        .remiKeepsUsageSignalsCurrent(in: store)
         .onChange(of: activeSheet?.id) { old, new in
             // However the panel went away (swipe, Close, another sheet), tell the store.
             if old == PhoneShellSheet.relayNotification.id, new != old {
@@ -485,8 +495,16 @@ struct PhoneLiveRootView: View {
             onRemoveImage: { session in
                 Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
             },
+            usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
+        .remiAsksForUsage(of: store)
+    }
+
+    private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
+        RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
+            present(.usage(machineID: machineID, profileID: profileID))
+        }
     }
 
     /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
@@ -503,9 +521,12 @@ struct PhoneLiveRootView: View {
             sessionMachines: store.machines,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
             noticeMessage: noticeMessage,
+            usageNotices: store.profileUsageNotices,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
             onCancel: { cancel(machineID: $0, sessionId: $1, questionId: $2) },
+            onOpenUsage: { activeSheet = .usage(machineID: $0.machineID, profileID: $0.profileID) },
+            onDismissUsage: store.dismissUsageNotice,
             onNewSession: { activeSheet = .newSession(machineID: nil, repository: nil) },
             onOpenQuestionSession: openQuestionSession,
             onPresentPairing: { activeSheet = .pairing },
@@ -514,6 +535,7 @@ struct PhoneLiveRootView: View {
             onDismissError: store.clearLatestError,
             onDismissNotice: dismissNotice
         )
+        .remiAsksForUsage(of: store)
     }
 
     private func drawerContent(sessions: [RemiSessionSummary], machines: [RemiMachineSummary]) -> some View {
@@ -521,7 +543,7 @@ struct PhoneLiveRootView: View {
             sessions: sessions,
             machines: machines,
             filter: shell.drawerFilter,
-            questionCount: store.machines.reduce(0) { $0 + $1.questions.count },
+            questionCount: RemiInboxPresentation.waitingCount(in: store),
             destination: shell.destination,
             canCreateSession: !availableSessionMachines.isEmpty,
             onClose: { shell.closeDrawer() },
@@ -530,6 +552,7 @@ struct PhoneLiveRootView: View {
             onManageMachines: { present(.machines) },
             onResumeSession: resumeSession,
             onNewSessionHere: { present(.newSession(machineID: $0, repository: $1)) },
+            usageAction: usageAction,
             onSelectBoard: { shell.select(.board) },
             onSelectInbox: { shell.select(.inbox) },
             onSelectSession: selectSession,
@@ -537,6 +560,8 @@ struct PhoneLiveRootView: View {
             onAddMachine: { present(.pairing) },
             onPreferences: { present(.preferences) }
         )
+        // A hidden sidebar can stay in the hierarchy; the compact drawer leaves it.
+        .remiAsksForUsage(of: store, isShown: !chrome.usesSidebar || sidebarPlacement.visibility != .detailOnly)
     }
 
     private func present(_ sheet: PhoneShellSheet) {
@@ -627,6 +652,8 @@ struct PhoneLiveRootView: View {
             RemiOutgoingHistoryView(groups: store.outgoingHistory) { key, id in
                 store.dismissOutgoing(groupID: key, messageID: id)
             }
+        case .usage(let machineID, let profileID):
+            RemiMachineUsageView(store: store, machineID: machineID, profileID: profileID)
         case .preferences:
             PhonePreferencesSheet(publicIdentity: store.publicIdentity, store: store,
                 relayNotifications: relayNotifications)
@@ -777,6 +804,7 @@ struct PhoneLiveRootView: View {
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
                     controls: store.sessionControls(machineID: machine.id, sessionID: session.sessionId),
+                    usage: store.sessionUsageSignal(machineID: machine.id, session: session),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,
                     chatMode: session.chatMode,
@@ -1131,6 +1159,7 @@ struct PhoneLiveRootView: View {
         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
         return SessionScreen(
             session: session,
+            chatMediaStore: store,
             transcript: transcript(machineID: session.machineID, sessionID: session.id),
             questions: questions(machineID: session.machineID, sessionID: session.id),
             views: store.sessionViewsBySession[viewsKey] ?? [],
@@ -1165,8 +1194,10 @@ struct PhoneLiveRootView: View {
             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? imageAttachment(for: session) : nil,
             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
             clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
-            onSubagentControl: { requestSubagentControl(session, $0) }
+            onSubagentControl: { requestSubagentControl(session, $0) },
+            profileUsage: RemiSessionProfileUsage(store: store, session: session)
         )
+        .remiAsksForUsage(of: store)
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
         .task(id: session.composerTransportID) {

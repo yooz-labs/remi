@@ -648,6 +648,7 @@ const {
   transcriptIndex,
   pendingCodexBindingPush,
   publishSessionControls,
+  publishSessionList,
 } = registries;
 const delegation = createDelegationRuntime({
   bindingStore,
@@ -970,6 +971,7 @@ const {
   harnessSessions,
   liveSessionsRegistry,
   profileMetadata,
+  publishSessionList,
   REMI_DIR,
   remoteProfileSidecar,
   securePushRuntimes,

@@ -23,16 +23,16 @@ struct NativePushActionTests {
                 let content = UNMutableNotificationContent()
                 content.title = opened.title; content.body = opened.body
                 content.userInfo = ["remiPush": try JSONSerialization.jsonObject(with: carrier)]
-                #expect(!context.store.allowsPresentation(content, policy: .selected(questions: false, turnComplete: false)))
-                let questionsOnly = context.store.allowsPresentation(content, policy: .selected(questions: true, turnComplete: false))
-                let turnsOnly = context.store.allowsPresentation(content, policy: .selected(questions: false, turnComplete: true))
+                #expect(!context.store.allowsPresentation(content, policy: .selected(questions: false, turnComplete: false, usageWarning: false)))
+                let questionsOnly = context.store.allowsPresentation(content, policy: .selected(questions: true, turnComplete: false, usageWarning: false))
+                let turnsOnly = context.store.allowsPresentation(content, policy: .selected(questions: false, turnComplete: true, usageWarning: false))
                 #expect(questionsOnly == ["question", "informational-question-no-authority", "subagent_alert"].contains(name))
                 #expect(turnsOnly == ["turn_complete", "subagent_alert"].contains(name))
                 content.title = "Remi needs your attention"
                 content.body = "Open Remi to view this notification."
-                #expect(!context.store.allowsPresentation(content, policy: .selected(questions: true, turnComplete: true)))
+                #expect(!context.store.allowsPresentation(content, policy: .selected(questions: true, turnComplete: true, usageWarning: true)))
                 content.userInfo = ["remiPush": ["v": 2]]
-                #expect(!context.store.allowsPresentation(content, policy: .selected(questions: true, turnComplete: true)))
+                #expect(!context.store.allowsPresentation(content, policy: .selected(questions: true, turnComplete: true, usageWarning: true)))
             }
         }
     }

@@ -7,6 +7,8 @@ All notable changes to Remi are documented here.
 - **Model and effort for a new session on iPhone, iPad and Mac (ADR 0056):** The new-session sheet now uses two groups ("Where" and "Agent") with a Start button, one line of profile usage under Profile, and a Model picker with efforts on hubs that advertise `session_controls`.
   Choosing Default sends neither model nor effort, switching profile or agent resets the model choice, a lost connection keeps your entered fields while disabling Start and rechecks on reconnect without switching accounts silently, and hubs without `session_controls` or agents returning `not_offered` keep the existing "Model (optional)" text field.
   Session details show the agent's latest reported model and effort beside the profile (or "Model not reported"), while lists and the Board stay unchanged.
+- **Chat history images on iPhone, iPad and Mac:** Claude history shows images under the steps and messages they came from on supporting WSS and relay connections.
+  Tap a preview to zoom, use **Show older images** for another page, or choose **One line** in **Images in chat** to load previews only on demand.
 - **Clear unsent text at the computer on iPhone, iPad and Mac (#2008):** When unsent text at the computer blocks a message on a supporting session daemon (and on Relay, a supporting hub), the apps offer **Clear it...** above the message box with an inline confirmation.
   Remi keeps your draft and attached image intact for your next Send and never sends automatically.
 - **Model and effort on the web:** Choose a profile, model and effort when starting a session on a supporting hub, and see the agent's latest reported model and effort in the session header.
@@ -19,6 +21,13 @@ All notable changes to Remi are documented here.
 - **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.
   The machine's Profile Usage view includes all visible profiles and keeps each machine's readings separate.
   Refresh reads through a running Codex session or rereads Claude Code's latest report, and keeps the readings when it fails.
+- **Usage where you work, on iPhone, iPad and Mac (#1790):** A session whose profile comes close to a usage limit shows a small gauge with, for example, "Weekly 91%" on its row and Board tile, and nothing at other times.
+  When Claude Code waits for a reset by itself, the session says so when the updated session list arrives, and until when if the time is known.
+  With a hub or session from before this version, the wait can stay on the screen until the next session list.
+  A tap on the profile in a session's header opens that profile's usage, and so does **Show Usage** in the menu of a row or tile.
+  One notification warns you before a limit, and the Inbox shows one quiet row that you can dismiss on each device.
+  Turn the notification off with **Usage warning** in Preferences on the iPhone or in Settings on the Mac.
+- **No old percentage after a reset (#1790):** When Codex reports only a new reset time, the hub no longer shows the percentage of the period before.
 - **The agent's images and your own images after reload (web):** In a Claude session that supports chat history images, the web chat now shows the images the agent looked at or made as small previews under the step they belong to, and shows your own images in your messages again after a page reload, over both direct connections and the relay.
   Images load on screen only (newest first, one at a time over the relay and two direct), wait behind messages and answers, verify their length and SHA-256 before decoding, and live in memory only up to 64 MB.
   Older images load on demand via "Show older images", "One line" loads nothing before a tap, and older hubs or sessions keep working unchanged ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
@@ -26,10 +35,10 @@ All notable changes to Remi are documented here.
   Each profile row shows every agent's sign-in state on one compact line with its own symbol and check age, marks non-current or offline checks as "when last checked", supports inline non-blocking Check beside Sign-in (up to 130 seconds) following the hub's interval, lists up to 5 tappable sessions on the profile plus overflow count, displays read-only settings and Claude/Codex rules in plain words, and offers hub-generated commands for Add, Sign in, Rename, Remove and List with Copy inside the command box (suppressing Copy on hidden, format or control characters).
   Both apps restore the last-known profile list on launch (complete file protection, backup excluded, email-shaped labels replaced by id) with an explicit Offline label at readable contrast, and clear both disk and open manager state on Forget or removal; the new-session sheet asks for fresh status on open, shows selected-agent sign-in guidance with retry, and disables Create only on a current signed-out or wrong-credential result while leaving stale, failed or unknown results enabled; session lists and the Board add a neutral profile filter chip and profile-label search without affecting Inbox or notifications.
   The apps never write configuration, run commands or sign in; verification covers Swift unit, offscreen-render and source-hub integration tests plus unsigned Xcode builds, while the docs site, simulator largest-text captures and signed devices remain open.
-- **Images from the chat history, for clients to come:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
+- **Images from the chat history:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
   The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
   They come only from the session's own history, never from a path, and are never in a push notification or a log.
-  The web app now asks for them; native apps do not yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
+  The web app asks for them, as do iPhone, iPad and Mac on supporting WSS and relay connections. Older apps keep their existing transcript behavior ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
   Remi reads the phone's permission while other sessions use the file.
   If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.

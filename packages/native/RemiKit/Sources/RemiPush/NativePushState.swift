@@ -425,7 +425,7 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
         guard content.rid.count == 16, content.nonce.count == 32, content.digest.count == 32,
               content.collapseId.utf8.count == 22, let collapse = Data(base64Encoded: encoded), collapse.count == 16,
               collapse.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == content.collapseId,
-              content.revision > 0, content.revision <= safe, (1...6).contains(content.kind),
+              content.revision > 0, content.revision <= safe, (1...7).contains(content.kind),
               now >= 0, now <= safe - 4000, content.issuedAt >= 0, content.issuedAt <= now + 60,
               content.expiresAt > content.issuedAt, content.expiresAt > now, content.expiresAt <= safe - 4000,
               content.expiresAt - content.issuedAt <= 3600 else { throw NativePushStateError.invalid }

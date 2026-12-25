@@ -100,6 +100,13 @@ import Testing
             context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)))
     }
 
+    /// Delivers a key directly to this hidden window and its focused view.
+    func pressKey(_ characters: String, code: UInt16) throws {
+        window.sendEvent(try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+    }
+
     /// Gives the field with this prompt the focus, as a click into it does.
     func focus(prompt: String) throws {
         func find(_ view: NSView) -> NSTextField? {

@@ -85,7 +85,8 @@ final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNoti
         navigation = Task { [weak self] in
             for await shouldOpen in Observations({
                 MacNotificationRouter.shared.destination != nil ||
-                    NativeRelayNotifications.shared.notificationPresentationID != nil
+                    NativeRelayNotifications.shared.notificationPresentationID != nil ||
+                    NativeRelayNotifications.shared.notificationUsageNavigation != nil
             }) where shouldOpen {
                 self?.openMainWindow?()
                 NSApp.activate()
@@ -246,12 +247,7 @@ struct MacMenuBarLabel: View {
     private static let mask = NSImage(named: "MenuBarGlyph")
 
     var body: some View {
-        let status = RemiMenuBarStatus(
-            pendingCount: store?.machines.reduce(0) { $0 + $1.questions.count } ?? 0,
-            identityAvailable: store != nil,
-            anyConnected: store?.machines.contains { $0.status == .connected } ?? false,
-            level1: store?.localHubLevel1(discovery.responder) ?? .unknown
-        )
+        let status = RemiMenuBarStatus(store: store, level1: store?.localHubLevel1(discovery.responder) ?? .unknown)
         HStack(spacing: RemiTheme.Spacing.xxs) {
             icon(status)
             if let count = status.count {

@@ -34,6 +34,8 @@ struct MacCommandCenter: View {
     var onPutBackOutgoing: ((String) -> Void)? = nil
     /// Takes the image off the draft.
     var onRemoveImage: ((RemiSessionSummary) -> Void)? = nil
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -477,7 +479,8 @@ struct MacCommandCenter: View {
                 onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } },
                 clearComputerDraft: clearComputerDraft?(session),
                 onPutBackOutgoing: onPutBackOutgoing,
-                onRemoveImage: onRemoveImage.map { remove in { remove(session) } }
+                onRemoveImage: onRemoveImage.map { remove in { remove(session) } },
+                onShowUsage: usageAction(session)
             )
         )
     }
