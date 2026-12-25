@@ -70,14 +70,18 @@ struct TerminalRenderTests {
         let terminal: RemiSessionTerminal
         let question: String?
         let uses: Uses
+        /// A field beside the session, as the search of the sessions is.
+        var searches = false
         @State var chosen: RemiSessionView
         @State private var width = RemiSessionViewWidth(0)
         @State private var draft = SessionDraft()
+        @State private var search = ""
 
         private var shown: RemiSessionView { width.shown(chosen, isLive: true) }
 
         var body: some View {
             VStack(spacing: 0) {
+                if searches { TextField("Search", text: $search, prompt: Text("Search sessions")).textFieldStyle(.roundedBorder) }
                 HStack {
                     Text("Fix the flaky test").font(.headline).lineLimit(1)
                     Spacer()
@@ -102,10 +106,10 @@ struct TerminalRenderTests {
                                                atLatest: true, onJumpToLatest: {}, onSend: { _ in true }, onInterrupt: nil)
                     .environment(\.remiQuestionLineIsShown, shown == .terminal && question != nil)
                 } terminal: { pane }
+                    // As in `MacSessionDetail`.
+                    .remiEscapeReturnsToChat(shown == .terminal && question == nil) { chosen = .chat }
             }
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
-            // As in `MacSessionDetail`.
-            .remiEscapeReturnsToChat(shown == .terminal && question == nil) { chosen = .chat }
         }
 
         private var pane: some View {
@@ -223,6 +227,16 @@ struct TerminalRenderTests {
         try await composing.settle()
         #expect(!composing.shows("Terminal, view only"), "The box is only focused")
         composing.close()
+
+        // A field elsewhere in the window keeps its key.
+        let searching = render(Session(device: .mac, terminal: terminal(.picture(Self.screen, staleSince: nil), Uses()), question: nil,
+                                       uses: Uses(), searches: true, chosen: .terminal), .light, Device.mac.size)
+        try await searching.settle()
+        try searching.focus(prompt: "Search sessions")
+        try searching.pressEscape()
+        try await searching.settle()
+        #expect(searching.shows("Terminal, view only"))
+        searching.close()
 
         let asked = draw(.mac, .light, .terminal, question: "Allow Bash to run the tests?")
         try await asked.settle()

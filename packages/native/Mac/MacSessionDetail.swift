@@ -181,9 +181,9 @@ struct MacSessionDetail: View {
             } terminal: {
                 terminalPane
             }
+            .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil) { chosenView = .chat }
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
-        .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil) { chosenView = .chat }
         .onChange(of: route, initial: true) { old, new in
             // A connection that comes back keeps the view; another session starts with its conversation.
             if old.sessionKey != new.sessionKey { chosenView = .chat }

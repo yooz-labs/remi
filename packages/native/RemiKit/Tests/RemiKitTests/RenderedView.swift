@@ -98,6 +98,16 @@ import Testing
             context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)))
     }
 
+    /// Gives the field with this prompt the focus, as a click into it does.
+    func focus(prompt: String) throws {
+        func find(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable, field.placeholderString == prompt { return field }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        #expect(window.makeFirstResponder(try #require(find(host), "No field \(prompt)")))
+        #expect(window.firstResponder is NSTextView)
+    }
+
     /// Puts text into the message box that an input method has not committed yet.
     func composeText(_ text: String) throws -> NSTextView {
         func find(_ view: NSView) -> NSTextField? {
