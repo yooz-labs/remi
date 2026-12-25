@@ -65,6 +65,8 @@ const PASTE_ON = '\x1b[?2004h';
 const INERT = [
   '#!/bin/sh',
   'd="$INERT_DIR"',
+  // As under the Swift tests: a closed terminal ends nothing, so the fixture has to.
+  "trap '' HUP",
   'exec 3<&0',
   'stty raw -echo <&3',
   `printf '%s' "$${AGY_INSTANCE_ID_ENV}" > "$d/instance"`,
