@@ -194,6 +194,7 @@ extension MachineStore {
         }
         guard machines[index].connectionPreference != preference else { return }
         endTerminals(of: machines[index].id)
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machines[index].id }
         recoveryCoordinator?.invalidate()
         machines[index].recoveryRevision &+= 1
         machines[index].connectionPreference = preference
@@ -215,6 +216,7 @@ extension MachineStore {
     func retireProfileConnections(machineIndex index: Int, reason: String) {
         defer { invalidateLocalConfigIfStale() }
         let machineID = machines[index].id
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machineID }
         machines[index].sessionActivity.removeAll()
         machines[index].helloAck = nil
         machines[index].capabilities = []
@@ -351,6 +353,7 @@ extension MachineStore {
             }
         }
         retireImageAttachmentsForLifecycle()
+        composerClearStates.removeAll()
         for task in resumeTimeoutTasks.values { task.cancel() }
         resumeTimeoutTasks.removeAll()
         resumeAttemptsByRequest.removeAll()
@@ -542,6 +545,7 @@ extension MachineStore {
             // A saved secure entry for this device's own address is stopped before any socket:
             // no dial, no retry and no other route (#1641).
             endTerminals(of: machines[index].id)
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machines[index].id }
             machines[index].configurationIssue = refusal.unavailableMessage
             machines[index].status = .unavailable(reason: refusal.unavailableMessage)
             return
@@ -1015,6 +1019,7 @@ extension MachineStore {
         machines[machineIndex].helloAck = nil
         machines[machineIndex].capabilities = []
         endTerminals(of: machineID)
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machineID }
         retireImageAttachments(where: { $0.machineID == machineID })
         fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }
         let roots = Set(machines[machineIndex].routingRoutes)

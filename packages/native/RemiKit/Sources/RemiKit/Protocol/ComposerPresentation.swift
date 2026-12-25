@@ -14,6 +14,26 @@ public enum ComposerCopy {
     public static let imageExpired = "Image expired. Add it again."
     /// On the older path, which sends no image of the message box.
     public static let removeImage = "Remove the image to send the text alone."
+    public static let computerDraft = "There is unsent text at the computer."
+    public static let clearConfirm = "Text typed at the computer will be lost."
+    public static let clearingComputerDraft = "Clearing the message box at the computer."
+    public static let clearAction = "Clear it..."
+    public static let clearConfirmAction = "Clear"
+    public static let keepAction = "Keep"
+    public static let closeAction = "Close"
+
+    public static func sentence(_ outcome: ComposerClearOutcome) -> String? {
+        switch outcome {
+        case .cleared: nil
+        case .uncertain: "Check the computer to see whether its message box cleared."
+        case .refused(.busy): "Wait until the agent is idle before clearing its message box."
+        case .refused(.promptUp): "Answer the waiting prompt before clearing the message box."
+        case .refused(.tooSoon): "Wait five seconds after Ctrl-C before trying again."
+        case .refused(.notNeeded): "The message box at the computer is already empty."
+        case .refused(.unsupported): "This agent does not support clearing its message box remotely."
+        case .refused(.unavailable): "The message box at the computer is unavailable."
+        }
+    }
 
     public static func sentence(_ code: ComposerRefusal) -> String {
         switch code {
@@ -66,6 +86,46 @@ public enum ComposerNotice: Sendable, Equatable {
     }
 }
 
+/// The inline clear-the-computer-draft notice shown above the message box (#2008).
+public struct ComposerClearPresentation: Sendable, Equatable {
+    public enum Phase: Sendable, Equatable {
+        case offer
+        case waiting
+        case finished(ComposerClearOutcome)
+    }
+
+    public let id: UUID
+    public let phase: Phase
+    public let allowsRetry: Bool
+
+    public init(id: UUID = UUID(), phase: Phase, allowsRetry: Bool = true) {
+        self.id = id
+        self.phase = phase
+        self.allowsRetry = allowsRetry
+    }
+
+    public var sentence: String? {
+        switch phase {
+        case .offer: ComposerCopy.computerDraft
+        case .waiting: ComposerCopy.clearingComputerDraft
+        case .finished(let outcome): ComposerCopy.sentence(outcome)
+        }
+    }
+
+    /// Whether "Clear it..." stays available in this state.
+    public var canRetry: Bool {
+        guard allowsRetry else { return false }
+        switch phase {
+        case .offer, .finished(.uncertain): return true
+        case .finished(.refused(let code)):
+            return code == .busy || code == .promptUp || code == .tooSoon
+        case .waiting, .finished(.cleared): return false
+        }
+    }
+
+    public var isWaiting: Bool { phase == .waiting }
+}
+
 /// The image on the draft. It goes out with the text, or not at all.
 public enum ComposerImage: Sendable, Equatable {
     case none
@@ -106,15 +166,17 @@ public struct ComposerPresentation: Sendable, Equatable {
 
     public let state: State
     public let notice: ComposerNotice?
+    public let clear: ComposerClearPresentation?
     public let promptWaiting: Bool
     /// The session takes images on this connection, so the pickers show.
     public let takesImages: Bool
     public let image: ComposerImage
 
-    public init(state: State, notice: ComposerNotice? = nil, promptWaiting: Bool = false,
-                takesImages: Bool = false, image: ComposerImage = .none) {
+    public init(state: State, notice: ComposerNotice? = nil, clear: ComposerClearPresentation? = nil,
+                promptWaiting: Bool = false, takesImages: Bool = false, image: ComposerImage = .none) {
         self.state = state
         self.notice = notice
+        self.clear = clear
         self.promptWaiting = promptWaiting
         self.takesImages = takesImages
         self.image = image
@@ -138,13 +200,13 @@ public struct ComposerPresentation: Sendable, Equatable {
         case .connecting: notice?.sentence ?? ComposerCopy.connecting
         case .sending: ComposerCopy.sending
         case .sendingElsewhere: ComposerCopy.sendingElsewhere
-        case .ready: notice?.sentence
+        case .ready: clear == nil ? notice?.sentence : nil
         }
     }
 
     /// Whether Send is on for `draft`. A text over the limit keeps it on, so that a tap says why.
     public func allowsSend(_ draft: String) -> Bool {
-        state == .ready && !promptWaiting && image.allowsSend
+        state == .ready && !promptWaiting && clear?.isWaiting != true && image.allowsSend
             && (StructuredChatFrame.hasVisibleText(draft) || image == .ready)
     }
 }

@@ -269,6 +269,7 @@ public struct RemiSessionInteractionBar: View {
     private let state: RemiSessionInteractionState
     /// The box of a session on the composer contract. Then `structuredChat` is nil and unused.
     private let composer: ComposerPresentation?
+    private let clearComputerDraft: RemiComposerClearActions
     private let structuredChat: StructuredChatComposerState?
     private let onReconnect: (() -> Void)?
     private let onSend: (SessionSendIntent) async -> Bool
@@ -287,6 +288,7 @@ public struct RemiSessionInteractionBar: View {
         draft: SessionDraft,
         state: RemiSessionInteractionState,
         composer: ComposerPresentation? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         structuredChat: StructuredChatComposerState? = nil,
         onReconnect: (() -> Void)? = nil,
         atLatest: Bool = true,
@@ -299,6 +301,7 @@ public struct RemiSessionInteractionBar: View {
         self.draft = draft
         self.state = state
         self.composer = composer
+        self.clearComputerDraft = clearComputerDraft
         self.structuredChat = structuredChat
         self.onReconnect = onReconnect
         self.atLatest = atLatest
@@ -320,6 +323,9 @@ public struct RemiSessionInteractionBar: View {
                 // One stack, so the banner sits under the composer and the bar's padding, column and
                 // material apply to the pair once.
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    if let clear = composer?.clear {
+                        RemiComposerClearNotice(clear: clear, actions: clearComputerDraft)
+                    }
                     imageStatus(promptWaiting: promptWaiting)
                     RemiComposer(
                         text: draft.binding,
@@ -353,6 +359,9 @@ public struct RemiSessionInteractionBar: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
+                #if os(macOS)
+                .remiEscapeScope()
+                #endif
             case .liveSubagent:
                 readOnlyLabel(
                     "Subagent conversations are read-only",
@@ -360,8 +369,13 @@ public struct RemiSessionInteractionBar: View {
                 )
             case .liveReadOnly(let harness):
                 if let composer {
-                    RemiComposerSentence(composer: composer, onReconnect: onReconnect)
-                        .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                    VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                        if let clear = composer.clear {
+                            RemiComposerClearNotice(clear: clear, actions: clearComputerDraft)
+                        }
+                        RemiComposerSentence(composer: composer, onReconnect: onReconnect)
+                            .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                    }
                 } else if let structuredChat {
                     RemiStructuredChatNotice(state: structuredChat, onReconnect: onReconnect)
                         .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
@@ -392,6 +406,7 @@ public struct RemiSessionInteractionBar: View {
         .animation(RemiTheme.Motion.quick, value: activeSendController.sendFailed)
         // Said once when it appears, so VoiceOver does not depend on landing on the banner.
         .onChange(of: activeSendController.sendFailureCount) { _, _ in
+            guard composer?.clear == nil else { return }
             AccessibilityNotification.Announcement(composer?.sentence ?? Self.failureMessage).post()
         }
         // Clears itself; a new failure restarts the wait. A dismiss or a send clears the flag, so
@@ -446,7 +461,7 @@ public struct RemiSessionInteractionBar: View {
     }
 
     private var floatsOverTranscript: Bool {
-        if let composer, composer.sentence != nil || composer.image != .none { return false }
+        if let composer, composer.sentence != nil || composer.clear != nil || composer.image != .none { return false }
         let hasImageStrip = imageAttachment.map { $0.state.phase != .idle } ?? false
         guard !reduceTransparency, !activeSendController.sendFailed, !hasImageStrip else { return false }
         if case .liveMain = state { return true }
@@ -502,6 +517,7 @@ public extension View {
         draft: SessionDraft,
         state: RemiSessionInteractionState,
         composer: ComposerPresentation? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         structuredChat: StructuredChatComposerState? = nil,
         onReconnect: (() -> Void)? = nil,
         atLatest: Bool = true,
@@ -517,6 +533,7 @@ public extension View {
                     draft: draft,
                     state: state,
                     composer: composer,
+                    clearComputerDraft: clearComputerDraft,
                     structuredChat: structuredChat,
                     onReconnect: onReconnect,
                     atLatest: atLatest,

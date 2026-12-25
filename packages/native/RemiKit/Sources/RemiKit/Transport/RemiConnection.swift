@@ -285,6 +285,7 @@ public enum RemiInboundEvent: Sendable, Equatable {
     /// What a session's own `hello_ack` on this socket says; nil once the session is not attached.
     case composerAttachment(sessionID: String, ComposerAttachment?, socket: UUID)
     case composerResult(ComposerResult, socket: UUID)
+    case composerClearResult(ComposerClearResult, socket: UUID)
     /// Chat media admission on a socket or relay channel (ADR 0054).
     case chatMediaAdmission(socket: UUID, isRelay: Bool, hub: HubSupportAck?, authorityKey: Data?)
     /// Chat media capability and conversation binding from a session's own `hello_ack`.
@@ -767,9 +768,10 @@ public actor RemiConnection {
             throw RemiConnectionError.structuredChatViolation
         }
 
-        if let frameType, ImageIngressPreflight.isComposerType(frameType),
-           chatAttempt?.composer == nil || frameType != ComposerFrame.requestType {
-            throw RemiConnectionError.composerViolation
+        if let frameType, ImageIngressPreflight.isComposerType(frameType) {
+            let allowed = (chatAttempt?.composer != nil && frameType == ComposerFrame.requestType)
+                || (chatAttempt?.composerClear != nil && frameType == ComposerClearFrame.requestType)
+            guard allowed else { throw RemiConnectionError.composerViolation }
         }
 
         if let frameType, ImageIngressPreflight.isChatMediaType(frameType) {
@@ -931,10 +933,12 @@ public actor RemiConnection {
         let structuredThread: String?
         let structuredPermit: StructuredChatSendPermit?
         let composer: UnifiedComposerController.Submission?
+        let composerClear: UnifiedComposerController.ClearSubmission?
         var invoked = false
         init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
              legacySession: String? = nil, structuredSession: String? = nil, structuredThread: String? = nil,
-             structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil) {
+             structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil,
+             composerClear: UnifiedComposerController.ClearSubmission? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
             self.legacySession = legacySession
@@ -942,6 +946,7 @@ public actor RemiConnection {
             self.structuredThread = structuredThread
             self.structuredPermit = structuredPermit
             self.composer = composer
+            self.composerClear = composerClear
         }
 
         /// The session that a message of the older path goes to.
@@ -1090,6 +1095,16 @@ public actor RemiConnection {
         } catch is DeviceKeyUnproven { return .deviceKeyUnproven } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
+    /// Writes one composer clear request once, on the socket it was made for (#2008).
+    func sendComposerClear(_ submission: UnifiedComposerController.ClearSubmission, socket: UUID) async -> ChatSendResult {
+        guard !configuration.terminalOnly else { return .notInvoked }
+        let attempt = ChatAttempt(origin: socket, composerClear: submission)
+        do {
+            try await deliver(Data(submission.frame.utf8), validateBeforeSend: nil, chatAttempt: attempt)
+            return .handedOff
+        } catch is DeviceKeyUnproven { return .deviceKeyUnproven } catch { return attempt.invoked ? .uncertain : .notInvoked }
+    }
+
     func sendStructuredChat(_ submission: StructuredChatController.Submission, generation: UUID) async -> ChatSendResult {
         let request = submission.request
         let attempt = ChatAttempt(origin: generation, structuredSession: request.header.sessionId,
@@ -1176,6 +1191,17 @@ public actor RemiConnection {
                   composerAttachments[session]?.sendBinding == composer.request.binding else { throw RelayFailure.closed }
             try validateDeviceKey()
             guard composer.permit.claim() else { throw RelayFailure.closed }
+            return
+        }
+        if let clear = attempt.composerClear {
+            let session = clear.request.header.sessionId
+            guard !configuration.terminalOnly, boardSocketID == attempt.origin,
+                  let attachment = composerAttachments[session],
+                  attachment.id == clear.attachmentID,
+                  composerPaths?.supportsClear(for: session, attachment: attachment) == true,
+                  attachment.sendBinding == clear.request.binding else { throw RelayFailure.closed }
+            try validateDeviceKey()
+            guard clear.permit.claim() else { throw RelayFailure.closed }
             return
         }
         // Older input can enter the socket only after the required acknowledgments chose that path.
@@ -1932,11 +1958,16 @@ public actor RemiConnection {
             return
         }
         if inboundClass == .composer {
-            guard applicationAdmitted, let origin = boardSocketID,
-                  let frame = try? ComposerFrame.decode(data), case .result(let result) = frame else {
+            guard applicationAdmitted, let origin = boardSocketID else {
                 throw RemiConnectionError.composerViolation
             }
-            eventHandler(.composerResult(result, socket: origin))
+            if let frame = try? ComposerFrame.decode(data), case .result(let result) = frame {
+                eventHandler(.composerResult(result, socket: origin))
+            } else if let frame = try? ComposerClearFrame.decode(data), case .result(let result) = frame {
+                eventHandler(.composerClearResult(result, socket: origin))
+            } else {
+                throw RemiConnectionError.composerViolation
+            }
             return
         }
         if inboundClass == .chatMedia {

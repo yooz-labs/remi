@@ -150,6 +150,8 @@ public final class MachineStore {
     public let drafts = SessionDrafts()
     /// What the message box of a session says after a send that did not go out.
     var composerNotices: [MachineSessionKey: ComposerNotice] = [:]
+    /// Inline clear-the-computer-draft state per session (#2008).
+    var composerClearStates: [MachineSessionKey: ComposerClearState] = [:]
     @ObservationIgnored var composerTimeout: Duration = .seconds(15)
 
     /// Observable snapshots of announced chat media per session (ADR 0054).
@@ -930,6 +932,8 @@ public final class MachineStore {
             updateComposerAttachment(sessionID, attachment, on: endpoint, socket: socket, machineID: machines[index].id)
         case .composerResult(let result, let socket):
             composerRoutes[endpoint]?.controller.receive(result, socket: socket)
+        case .composerClearResult(let result, let socket):
+            composerRoutes[endpoint]?.controller.receiveClear(result, socket: socket)
         case .chatMediaAdmission(let socket, let isRelay, let hub, let authorityKey):
             admitChatMedia(
                 on: endpoint,
@@ -1007,8 +1011,10 @@ public final class MachineStore {
             // An ended session is no longer this socket's attachment (M2).
             if message.session.endedAt != nil {
                 endBoardAttachment(message.session.id, on: endpoint)
-                drafts.end(MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
-                dropAcceptedOutgoing(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
+                let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id)
+                drafts.end(endedKey)
+                dropAcceptedOutgoing(for: endedKey)
+                composerClearStates[endedKey] = nil
             }
         case .detachSessionAck(let message):
             // A detach, possibly by another client, leaves this socket open but unattached (M2).
@@ -1432,6 +1438,7 @@ public final class MachineStore {
                 subagentAttention[killedKey] = nil
                 subagentControlNotices[killedKey] = nil
                 composerNotices[killedKey] = nil
+                composerClearStates[killedKey] = nil
                 if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
                 forgetChatMediaForSession(killedKey)
                 routeBySession[killedKey] = nil
@@ -1466,7 +1473,9 @@ public final class MachineStore {
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)
-                drafts.end(MachineSessionKey(machineID: machines[index].id, sessionID: attached))
+                let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: attached)
+                drafts.end(endedKey)
+                composerClearStates[endedKey] = nil
             }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
                 let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)

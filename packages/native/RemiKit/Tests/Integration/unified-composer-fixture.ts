@@ -13,15 +13,18 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  COMPOSER_CLEAR_CAPABILITY,
   type HelloAckMessage,
   type ProtocolMessage,
   UNIFIED_COMPOSER_CAPABILITY,
   type UUID,
   generateId,
+  now,
   relayV2,
 } from '@remi/shared';
 import { DAEMON_CAPABILITIES } from '../../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../../daemon/src/remote/hub-relay.ts';
+import { report } from '../../../../daemon/tests/composer/fixture.ts';
 import {
   COMPOSER_HARNESSES,
   COMPOSER_MODES,
@@ -41,6 +44,8 @@ const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n
 
 const withoutComposer = (names: readonly string[] | undefined) =>
   (names ?? []).filter((name) => name !== UNIFIED_COMPOSER_CAPABILITY);
+const withoutClear = (names: readonly string[] | undefined) =>
+  (names ?? []).filter((name) => name !== COMPOSER_CLEAR_CAPABILITY);
 
 const fixture = await startComposerFixture({
   mode: mode as ComposerMode,
@@ -48,6 +53,9 @@ const fixture = await startComposerFixture({
   nativeImages: flags.includes('native-images'),
   ...(flags.includes('old-hub') && {
     hub: { relay: HubRelay, capabilities: withoutComposer(DAEMON_CAPABILITIES) },
+  }),
+  ...(flags.includes('no-clear-hub') && {
+    hub: { relay: HubRelay, capabilities: withoutClear(DAEMON_CAPABILITIES) },
   }),
 });
 lifecycle.addCleanup(fixture.stop);
@@ -57,6 +65,11 @@ if (fixture.ca) writeFileSync(join(fixture.state, 'ca.pem'), fixture.ca);
 const acks = new Map<ComposerHarness, Map<UUID, HelloAckMessage>>();
 /** The sessions that speak as v0.9.7 does. */
 const older = new Set<ComposerHarness>(flags.includes('old-sessions') ? COMPOSER_HARNESSES : []);
+if (flags.includes('old-codex')) older.add('codex');
+/** The sessions that omit `composer_clear`. */
+const noClear = new Set<ComposerHarness>(
+  flags.includes('no-clear-session') ? COMPOSER_HARNESSES : [],
+);
 /** Messages of one type that a session has ready and does not send yet. */
 const held = new Map<string, (() => void)[]>();
 const heldKey = (harness: ComposerHarness, type: string) => `${harness} ${type}`;
@@ -68,7 +81,12 @@ function release(harness: ComposerHarness, type: string): void {
 
 /** Every frame that arrived at a session, and at the relay hub: a message whole, others by type. */
 const frames = new Map<ComposerHarness | 'hub', unknown[]>([['hub', []]]);
-const WHOLE = new Set(['user_input', 'chat_submit_request', 'composer_submit_request']);
+const WHOLE = new Set([
+  'user_input',
+  'chat_submit_request',
+  'composer_submit_request',
+  'composer_clear_request',
+]);
 function record(at: ComposerHarness | 'hub', frame: string | Uint8Array): void {
   const text = typeof frame === 'string' ? frame : new TextDecoder().decode(frame);
   const { type, ...rest } = JSON.parse(text) as { type: string };
@@ -115,7 +133,12 @@ for (const child of fixture.children) {
     let ack = message;
     if (older.has(child.harness)) {
       const { composer: _composer, ...rest } = message;
-      ack = { ...rest, capabilities: withoutComposer(message.capabilities) } as HelloAckMessage;
+      ack = {
+        ...rest,
+        capabilities: withoutClear(withoutComposer(message.capabilities)),
+      } as HelloAckMessage;
+    } else if (noClear.has(child.harness)) {
+      ack = { ...message, capabilities: withoutClear(message.capabilities) };
     }
     said.set(id, ack);
     return send(id, ack);
@@ -152,6 +175,11 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
       return;
     case 'release-results':
       return release(child.harness, 'composer_submit_result');
+    case 'hold-clear':
+      held.set(heldKey(child.harness, 'composer_clear_result'), []);
+      return;
+    case 'release-clear':
+      return release(child.harness, 'composer_clear_result');
     case 'release-acks':
       return release(child.harness, 'hello_ack');
     case 'go-back':
@@ -160,6 +188,36 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
       return;
     case 'draft':
       return child.launched.type('unsent');
+    case 'rest':
+      await child.launched.print(report('idle'));
+      await Bun.sleep(1_050);
+      return;
+    case 'reattach':
+      return repeatAck(child, (ack) => ack);
+    case 'push-clear-result': {
+      const result: ProtocolMessage = {
+        type: 'composer_clear_result',
+        id: generateId(),
+        timestamp: now(),
+        sessionId: child.sessionId,
+        requestId: generateId(),
+        seq: 1,
+        outcome: 'cleared',
+      };
+      let sent = 0;
+      if (fixture.relay) {
+        const peers = Reflect.get(fixture.relay, 'peers') as Map<UUID, unknown>;
+        for (const id of peers.keys()) {
+          if (fixture.relay.sendRaw(id, result)) sent += 1;
+        }
+      } else {
+        for (const { id } of child.adapter.directConnections()) {
+          if (child.adapter.sendRaw(id, result)) sent += 1;
+        }
+      }
+      if (sent === 0) throw new Error('push-clear-result: no peer accepted the frame');
+      return { sent };
+    }
     case 'no-input':
       return repeatAck(child, (ack) => ({
         ...ack,

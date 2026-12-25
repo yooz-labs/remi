@@ -15,6 +15,7 @@ import Testing
         let value: String
         let frame: CGRect
         let isEnabled: Bool
+        let isFocused: Bool
         fileprivate let node: NSObject
 
         @MainActor func press() { _ = node.perform(NSSelectorFromString("accessibilityPerformPress")) }
@@ -71,7 +72,8 @@ import Testing
                 value: Self.value(node, "accessibilityValue").map { "\($0)" }
                     ?? Self.value(node, "accessibilityValueDescription") as? String ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
-                isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true, node: node)
+                isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true,
+                isFocused: Self.value(node, "isAccessibilityFocused") as? Bool ?? false, node: node)
             let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
             return [own] + children.compactMap { $0 as? NSObject }.flatMap(collect)
         }

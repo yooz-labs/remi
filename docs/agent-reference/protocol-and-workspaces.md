@@ -56,6 +56,7 @@ The shared vectors are in `packages/shared/tests/fixtures/composer-clear/vectors
 Use this pair only when the attached session ack lists `composer_clear` and, on Relay, the hub ack lists it.
 An uncertain result can mean that Ctrl-C reached the terminal.
 The next clear or Send is a new action by the person.
+The web client and the Mac, iPhone and iPad apps offer it.
 - `queued` is provisional: one later result with the same request id and sequence settles it. No shipped session queues.
 - A code that is not in the lists needs a new capability.
 
