@@ -176,8 +176,9 @@ if (mode === 'relay') {
   }
   const unlocked = await trust.unlock();
   machinePublicKey = relayV2.b64u(new Uint8Array(Buffer.from(unlocked.publicKeyRaw, 'base64')));
-  worker = await startWorker();
-  lifecycle.addCleanup(() => Promise.race([worker!.stop(), Bun.sleep(10_000)]));
+  const startedWorker = await startWorker();
+  worker = startedWorker;
+  lifecycle.addCleanup(() => Promise.race([startedWorker.stop(), Bun.sleep(10_000)]));
 }
 
 const env = {
@@ -189,12 +190,12 @@ const env = {
 };
 
 const hubArgs =
-  mode === 'relay'
+  mode === 'relay' && worker
     ? [
         'serve',
         '--relay',
         '--signaling-url',
-        worker!.wsUrl,
+        worker.wsUrl,
         '--port',
         String(port),
         '--bind',
@@ -256,8 +257,9 @@ try {
       app.createRollout(threadId);
       const modelArg = argv.find((a) => a.startsWith('--model='));
       const modelIndex = argv.indexOf('--model');
+      const nextArg = modelIndex >= 0 ? argv[modelIndex + 1] : undefined;
       if (modelArg) currentModel = modelArg.slice('--model='.length);
-      else if (modelIndex >= 0 && argv[modelIndex + 1]) currentModel = argv[modelIndex + 1]!;
+      else if (nextArg) currentModel = nextArg;
       app.emit(
         threadStartedFrame('tui', {
           id: threadId,
