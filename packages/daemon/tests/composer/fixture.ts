@@ -171,10 +171,24 @@ export interface Transcript {
   readonly watchers: Map<UUID, TranscriptWatcher>;
 }
 
+/**
+ * End the `cat` of a program that is gone. It waits for a writer, so nothing else ends it: without
+ * this each session left one behind, thousands of them on one Mac.
+ */
+function letGo(pipe: string): void {
+  try {
+    fs.closeSync(fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+  } catch (error) {
+    // ENXIO: nobody waits.
+    if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
+  }
+}
+
 export class Fixtures {
   private readonly root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-composer-')));
   private readonly cleanups: Array<() => unknown> = [];
   private readonly sessions: HarnessSession[] = [];
+  private readonly pipes: string[] = [];
   private readonly env = { PATH: process.env['PATH'], INERT_DIR: process.env['INERT_DIR'] };
   private count = 0;
 
@@ -189,6 +203,7 @@ export class Fixtures {
     }
     for (const cleanup of this.cleanups) await cleanup();
     await until(() => this.sessions.every((s) => !s.pty.isRunning), 'the programs to exit');
+    for (const pipe of this.pipes) letGo(pipe);
     for (const [key, value] of Object.entries(this.env)) {
       if (value === undefined) Reflect.deleteProperty(process.env, key);
       else process.env[key] = value;
@@ -243,7 +258,9 @@ export class Fixtures {
       program = INERT.replace('cat <&3 >> "$d/input" &', `"$d/bun" "$d/box.ts" "$d" ${name} <&3 &`);
     }
     fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
-    Bun.spawnSync(['/usr/bin/mkfifo', path.join(inert, 'print')]);
+    const pipe = path.join(inert, 'print');
+    Bun.spawnSync(['/usr/bin/mkfifo', pipe]);
+    this.pipes.push(pipe);
     process.env['PATH'] = `${bin}:/usr/bin:/bin`;
     process.env['INERT_DIR'] = inert;
 
