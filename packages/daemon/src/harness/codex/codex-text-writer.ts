@@ -58,6 +58,7 @@ export interface CodexTextWriterDeps {
   /** Only the live session's bound main thread, never an arbitrary app-server thread. */
   readonly current: () => CodexTextContext | null;
   readonly blocked: () => boolean;
+  readonly beforeInput?: (() => Promise<void> | undefined) | undefined;
 }
 
 const record = (value: unknown): Record<string, unknown> | null =>
@@ -176,6 +177,12 @@ export class CodexTextWriter {
     this.sending = true;
     let possibleEffect = false;
     try {
+      const settings = this.deps.beforeInput?.();
+      if (settings) {
+        await settings;
+        const invalid = current();
+        if (invalid) return invalid;
+      }
       const metadata = await this.deps.client.request('thread/read', {
         threadId: captured.threadId,
         includeTurns: false,

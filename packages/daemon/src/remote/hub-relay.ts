@@ -30,6 +30,7 @@ import {
   decodeFileDownloadIngress,
   decodeImageStagingIngress,
   deserialize,
+  forSessionControlsClient,
   fromBase64,
   generateId,
   hubSupport,
@@ -1070,6 +1071,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       },
       {
         skipHelloAck: true,
+        sessionChoicesRelayAuthority: {
+          wait: () => this.waitForAuthority(peer),
+          current: () => this.current(peer),
+        },
         profileUsageRelayCurrent: () => peer.scope === 'full' && this.canQueue(peer),
       },
       peer.cid,
@@ -1609,7 +1614,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (message.type === 'hello' && peer.connection?.connectionState === 'connecting') {
         peer.proxy?.setClientCapabilities(message.clientCapabilities);
       }
-      peer.connection?.handleMessage(serialize(message));
+      await peer.connection?.handleMessage(serialize(message));
     }
   }
   private async routeNativeAnswer(peer: Peer, message: NativeAnswerMessage): Promise<void> {
@@ -1919,7 +1924,12 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       (peer.historyOverflow || peer.historyFailed.has(message.sessionId))
     )
       return false;
-    const bytes = new TextEncoder().encode(serialize(message));
+    const visible = forSessionControlsClient(
+      message,
+      peer.connection?.connectionClientCapabilities ?? [],
+    );
+    if (!visible) return false;
+    const bytes = new TextEncoder().encode(serialize(visible));
     if (bytes.length > relayV2.MAX_PLAINTEXT)
       return this.refuseSemantic(peer, message, 'PAYLOAD_TOO_LARGE');
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS)

@@ -29,6 +29,7 @@ export async function resumedHub(
   config: Partial<HubRelayConfig> = {},
   options: {
     notificationOnly?: boolean;
+    clientCapabilities?: readonly string[];
     prepareDirectory?: (directory: string) => void;
     events?: Partial<AdapterEvents>;
   } = {},
@@ -117,7 +118,15 @@ export async function resumedHub(
       close: (code) => socket.close(code),
     });
     if (!notificationOnly) {
-      await channel.send(new TextEncoder().encode(serialize(createHello('owned-device', '2.0.0'))));
+      await channel.send(
+        new TextEncoder().encode(
+          serialize(
+            createHello('owned-device', '2.0.0', {
+              clientCapabilities: options.clientCapabilities,
+            }),
+          ),
+        ),
+      );
       const receipt = await channel.receive(await socket.binary());
       if (!receipt || deserialize(new TextDecoder().decode(receipt))?.type !== 'ack')
         throw new Error('MACHINE_HELLO_RECEIPT_MISSING');

@@ -202,6 +202,7 @@ export interface StartedSession {
 }
 
 export interface HarnessSpec {
+  readonly listSessionChoices?: import('./types.ts').ListSessionChoices;
   /** The executable a session of this harness runs; availability is that it resolves on PATH. */
   readonly command: string;
   /**

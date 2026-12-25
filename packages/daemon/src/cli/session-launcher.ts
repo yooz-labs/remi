@@ -566,6 +566,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
               harnesses: () => harnessRegistry.available(),
               acceptsTypedChat: sessionAcceptsChat,
               chatMode: sessionChatModeFor,
+              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
               composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
               terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
               subagentBoard: subagentBoardFor,

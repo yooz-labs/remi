@@ -280,6 +280,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     resumeCommand: codexResumeCommand,
     remote: {
       validateRemoteArgs: validateCodexRemoteArgs,
+      listSessionChoices: new CodexHarness().listSessionChoices,
       // A session the hub starts has no terminal, and Codex may stop at an Update or Trust prompt
       // that remi never answers (it types nothing into Codex); the hub cannot see that it did, or that
       // it has already exited (the hub answers once the child has registered, before it launches
@@ -646,6 +647,7 @@ const {
   subagentViews,
   transcriptIndex,
   pendingCodexBindingPush,
+  publishSessionControls,
 } = registries;
 const delegation = createDelegationRuntime({
   bindingStore,
@@ -1045,6 +1047,8 @@ function createCodexHarness(): CodexHarness {
     currentPort: () => network.PORT,
     wsPort: () => remiStatus.wsPort,
     cleanup,
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
     // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
     // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
     turnEvents,

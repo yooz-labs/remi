@@ -106,6 +106,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   notifications: 'manage paired-device background notifications',
   session_profiles: 'list profiles and start a session in a chosen profile',
   profile_usage: 'show or refresh profile usage',
+  session_controls: 'list choices and report configured session controls',
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
   terminal_view_relay: 'route terminal views through Relay',

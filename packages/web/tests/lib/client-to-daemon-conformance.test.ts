@@ -125,6 +125,7 @@ const EXPECTED_EVENT: Partial<Record<keyof ProtocolMessageMap, string>> = {
   session_list_request: 'onSessionListRequest',
   recent_repositories_request: 'onRecentRepositoriesRequest',
   session_profiles_request: 'onSessionProfilesRequest',
+  session_choices_request: 'onSessionChoicesRequest',
   profile_status_request: 'onProfileStatusRequest',
   profile_check_request: 'onProfileCheckRequest',
   profile_settings_request: 'onProfileSettingsRequest',
@@ -191,6 +192,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       onRecentRepositoriesRequest: record('onRecentRepositoriesRequest'),
       onSessionProfilesRequest: record('onSessionProfilesRequest'),
       onProfileStatusRequest: record('onProfileStatusRequest'),
+      onSessionChoicesRequest: record('onSessionChoicesRequest'),
       onProfileCheckRequest: record('onProfileCheckRequest'),
       onProfileSettingsRequest: record('onProfileSettingsRequest'),
       onProfileGuideRequest: record('onProfileGuideRequest'),
@@ -221,7 +223,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     client.connect();
     await waitFor(() => client.isConnected || client.isTransportOpen);
 
-    client.send(createHello(generateId(), '0.0.0-test'));
+    client.send(createHello(generateId(), '0.0.0-test', { clientCapabilities: ['session_controls'] }));
     await waitFor(() => connectionId !== null);
   });
 
@@ -230,7 +232,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     await adapter.stop();
   });
 
-  test('every ClientToDaemonType has a fixture, and the set is exactly 52 types', () => {
+  test('every ClientToDaemonType has a fixture, and the set is exactly 53 types', () => {
     for (const type of C2D_TYPES) {
       expect(() => loadFixture(type)).not.toThrow();
     }
@@ -238,7 +240,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     // hand-transcribed INBOUND_ROUTED list -- if this drifts, so should that
     // list, and a mismatch between the two is exactly the kind of silent
     // drift #899 exists to make loud.
-    expect(C2D_TYPES.length).toBe(52);
+    expect(C2D_TYPES.length).toBe(53);
   });
 
   test.each(['profile_usage_request', 'profile_usage_refresh_request'] as const)('%s refuses an unsigned socket', async (type) => {
