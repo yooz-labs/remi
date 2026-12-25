@@ -133,18 +133,54 @@ extension MachineStore {
         ownImages.clear(session: session, keepingBinding: keepingBinding)
     }
 
+    func currentOwnImageBinding(
+        sessionID: String,
+        on endpoint: MachineEndpoint,
+        machineID: String
+    ) -> String? {
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        guard routeBySession[key] == endpoint else { return nil }
+        if let mediaBinding = chatMediaRoutes[endpoint]?.client.binding(for: sessionID)?.harnessSessionId,
+           !mediaBinding.isEmpty {
+            return mediaBinding
+        }
+        if let machine = machines.first(where: { $0.id == machineID }),
+           let session = machine.sessions.first(where: { $0.sessionId == sessionID }) {
+            if let id = session.harnessSessionId, !id.isEmpty { return id }
+            if let id = session.claudeSessionId, !id.isEmpty { return id }
+        }
+        return nil
+    }
+
     func handleOwnImageSessionRotated(
         _ message: SessionRotatedMessage,
         on endpoint: MachineEndpoint,
-        machineID: String
+        machineID: String,
+        previousBinding: String?
     ) {
         let key = MachineSessionKey(machineID: machineID, sessionID: message.sessionId)
         guard routeBySession[key] == endpoint else { return }
-        let newID = message.newClaudeSessionId
+        let newID = message.newClaudeSessionId.isEmpty ? nil : message.newClaudeSessionId
+        let explicitOld = message.oldClaudeSessionId.flatMap { $0.isEmpty ? nil : $0 }
+        let effectiveOld: String
+        if let explicitOld {
+            if let previousBinding, !WireGuards.same(previousBinding, explicitOld) {
+                return
+            }
+            effectiveOld = explicitOld
+        } else {
+            // When oldClaudeSessionId is omitted, resolve the prior conversation from the current
+            // route before rotation so a delayed omitted-ID rotation never erases newer bindings.
+            guard let previousBinding else { return }
+            if let newID, WireGuards.same(previousBinding, newID) {
+                return
+            }
+            effectiveOld = previousBinding
+        }
         ownImages.handleRotation(
             session: key,
-            oldConversationID: message.oldClaudeSessionId,
-            newConversationID: newID.isEmpty ? nil : newID
+            oldConversationID: effectiveOld,
+            newConversationID: newID
         )
     }
 

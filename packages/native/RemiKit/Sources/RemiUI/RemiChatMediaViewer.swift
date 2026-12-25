@@ -124,8 +124,11 @@ private struct RemiChatMediaViewerImage: View {
                         RemiChatMediaSpinner(since: item.loadingSince)
                     }
                 } else if let presentationID = ownPresentationID {
-                    if let ownFailureMessage {
-                        Text(ownFailureMessage)
+                    let rowFailedMessage = context.ownImage(presentationID)?.phase == .failed
+                        ? "Could not open this image."
+                        : nil
+                    if let failureMessage = ownFailureMessage ?? rowFailedMessage {
+                        Text(failureMessage)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

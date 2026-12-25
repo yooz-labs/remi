@@ -1019,8 +1019,18 @@ public final class MachineStore {
         case .chatMedia(let message, let socket):
             receiveChatMedia(message, on: endpoint, socket: socket, machineID: machines[index].id)
         case .sessionRotated(let message):
+            let previousBinding = currentOwnImageBinding(
+                sessionID: message.sessionId,
+                on: endpoint,
+                machineID: machines[index].id
+            )
             handleChatMediaSessionRotated(message, on: endpoint, machineID: machines[index].id)
-            handleOwnImageSessionRotated(message, on: endpoint, machineID: machines[index].id)
+            handleOwnImageSessionRotated(
+                message,
+                on: endpoint,
+                machineID: machines[index].id,
+                previousBinding: previousBinding
+            )
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,

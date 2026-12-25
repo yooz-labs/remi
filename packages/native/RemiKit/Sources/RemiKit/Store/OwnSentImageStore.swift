@@ -75,34 +75,43 @@ enum OwnSentImageDecoder {
     static let viewerMaxPixelSize = 2_048
 
     /// Conservative upper bound of transformed decoded output (including EXIF 90/270-degree row
-    /// layout and >8-bit channel depth) plus ImageIO decoder scratch workspace, charged BEFORE
-    /// spawning any decode.
+    /// layout and >8-bit channel depth) plus ImageIO source-resolution working buffers, charged
+    /// BEFORE spawning any decode.
     nonisolated static func estimatedDecodeReservation(
         data: Data,
         width: Int,
         height: Int,
         maxSide: Int
     ) -> Int {
-        guard width > 0, height > 0, maxSide > 0 else { return 0 }
-        let bytesPerPixel = metadataBytesPerPixel(data: data)
-        let longest = max(width, height)
+        guard maxSide > 0 else { return 0 }
+        let meta = metadataProperties(data: data)
+        let sourceWidth = max(width, meta.width)
+        let sourceHeight = max(height, meta.height)
+        guard sourceWidth > 0, sourceHeight > 0 else { return 0 }
+        let bytesPerPixel = meta.bytesPerPixel
+        let longest = max(sourceWidth, sourceHeight)
         let targetWidth: Int
         let targetHeight: Int
         if longest <= maxSide {
-            targetWidth = width
-            targetHeight = height
+            targetWidth = sourceWidth
+            targetHeight = sourceHeight
         } else {
             let scale = Double(maxSide) / Double(longest)
-            targetWidth = max(1, Int((Double(width) * scale).rounded(.up)))
-            targetHeight = max(1, Int((Double(height) * scale).rounded(.up)))
+            targetWidth = max(1, Int((Double(sourceWidth) * scale).rounded(.up)))
+            targetHeight = max(1, Int((Double(sourceHeight) * scale).rounded(.up)))
         }
-        // Account for both unrotated and 90/270-degree EXIF-rotated row strides.
-        let unrotated = alignedSurfaceBytes(width: targetWidth, height: targetHeight, bytesPerPixel: bytesPerPixel)
-        let rotated = alignedSurfaceBytes(width: targetHeight, height: targetWidth, bytesPerPixel: bytesPerPixel)
-        let outputBound = max(unrotated, rotated)
-        // Reserve decoder scratch workspace alongside the output surface.
-        let scratchBound = max(outputBound, data.count)
-        let (total, overflow) = outputBound.addingReportingOverflow(scratchBound)
+        // Account for both unrotated and 90/270-degree EXIF-rotated row strides for the thumbnail.
+        let unrotatedOut = alignedSurfaceBytes(width: targetWidth, height: targetHeight, bytesPerPixel: bytesPerPixel)
+        let rotatedOut = alignedSurfaceBytes(width: targetHeight, height: targetWidth, bytesPerPixel: bytesPerPixel)
+        let outputBound = max(unrotatedOut, rotatedOut)
+
+        // Reserve source-resolution ImageIO working buffers (both orientations) for PNG/JPEG decode
+        // and EXIF transform alongside the compressed input.
+        let unrotatedSource = alignedSurfaceBytes(width: sourceWidth, height: sourceHeight, bytesPerPixel: bytesPerPixel)
+        let rotatedSource = alignedSurfaceBytes(width: sourceHeight, height: sourceWidth, bytesPerPixel: bytesPerPixel)
+        let sourceWorkBound = max(max(unrotatedSource, rotatedSource), data.count)
+
+        let (total, overflow) = outputBound.addingReportingOverflow(sourceWorkBound)
         return overflow ? Int.max : total
     }
 
@@ -116,16 +125,18 @@ enum OwnSentImageDecoder {
         return totalOverflow ? Int.max : total
     }
 
-    private nonisolated static func metadataBytesPerPixel(data: Data) -> Int {
+    private nonisolated static func metadataProperties(data: Data) -> (width: Int, height: Int, bytesPerPixel: Int) {
         let opts: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceShouldAllowFloat: false,
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, opts as CFDictionary),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, opts as CFDictionary) as? [CFString: Any],
-              let depth = (props[kCGImagePropertyDepth] as? NSNumber)?.intValue
-        else { return 4 }
-        return depth > 8 ? 8 : 4
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, opts as CFDictionary) as? [CFString: Any]
+        else { return (0, 0, 4) }
+        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let depth = (props[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8
+        return (max(0, width), max(0, height), depth > 8 ? 8 : 4)
     }
 
     nonisolated static func surfaceBytes(of image: CGImage) -> Int {
@@ -254,6 +265,7 @@ final class OwnSentImageStore {
         var stripPublicationEpoch: UInt64 = 0
         var previewJobID: UUID?
         var previewTask: Task<Void, Never>?
+        var retryStripOnDrain = false
 
         var encodedBytes: Int { data?.count ?? 0 }
 
@@ -308,8 +320,15 @@ final class OwnSentImageStore {
         let bytes: Int
     }
 
+    private enum InFlightJobKind {
+        case strip
+        case viewer
+    }
+
     private struct InFlightJob {
         let id: UUID
+        let kind: InFlightJobKind
+        let rowKey: RowKey
         let bufferID: UUID
         let reservedWorkspaceBytes: Int
     }
@@ -339,6 +358,7 @@ final class OwnSentImageStore {
     var viewerDecoder: (@Sendable (Data, Int) async -> CGImage?)?
     private(set) var stripDecodeStartCount = 0
     private(set) var viewerDecodeStartCount = 0
+    func hasStaged(uploadID: UUID) -> Bool { staged[uploadID] != nil }
     #endif
 
     init(maxBytes: Int = defaultMaxBytes) {
@@ -581,6 +601,10 @@ final class OwnSentImageStore {
 
     // MARK: - Strip Preview Decode (<= 640 px, Off Main Actor)
 
+    private func hasDrainingStripJob(for rowKey: RowKey) -> Bool {
+        inFlightJobs.values.contains { $0.kind == .strip && $0.rowKey == rowKey }
+    }
+
     func requestPreview(presentationID: String, session: MachineSessionKey) {
         guard let rowKey = rowKeyByPresentationID[presentationID],
               let entry = bound[rowKey],
@@ -592,6 +616,13 @@ final class OwnSentImageStore {
               let bufferID = entry.bufferID,
               let token = entry.token
         else { return }
+
+        // If a canceled strip decode for this exact row is still draining its reservation, defer
+        // the fresh request until it releases rather than double-charging or evicting this row.
+        if hasDrainingStripJob(for: rowKey) {
+            entry.retryStripOnDrain = true
+            return
+        }
 
         let reservation = OwnSentImageDecoder.estimatedDecodeReservation(
             data: data,
@@ -605,8 +636,15 @@ final class OwnSentImageStore {
             return
         }
 
+        entry.retryStripOnDrain = false
         let jobID = UUID()
-        inFlightJobs[jobID] = InFlightJob(id: jobID, bufferID: bufferID, reservedWorkspaceBytes: reservation)
+        inFlightJobs[jobID] = InFlightJob(
+            id: jobID,
+            kind: .strip,
+            rowKey: rowKey,
+            bufferID: bufferID,
+            reservedWorkspaceBytes: reservation
+        )
         retainBuffer(bufferID, owner: .job(jobID))
         recordPeak()
         entry.previewJobID = jobID
@@ -650,7 +688,9 @@ final class OwnSentImageStore {
     func cancelPendingStripDecodes(session: MachineSessionKey? = nil) {
         var changed = false
         for entry in bound.values where session == nil || entry.key == session {
-            guard entry.previewJobID != nil || entry.previewTask != nil else { continue }
+            let hadWork = entry.previewJobID != nil || entry.previewTask != nil || entry.retryStripOnDrain
+            guard hadWork else { continue }
+            entry.retryStripOnDrain = false
             entry.stripPublicationEpoch &+= 1
             entry.previewTask?.cancel()
             entry.previewTask = nil
@@ -678,6 +718,15 @@ final class OwnSentImageStore {
               entry.stripPublicationEpoch == stripEpoch,
               entry.phase == .waiting
         else {
+            if let current = bound[rowKey],
+               current.retryStripOnDrain,
+               current.phase == .waiting,
+               current.preview == nil,
+               current.previewJobID == nil,
+               !hasDrainingStripJob(for: rowKey) {
+                current.retryStripOnDrain = false
+                requestPreview(presentationID: current.presentationID, session: current.key)
+            }
             onChange?()
             return
         }
@@ -749,7 +798,13 @@ final class OwnSentImageStore {
         }
 
         let jobID = UUID()
-        inFlightJobs[jobID] = InFlightJob(id: jobID, bufferID: bufferID, reservedWorkspaceBytes: reservation)
+        inFlightJobs[jobID] = InFlightJob(
+            id: jobID,
+            kind: .viewer,
+            rowKey: rowKey,
+            bufferID: bufferID,
+            reservedWorkspaceBytes: reservation
+        )
         retainBuffer(bufferID, owner: .job(jobID))
         recordPeak()
 
@@ -792,9 +847,20 @@ final class OwnSentImageStore {
               viewerEpoch == currentViewerEpoch,
               activeViewerSelectionID == selectionID,
               let current = bound[rowKey],
-              current.key == session,
-              current.token == token
+              current.key == session
         else {
+            onChange?()
+            return .cancelled
+        }
+
+        // If a concurrent strip decode terminally failed this row while the viewer was decoding,
+        // surface `.failed` instead of `.cancelled` so the open viewer never spins forever.
+        if current.phase == .failed {
+            onChange?()
+            return .failed
+        }
+
+        guard current.token == token else {
             onChange?()
             return .cancelled
         }
@@ -898,21 +964,19 @@ final class OwnSentImageStore {
     }
 
     /// Handles a validated conversation rotation on `session`, clearing only entries tied to the
-    /// rotated-away conversation and preserving entries already bound to `newConversationID` or to
-    /// an unrelated conversation when `oldConversationID` does not match.
+    /// resolved `oldConversationID` and preserving entries already bound to `newConversationID` or
+    /// to any unrelated/newer conversation.
     func handleRotation(
         session: MachineSessionKey,
         oldConversationID: String?,
         newConversationID: String?
     ) {
+        guard let oldConversationID, !oldConversationID.isEmpty else { return }
         func shouldClear(_ binding: AttachedBinding) -> Bool {
             if let newConversationID, WireGuards.same(binding.harnessSessionId, newConversationID) {
                 return false
             }
-            if let oldConversationID {
-                return WireGuards.same(binding.harnessSessionId, oldConversationID)
-            }
-            return true
+            return WireGuards.same(binding.harnessSessionId, oldConversationID)
         }
         var changed = false
         for (id, entry) in Array(staged) where entry.key == session && shouldClear(entry.binding) {
@@ -1028,6 +1092,10 @@ final class OwnSentImageStore {
         if activeViewer?.rowKey == entry.rowKey {
             activeViewer = nil
         }
+        if viewerJobRowKey == entry.rowKey {
+            viewerTask?.cancel()
+        }
+        entry.retryStripOnDrain = false
         entry.stripPublicationEpoch &+= 1
         entry.previewTask?.cancel()
         entry.previewTask = nil
@@ -1044,6 +1112,7 @@ final class OwnSentImageStore {
         if activeViewer?.rowKey == entry.rowKey || viewerJobRowKey == entry.rowKey {
             releaseViewerDisplay(forSelectionID: nil)
         }
+        entry.retryStripOnDrain = false
         entry.stripPublicationEpoch &+= 1
         entry.previewTask?.cancel()
         entry.previewTask = nil
@@ -1062,6 +1131,7 @@ final class OwnSentImageStore {
         if activeViewer?.rowKey == entry.rowKey || viewerJobRowKey == entry.rowKey {
             releaseViewerDisplay(forSelectionID: nil)
         }
+        entry.retryStripOnDrain = false
         entry.stripPublicationEpoch &+= 1
         entry.previewTask?.cancel()
         entry.previewTask = nil
