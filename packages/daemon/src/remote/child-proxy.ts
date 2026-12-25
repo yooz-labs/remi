@@ -714,6 +714,14 @@ export class ChildProxy {
             }
           }
           if (incoming.type === 'session_list_response') {
+            // The saved hello is replayed when the client opens the session, so it follows the
+            // child's own row: a model changed since the handshake must not come back.
+            const child = this.children.get(sessionId);
+            const row = incoming.sessions.find((session) => session.sessionId === sessionId);
+            if (row && child?.ws === ws && child.hello) {
+              const { controls: _saved, ...hello } = child.hello;
+              child.hello = { ...hello, ...(row.controls && { controls: row.controls }) };
+            }
             const list = this.lists.get(incoming.requestId);
             if (list?.sessionId === sessionId && list.ws === ws)
               list.resolve({ response: incoming, socket: ws });
