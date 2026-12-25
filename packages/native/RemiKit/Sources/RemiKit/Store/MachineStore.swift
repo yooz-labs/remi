@@ -241,14 +241,24 @@ public final class MachineStore {
     /// The latest model and effort reported for each session (ADR 0056), from its `hello_ack`
     /// or live daemon row. Absent means "Model not reported".
     public internal(set) var sessionControlsBySession: [MachineSessionKey: SessionControls] = [:]
+    /// The `controls` carried by the first admitted session-bearing `hello_ack` per session
+    /// (distinct from `session_list_response` rows).
+    @ObservationIgnored var firstSessionHelloControlsBySession: [MachineSessionKey: SessionControls?] = [:]
     @ObservationIgnored var pendingSessionChoices: [String: PendingSessionChoices] = [:]
     @ObservationIgnored var sessionChoicesTimeout: Duration = .seconds(15)
     /// Per machine (`MachineState.id`): whether a profile other than the default is shared.
     public internal(set) var accountProfileSharing: [String: AccountProfileSharing] = [:]
     /// The socket generation and admission whose `hello_ack` set each route's `helloAck` (#1788).
-    /// A new admission on the same connection (a reconnect) gets a new id, so a lookup or create
-    /// bound to the old one can never match.
-    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:]
+    /// A new admission on the same connection (a reconnect) gets a new id, and replacing or
+    /// clearing an entry synchronously revokes its `ProfileRouteAdmissionToken` so a queued
+    /// relay or direct write can never enter the socket after the route changed.
+    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:] {
+        didSet {
+            for (endpoint, oldAdmission) in oldValue where profileAdmissions[endpoint]?.id != oldAdmission.id {
+                oldAdmission.token.revoke()
+            }
+        }
+    }
     @ObservationIgnored var pendingProfileLookups: [String: PendingAccountProfileLookup] = [:]
     @ObservationIgnored var pendingProfileCreates: [String: PendingAccountProfileCreate] = [:]
     /// Bounded waits for a lookup and a profile create. Tests shorten them.
@@ -1173,8 +1183,12 @@ public final class MachineStore {
                 dropProfileStatusOfAnotherKey(machineIndex: index)
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
                 sessionControlsBySession = sessionControlsBySession.filter { $0.key.machineID != admittedMachine }
-                if let sessionID = acknowledgment.sessionId, let controls = acknowledgment.controls {
-                    sessionControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = controls
+                firstSessionHelloControlsBySession = firstSessionHelloControlsBySession.filter { $0.key.machineID != admittedMachine }
+                if let sessionID = acknowledgment.sessionId {
+                    firstSessionHelloControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = acknowledgment.controls
+                    if let controls = acknowledgment.controls {
+                        sessionControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = controls
+                    }
                 }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
                 machines[index].harnesses = acknowledgment.harnesses ?? NewSessionDraft.defaultHarnesses
@@ -1292,6 +1306,7 @@ public final class MachineStore {
                     noteSubagentChanges(from: rowsBeforeRetire, machineIndex: index)
                     for key in retiredChildren {
                         sessionControlsBySession[key] = nil
+                        firstSessionHelloControlsBySession[key] = nil
                         forgetChatMediaForSession(key)
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
@@ -1448,6 +1463,7 @@ public final class MachineStore {
                 machines[index].sessions.removeAll { $0.sessionId == sessionId }
                 sessionProfileRecords[killedKey] = nil
                 sessionControlsBySession[killedKey] = nil
+                firstSessionHelloControlsBySession[killedKey] = nil
                 machines[index].sessionActivity[sessionId] = nil
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)

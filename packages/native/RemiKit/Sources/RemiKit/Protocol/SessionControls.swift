@@ -8,6 +8,9 @@ public enum SessionControlsWire {
     public static let modelsMax = 64
     public static let effortsMax = 16
     public static let textMax = 128
+    /// Matches `parseStrictJson(data, 1024 * 1024, 32768)` in `packages/shared/src/protocol.ts`.
+    public static let choicesFrameMaxBytes = 1024 * 1024
+    public static let choicesFrameMaxNodes = 32_768
 
     /// Matches `isSessionChoiceText` in `packages/shared/src/session-controls.ts`:
     /// non-empty, <= 128 UTF-16 code units, trimmed, no Cc/Cf/Cs/Zl/Zp scalars.
@@ -297,7 +300,11 @@ public struct SessionChoicesResponseMessage: Codable, Sendable, Equatable {
     /// Strict wire decoder matching `packages/shared/src/protocol.ts`. Returns nil for any
     /// malformed or unknown shape so a connection never closes on an unrecognized frame.
     public static func decode(from data: Data) -> SessionChoicesResponseMessage? {
-        guard let json = try? WireJSON.parse(data),
+        guard let json = try? WireJSON.parse(
+                  data,
+                  maxBytes: SessionControlsWire.choicesFrameMaxBytes,
+                  maxNodes: SessionControlsWire.choicesFrameMaxNodes
+              ),
               let object = json.objectValue,
               case .string(let type)? = object.value(for: "type"),
               type == "session_choices_response",
@@ -341,7 +348,11 @@ public struct SessionChoicesResponseMessage: Codable, Sendable, Equatable {
     /// Extracts `requestId` from an unreadable `session_choices_response` so the waiting request
     /// settles as unavailable instead of timing out, without closing the socket.
     public static func unreadableRequestID(from data: Data) -> String? {
-        guard let json = try? WireJSON.parse(data),
+        guard let json = try? WireJSON.parse(
+                  data,
+                  maxBytes: SessionControlsWire.choicesFrameMaxBytes,
+                  maxNodes: SessionControlsWire.choicesFrameMaxNodes
+              ),
               let object = json.objectValue,
               case .string("session_choices_response")? = object.value(for: "type"),
               case .string(let requestId)? = object.value(for: "requestId"),
@@ -389,6 +400,7 @@ public struct SessionChoiceSelection: Sendable, Equatable {
 public enum SessionChoicesCopy {
     public static let choiceUnavailableCode = "CHOICE_UNAVAILABLE"
     public static let choiceRefusal = "That model is no longer offered. Pick another one."
+    public static let effortReset = "That effort is no longer offered. Pick another one."
     public static let asking = "Asking for the models..."
     public static let unavailable = "The models could not be read. You can start with the default."
     public static let defaultTitle = "Default"

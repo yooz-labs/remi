@@ -62,6 +62,15 @@ extension MachineStore {
             ?? machine.sessions.first(where: { $0.sessionId == sessionID })?.controls
     }
 
+    /// The `controls` carried by the first admitted session-bearing `hello_ack` for this session
+    /// (direct child, standalone daemon, or relay child). Outer `nil` means no session `hello_ack`
+    /// has been admitted yet; `.some(nil)` means the admitted `hello_ack` omitted `controls`.
+    func firstAdmittedSessionHelloControls(machineID: String, sessionID: String) -> SessionControls?? {
+        guard let machine = machine(withIdentifier: machineID) else { return nil }
+        let key = MachineSessionKey(machineID: machine.id, sessionID: sessionID)
+        return firstSessionHelloControlsBySession[key]
+    }
+
     /// Asks a `session_controls`-capable hub for the model and effort choices of one `(profileID, harness)`
     /// pair on its current route. Nil when the machine cannot take the request now: nothing is sent.
     @discardableResult
@@ -97,6 +106,7 @@ extension MachineStore {
         sendProfileFrame(
             request,
             on: activeRoute,
+            requiresSessionControls: true,
             isCurrent: { [weak self] in self?.isCurrentSessionControlsRoute(activeRoute) == true }
         ) { [weak self] result in
             switch result {
@@ -187,6 +197,9 @@ extension MachineStore {
     func noteSessionControls(_ controls: SessionControls?, machineIndex index: Int, sessionID: String) {
         let machineID = machines[index].id
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        if firstSessionHelloControlsBySession[key] == nil {
+            firstSessionHelloControlsBySession[key] = controls
+        }
         sessionControlsBySession[key] = controls
         if let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }) {
             machines[index].sessions[row].controls = controls

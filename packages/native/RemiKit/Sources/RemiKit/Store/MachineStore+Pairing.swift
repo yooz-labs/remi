@@ -391,6 +391,7 @@ extension MachineStore {
             helloAcksByEndpoint[route] = nil
         }
         for route in endpoints {
+            profileAdmissions[route] = nil
             helloAcksByEndpoint[route] = nil
         }
         forgetChatMediaForMachine(machineIDs: keyMachineIDs, endpoints: endpoints, machineKeys: mediaKeys)
@@ -428,6 +429,7 @@ extension MachineStore {
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
         sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
         sessionControlsBySession = sessionControlsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
+        firstSessionHelloControlsBySession = firstSessionHelloControlsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         forgetProfileStatus(machineIDs: keyMachineIDs)

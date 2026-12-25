@@ -929,6 +929,14 @@ public actor RemiConnection {
         let expiresAt: Date
     }
 
+    /// Revocable permit carried by profile/session-control frames all the way to the final
+    /// synchronous seal/write boundary so a route switch or capability change while waiting in the
+    /// relay queue never sends on the retired route or without `session_controls`.
+    struct ProfileSendGate: Sendable {
+        let admissionToken: ProfileRouteAdmissionToken
+        let requiresSessionControls: Bool
+    }
+
     /// `notInvoked` and `deviceKeyUnproven` both prove that nothing was written.
     enum ChatSendResult: Sendable { case handedOff, notInvoked, deviceKeyUnproven, uncertain }
     private struct DeviceKeyUnproven: Error {}
@@ -941,11 +949,13 @@ public actor RemiConnection {
         let structuredPermit: StructuredChatSendPermit?
         let composer: UnifiedComposerController.Submission?
         let composerClear: UnifiedComposerController.ClearSubmission?
+        let profileGate: ProfileSendGate?
         var invoked = false
         init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
              legacySession: String? = nil, structuredSession: String? = nil, structuredThread: String? = nil,
              structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil,
-             composerClear: UnifiedComposerController.ClearSubmission? = nil) {
+             composerClear: UnifiedComposerController.ClearSubmission? = nil,
+             profileGate: ProfileSendGate? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
             self.legacySession = legacySession
@@ -954,6 +964,7 @@ public actor RemiConnection {
             self.structuredPermit = structuredPermit
             self.composer = composer
             self.composerClear = composerClear
+            self.profileGate = profileGate
         }
 
         /// The session that a message of the older path goes to.
@@ -986,10 +997,14 @@ public actor RemiConnection {
 
     /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
     /// the admitted socket `origin` names (`chatOrigin()`, captured when the caller checked the
-    /// route), fenced exactly as chat is: a replaced or unadmitted socket sends nothing and gives
-    /// `.notInvoked`; a throw after the socket was called gives `.uncertain`.
-    func sendOnce<T: Encodable & Sendable>(_ message: T, origin: UUID) async -> ChatSendResult {
-        let attempt = ChatAttempt(origin: origin)
+    /// route), fenced exactly as chat is: a replaced, unadmitted or revoked route sends nothing
+    /// and gives `.notInvoked`; a throw after the socket was called gives `.uncertain`.
+    func sendOnce<T: Encodable & Sendable>(
+        _ message: T,
+        origin: UUID,
+        profileGate: ProfileSendGate? = nil
+    ) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: origin, profileGate: profileGate)
         do {
             try await deliver(try encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
             #if DEBUG
@@ -1224,6 +1239,14 @@ public actor RemiConnection {
             }
         } else if chatSocketID != attempt.origin {
             throw RelayFailure.closed
+        }
+        if let gate = attempt.profileGate {
+            guard gate.admissionToken.isActive else { throw RelayFailure.closed }
+            if gate.requiresSessionControls {
+                guard let hello = admittedHello,
+                      HubSupport.check(HubSupportAck(hello), needs: [HubCapability.sessionControls]).isSupported
+                else { throw RelayFailure.closed }
+            }
         }
         if let session = attempt.legacySession, knownCodexSessions.contains(session) { throw RelayFailure.closed }
         if let permit = attempt.imageSendPermit {

@@ -106,6 +106,61 @@ struct SessionChoicesProtocolTests {
         #expect(SessionChoicesResponseMessage.decode(from: try edited(["profileId": "UPPER"])) == nil)
     }
 
+    @Test func maximumSizeCatalogDecodesAndMalformedLargeCatalogExposesRequestID() throws {
+        // 64 models with 2 efforts each already exceeds WireJSON's 512-node default.
+        let sixtyFourTwoEfforts: [[String: Any]] = (0..<SessionControlsWire.modelsMax).map { idx in
+            [
+                "id": "model-\(idx)",
+                "label": "Model \(idx)",
+                "efforts": ["low", "high"],
+                "defaultEffort": "low",
+                "isDefault": idx == 0,
+            ]
+        }
+        let mediumData = try FixtureConformanceTests.edited("session_choices_response", [
+            "models": sixtyFourTwoEfforts,
+        ])
+        let decodedMedium = try #require(SessionChoicesResponseMessage.decode(from: mediumData))
+        #expect(decodedMedium.models.count == 64)
+        #expect(decodedMedium.models.last?.efforts == ["low", "high"])
+
+        // Maximum-size catalog: 64 models x 16 efforts each with 128-char labels (> 64 KiB, > 1,400 nodes).
+        let longEfforts = (0..<SessionControlsWire.effortsMax).map { idx in
+            "effort-\(idx)-\(String(repeating: "e", count: 80))"
+        }
+        let maxModels: [[String: Any]] = (0..<SessionControlsWire.modelsMax).map { idx in
+            [
+                "id": "model-\(idx)-\(String(repeating: "m", count: 80))",
+                "label": "Label \(idx) \(String(repeating: "L", count: 100))",
+                "efforts": longEfforts,
+                "defaultEffort": longEfforts[0],
+                "isDefault": idx == 0,
+            ]
+        }
+        let maxData = try FixtureConformanceTests.edited("session_choices_response", [
+            "models": maxModels,
+        ])
+        #expect(maxData.count > WireJSON.maxFrameBytes)
+        #expect(maxData.count <= SessionControlsWire.choicesFrameMaxBytes)
+        let decodedMax = try #require(SessionChoicesResponseMessage.decode(from: maxData))
+        #expect(decodedMax.models.count == SessionControlsWire.modelsMax)
+        #expect(decodedMax.models.allSatisfy { $0.efforts.count == SessionControlsWire.effortsMax })
+
+        // Unreadable large catalog (> 512 nodes and > 64 KiB) still exposes requestId so it settles unavailable.
+        let malformedLarge = try FixtureConformanceTests.edited("session_choices_response", [
+            "status": "future_status",
+            "models": maxModels,
+        ])
+        #expect(malformedLarge.count > WireJSON.maxFrameBytes)
+        #expect(SessionChoicesResponseMessage.decode(from: malformedLarge) == nil)
+        #expect(SessionChoicesResponseMessage.unreadableRequestID(from: malformedLarge) == "fixture-request-id")
+
+        // Over 1 MiB frame is refused by both decode and unreadableRequestID.
+        let oversized = Data(repeating: UInt8(ascii: " "), count: SessionControlsWire.choicesFrameMaxBytes + 1)
+        #expect(SessionChoicesResponseMessage.decode(from: oversized) == nil)
+        #expect(SessionChoicesResponseMessage.unreadableRequestID(from: oversized) == nil)
+    }
+
     @Test func unreadableControlsOnHelloAndListDecodeAsNotReportedWithoutThrowing() throws {
         // Malformed effort on hello_ack.
         let badHello = try FixtureConformanceTests.edited("hello_ack_controls", [
