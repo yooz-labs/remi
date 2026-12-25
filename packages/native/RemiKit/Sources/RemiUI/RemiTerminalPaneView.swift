@@ -16,17 +16,23 @@ public struct RemiSessionTerminal {
     let open: (UUID) -> Void
     let leave: (UUID) -> Void
     let tick: () -> Void
+    let history: () -> TerminalHistoryDisplay?
+    let historyIntent: (Bool) -> Void
     let act: (TerminalReason.Action) -> Void
 
     public init(machineName: String, pane: @escaping () -> TerminalPane, open: @escaping (UUID) -> Void = { _ in },
                 leave: @escaping (UUID) -> Void = { _ in }, tick: @escaping () -> Void = {},
-                act: @escaping (TerminalReason.Action) -> Void = { _ in }) {
+                act: @escaping (TerminalReason.Action) -> Void = { _ in },
+                history: @escaping () -> TerminalHistoryDisplay? = { nil },
+                historyIntent: @escaping (Bool) -> Void = { _ in }) {
         self.machineName = machineName
         self.pane = pane
         self.open = open
         self.leave = leave
         self.tick = tick
         self.act = act
+        self.history = history
+        self.historyIntent = historyIntent
     }
 
     /// `onPairRelay` shows the app's own way to pair a computer over the relay.
@@ -48,7 +54,9 @@ public struct RemiSessionTerminal {
                 // The pane asks again, and the session screen goes to Chat.
                 case .tryAgain, .openChat: break
                 }
-            })
+            },
+            history: { store.terminalHistory(machineID: machineID, sessionID: sessionID) },
+            historyIntent: { store.terminalHistoryIntent(machineID: machineID, sessionID: sessionID, earlier: $0) })
     }
 
     /// For a screen without a store, as in a preview.
@@ -96,7 +104,8 @@ public struct RemiTerminalPaneView: View {
             if isConcealed {
                 Color.clear.accessibilityElement().accessibilityLabel("Terminal hidden")
             } else {
-                RemiTerminalPaneContent(pane: terminal.pane(), machineName: terminal.machineName, act: act)
+                RemiTerminalPaneContent(pane: terminal.pane(), machineName: terminal.machineName, act: act,
+                                        history: terminal.history(), historyIntent: terminal.historyIntent)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -154,6 +163,8 @@ struct RemiTerminalPaneContent: View {
     let pane: TerminalPane
     let machineName: String
     let act: (TerminalReason.Action) -> Void
+    var history: TerminalHistoryDisplay? = nil
+    var historyIntent: (Bool) -> Void = { _ in }
 
     var body: some View {
         switch pane {
@@ -178,7 +189,7 @@ struct RemiTerminalPaneContent: View {
                 } else {
                     caption("View only · \(snapshot.columns) × \(snapshot.rows)", short: "View only")
                 }
-                RemiTerminalScreenView(snapshot: snapshot)
+                RemiTerminalScreenView(snapshot: snapshot, history: history, historyIntent: historyIntent)
                     .opacity(staleSince == nil ? 1 : 0.5)
             }
         case .reason(let reason):

@@ -380,7 +380,8 @@ struct TerminalStoreTests {
     }
 
     @Test(arguments: [(TerminalUnavailable.off, TerminalReason.viewingOff), (.notCaptured, .notCaptured),
-                      (.noTerminal, .noTerminal), (.noPlace, .allPlacesTaken)])
+                      (.noTerminal, .noTerminal), (.noPlace, .allPlacesTaken),
+                      (.storageUnavailable, .storageUnavailable), (.unsupportedScreen, .unsupportedScreen)])
     func whatTheSessionSaysIsHeardOnTheChatConnectionAlready(_ said: TerminalUnavailable, _ reason: TerminalReason) throws {
         try with(home(child: ["terminalUnavailable": said.rawValue])) { home in
             #expect(home.open() == .blocked(reason) && home.reason == reason)
@@ -475,7 +476,7 @@ struct TerminalStoreTests {
             home.wait(0.1)
             #expect(home.requests.count == 2 && home.reason == nil)
             try home.refuse(.malformed)
-            #expect(home.reason == .appOutdated)
+            #expect(home.reason == .unavailable)
         }
     }
 

@@ -307,6 +307,30 @@ struct TerminalRenderTests {
         #expect(RemiTerminalPaneContent.age(since: since, now: since.addingTimeInterval(-2)) == "Reconnecting · 0 s ago")
     }
 
+    @Test(arguments: Device.allCases, Look.allCases)
+    func styledTerminalWithHistoryAndWaitingQuestion(_ device: Device, _ look: Look) async throws {
+        let vectors = try TerminalViewProtocolTests.vectors()
+        let raw = try #require(vectors.positive.first { $0.name == "styled-wide-color" }).raw
+        guard case .styledSnapshot(let snapshot) = try TerminalViewMessage.decode(raw),
+              let text = snapshot.styledLines?[1] else { Issue.record("Missing styled screen"); return }
+        let uses = Uses()
+        for scrolled in [true, false] {
+            let history: TerminalHistoryDisplay? = scrolled
+                ? TerminalHistoryDisplay(viewId: snapshot.viewId, generation: 2,
+                    rows: [.init(id: 8, picture: text)], canReadEarlier: false, expired: true) : nil
+            let terminal = RemiSessionTerminal(
+                machineName: "Studio", pane: { .picture(snapshot, staleSince: nil) }, history: { history })
+            let deviceSize = device == .iPad ? CGSize(width: 540, height: 820) : device.size
+            let view = render(Session(device: device, terminal: terminal, question: "Waiting for your answer",
+                                      uses: uses, chosen: .terminal), look, deviceSize)
+            try await view.settle()
+            #expect(view.shows("Back to live") == scrolled)
+            #expect(view.shows("Terminal, view only"))
+            try write(view, "\(device.rawValue)-styled-\(scrolled ? "history" : "live")-\(look.rawValue)")
+            view.close()
+        }
+    }
+
     // MARK: Reasons
 
     @Test(arguments: TerminalReason.allCases)

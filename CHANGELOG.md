@@ -14,6 +14,8 @@ All notable changes to Remi are documented here.
 - **Chat and Terminal in the Mac, iPhone and iPad apps:** Every live session has one switch, "Chat" and "Terminal", and "Both" where there is room.
   - **The terminal also comes over the relay.** With the relay paired, it shows while chat runs on a plain direct connection, and chat stays where it is. A picture never travels over plain `ws://`.
   - **It is view only,** asked for only while it is on screen, and hidden when the app is not in front. You can still write and send from the message box below it.
+  - **Terminal shows ANSI colors and keeps wide and combining characters aligned** on supporting sessions.
+    Use **Earlier lines** at the top to read recent output and **Back to live** to return to the current screen.
   - **Without a picture the app says why,** in one sentence with one step, such as the two lines to copy when terminal viewing is off on the computer.
   - **To turn it on,** set `terminal_view = true` under `[daemon.panes]` on the computer, then restart the hub and your sessions. It stays off by default.
 - **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.

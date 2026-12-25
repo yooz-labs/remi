@@ -1,5 +1,19 @@
 import Foundation
 
+public struct TerminalHistoryDisplay: Sendable, Equatable {
+    public struct Row: Sendable, Equatable, Identifiable {
+        public let id: Int
+        public let picture: TerminalPictureRow
+    }
+
+    public let viewId: String
+    public let generation: Int
+    public var rows: [Row] = []
+    public var canReadEarlier: Bool
+    public var expired = false
+    public var loading = false
+}
+
 /// The client side of one read-only terminal view (ADR 0047) as a pure value: no sockets, no
 /// timers, no clock reads. A caller feeds it the person's intents and the host's messages with
 /// the current time, and sends the actions it returns (it builds each frame from the action's
@@ -65,6 +79,8 @@ public struct TerminalViewController: Sendable, Equatable {
         case tick
         /// The same, while another view has the one read that its connection may have.
         case wait
+        case readEarlier
+        case backToLive
         case disconnected
         case message(TerminalViewMessage)
     }
@@ -73,6 +89,8 @@ public struct TerminalViewController: Sendable, Equatable {
     public enum Action: Sendable, Equatable {
         case open(requestId: String)
         case read(requestId: String, viewId: String, afterRevision: Int?)
+        case readStyled(requestId: String, viewId: String, afterRevision: Int?)
+        case readHistory(requestId: String, viewId: String, position: TerminalHistoryPosition)
         case close(requestId: String, viewId: String)
     }
 
@@ -80,6 +98,7 @@ public struct TerminalViewController: Sendable, Equatable {
         let id: String
         let operation: TerminalViewOperation
         let sentAt: TimeInterval
+        var position: TerminalHistoryPosition? = nil
     }
 
     private struct Closing: Sendable, Equatable {
@@ -98,6 +117,13 @@ public struct TerminalViewController: Sendable, Equatable {
     /// still sees what was last read; cleared when a view is started or refused.
     public private(set) var screen: SessionTerminalSnapshot?
 
+    public private(set) var history: TerminalHistoryDisplay?
+    private let styled: Bool
+    private let pageable: Bool
+    private var wantsEarlier = false
+    private var pageWasCleared = false
+    private var nextPage: TerminalHistoryPosition?
+
     private let makeRequestId: @Sendable () -> String
     private var pending: Pending?
     private var expiresAt: Date?
@@ -111,14 +137,17 @@ public struct TerminalViewController: Sendable, Equatable {
     private(set) var closeIsUnconfirmed = false
     /// The event handled last was the answer to this view's read, so `screen` is what the host shows now.
     private(set) var tookReadAnswer = false
+    private(set) var tookPageAnswer = false
 
     /// `now` below is seconds on any monotonic scale for cadence; `date` is the wall clock used
     /// only against `expiresAt`.
     public init(
-        sessionId: String,
+        sessionId: String, styled: Bool = false, history: Bool = false,
         makeRequestId: @escaping @Sendable () -> String = { UUID().uuidString.lowercased() }
     ) {
         self.sessionId = sessionId
+        self.styled = styled
+        pageable = styled && history
         self.makeRequestId = makeRequestId
     }
 
@@ -128,11 +157,18 @@ public struct TerminalViewController: Sendable, Equatable {
             && left.nextReadAt == right.nextReadAt && left.reopensLeft == right.reopensLeft
             && left.closing == right.closing && left.closeIsUnconfirmed == right.closeIsUnconfirmed
             && left.busyTries == right.busyTries
-            && left.openAgainAt == right.openAgainAt
+            && left.openAgainAt == right.openAgainAt && left.history == right.history
+            && left.wantsEarlier == right.wantsEarlier && left.nextPage == right.nextPage
+            && left.pageWasCleared == right.pageWasCleared
     }
 
     /// A read is on its way, so nothing else may ask on the same connection.
-    var isReading: Bool { pending?.operation == .read }
+    var isReading: Bool {
+        switch pending?.operation {
+        case .read, .readStyled, .readHistory: true
+        default: false
+        }
+    }
     /// Nothing is left to do for this view: it is over, and no Close waits for its answer.
     var isSettled: Bool { !isActive && closing == nil }
 
@@ -146,6 +182,7 @@ public struct TerminalViewController: Sendable, Equatable {
     /// `now`: monotonic seconds, for cadence and response timeouts. `date`: the wall clock, for the lease.
     public mutating func handle(_ event: Event, now: TimeInterval, date: Date) -> [Action] {
         tookReadAnswer = false
+        tookPageAnswer = false
         switch event {
         case .open:
             guard !isActive else { return [] }
@@ -155,7 +192,17 @@ public struct TerminalViewController: Sendable, Equatable {
             return beginOpen(now: now)
         case .leave:
             return leave(now: now)
+        case .readEarlier:
+            guard history?.canReadEarlier == true, history?.loading == false else { return [] }
+            wantsEarlier = true
+            history?.loading = true
+            return []
+        case .backToLive:
+            clearHistory()
+            if let screen { installHistoryHead(screen) }
+            return []
         case .disconnected:
+            clearHistory()
             // The connection is gone, so no close can be sent; the host retires the view with it.
             pending = nil
             closing = nil
@@ -181,6 +228,7 @@ public struct TerminalViewController: Sendable, Equatable {
     /// the view with its lease or its connection (ADR 0047).
     @discardableResult
     public mutating func interrupt() -> [Action] {
+        clearHistory()
         var close: [Action] = []
         if case .open(let viewId, _) = state { close = [.close(requestId: makeRequestId(), viewId: viewId)] }
         pending = nil
@@ -226,6 +274,13 @@ public struct TerminalViewController: Sendable, Equatable {
         if let actions = advanceIfDue(now: now, date: date) { return actions }
         if closing != nil { return closeAgainIfDue(now: now) }
         guard case .open(let viewId, let revision) = state, pending == nil, now >= nextReadAt else { return [] }
+        if wantsEarlier, let position = nextPage ?? screen?.history {
+            wantsEarlier = false
+            let id = makeRequestId()
+            pageWasCleared = false
+            pending = Pending(id: id, operation: .readHistory, sentAt: now, position: position)
+            return [.readHistory(requestId: id, viewId: viewId, position: position)]
+        }
         return [sendRead(viewId: viewId, after: revision, now: now)]
     }
 
@@ -233,6 +288,7 @@ public struct TerminalViewController: Sendable, Equatable {
     private mutating func advanceIfDue(now: TimeInterval, date: Date) -> [Action]? {
         if let pending, now - pending.sentAt >= Self.responseTimeout {
             let close = liveViewClose(now: now)
+            clearHistory()
             self.pending = nil
             if isActive { state = .interrupted }
             return close
@@ -246,6 +302,7 @@ public struct TerminalViewController: Sendable, Equatable {
     /// told to drop it. After a host `expired` refusal it is already gone.
     private mutating func leaseEnded(now: TimeInterval, closeFirst: Bool) -> [Action] {
         let close = closeFirst ? liveViewClose(now: now) : []
+        clearHistory()
         pending = nil
         expiresAt = nil
         guard reopensLeft > 0 else {
@@ -259,6 +316,7 @@ public struct TerminalViewController: Sendable, Equatable {
     // MARK: Intents
 
     private mutating func beginOpen(now: TimeInterval) -> [Action] {
+        clearHistory()
         let id = makeRequestId()
         // The host has one view for a connection and a session: this Open ends the one before it.
         closing = nil
@@ -271,11 +329,13 @@ public struct TerminalViewController: Sendable, Equatable {
 
     private mutating func sendRead(viewId: String, after revision: Int?, now: TimeInterval) -> Action {
         let id = makeRequestId()
-        pending = Pending(id: id, operation: .read, sentAt: now)
-        return .read(requestId: id, viewId: viewId, afterRevision: revision)
+        pending = Pending(id: id, operation: styled ? .readStyled : .read, sentAt: now)
+        return styled ? .readStyled(requestId: id, viewId: viewId, afterRevision: revision)
+            : .read(requestId: id, viewId: viewId, afterRevision: revision)
     }
 
     private mutating func leave(now: TimeInterval) -> [Action] {
+        clearHistory()
         defer {
             pending = nil
             expiresAt = nil
@@ -314,22 +374,47 @@ public struct TerminalViewController: Sendable, Equatable {
             nextReadAt = now
             return []
 
-        case .snapshot(let snapshot):
+        case .snapshot(let snapshot), .styledSnapshot(let snapshot):
+            let operation: TerminalViewOperation = if case .styledSnapshot = message { .readStyled } else { .read }
             guard WireGuards.same(snapshot.header.sessionId, sessionId),
                 case .open(let viewId, let revision) = state, WireGuards.same(snapshot.viewId, viewId),
-                answers(snapshot.requestId, .read)
+                answers(snapshot.requestId, operation)
             else { return [] }
             answered(now: now)
             if revision.map({ snapshot.revision > $0 }) ?? true {
                 screen = snapshot
                 state = .open(viewId: viewId, revision: snapshot.revision)
+                installHistoryHead(snapshot)
+            }
+            return []
+
+        case .historyPage(let page):
+            guard pageable, WireGuards.same(page.header.sessionId, sessionId),
+                  case .open(let viewId, _) = state, WireGuards.same(page.viewId, viewId),
+                  answers(page.requestId, .readHistory), page.position == pending?.position,
+                  page.expired || page.columns == screen?.columns
+            else { return [] }
+            answered(now: now, live: false)
+            if !pageWasCleared, var history, history.generation == page.position.generation {
+                // Each page ends at its issued position. Insert only before the current oldest row.
+                let older = page.lines.enumerated().map {
+                    TerminalHistoryDisplay.Row(id: page.start + $0.offset, picture: $0.element)
+                }.filter { $0.id < (history.rows.first?.id ?? page.position.before) }
+                let capacity = 120 - history.rows.count
+                history.rows.insert(contentsOf: older.suffix(capacity), at: 0)
+                history.loading = false
+                history.expired = page.expired || older.count > capacity
+                history.canReadEarlier = page.earlier && history.rows.count < 120
+                nextPage = history.canReadEarlier
+                    ? TerminalHistoryPosition(generation: history.generation, before: page.start) : nil
+                self.history = history
             }
             return []
 
         case .unchanged(let unchanged):
             guard WireGuards.same(unchanged.header.sessionId, sessionId),
                 case .open(let viewId, _) = state, WireGuards.same(unchanged.viewId, viewId),
-                answers(unchanged.requestId, .read)
+                answers(unchanged.requestId, styled ? .readStyled : .read)
             else { return [] }
             answered(now: now)
             return []
@@ -344,7 +429,7 @@ public struct TerminalViewController: Sendable, Equatable {
             self.closing = nil
             return []
 
-        case .open, .read, .close:
+        case .open, .read, .readStyled, .readHistory, .close:
             return []  // client-direction frames are never answers
         }
     }
@@ -368,14 +453,20 @@ public struct TerminalViewController: Sendable, Equatable {
         if refused.code == .busy, busyTries < Self.busyDelays.count {
             let delay = Self.busyDelays[busyTries]
             busyTries += 1
-            if refused.operation == .open { openAgainAt = now + delay } else { nextReadAt = now + delay }
+            if refused.operation == .open {
+                openAgainAt = now + delay
+            } else {
+                nextReadAt = now + delay
+                if refused.operation == .readHistory { wantsEarlier = !pageWasCleared }
+            }
             return []
         }
         // The host still holds a view whose read it was too busy for.
         let close = refused.code == .busy ? liveViewClose(now: now) : []
+        clearHistory()
         expiresAt = nil
         switch (refused.operation, refused.code) {
-        case (.read, .expired):
+        case (.read, .expired), (.readStyled, .expired), (.readHistory, .expired):
             return leaseEnded(now: now, closeFirst: false)
         case (.open, .expired):
             // A reopen that is refused as expired has nothing left to try.
@@ -389,12 +480,33 @@ public struct TerminalViewController: Sendable, Equatable {
     }
 
     /// A picture came, so this lease works: the next one may be asked for when it ends.
-    private mutating func answered(now: TimeInterval) {
-        tookReadAnswer = true
+    private mutating func answered(now: TimeInterval, live: Bool = true) {
+        tookReadAnswer = live
+        tookPageAnswer = !live
         pending = nil
         busyTries = 0
         reopensLeft = 1
         nextReadAt = now + Self.readInterval
+    }
+
+    private mutating func clearHistory() {
+        history = nil
+        nextPage = nil
+        wantsEarlier = false
+        pageWasCleared = pending?.operation == .readHistory
+    }
+
+    private mutating func installHistoryHead(_ screen: SessionTerminalSnapshot) {
+        guard pageable, let head = screen.history else { return }
+        if let history, history.viewId == screen.viewId, history.generation == head.generation {
+            if history.rows.isEmpty, !history.expired, head.before > 0 { self.history?.canReadEarlier = true }
+            return
+        }
+        let loading = history?.loading == true
+        nextPage = nil
+        wantsEarlier = loading && head.before > 0
+        history = TerminalHistoryDisplay(viewId: screen.viewId, generation: head.generation,
+                                         canReadEarlier: head.before > 0, loading: wantsEarlier)
     }
 
     private func answers(_ requestId: String, _ operation: TerminalViewOperation) -> Bool {

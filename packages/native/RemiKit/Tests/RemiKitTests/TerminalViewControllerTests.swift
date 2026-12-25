@@ -386,13 +386,53 @@ struct TerminalViewControllerTests {
         actions += c.handle(.leave, now: 40, date: Self.beforeLease)
         for action in actions {
             switch action {
+            case .readStyled, .readHistory: Issue.record("Unexpected negotiated read in legacy fixture")
             case .open, .read, .close: break
             }
         }
         #expect(!actions.isEmpty)
         #expect(TerminalViewOperation.allCases.map(\.rawValue) == [
-            "session_terminal_open", "session_terminal_read", "session_terminal_close",
+            "session_terminal_open", "session_terminal_read", "session_terminal_read_styled",
+            "session_terminal_read_history", "session_terminal_close",
         ])
+    }
+
+    @Test func historyKeepsItsPositionThroughLiveReadsAndClearsOnLoss() throws {
+        let vectors = try TerminalViewProtocolTests.vectors()
+        let styledRaw = try #require(vectors.positive.first { $0.name == "styled-wide-color" }).raw
+        let pageRaw = try #require(vectors.positive.first { $0.name == "history-page" }).raw
+        let now = Self.beforeLease
+        var c = TerminalViewController(sessionId: Self.session, styled: true, history: true,
+                                       makeRequestId: { Self.fixedRequest })
+        _ = c.handle(.open, now: 0, date: now)
+        _ = c.handle(.message(try Self.frame("session_terminal_opened")), now: 0, date: now)
+        #expect(c.handle(.tick, now: 0, date: now) ==
+            [.readStyled(requestId: Self.fixedRequest, viewId: Self.view, afterRevision: nil)])
+        _ = c.handle(.message(try TerminalViewMessage.decode(styledRaw)), now: 0, date: now)
+        #expect(c.history?.canReadEarlier == true)
+        _ = c.handle(.readEarlier, now: 0.1, date: now)
+        #expect(c.handle(.tick, now: 0.5, date: now).isEmpty)
+        #expect(c.handle(.tick, now: 1, date: now) == [.readHistory(
+            requestId: Self.fixedRequest, viewId: Self.view, position: .init(generation: 2, before: 9))])
+        let otherView = pageRaw.replacingOccurrences(of: Self.view, with: "AAAAAAAAAAAAAAAAAAAAAA")
+        _ = c.handle(.message(try TerminalViewMessage.decode(otherView)), now: 1, date: now)
+        #expect(c.history?.rows.isEmpty == true)
+        let page = try TerminalViewMessage.decode(pageRaw)
+        _ = c.handle(.message(page), now: 1, date: now)
+        #expect(c.history?.rows.map(\.id) == [8])
+        #expect(!c.tookReadAnswer)
+        _ = c.handle(.message(page), now: 1, date: now)
+        #expect(c.history?.rows.map(\.id) == [8])
+        _ = c.handle(.tick, now: 2, date: now)
+        let changed = styledRaw.replacingOccurrences(of: "\"revision\":1", with: "\"revision\":2")
+            .replacingOccurrences(of: "\"before\":9", with: "\"before\":11")
+        _ = c.handle(.message(try TerminalViewMessage.decode(changed)), now: 2, date: now)
+        #expect(c.history?.rows.map(\.id) == [8])
+        #expect(c.tookReadAnswer)
+        _ = c.handle(.backToLive, now: 2, date: now)
+        #expect(c.history?.rows.isEmpty == true && c.history?.canReadEarlier == true)
+        c.markDisconnected()
+        #expect(c.history == nil)
     }
 
     @Test func defaultRequestIdsAreLowercaseVersion4() {

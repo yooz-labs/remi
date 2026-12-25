@@ -10,8 +10,8 @@ struct TerminalViewProtocolTests {
 
     @Test func corpusIsTheExpectedSize() throws {
         let v = try Self.vectors()
-        #expect(v.positive.count == 11)
-        #expect(v.negative.count == 37)
+        #expect(v.positive.count == 15)
+        #expect(v.negative.count == 43)
     }
 
     @Test func everyPositiveVectorDecodesToItsExpectedFrame() throws {
@@ -168,7 +168,7 @@ struct TerminalViewProtocolTests {
                 _ = try TerminalViewMessage.decode(refused(operation.rawValue, code.rawValue))
             }
         }
-        #expect(TerminalViewRefusalCode.allCases.count == 6 && TerminalViewOperation.allCases.count == 3)
+        #expect(TerminalViewRefusalCode.allCases.count == 6 && TerminalViewOperation.allCases.count == 5)
         expectShapeRefusal { try TerminalViewMessage.decode(refused("session_terminal_open", "Busy")) }
         expectShapeRefusal { try TerminalViewMessage.decode(refused("session_terminal_opened", "busy")) }
     }

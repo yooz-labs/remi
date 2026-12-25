@@ -6,24 +6,35 @@ import UIKit
 import AppKit
 #endif
 
-/// A read-only, monochrome picture of a terminal screen (ADR 0046, #1639).
+/// A read-only picture of a terminal screen (ADR 0046, #1639).
 ///
 /// - The text is 13 points, and down to 11 when that makes every column fit. Beyond that the screen
 ///   scrolls sideways; a row is never wrapped. Blank rows at the end are left out.
 /// - Text is escaped for display. "Copy screen" in the context menu copies the whole screen as text;
 ///   selecting is for a word, because a row with a wide character or the cursor is drawn by cells.
-/// - The cursor is a filled block, so it never depends on color. There are no colors and no input.
+/// - Styled rows use host cell positions. The cursor is a filled block.
 /// - VoiceOver has one element for it, with its last line; its "Read the screen" action says all lines.
 /// - It draws exactly the screen it is given. `RemiTerminalPaneView` decides when, and hides it.
 public struct RemiTerminalScreenView: View {
     let presentation: RemiTerminalScreenPresentation
+    let history: TerminalHistoryDisplay?
+    let historyIntent: (Bool) -> Void
+
+    private enum ScrollTarget: Hashable {
+        case history(Int)
+        case screen(Int)
+        case live
+    }
 
     @ScaledMetric(relativeTo: .body) private var preferredSize: CGFloat = 13
     @ScaledMetric(relativeTo: .body) private var minimumSize: CGFloat = 11
     @State private var width: CGFloat = 0
 
-    public init(snapshot: SessionTerminalSnapshot) {
+    public init(snapshot: SessionTerminalSnapshot, history: TerminalHistoryDisplay? = nil,
+                historyIntent: @escaping (Bool) -> Void = { _ in }) {
         presentation = RemiTerminalScreenPresentation(snapshot)
+        self.history = history
+        self.historyIntent = historyIntent
     }
 
     /// The largest size at which `columns` fit in `width`, within the two bounds.
@@ -84,23 +95,70 @@ public struct RemiTerminalScreenView: View {
     private var font: Font { .system(size: fontSize, design: .monospaced) }
 
     public var body: some View {
-        ScrollView([.horizontal, .vertical]) {
+        ScrollViewReader { scroll in
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(presentation.shownRows) { row in
-                    rowView(row).frame(height: rowHeight, alignment: .leading)
+                if history?.rows.isEmpty == false {
+                    Button("Back to live") {
+                        scroll.scrollTo(ScrollTarget.live, anchor: .bottomLeading)
+                        historyIntent(false)
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, Self.margin)
+                }
+                ScrollView([.horizontal, .vertical]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        historyControls
+                        ForEach(history?.rows ?? []) { row in
+                            styledRow(row.picture.cells, cursor: nil)
+                                .id(ScrollTarget.history(row.id))
+                        }
+                        liveScreen
+                        Color.clear.frame(height: 1).id(ScrollTarget.live).accessibilityHidden(true)
+                    }
+                    .frame(minWidth: cellWidth * CGFloat(presentation.columns), alignment: .leading)
+                    .padding(.horizontal, Self.margin)
+                    .padding(.bottom, RemiTheme.Spacing.xs)
+                    .textSelection(.enabled)
+                }
+                .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
+                .defaultScrollAnchor(.topLeading, for: .alignment)
+                .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
+                .onChange(of: history?.rows.first?.id) { previous, first in
+                    if first != nil, let anchor = previous ?? first {
+                        scroll.scrollTo(ScrollTarget.history(anchor), anchor: .topLeading)
+                    }
+                }
+                .onChange(of: history?.generation) { _, _ in
+                    scroll.scrollTo(ScrollTarget.live, anchor: .bottomLeading)
+                }
+                .onChange(of: history?.viewId) { _, _ in
+                    scroll.scrollTo(ScrollTarget.live, anchor: .bottomLeading)
                 }
             }
-            .frame(minWidth: cellWidth * CGFloat(presentation.columns), alignment: .leading)
-            .padding(.horizontal, Self.margin)
-            .padding(.bottom, RemiTheme.Spacing.xs)
-            .textSelection(.enabled)
         }
-        .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
-        // A short screen starts at the top. A long one shows its end, where the agent writes.
-        .defaultScrollAnchor(.topLeading, for: .alignment)
-        .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
-        .defaultScrollAnchor(.bottomLeading, for: .sizeChanges)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
+    }
+
+    @ViewBuilder
+    private var historyControls: some View {
+        if let history {
+            if history.loading {
+                ProgressView().controlSize(.small).accessibilityLabel("Loading earlier lines")
+            } else if history.canReadEarlier {
+                Button("Earlier lines") { historyIntent(true) }.buttonStyle(.borderless)
+            }
+            if history.expired {
+                Text("Earlier lines are no longer available").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var liveScreen: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(presentation.shownRows) { row in
+                rowView(row).frame(height: rowHeight, alignment: .leading).id(ScrollTarget.screen(row.id))
+            }
+        }
         .contextMenu {
             Button("Copy screen", systemImage: "doc.on.doc") { RemiClipboard.copy(presentation.plainText) }
         }
@@ -115,7 +173,9 @@ public struct RemiTerminalScreenView: View {
 
     @ViewBuilder
     private func rowView(_ row: RemiTerminalScreenPresentation.Row) -> some View {
-        if row.isUniformWidth && row.cursorColumn == nil {
+        if let styled = row.styledCells {
+            styledRow(styled, cursor: row.cursorColumn)
+        } else if row.isUniformWidth && row.cursorColumn == nil {
             Text(row.text.isEmpty ? " " : row.text)
                 .font(font)
                 .lineLimit(1)
@@ -133,6 +193,67 @@ public struct RemiTerminalScreenView: View {
                 }
             }
         }
+    }
+
+    /// Draw the cell's full background and clip to exactly the columns it owns.
+    private func styledRow(_ cells: [TerminalPictureCell], cursor: Int?) -> some View {
+        Canvas { context, _ in
+            var column = 0
+            for cell in cells {
+                let end = column + cell.width
+                let isCursor = cursor.map { (column..<end).contains($0) } ?? false
+                let rect = CGRect(x: CGFloat(column) * cellWidth, y: 0,
+                                  width: CGFloat(cell.width) * cellWidth, height: rowHeight)
+                let fg = Self.color(cell.foreground) ?? .primary
+                let bg = Self.color(cell.background) ?? defaultBackground
+                if cell.background != 0 || cell.inverse || isCursor {
+                    context.fill(Path(rect), with: .color(isCursor ? .primary : cell.inverse ? fg : bg))
+                }
+                if cell.text != " " {
+                    var glyph = context
+                    glyph.clip(to: Path(rect))
+                    let color = isCursor ? defaultBackground : cell.inverse ? bg : fg
+                    glyph.draw(Text(verbatim: RemiDisplayText.escape(cell.text)).font(font).foregroundColor(color),
+                               at: CGPoint(x: rect.minX, y: rect.midY), anchor: .leading)
+                }
+                column = end
+            }
+        }
+        .frame(width: cellWidth * CGFloat(presentation.columns), height: rowHeight)
+        .accessibilityLabel(cells.map(\.text).joined())
+    }
+
+    private var defaultBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .systemBackground)
+        #elseif canImport(AppKit)
+        Color(nsColor: .textBackgroundColor)
+        #endif
+    }
+
+    private static let ansiColors: [Int] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
+        0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ]
+
+    private static func color(_ encoded: Int) -> Color? {
+        guard encoded > 0 else { return nil }
+        let index = encoded - 1
+        let rgb: Int
+        switch index {
+        case 0..<16:
+            rgb = ansiColors[index]
+        case 16..<232:
+            let cube = [0, 95, 135, 175, 215, 255]
+            let color = index - 16
+            rgb = cube[color / 36] << 16 | cube[(color / 6) % 6] << 8 | cube[color % 6]
+        case 232..<256:
+            rgb = (8 + 10 * (index - 232)) * 0x010101
+        default:
+            rgb = index - 256
+        }
+        return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
     }
 
     private func cellView(_ cell: RemiTerminalCell, isCursor: Bool) -> some View {
