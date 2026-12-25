@@ -204,13 +204,19 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
         seq: 1,
         outcome: 'cleared',
       };
+      let sent = 0;
       if (fixture.relay) {
         const peers = Reflect.get(fixture.relay, 'peers') as Map<UUID, unknown>;
-        for (const id of peers.keys()) fixture.relay.sendRaw(id, result);
+        for (const id of peers.keys()) {
+          if (fixture.relay.sendRaw(id, result)) sent += 1;
+        }
       } else {
-        for (const { id } of child.adapter.directConnections()) child.adapter.sendRaw(id, result);
+        for (const { id } of child.adapter.directConnections()) {
+          if (child.adapter.sendRaw(id, result)) sent += 1;
+        }
       }
-      return;
+      if (sent === 0) throw new Error('push-clear-result: no peer accepted the frame');
+      return { sent };
     }
     case 'no-input':
       return repeatAck(child, (ack) => ({

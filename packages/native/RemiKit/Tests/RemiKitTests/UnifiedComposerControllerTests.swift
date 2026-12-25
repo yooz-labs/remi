@@ -183,6 +183,7 @@ import Testing
         answer: RemiConnection.ChatSendResult = .handedOff
     ) -> ComposerClearOutcome? {
         controller.clear(sessionID: sessionID ?? session, attachmentID: attachmentID, binding: binding, timeout: timeout) { submission in
+            if answer == .handedOff || answer == .uncertain { _ = submission.permit.claim() }
             await MainActor.run { log.sent.append(submission.request) }
             return answer
         } settled: { outcome, disconnected in
@@ -263,39 +264,52 @@ import Testing
         controller.receiveClear(try clearResult(.cleared, to: request, session: UUID().uuidString.lowercased()), socket: controller.socket)
         controller.receiveClear(try clearResult(.cleared, to: request, sequence: 2), socket: controller.socket)
         controller.receiveClear(try clearResult(.cleared, to: request, requestID: UUID().uuidString.lowercased()), socket: controller.socket)
-        #expect(clearLog.settled.isEmpty && controller.isClearing)
+        #expect(clearLog.settled.isEmpty && controller.isClearing(sessionID: session))
 
         controller.receiveClear(try clearResult(.cleared, to: request), socket: controller.socket)
-        #expect(clearLog.settled.count == 1 && clearLog.settled[0].0 == .cleared && !controller.isClearing)
+        #expect(clearLog.settled.count == 1 && clearLog.settled[0].0 == .cleared && !controller.isClearing(sessionID: session))
     }
 
-    @Test func clearBlocksConcurrentClearAndSubmitWithoutBlockingAfterUncertain() async throws {
+    @Test func clearExcludesOnlyItsOwnSessionWithoutBlockingSiblingsOrAfterUncertain() async throws {
         let controller = UnifiedComposerController(socket: UUID()), sendLog = Log(), clearLog = ClearLog()
+        let otherSession = UUID().uuidString.lowercased()
         #expect(startClear(on: controller, clearLog) == nil)
         try await until { clearLog.sent.count == 1 }
-        // Two quick clear requests or a send while clearing are refused without sending.
+        // Two quick clear requests or a send on the same session while clearing are refused without sending.
         #expect(startClear(on: controller, clearLog) == .refused(.busy))
-        #expect(submit("blocked while clearing", on: controller, sendLog) == .stillSending)
+        #expect(submit("blocked on clearing session", on: controller, sendLog) == .refused(.busy))
         #expect(clearLog.sent.count == 1 && sendLog.sent.isEmpty)
 
-        // Lost socket settles the clear as uncertain without locking out future explicit actions on a new socket.
+        // Another session on the same controller can both submit and clear while the first session clears.
+        #expect(startClear(on: controller, clearLog, sessionID: otherSession) == nil)
+        try await until { clearLog.sent.count == 2 }
+        controller.receiveClear(try clearResult(.cleared, to: clearLog.sent[1], session: otherSession), socket: controller.socket)
+        #expect(controller.submit("sibling sends freely", sessionID: otherSession, binding: binding, timeout: .seconds(5)) { request in
+            sendLog.sent.append(request)
+            return true
+        } send: { _ in .handedOff } settled: { sendLog.settled.append($0) } == nil)
+        #expect(sendLog.sent.count == 1)
+        controller.receive(try result(.accepted(.started, turnID: "t"), to: sendLog.sent[0], session: otherSession), socket: controller.socket)
+
+        // Lost socket settles the handed-over clear as uncertain without locking out future explicit actions on a new socket.
         controller.transportLost()
-        #expect(clearLog.settled.count == 1 && clearLog.settled[0].0 == .uncertain && clearLog.settled[0].1 == true)
+        #expect(clearLog.settled.count == 2 && clearLog.settled[1].0 == .uncertain && clearLog.settled[1].1 == true)
         #expect(controller.block == nil)
 
-        // Timeout settles as uncertain and does not block the socket once the send call has returned.
+        // Timeout after hand-over settles as uncertain and does not block the socket.
         let timed = UnifiedComposerController(socket: UUID()), timedLog = ClearLog()
         #expect(startClear(on: timed, timedLog, timeout: .milliseconds(60)) == nil)
         try await until { !timedLog.settled.isEmpty }
         #expect(timedLog.settled[0].0 == .uncertain && timedLog.settled[0].1 == false)
         #expect(timed.block == nil)
         #expect(submit("explicit send after uncertain clear", on: timed, sendLog) == nil)
-        #expect(sendLog.sent.count == 1)
-        // While a send is open, a clear is refused with busy.
+        #expect(sendLog.sent.count == 2)
+        // While a send of this session is open, its own clear is refused, while another session can still clear.
         #expect(startClear(on: timed, timedLog) == .refused(.busy))
+        #expect(startClear(on: timed, timedLog, sessionID: otherSession) == nil)
     }
 
-    @Test func clearRollsBackSequenceOnNotInvokedAndWaitsForDrainingSendAfterTimeout() async throws {
+    @Test func clearClaimsPermitAtTimeoutAndAttachmentChange() async throws {
         // 1. Not handed to the socket before timeout: sequence rolls back and outcome is unavailable.
         let beforeTimeout = UnifiedComposerController(socket: UUID()), beforeLog = ClearLog()
         let attachmentID = UUID()
@@ -322,30 +336,90 @@ import Testing
         try await until { beforeLog.sent.count == 3 }
         #expect(beforeLog.sent.map(\.sequence) == [1, 1, 2])
 
-        // 2. Queued send held past timeout: person sees uncertain at timeout, next clear waits until
-        // the send returns, and a .notInvoked return rolls back sequence 1 instead of stranding it.
-        @MainActor final class Hold { var resume: CheckedContinuation<RemiConnection.ChatSendResult, Never>? }
-        let controller = UnifiedComposerController(socket: UUID()), log = ClearLog(), hold = Hold()
-        #expect(controller.clear(sessionID: session, attachmentID: attachmentID, binding: binding, timeout: .milliseconds(60)) { submission in
-            await MainActor.run { log.sent.append(submission.request) }
+        // 2. Queued send held past timeout BEFORE permit is claimed: controller claims the permit at timeout,
+        // settles unavailable, rolls back sequence 1, and lets the next clear start immediately with seq 1.
+        @MainActor final class Hold {
+            var resume: CheckedContinuation<RemiConnection.ChatSendResult, Never>?
+            var lateClaim: Bool?
+        }
+        let unclaimed = UnifiedComposerController(socket: UUID()), unclaimedLog = ClearLog(), hold1 = Hold()
+        #expect(unclaimed.clear(sessionID: session, attachmentID: attachmentID, binding: binding, timeout: .milliseconds(60)) { submission in
+            await MainActor.run { unclaimedLog.sent.append(submission.request) }
+            let result = await withCheckedContinuation { continuation in
+                Task { @MainActor in hold1.resume = continuation }
+            }
+            let claimed = submission.permit.claim()
+            await MainActor.run { hold1.lateClaim = claimed }
+            return result
+        } settled: { outcome, disconnected in
+            unclaimedLog.settled.append((outcome, disconnected))
+        } == nil)
+        try await until { hold1.resume != nil && unclaimedLog.settled.count == 1 }
+        #expect(unclaimedLog.settled[0].0 == .refused(.unavailable) && unclaimedLog.settled[0].1 == false)
+        #expect(!unclaimed.isClearing(sessionID: session))
+        // Next clear starts immediately without waiting for the old send call and reuses sequence 1.
+        #expect(startClear(on: unclaimed, unclaimedLog) == nil)
+        try await until { unclaimedLog.sent.count == 2 }
+        #expect(unclaimedLog.sent.map(\.sequence) == [1, 1])
+        // When the old send resumes, its permit is already gone and nothing changes for the active clear.
+        hold1.resume?.resume(returning: .notInvoked)
+        hold1.resume = nil
+        try await until { hold1.lateClaim != nil }
+        #expect(hold1.lateClaim == false)
+        #expect(unclaimed.isClearing(sessionID: session))
+
+        // 3. Queued send held past timeout AFTER permit was already claimed: frame was handed over,
+        // so timeout settles uncertain, keeps sequence 1 used, and the next clear starts at once with seq 2.
+        let claimed = UnifiedComposerController(socket: UUID()), claimedLog = ClearLog(), hold2 = Hold()
+        let startedClaimed = claimed.clear(sessionID: session, attachmentID: attachmentID, binding: binding, timeout: .milliseconds(60)) { submission in
+            let tookPermit = submission.permit.claim()
+            await MainActor.run {
+                hold2.lateClaim = tookPermit
+                claimedLog.sent.append(submission.request)
+            }
             return await withCheckedContinuation { continuation in
-                Task { @MainActor in hold.resume = continuation }
+                Task { @MainActor in hold2.resume = continuation }
             }
         } settled: { outcome, disconnected in
-            log.settled.append((outcome, disconnected))
+            claimedLog.settled.append((outcome, disconnected))
+        }
+        #expect(startedClaimed == nil)
+        try await until { hold2.resume != nil && claimedLog.settled.count == 1 }
+        #expect(hold2.lateClaim == true)
+        #expect(claimedLog.settled[0].0 == .uncertain && claimedLog.settled[0].1 == false)
+        #expect(startClear(on: claimed, claimedLog) == nil)
+        try await until { claimedLog.sent.count == 2 }
+        #expect(claimedLog.sent.map(\.sequence) == [1, 2])
+        hold2.resume?.resume(returning: .handedOff)
+        hold2.resume = nil
+
+        // 4. Attachment change before vs after permit claim follows the exact same permit rule.
+        let replaced = UnifiedComposerController(socket: UUID()), replacedLog = ClearLog(), hold3 = Hold()
+        #expect(replaced.clear(sessionID: session, attachmentID: attachmentID, binding: binding, timeout: .seconds(5)) { submission in
+            await MainActor.run { replacedLog.sent.append(submission.request) }
+            let result = await withCheckedContinuation { continuation in
+                Task { @MainActor in hold3.resume = continuation }
+            }
+            let claimed = submission.permit.claim()
+            await MainActor.run { hold3.lateClaim = claimed }
+            return result
+        } settled: { outcome, disconnected in
+            replacedLog.settled.append((outcome, disconnected))
         } == nil)
-        try await until { hold.resume != nil && log.settled.count == 1 }
-        #expect(log.settled[0].0 == .uncertain && log.settled[0].1 == false)
-        // While the previous send has not come back, another clear or submit is refused.
-        #expect(startClear(on: controller, log) == .refused(.busy))
-        #expect(submit("blocked while draining", on: controller, Log()) == .stillSending)
-        // When the queued send returns .notInvoked, sequence 1 is free again and the next clear uses 1.
-        hold.resume?.resume(returning: .notInvoked)
-        hold.resume = nil
-        try await until { !controller.isClearing }
-        #expect(startClear(on: controller, log) == nil)
-        try await until { log.sent.count == 2 }
-        #expect(log.sent.map(\.sequence) == [1, 1])
+        try await until { hold3.resume != nil }
+        replaced.disconnectClear(sessionID: session)
+        #expect(replacedLog.settled.count == 1)
+        #expect(replacedLog.settled[0].0 == .refused(.unavailable) && replacedLog.settled[0].1 == false)
+        hold3.resume?.resume(returning: .notInvoked)
+        hold3.resume = nil
+        try await until { hold3.lateClaim == false }
+        // Next clear reuses sequence 1; once its permit is claimed, disconnectClear settles uncertain + disconnected.
+        #expect(startClear(on: replaced, replacedLog) == nil)
+        try await until { replacedLog.sent.count == 2 }
+        #expect(replacedLog.sent.map(\.sequence) == [1, 1])
+        replaced.disconnectClear(sessionID: session)
+        #expect(replacedLog.settled.count == 2)
+        #expect(replacedLog.settled[1].0 == .uncertain && replacedLog.settled[1].1 == true)
     }
 
     @Test func clearPresentationDisablesSendOnlyWhileWaitingAndReplacesRefusalSentence() {

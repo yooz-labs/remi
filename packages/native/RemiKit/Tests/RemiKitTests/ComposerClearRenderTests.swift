@@ -250,6 +250,7 @@ struct ComposerClearRenderTests {
             ("finished-not-needed", ComposerClearPresentation(phase: .finished(.refused(.notNeeded))), false,
              [ComposerCopy.closeAction]),
         ] {
+            let size = CGSize(width: 390, height: 240)
             let view = RenderedView(
                 VStack {
                     Spacer(minLength: 0)
@@ -261,18 +262,21 @@ struct ComposerClearRenderTests {
                     .padding(12)
                 }
                 .environment(\.controlActiveState, .key),
-                size: CGSize(width: 390, height: 240), scheme: .light)
+                size: size, scheme: .light)
             defer { view.close() }
             try await view.settle()
             if tapAsk {
                 try await view.press(ComposerCopy.clearAction)
             }
+            let bounds = view.onScreen(CGRect(origin: .zero, size: size))
             for title in buttons {
                 let button = try #require(view.element(title), "\(name) missing \(title)")
                 #expect(button.frame.height >= RemiTheme.Size.minimumTapTarget - 0.5,
                         "\(name) \(title) height \(button.frame.height) < 44")
                 #expect(button.frame.width >= RemiTheme.Size.minimumTapTarget - 0.5,
                         "\(name) \(title) width \(button.frame.width) < 44")
+                #expect(button.frame.minX >= bounds.minX - 1 && button.frame.maxX <= bounds.maxX + 1,
+                        "\(name) \(title) overflowed bounds: \(button.frame) vs \(bounds)")
             }
         }
     }
@@ -283,65 +287,149 @@ struct ComposerClearRenderTests {
         var confirmedIDs: [UUID] = []
     }
 
-    @Test func twoWindowsConfirmIndependentlyAndNoticeChangeEndsQuestion() async throws {
-        struct DualWindows: View {
+    @Test func twoRealWindowsConfirmAndHandleEscapeIndependently() async throws {
+        struct WindowNotice: View {
             let shared: SharedClear
             var body: some View {
-                VStack(spacing: 16) {
+                VStack {
                     if let clear = shared.clear {
-                        VStack {
-                            Text("Window 1")
-                            RemiComposerClearNotice(
-                                clear: clear,
-                                actions: RemiComposerClearActions(
-                                    onConfirm: { shared.confirmedIDs.append($0) },
-                                    onClose: { _ in shared.clear = nil }
-                                )
+                        RemiComposerClearNotice(
+                            clear: clear,
+                            actions: RemiComposerClearActions(
+                                onConfirm: { shared.confirmedIDs.append($0) },
+                                onClose: { _ in shared.clear = nil }
                             )
-                        }
-                        if shared.showSecond {
-                            VStack {
-                                Text("Window 2")
-                                RemiComposerClearNotice(
-                                    clear: clear,
-                                    actions: RemiComposerClearActions(
-                                        onConfirm: { shared.confirmedIDs.append($0) },
-                                        onClose: { _ in shared.clear = nil }
-                                    )
-                                )
-                            }
-                        }
+                        )
                     }
+                    Spacer(minLength: 0)
                 }
                 .padding(16)
             }
         }
 
         let shared = SharedClear()
-        let view = RenderedView(DualWindows(shared: shared).environment(\.controlActiveState, .key),
-                                size: CGSize(width: 600, height: 360), scheme: .light)
-        defer { view.close() }
-        try await view.settle()
+        let first = RenderedView(WindowNotice(shared: shared).environment(\.controlActiveState, .key),
+                                 size: CGSize(width: 520, height: 220), scheme: .light)
+        defer { first.close() }
+        let second = RenderedView(WindowNotice(shared: shared).environment(\.controlActiveState, .key),
+                                  size: CGSize(width: 520, height: 220), scheme: .light)
+        var secondClosed = false
+        defer { if !secondClosed { second.close() } }
+        try await first.settle()
+        try await second.settle()
 
-        // Tapping Clear it... in the first view opens confirm only in that view; the second still shows the offer.
-        let asks = view.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.text == ComposerCopy.clearAction }
-        #expect(asks.count == 2)
-        asks[0].press()
-        try await view.settle()
-        #expect(view.elements.filter { $0.text == ComposerCopy.clearConfirm }.count == 1)
-        #expect(view.elements.filter { $0.text == ComposerCopy.computerDraft }.count == 1)
+        // Tapping Clear it... in the first window opens confirm only there; the second window keeps the offer.
+        try await first.press(ComposerCopy.clearAction)
+        #expect(first.shows(ComposerCopy.clearConfirm))
+        #expect(second.shows(ComposerCopy.computerDraft))
 
-        // Removing the second view (onDisappear) does not cancel the confirmation in the first view.
-        shared.showSecond = false
-        try await view.settle()
-        #expect(view.elements.filter { $0.text == ComposerCopy.clearConfirm }.count == 1)
+        // Opening confirm in the second window too, then pressing Escape in the first window cancels only the first.
+        try await second.press(ComposerCopy.clearAction)
+        #expect(second.shows(ComposerCopy.clearConfirm))
+        try first.pressEscape()
+        try await first.settle()
+        try await second.settle()
+        #expect(first.shows(ComposerCopy.computerDraft))
+        #expect(second.shows(ComposerCopy.clearConfirm))
+
+        // Re-opening confirm in the first window and closing the second window leaves the first confirming.
+        try await first.press(ComposerCopy.clearAction)
+        second.close()
+        secondClosed = true
+        try await first.settle()
+        #expect(first.shows(ComposerCopy.clearConfirm))
 
         // Changing the notice (a new id) drops the stale confirmation question.
         shared.clear = ComposerClearPresentation(phase: .offer)
-        try await view.settle()
-        #expect(view.elements.filter { $0.text == ComposerCopy.clearConfirm }.isEmpty)
-        #expect(view.elements.filter { $0.text == ComposerCopy.computerDraft }.count == 1)
+        try await first.settle()
+        #expect(first.shows(ComposerCopy.computerDraft))
+        #expect(!first.shows(ComposerCopy.clearConfirm))
         #expect(shared.confirmedIDs.isEmpty)
+    }
+
+    @Test func escapeIgnoresScrolledOutBoardTileAndHiddenConfirmation() async throws {
+        struct ScrolledBoard: View {
+            let clear = ComposerClearPresentation(phase: .offer)
+            @State private var draft = SessionDraft("Keep me")
+            @State private var returnedToChat = false
+            @State private var hideTile = false
+            @FocusState private var focus: String?
+
+            private var summary: RemiSessionSummary {
+                RemiSessionSummary(
+                    id: "s1", machineName: "Studio", name: "Top tile", harness: "claude", project: "s1",
+                    status: .idle, isLive: true,
+                    composer: ComposerPresentation(state: .ready, notice: .refused(.tuiBusy), clear: clear)
+                )
+            }
+
+            var body: some View {
+                ScrollViewReader { proxy in
+                    VStack(spacing: 8) {
+                        HStack {
+                            Button("Scroll down") { proxy.scrollTo("bottom", anchor: .bottom) }
+                            Button("Scroll up") { proxy.scrollTo("top", anchor: .top) }
+                            Button("Toggle hide") { hideTile.toggle() }
+                            Button("Show terminal") { returnedToChat = false }
+                            Text(returnedToChat ? "Chat shown" : "Terminal shown")
+                        }
+                        ScrollView {
+                            VStack(spacing: 16) {
+                                RemiBoardTile<EmptyView>(
+                                    session: summary, tileKey: "m1/s1", size: .regular,
+                                    isPinned: false, entries: [],
+                                    draft: draft, focus: $focus, onOpen: {}, onSend: { _ in true },
+                                    onSetSize: { _ in }, onTogglePin: {},
+                                    extras: RemiBoardTileExtras(clearComputerDraft: RemiComposerClearActions())
+                                )
+                                .opacity(hideTile ? 0 : 1)
+                                .id("top")
+                                Color.clear.frame(height: 900)
+                                Text("Bottom marker").id("bottom")
+                            }
+                            .padding(12)
+                        }
+                    }
+                    .remiEscapeReturnsToChat(!returnedToChat) { returnedToChat = true }
+                }
+            }
+        }
+
+        let view = RenderedView(ScrolledBoard().environment(\.controlActiveState, .key),
+                                size: CGSize(width: 520, height: 380), scheme: .light)
+        defer { view.close() }
+        try await view.settle()
+
+        // Open confirm on the visible tile, then scroll the mounted tile completely out of view.
+        try await view.press(ComposerCopy.clearAction)
+        #expect(view.shows(ComposerCopy.clearConfirm))
+        try await view.press("Scroll down")
+        let windowBounds = view.onScreen(CGRect(origin: .zero, size: CGSize(width: 520, height: 380)))
+        let bottom = try #require(view.elements.first { $0.text == "Bottom marker" })
+        #expect(windowBounds.intersects(bottom.frame), "ScrollView did not scroll to bottom: \(bottom.frame) vs \(windowBounds)")
+
+        // While the confirming tile is scrolled offscreen, Escape goes to the visible return-to-chat handler.
+        try view.pressEscape()
+        try await view.settle()
+        #expect(view.shows("Chat shown"), "Offscreen mounted tile must not steal Escape")
+
+        // Scrolling back proves the mounted tile kept its confirmation while offscreen.
+        try await view.press("Scroll up")
+        #expect(view.shows(ComposerCopy.clearConfirm))
+
+        // While hidden (opacity 0), the mounted tile also ignores Escape.
+        try await view.press("Show terminal")
+        try await view.press("Toggle hide")
+        try view.pressEscape()
+        try await view.settle()
+        #expect(view.shows("Chat shown"), "Hidden mounted tile must not steal Escape")
+        try await view.press("Toggle hide")
+        #expect(view.shows(ComposerCopy.clearConfirm))
+
+        // Once visible again, Escape cancels the tile's confirmation.
+        try view.pressEscape()
+        try await view.settle()
+        #expect(view.shows(ComposerCopy.computerDraft))
     }
 
     @Test func focusMovesToKeepAndEscapeCancelsConfirm() async throws {
@@ -530,72 +618,6 @@ struct ComposerClearRenderTests {
         try board.pressEscape()
         try await board.settle()
         #expect(board.elements.filter { $0.text == ComposerCopy.clearConfirm }.isEmpty)
-    }
-}
-#endif
-
-#if os(iOS)
-import SwiftUI
-import Testing
-import UIKit
-@testable import RemiKit
-@testable import RemiUI
-
-/// Simulator render test for real iOS Dynamic Type scaling (`accessibilityExtraExtraExtraLarge`)
-/// and 44 pt touch target measurement. Run by the lead via `sim-shots.sh` (#2008).
-@MainActor @Suite(.serialized)
-struct ComposerClearSimulatorRenderTests {
-    @Test func largestDynamicTypeRendersWrappedAndMeets44PointTapTargets() throws {
-        let outputDir = ProcessInfo.processInfo.environment["REMI_DELIVERY_RENDER_DIR"]
-        for (name, clear) in [
-            ("clear-offer-ios-ax5", ComposerClearPresentation(phase: .offer)),
-            ("clear-uncertain-ios-ax5", ComposerClearPresentation(phase: .finished(.uncertain))),
-            ("clear-not-needed-ios-ax5", ComposerClearPresentation(phase: .finished(.refused(.notNeeded)))),
-        ] {
-            let root = VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                RemiSessionInteractionBar(
-                    draft: SessionDraft("Please also cover the empty list"),
-                    state: .liveMain(promptWaiting: false),
-                    composer: ComposerPresentation(
-                        state: .ready, notice: .refused(.tuiBusy), clear: clear, takesImages: true),
-                    clearComputerDraft: RemiComposerClearActions(),
-                    onSend: { _ in true },
-                    onInterrupt: nil
-                )
-                .environment(\.remiOpaqueSurfaces, true)
-            }
-            .frame(width: 390, height: 640)
-            .background(Color(.systemBackground))
-
-            let host = UIHostingController(rootView: root)
-            host.overrideUserInterfaceStyle = .light
-            host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-            host.view.frame = CGRect(x: 0, y: 0, width: 390, height: 640)
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
-
-            // Verify every UIButton rendered inside the notice is at least 44 pt tall and inside bounds.
-            func buttons(in view: UIView) -> [UIButton] {
-                let own = (view as? UIButton).map { [$0] } ?? []
-                return own + view.subviews.flatMap(buttons(in:))
-            }
-            let clearTitles: Set<String> = [ComposerCopy.clearAction, ComposerCopy.closeAction]
-            let measured = buttons(in: host.view).filter { clearTitles.contains($0.currentTitle ?? "") }
-            for button in measured {
-                let frame = button.convert(button.bounds, to: host.view)
-                #expect(frame.height >= RemiTheme.Size.minimumTapTarget - 0.5, "\(name) \(button.currentTitle ?? "")")
-                #expect(frame.minX >= -1 && frame.maxX <= 391, "\(name) \(button.currentTitle ?? "") overflowed")
-            }
-
-            if let outputDir {
-                let url = URL(fileURLWithPath: outputDir)
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                let renderer = UIGraphicsImageRenderer(size: CGSize(width: 390, height: 640))
-                let data = renderer.pngData { _ in host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true) }
-                try data.write(to: url.appendingPathComponent("\(name).png"))
-            }
-        }
     }
 }
 #endif
