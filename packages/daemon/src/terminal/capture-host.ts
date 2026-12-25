@@ -1,8 +1,13 @@
 /** Launch-time read-only capture (#1620). No wire authority, PTY input or replay sink. */
 import { realpathSync } from 'node:fs';
+import type {
+  TerminalHistoryPosition,
+  TerminalPictureRow,
+  TerminalUnavailable,
+} from '@remi/shared';
 import type { PTYObservation, PTYSession } from '../pty/pty-session.ts';
 import { TerminalReservationError, TerminalReservations } from './reservations.ts';
-import { BoundedScreen, SCREEN_LIMITS, type ScreenSnapshot } from './screen.ts';
+import { BoundedScreen, type HistoryPage, SCREEN_LIMITS, type ScreenSnapshot } from './screen.ts';
 
 // Native PTY reads can fragment a 32 KiB redraw into many 1 KiB callbacks.
 // Coalesce into one owned bounded operation, without raising the primitive's limits.
@@ -11,6 +16,9 @@ const INGRESS_BATCH_BYTES = 16 * 1024;
 export interface BorrowedTerminalFrame {
   readonly revision: number;
   readonly snapshot: ScreenSnapshot;
+  picture(): readonly TerminalPictureRow[] | null;
+  historyPosition(): TerminalHistoryPosition;
+  page(position: TerminalHistoryPosition): HistoryPage | null;
   /** Drop the frame/projection before releasing its accounting slot. */
   release(): void;
   /** Drop JS content but retain its accounting when native disposal is unprovable. */
@@ -43,6 +51,7 @@ interface View extends Charge {
 }
 interface Capture extends Charge {
   readonly sessionId: string;
+  readonly onUnavailable: (() => void) | undefined;
   readonly views: Set<View>;
   context: TerminalCaptureContext | null;
   observation: PTYObservation | null;
@@ -56,7 +65,7 @@ export class TerminalCaptureHost {
   private ledger: TerminalReservations | undefined;
   private readonly captures = new Map<string, Capture>();
   /** Why a session of this process has no recorded screen. Facts, no content. */
-  private readonly missing = new Map<string, 'not_captured' | 'no_place'>();
+  private readonly missing = new Map<string, TerminalUnavailable>();
   private readonly retiring = new Set<Charge>();
   private readonly cleanup: Charge[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -65,8 +74,12 @@ export class TerminalCaptureHost {
   constructor(private readonly home: string) {}
 
   /** Startup admission only. A busy attempt has allocated no model or uncertain reservation. */
-  async prepare(sessionId: string, pty: PTYSession): Promise<boolean> {
-    if (this.closing || this.captures.has(sessionId)) return false;
+  async prepare(
+    sessionId: string,
+    pty: PTYSession,
+    options?: { readonly disabled?: boolean; readonly onUnavailable?: () => void },
+  ): Promise<boolean> {
+    if (options?.disabled || this.closing || this.captures.has(sessionId)) return false;
     this.missing.set(sessionId, 'not_captured');
     if (pty.sessionState !== 'created') return false;
     const deadline = performance.now() + 50;
@@ -80,8 +93,13 @@ export class TerminalCaptureHost {
         reservation = ledger.reserveModel(sessionId);
         break;
       } catch (error) {
-        const full = error instanceof TerminalReservationError && error.full;
-        this.missing.set(sessionId, full ? 'no_place' : 'not_captured');
+        const reason =
+          error instanceof TerminalReservationError && error.full
+            ? 'no_place'
+            : error instanceof TerminalReservationError && error.code === 'busy'
+              ? 'not_captured'
+              : 'storage_unavailable';
+        this.missing.set(sessionId, reason);
         if (
           !(error instanceof TerminalReservationError) ||
           error.code !== 'busy' ||
@@ -97,6 +115,7 @@ export class TerminalCaptureHost {
     }
     const capture: Capture = {
       sessionId,
+      onUnavailable: options?.onUnavailable,
       reservation,
       ledger,
       views: new Set(),
@@ -270,7 +289,7 @@ export class TerminalCaptureHost {
     } catch (error) {
       if (error instanceof TerminalReservationError && error.code === 'busy') return false;
     }
-    this.retire(view.capture);
+    this.retire(view.capture, 'storage_unavailable');
     return false;
   }
 
@@ -290,6 +309,9 @@ export class TerminalCaptureHost {
     return Object.freeze({
       revision: frame.revision,
       snapshot: frame.snapshot,
+      picture: frame.picture,
+      historyPosition: frame.historyPosition,
+      page: frame.page,
       release,
       quarantine: () => {
         if (released) return;
@@ -318,16 +340,17 @@ export class TerminalCaptureHost {
       return null;
     try {
       if (!capture.ledger.owns(capture.reservation)) {
-        this.retire(capture);
+        this.retire(capture, 'storage_unavailable');
         return null;
       }
     } catch (error) {
       if (!(error instanceof TerminalReservationError) || error.code !== 'busy')
-        this.retire(capture);
+        this.retire(capture, 'storage_unavailable');
       return null; // A busy quota check permits no frame, and does not invent lost ownership.
     }
-    const snapshot = capture.screen?.snapshot();
-    if (!snapshot) {
+    const screen = capture.screen;
+    const snapshot = screen?.snapshot();
+    if (!screen || !snapshot) {
       if (!capture.screen?.available) this.retire(capture);
       return null;
     }
@@ -342,6 +365,9 @@ export class TerminalCaptureHost {
     return Object.freeze({
       revision: capture.revision,
       snapshot,
+      picture: () => (released ? null : screen.picture()),
+      historyPosition: () => screen.historyPosition(),
+      page: (position: TerminalHistoryPosition) => (released ? null : screen.page(position)),
       release,
       quarantine: () => {
         if (released) return;
@@ -359,17 +385,21 @@ export class TerminalCaptureHost {
   }
 
   /** Why this session's screen cannot be shown; undefined while it is recorded, and when unknown. */
-  whyMissing(sessionId: string): 'not_captured' | 'no_place' | undefined {
+  whyMissing(sessionId: string): TerminalUnavailable | undefined {
     return this.missing.get(sessionId);
   }
 
-  private retire(capture: Capture): void {
+  private retire(capture: Capture, failure?: 'storage_unavailable'): void {
     if (capture.retired) return;
     capture.retired = true;
     for (const view of capture.views) this.retireView(view);
     if (this.captures.get(capture.sessionId) === capture) {
       this.captures.delete(capture.sessionId);
-      this.missing.set(capture.sessionId, 'not_captured');
+      const reason =
+        failure ??
+        (capture.screen?.reason === 'unsupported_screen' ? 'unsupported_screen' : 'not_captured');
+      this.missing.set(capture.sessionId, reason);
+      if (reason !== 'not_captured') capture.onUnavailable?.();
     }
     capture.observation?.dispose();
     capture.observation = null;

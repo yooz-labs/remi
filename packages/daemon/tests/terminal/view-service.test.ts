@@ -1291,3 +1291,49 @@ test('plain WS peer is always reported unavailable even when startup flag is ena
   const peer = await f.client();
   expect(f.service.isAvailable(peer.id)).toBe(false);
 });
+
+test('T2 styled and history reads use the existing signed WSS lease and read floor', async () => {
+  const f = await fixture({
+    initialOutput: 'red\r\n\x1b[31m界e\u0301\r\nmore\r\nrows\r\nlive\r\n',
+  });
+  const peer = await f.client();
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const read = {
+    ...peer.read(opened.viewId),
+    type: 'session_terminal_read_styled' as const,
+    afterRevision: null,
+  };
+  const picture = await peer.submit(read);
+  assert(picture.type === 'session_terminal_styled_snapshot');
+  expect(picture.history.before).toBeGreaterThan(0);
+  const page = {
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    sessionId: f.sessionId,
+    type: 'session_terminal_read_history' as const,
+    viewId: opened.viewId,
+    position: picture.history,
+  };
+  expect(await peer.submit(page)).toMatchObject({ type: 'session_terminal_refused', code: 'busy' });
+  await Bun.sleep(520);
+  expect(await peer.submit({ ...page, id: randomUUID() })).toMatchObject({
+    type: 'session_terminal_history_page',
+    lines: [{ text: 'red' }, { text: '界e\u0301' }],
+  });
+  await Bun.sleep(520);
+  expect(
+    await peer.submit({
+      ...page,
+      id: randomUUID(),
+      position: { ...page.position, before: page.position.before + 1 },
+    }),
+  ).toMatchObject({ type: 'session_terminal_refused', code: 'malformed' });
+  await Bun.sleep(520);
+  const legacy = await peer.submit(peer.read(opened.viewId));
+  expect(legacy).toMatchObject({
+    type: 'session_terminal_snapshot',
+    lines: ['more', 'rows', 'live', ''],
+  });
+  expect(legacy).not.toHaveProperty('history');
+});

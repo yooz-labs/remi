@@ -164,3 +164,66 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ).toBe('3474bccef5e42b233c8241e6b4fc2b78555f8a775a9e5a84d0d4b1cf724b20d9');
   });
 });
+
+test('T2 keeps SGR colors, resets, inverse and emulator columns', async () => {
+  const model = new BoundedScreen(8, 2);
+  try {
+    await write(model, '\x1b[31;48;5;196;7m界\x1b[27;38;2;1;2;3me\u0301\x1b[0m㊙\x1b[1;2H');
+    const picture = model.picture();
+    const row = picture?.[0];
+    expect(row?.text).toBe('界e\u0301㊙');
+    expect([...Buffer.from(row?.geometry ?? '', 'base64url')]).toEqual([0, 64, 2, 1, 3, 64]);
+    const palette = Buffer.from(row?.palette ?? '', 'base64url');
+    expect([0, 4, 8].map((offset) => palette.readUInt32LE(offset))).toEqual([
+      2,
+      197,
+      0x010203 + 257,
+    ]);
+    const runs = Buffer.from(row?.runs ?? '', 'base64url');
+    expect([0, 4, 8].map((offset) => runs.readUInt32LE(offset))).toEqual([
+      (1 << 8) | (2 << 17) | (1 << 26),
+      2 | (3 << 8) | (2 << 17),
+      3,
+    ]);
+    expect(model.snapshot()?.cursor).toEqual({ row: 0, column: 1 });
+    await write(model, '\x1b[2;7H界');
+    expect(model.picture()?.[1]?.geometry).toBe(Buffer.from([6, 64]).toString('base64url'));
+  } finally {
+    model.retire();
+  }
+});
+
+test('T2 retains only normal scroll-off rows with stable positions and bounded eviction', async () => {
+  const model = new BoundedScreen(20, 3);
+  try {
+    for (let i = 0; i < 126; i++) await write(model, `row ${i}\r\n`);
+    const position = model.historyPosition();
+    const expected = model.page(position);
+    expect(expected?.lines.map((row) => row.text)).toEqual(
+      Array.from({ length: 30 }, (_, index) => `row ${94 + index}`),
+    );
+    await write(model, '\x1b[?1049h\x1b[HALT\r\nALT\r\nALT\r\nALT\r\n\x1b[?1049l');
+    expect(model.page(position)).toEqual(expected);
+    await write(model, 'next\r\n');
+    expect(model.page(position)).toEqual(expected);
+    const oldest = model.page({ ...position, before: 10 });
+    expect(oldest?.lines[0]?.text).toBe('row 5');
+    expect(oldest?.expired).toBe(true);
+    await write(model, '\x1b[3J');
+    expect(model.page(position)).toMatchObject({ expired: true, lines: [] });
+    expect(model.historyPosition().before).toBe(0);
+    await write(model, 'new\r\n');
+    const reflowed = model.historyPosition();
+    expect(model.resize(19, 2)).toBe(true);
+    await model.whenIdle();
+    expect(model.page(reflowed)).toMatchObject({ expired: true, lines: [] });
+    await write(model, 'new\r\n');
+    const reset = model.historyPosition();
+    await write(model, '\x1bc');
+    expect(model.page(reset)).toMatchObject({ expired: true, lines: [] });
+    await write(model, '\x1b[8mconcealed');
+    expect(model.page(model.historyPosition())).toBeNull();
+  } finally {
+    model.retire();
+  }
+});

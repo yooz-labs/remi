@@ -1,3 +1,4 @@
+import { fullGC, heapStats } from 'bun:jsc';
 /** Production hub, child proxy and terminal service over the source Worker and a real PTY. */
 import { expect, test } from 'bun:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -19,6 +20,7 @@ import {
   type TerminalViewRequest,
   createAgentOutput,
   createAnswer,
+  createAuthResponse,
   createDetachSession,
   createDetachSessionAck,
   createHello,
@@ -30,9 +32,12 @@ import {
   createSessionListResponse,
   deserialize,
   encodeTerminalViewFrame,
+  fromBase64,
   hubSupport,
   now,
   relayV2,
+  serialize,
+  sign,
 } from '@remi/shared';
 import { WebSocketAdapter } from '../../packages/daemon/src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../packages/daemon/src/api/message-api.ts';
@@ -79,6 +84,7 @@ import { noProfilesRelayPolicy } from '../../packages/daemon/tests/helpers/no-pr
 import { tapWorker } from '../../packages/daemon/tests/helpers/worker-tap.ts';
 import {
   type PeerEvent,
+  type TerminalPeerMessage,
   openTerminalPeer,
 } from '../../packages/daemon/tests/terminal/relay-terminal-peer.ts';
 import { clientUrl } from '../../packages/signaling/tests/e2e/endpoints.ts';
@@ -91,17 +97,21 @@ interface Options {
   readonly separateDevice?: boolean;
   readonly secondDevice?: boolean;
   readonly announceApprovals?: boolean;
+  readonly styledHub?: boolean;
+  readonly styledChild?: boolean;
+  readonly measure?: boolean;
 }
 
-async function withTerminal(
-  run: (f: Awaited<ReturnType<typeof startTerminal>>) => Promise<void>,
+async function withTerminal<T>(
+  run: (f: Awaited<ReturnType<typeof startTerminal>>) => Promise<T>,
   options: Options = {},
 ) {
   const cleanups: (() => unknown)[] = [];
   const errors: unknown[] = [];
+  let result: T | undefined;
   try {
     const f = await startTerminal(cleanups, options);
-    await run(f);
+    result = await run(f);
   } catch (error) {
     errors.push(error);
   }
@@ -114,6 +124,7 @@ async function withTerminal(
   }
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, 'Owned relay terminal test and cleanup');
+  return result as T;
 }
 
 async function startTerminal(
@@ -124,6 +135,9 @@ async function startTerminal(
     separateDevice = false,
     secondDevice = false,
     announceApprovals = false,
+    styledHub = true,
+    styledChild = true,
+    measure = false,
   }: Options,
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'remi-terminal-relay-')));
@@ -132,6 +146,9 @@ async function startTerminal(
   mkdirSync(userHome, { mode: 0o700 });
   const worker = await startWorker();
   cleanups.push(() => worker.stop());
+  const workerPort = Number(new URL(worker.wsUrl).port);
+  if (workerPort >= 18765 && workerPort <= 18785)
+    throw new Error('Worker selected a reserved port');
   const wire = tapWorker(worker.wsUrl);
   cleanups.push(wire.stop);
 
@@ -173,7 +190,7 @@ async function startTerminal(
       ],
       cwd: home,
       env: { HOME: userHome, REMI_HOME: home, TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
-      size: { cols: 40, rows: 4 },
+      size: measure ? { cols: 240, rows: 60 } : { cols: 40, rows: 4 },
     },
     {},
   );
@@ -183,8 +200,16 @@ async function startTerminal(
       expect(pty.isRunning).toBe(false);
       expect(JSON.parse(readFileSync(`${prefix}.input`, 'utf8')).inputBytes).toBe(0);
     }
-    await capture.closeAll();
+    const released = await capture.closeAll();
+    if (measure) {
+      expect(released).toBe(true);
+      expect(Reflect.get(capture, 'captures').size).toBe(0);
+      expect(
+        JSON.parse(readFileSync(join(home, 'terminal-view/reservations.json'), 'utf8')).records,
+      ).toEqual([]);
+    }
   });
+  const stackBaseline = measure ? retainedHeap() : 0;
   expect(await capture.prepare(sessionId, pty)).toBe(true);
   await pty.start();
   await until(() => existsSync(`${prefix}.ready`), 'owned PTY ready');
@@ -289,7 +314,12 @@ async function startTerminal(
           createHelloAck('owned child', sessionId, {
             binding: { identity: binding, transcriptPath: null },
             attachState: 'attached',
-            capabilities: service.isAvailable(id) ? ['terminal_view'] : [],
+            capabilities: service.isAvailable(id)
+              ? [
+                  'terminal_view',
+                  ...(styledChild ? ['terminal_view_styled', 'terminal_view_history'] : []),
+                ]
+              : [],
           }),
         );
       },
@@ -313,6 +343,11 @@ async function startTerminal(
     service.close();
     await adapter.stop();
     await sessions.shutdown();
+    if (measure) {
+      expect(adapter.directConnections()).toHaveLength(0);
+      expect(Reflect.get(service, 'records').size).toBe(0);
+      expect(Reflect.get(adapter, 'server')).toBeNull();
+    }
   });
   await adapter.start();
   const port = (Reflect.get(adapter, 'server') as { port: number }).port;
@@ -349,7 +384,12 @@ async function startTerminal(
         hub.sendRaw(
           id,
           createHelloAck('owned hub', null, {
-            capabilities: advertised ? HUB_CAPABILITIES : [],
+            capabilities: advertised
+              ? HUB_CAPABILITIES.filter(
+                  (name) =>
+                    styledHub || !['terminal_view_styled', 'terminal_view_history'].includes(name),
+                )
+              : [],
           }),
         );
       },
@@ -361,7 +401,15 @@ async function startTerminal(
       },
     },
   );
-  cleanups.push(() => hub.stop());
+  cleanups.push(async () => {
+    await hub.stop();
+    if (measure) {
+      expect(Reflect.get(hub, 'peers').size).toBe(0);
+      expect(Reflect.get(hub, 'closingPeers').size).toBe(0);
+      expect(Reflect.get(hub, 'drainingTerminalChildren').size).toBe(0);
+      expect(Reflect.get(hub, 'control')).toBeUndefined();
+    }
+  });
   await hub.start();
   try {
     await until(() => admitted, 'source Worker admitted production hub', 10_000);
@@ -371,10 +419,10 @@ async function startTerminal(
   const machineKey = Buffer.from(machine.publicKeyRaw, 'base64');
   const rid = await relayV2.ridOf(machineKey);
   const url = clientUrl(worker, Buffer.from(rid).toString('hex'));
-  const messages: ProtocolMessage[] = [];
+  const messages: TerminalPeerMessage[] = [];
   let failure: unknown;
   let disconnected = false;
-  let send: (message: ProtocolMessage, stop?: boolean) => unknown;
+  let send: (message: ProtocolMessage | TerminalViewRequest, stop?: boolean) => unknown;
   let disconnect: (() => void) | undefined;
   let sendOriginal: ((original: string) => Promise<void>) | undefined;
   let resumeDevice: () => void = () => {};
@@ -409,10 +457,17 @@ async function startTerminal(
     cleanups.push(async () => {
       resumeDevice();
       if (child.exitCode === null) {
-        child.send({ kind: 'close' });
+        try {
+          child.send({ kind: 'close' });
+        } catch (error) {
+          // Revocation can close IPC after the device reports its socket closed
+          // and before Bun publishes the process exit.
+          if ((error as NodeJS.ErrnoException).code !== 'ERR_IPC_CHANNEL_CLOSED') throw error;
+        }
         await Promise.race([child.exited, Bun.sleep(1000)]);
       }
       if (child.exitCode === null) child.kill('SIGKILL');
+      // The child can outlive its socket while its runtime drains. Reap it in either case.
       await child.exited;
     });
     await until(() => ready || failure !== undefined, 'owned separate device ready', 5000);
@@ -425,6 +480,7 @@ async function startTerminal(
       (error) => {
         failure = error;
       },
+      (message) => messages.push(message),
     );
     void peer.socket.closed.then(() => {
       disconnected = true;
@@ -434,8 +490,8 @@ async function startTerminal(
     disconnect = () => peer.socket.close();
     cleanups.push(() => peer.socket.close());
   }
-  async function wait<T extends ProtocolMessage>(
-    match: (message: ProtocolMessage) => message is T,
+  async function wait<T extends TerminalPeerMessage>(
+    match: (message: TerminalPeerMessage) => message is T,
     timeout = 3500,
   ): Promise<T> {
     await until(() => failure !== undefined || messages.some(match), 'relay message', timeout);
@@ -464,6 +520,38 @@ async function startTerminal(
     await send(createSessionListRequest());
     await until(() => !!listReply, 'pending machine list');
     return () => listReply?.();
+  }
+  async function directChat() {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    cleanups.push(() => ws.close());
+    const received: ProtocolMessage[] = [];
+    let terminalBytes = 0;
+    let error: unknown;
+    ws.onmessage = async (event) => {
+      const original = String(event.data);
+      if (original.includes('"session_terminal_')) terminalBytes += Buffer.byteLength(original);
+      const message = deserialize(original);
+      if (!message) return;
+      received.push(message);
+      try {
+        if (message.type === 'auth_challenge') {
+          const signature = await sign(device.privateKey, fromBase64(message.challenge));
+          ws.send(
+            serialize(createAuthResponse(device.publicKeyRaw, signature, device.fingerprint)),
+          );
+        } else if (message.type === 'auth_result' && message.success) {
+          ws.send(serialize(createHello('owned plain chat', 'terminal test')));
+        }
+      } catch (failure) {
+        error = failure;
+      }
+    };
+    await until(
+      () => !!error || received.some((m) => m.type === 'hello_ack' && m.sessionId === sessionId),
+      'plain signed chat attached',
+    );
+    if (error) throw error;
+    return { ws, received, terminalBytes: () => terminalBytes };
   }
   const chat = (content: string) => {
     const message = createAgentOutput({
@@ -514,14 +602,14 @@ async function startTerminal(
     return !!frame;
   };
   let sequence = 0;
-  async function print(text: string) {
+  async function print(text: string, clear = true) {
     const revision = capture.contextFor(sessionId)?.revision ?? 0;
     writeFileSync(
       `${prefix}.next`,
       JSON.stringify({
         sequence: ++sequence,
         kind: 'output',
-        output: Buffer.from(`\x1b[2J\x1b[H${text}`).toString('base64'),
+        output: Buffer.from((clear ? '\x1b[2J\x1b[H' : '') + text).toString('base64'),
       }),
     );
     renameSync(`${prefix}.next`, `${prefix}.command`);
@@ -572,6 +660,7 @@ async function startTerminal(
     close,
     available,
     committedApprovals: () => committedApprovals,
+    stackBaseline,
     print,
     wire,
     hub,
@@ -595,6 +684,7 @@ async function startTerminal(
     resumeDevice,
     openView,
     holdList,
+    directChat,
     chat,
     holdApproval,
     answerNo: () => createAnswer(sessionId, question.id, 'No', binding.harnessSessionId),
@@ -880,12 +970,17 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
     await until(f.available, 'model released while hub waits');
     const chat = f.chat('Agent chat during terminal wait');
     const answer = f.answerNo();
+    const answerStarted = performance.now();
     await f.send(answer);
     const answerResult = await f.wait(
       (message) => message.type === 'answer_result' && message.requestId === answer.id,
     );
     expect(answerResult).toMatchObject({ outcome: 'delivered' });
     expect(await held).toBe('deny');
+    console.info(
+      'Terminal relay held No, monochrome ms',
+      (performance.now() - answerStarted).toFixed(3),
+    );
     const deliveredChat = await f.wait((message) => message.id === chat.id);
     releaseList();
     const snapshot = await f.reply(read);
@@ -898,6 +993,219 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
     await until(f.available, 'snapshot released after priority work');
   });
 }, 20_000);
+
+test('T2 history shares the charged lane and lets Chat and No go first', async () => {
+  await withTerminal(
+    async (f) => {
+      const direct = await f.directChat();
+      await f.print(
+        Array.from({ length: 12 }, () => '\x1b[31;48;5;8m界e\u0301\x1b[0m').join('\r\n'),
+      );
+      const viewId = await f.openView();
+      const read = { ...f.read(viewId), type: 'session_terminal_read_styled' as const };
+      direct.ws.send(encodeTerminalViewFrame(read));
+      await f.send(read);
+      const picture = await f.reply(read);
+      if (picture.type !== 'session_terminal_styled_snapshot')
+        throw new Error('Missing styled viewport');
+      expect(picture.lines.some((row) => row.geometry.length > 0 && row.palette.length > 0)).toBe(
+        true,
+      );
+      const ping = await f.pingAfter(f.messages.indexOf(picture));
+      await f.send(createPong(ping.id));
+      await until(() => !f.waitingForPong(), 'styled receipt settled');
+      const page = {
+        id: randomUUID(),
+        timestamp: now(),
+        sessionId: read.sessionId,
+        type: 'session_terminal_read_history' as const,
+        position: picture.history,
+        viewId,
+      };
+      direct.ws.send(encodeTerminalViewFrame(page));
+      const held = f.holdApproval();
+      const releaseList = await f.holdList();
+      await f.send(page);
+      await until(f.waitingSnapshot, 'history waits behind ordinary work');
+      const chat = f.chat('Ordinary chat beside the history page');
+      const answer = f.answerNo();
+      const answerStarted = performance.now();
+      await f.send(answer);
+      const result = await f.wait((m) => m.type === 'answer_result' && m.requestId === answer.id);
+      expect(result).toMatchObject({ outcome: 'delivered' });
+      expect(await held).toBe('deny');
+      console.info(
+        'Terminal relay held No, history ms',
+        (performance.now() - answerStarted).toFixed(3),
+      );
+      await until(
+        () => direct.received.some((m) => m.id === chat.id),
+        'plain connection carried Chat',
+      );
+      const relayedChat = await f.wait((m) => m.id === chat.id);
+      releaseList();
+      const reply = await f.reply(page);
+      expect(reply).toMatchObject({
+        type: 'session_terminal_history_page',
+        position: picture.history,
+      });
+      expect(f.messages.indexOf(result)).toBeLessThan(f.messages.indexOf(reply));
+      expect(f.messages.indexOf(relayedChat)).toBeLessThan(f.messages.indexOf(reply));
+      const receipt = await f.pingAfter(f.messages.indexOf(reply));
+      await f.send(createPong(randomUUID()));
+      const blocked = { ...page, id: randomUUID() };
+      await f.send(blocked);
+      expect(await f.reply(blocked)).toMatchObject({ code: 'busy' });
+      expect(f.waitingForPong()).toBe(true);
+      expect(direct.terminalBytes()).toBe(0);
+      await f.send(createPong(receipt.id));
+      await until(() => !f.waitingForPong(), 'valid pong releases the history charge');
+      const peer = f.relayPeer();
+      Reflect.set(peer, 'pendingApplications', 1);
+      const revoked = { ...page, id: randomUUID() };
+      await f.send(revoked);
+      await until(f.waitingSnapshot, 'next page retained behind ordinary work');
+      revokeGrantInProcess(f.trust, f.device.fingerprint);
+      Reflect.set(peer, 'pendingApplications', 0);
+      await until(() => Reflect.get(peer, 'cancelled') === true, 'revoked history route retired');
+      expect(
+        f.messages.some(
+          (m) => m.type === 'session_terminal_history_page' && m.requestId === revoked.id,
+        ),
+      ).toBe(false);
+    },
+    { separateDevice: true },
+  );
+}, 25_000);
+
+function retainedHeap(): number {
+  fullGC();
+  fullGC();
+  return heapStats().heapSize;
+}
+
+test.each([
+  { styledHub: false, styledChild: true },
+  { styledHub: true, styledChild: false },
+])(
+  'T2 an older routing or capture peer keeps monochrome reads',
+  async (options) => {
+    await withTerminal(async (f) => {
+      const viewId = await f.openView();
+      const styled = { ...f.read(viewId), type: 'session_terminal_read_styled' as const };
+      await f.send(styled);
+      expect(await f.reply(styled)).toMatchObject({
+        type: 'session_terminal_refused',
+        code: 'unavailable',
+      });
+      const old = f.read(viewId);
+      await f.send(old);
+      expect(await f.reply(old)).toMatchObject({ type: 'session_terminal_snapshot' });
+    }, options);
+  },
+  10_000,
+);
+
+function exerciseT2Stack() {
+  return withTerminal(
+    async (f) => {
+      const afterAttach = retainedHeap();
+      const alternating =
+        '\x1b[38;2;255;25;17;48;2;99;33;56mA\x1b[38;2;1;45;97;48;2;25;255;33mB'.repeat(120);
+      const distinct = Array.from(
+        { length: 240 },
+        (_, x) => `\x1b[38;2;${x};25;17;48;2;99;${x};56mX`,
+      ).join('');
+      const plain = `\x1b[31;42m${'N'.repeat(240)}`;
+      for (let n = 0; n < 94; n++) await f.print(`${distinct}\r\n`, false);
+      for (let n = 0; n < 60; n++)
+        await f.print((n < 34 ? alternating : plain) + (n < 59 ? '\r\n' : ''), false);
+      await f.print('\x1b[?1049h\x1b[H', false);
+      for (let n = 0; n < 60; n++) await f.print(alternating + (n < 59 ? '\r\n' : ''), false);
+      await f.print('\x1b[?1049l', false);
+      const captures = Reflect.get(f.capture, 'captures') as Map<string, { screen: BoundedScreen }>;
+      const screen = captures.get(f.open.sessionId)?.screen;
+      if (!screen) throw new Error('Missing live parser');
+      const viewId = await f.openView();
+      const beforeFirstRead = retainedHeap();
+      const read = { ...f.read(viewId), type: 'session_terminal_read_styled' as const };
+      await f.send(read);
+      const snapshot = await f.reply(read);
+      if (snapshot.type !== 'session_terminal_styled_snapshot')
+        throw new Error('Missing styled viewport');
+      const snapshotBytes = Buffer.byteLength(encodeTerminalViewFrame(snapshot));
+      expect(snapshotBytes).toBeGreaterThan(55 * 1024);
+      const ping = await f.pingAfter(f.messages.indexOf(snapshot));
+      const viewport = retainedHeap();
+      await f.send(createPong(ping.id));
+      await until(() => !f.waitingForPong(), 'styled viewport settled');
+      // Wait out the existing reply spacing before stopping the independent receiver.
+      await Bun.sleep(1010);
+      const page = {
+        type: 'session_terminal_read_history' as const,
+        id: randomUUID(),
+        sessionId: read.sessionId,
+        timestamp: now(),
+        viewId,
+        position: snapshot.history,
+      };
+      await f.send(page, true);
+      await until(() => f.stopped(page.id), 'independent history receiver stopped');
+      await until(f.waitingForPong, 'maximum page retains its relay charge');
+      const pending = Buffer.from('P'.repeat(8192));
+      for (let n = 0; n < 8; n++) expect(screen.observe(pending)).toBe(true);
+      expect(screen.pending).toEqual({ operations: 8, bytes: 65536 });
+      const stalledPage = retainedHeap();
+      f.resumeDevice();
+      const reply = await f.reply(page);
+      if (reply.type !== 'session_terminal_history_page') throw new Error('Missing history page');
+      const pageBytes = Buffer.byteLength(encodeTerminalViewFrame(reply));
+      expect(pageBytes).toBeGreaterThan(55 * 1024);
+      const receipt = await f.pingAfter(f.messages.indexOf(reply));
+      await f.send(createPong(receipt.id));
+      await screen.whenIdle();
+      return {
+        snapshotBytes,
+        pageBytes,
+        heap: { baseline: f.stackBaseline, afterAttach, beforeFirstRead, viewport, stalledPage },
+      };
+    },
+    { separateDevice: true, measure: true },
+  );
+}
+
+test('T2 bounded stack with maximum geometry, dense history and a stopped receiver', async () => {
+  // Warm the same parser, transport and receipt paths in this Bun process. The fixture
+  // verifies retirement before returning, so the measured baseline has no live warm-up model.
+  await exerciseT2Stack();
+  await Bun.sleep(10);
+  const { snapshotBytes, pageBytes, heap } = await exerciseT2Stack();
+  await Bun.sleep(10);
+  const afterTeardown = retainedHeap();
+  const snapshotHeap = heap.viewport - heap.baseline;
+  const stalledHeap = heap.stalledPage - heap.baseline;
+  // Original ADR 0048 allowances: native copy, fixture pressure, TLS working, envelope and ingress.
+  const allowances = 65546 + 17418 + 198666 + 1024 + 16384;
+  const peak = Math.max(snapshotHeap, stalledHeap) + allowances;
+  console.info(
+    'T2 relay resource',
+    JSON.stringify({
+      platform: process.platform,
+      arch: process.arch,
+      bun: Bun.version,
+      snapshotBytes,
+      pageBytes,
+      absoluteHeap: { ...heap, afterTeardown },
+      teardownDelta: afterTeardown - heap.baseline,
+      snapshotHeap,
+      stalledHeap,
+      allowances,
+      peak,
+      limit: 4194304,
+    }),
+  );
+  expect(peak).toBeLessThanOrEqual(4194304);
+}, 45_000);
 
 test('Relay preserves ordered chat and terminal across contention and commits an answer after release', async () => {
   await withTerminal(

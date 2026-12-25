@@ -276,7 +276,7 @@ test('unsupported output retires capture while original PTY output continues', a
     expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
     await f.command('output', '\x1bPqowned unsupported\x1b\\AFTER');
     await until(() => f.host.contextFor(f.sessionId) === null);
-    expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
+    expect(f.host.whyMissing(f.sessionId)).toBe('unsupported_screen');
     f.host.retireSession(f.sessionId);
     expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
     await until(() => f.output.join('').includes('AFTER'));
@@ -501,3 +501,39 @@ test.each(['starting', 'output', 'resized', 'ended'] as const)(
     });
   },
 );
+
+test('T2 off at launch makes no reservation and leaves the original PTY usable', async () => {
+  await fixture(async (f) => {
+    expect(await f.host.prepare(f.sessionId, f.pty, { disabled: true })).toBe(false);
+    expect(fs.existsSync(join(f.home, 'terminal-view'))).toBe(false);
+    await f.pty.start();
+    await f.ready();
+    expect(f.host.contextFor(f.sessionId)).toBeNull();
+    expect(f.output.join('')).toContain('FIRST');
+  });
+});
+
+test('T2 ledger contention and a proven policy failure have different reasons', async () => {
+  await fixture(async (f) => {
+    TerminalReservations.open(f.home);
+    const ledger = join(f.home, 'terminal-view', 'reservations.json');
+    let pending: Promise<boolean> | undefined;
+    // The callback starts a prepare under the actual cross-process lock. It must
+    // leave before we await the asynchronous retry and release the lock.
+    const lock = await import('../../src/storage/interprocess-file-lock.ts');
+    lock.withInterprocessFileLockNonblocking(ledger, () => {
+      pending = f.host.prepare(f.sessionId, f.pty);
+      expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
+    });
+    expect(await pending).toBe(true);
+    const other = randomUUID();
+    const original = fs.readFileSync(ledger);
+    try {
+      fs.writeFileSync(ledger, '{"version":2,"policy":{}}');
+      expect(await f.host.prepare(other, f.pty)).toBe(false);
+      expect(f.host.whyMissing(other)).toBe('storage_unavailable');
+    } finally {
+      fs.writeFileSync(ledger, original);
+    }
+  });
+});

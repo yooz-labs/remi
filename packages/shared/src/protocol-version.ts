@@ -109,6 +109,8 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   session_controls: 'list choices and report configured session controls',
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
+  terminal_view_styled: 'read terminal colors and cell positions',
+  terminal_view_history: 'page terminal history',
   terminal_view_relay: 'route terminal views through Relay',
   /**
    * ADR 0054: announce and serve the images of the attached session's history. A session lists it

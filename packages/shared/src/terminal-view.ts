@@ -12,7 +12,7 @@ import {
   uuid,
   uuid4,
 } from './image-wire.ts';
-import { utf8 } from './relay/bytes.ts';
+import { fromB64u, utf8 } from './relay/bytes.ts';
 
 export const TERMINAL_VIEW_LIMITS = {
   frameBytes: IMAGE_WIRE_LIMITS.frameBytes,
@@ -21,13 +21,18 @@ export const TERMINAL_VIEW_LIMITS = {
   minimumColumns: 2,
   columns: 240,
   rows: 60,
+  pageRows: 30,
   bindingBytes: IMAGE_WIRE_LIMITS.bindingBytes,
 } as const;
 export const TERMINAL_VIEW_OPERATIONS = [
   'session_terminal_open',
   'session_terminal_read',
+  'session_terminal_read_styled',
+  'session_terminal_read_history',
   'session_terminal_close',
 ] as const;
+export const TERMINAL_STYLED_CAPABILITY = 'terminal_view_styled';
+export const TERMINAL_HISTORY_CAPABILITY = 'terminal_view_history';
 export type TerminalViewOperation = (typeof TERMINAL_VIEW_OPERATIONS)[number];
 export const TERMINAL_VIEW_REFUSAL_CODES = [
   'malformed',
@@ -80,6 +85,47 @@ export interface SessionTerminalSnapshot extends Response<'session_terminal_snap
   readonly lines: readonly string[];
   readonly cursor: { readonly row: number; readonly column: number } | null;
 }
+export interface TerminalPictureRow {
+  readonly text: string;
+  /** Base64url bytes: [column, 64 * (width - 1) + Unicode scalar count - 1]. */
+  readonly geometry: string;
+  /** Base64url, 32-bit little-endian palette values: indexed 1...256, RGB 257...16777472. */
+  readonly palette: string;
+  /** Base64url, little-endian words: 8-bit column, two 9-bit palette indexes, inverse bit. */
+  readonly runs: string;
+}
+export interface TerminalHistoryPosition {
+  readonly generation: number;
+  readonly before: number;
+}
+export interface SessionTerminalReadStyled extends Envelope<'session_terminal_read_styled'> {
+  readonly viewId: string;
+  readonly afterRevision: number | null;
+}
+export interface SessionTerminalReadHistory extends Envelope<'session_terminal_read_history'> {
+  readonly viewId: string;
+  readonly position: TerminalHistoryPosition;
+}
+export interface SessionTerminalStyledSnapshot
+  extends Response<'session_terminal_styled_snapshot'> {
+  readonly viewId: string;
+  readonly revision: number;
+  readonly columns: number;
+  readonly rows: number;
+  readonly lines: readonly TerminalPictureRow[];
+  readonly cursor: SessionTerminalSnapshot['cursor'];
+  readonly history: TerminalHistoryPosition;
+}
+export interface SessionTerminalHistoryPage extends Response<'session_terminal_history_page'> {
+  readonly viewId: string;
+  readonly position: TerminalHistoryPosition;
+  /** Rows are consecutive, with the first identified by start. */
+  readonly start: number;
+  readonly columns: number;
+  readonly earlier: boolean;
+  readonly expired: boolean;
+  readonly lines: readonly TerminalPictureRow[];
+}
 export interface SessionTerminalUnchanged extends Response<'session_terminal_unchanged'> {
   readonly viewId: string;
   readonly revision: number;
@@ -98,12 +144,92 @@ export type TerminalViewMessage =
   | SessionTerminalOpen
   | SessionTerminalOpened
   | SessionTerminalRead
+  | SessionTerminalReadStyled
+  | SessionTerminalReadHistory
+  | SessionTerminalStyledSnapshot
+  | SessionTerminalHistoryPage
   | SessionTerminalSnapshot
   | SessionTerminalUnchanged
   | SessionTerminalClose
   | SessionTerminalClosed
   | SessionTerminalRefused;
 export type TerminalViewRequest = Extract<TerminalViewMessage, { type: TerminalViewOperation }>;
+
+export const TERMINAL_VIEW_DIRECTIONS = {
+  session_terminal_open: 'c2d',
+  session_terminal_opened: 'd2c',
+  session_terminal_read: 'c2d',
+  session_terminal_read_styled: 'c2d',
+  session_terminal_read_history: 'c2d',
+  session_terminal_snapshot: 'd2c',
+  session_terminal_styled_snapshot: 'd2c',
+  session_terminal_history_page: 'd2c',
+  session_terminal_unchanged: 'd2c',
+  session_terminal_close: 'c2d',
+  session_terminal_closed: 'd2c',
+  session_terminal_refused: 'd2c',
+} as const satisfies Record<TerminalViewMessage['type'], 'c2d' | 'd2c'>;
+
+export type TerminalReadRequest = Extract<
+  TerminalViewRequest,
+  {
+    type:
+      | 'session_terminal_read'
+      | 'session_terminal_read_styled'
+      | 'session_terminal_read_history';
+  }
+>;
+export type TerminalReadReply = Extract<
+  TerminalViewMessage,
+  {
+    type:
+      | 'session_terminal_snapshot'
+      | 'session_terminal_styled_snapshot'
+      | 'session_terminal_history_page'
+      | 'session_terminal_unchanged'
+      | 'session_terminal_refused';
+  }
+>;
+export function isTerminalRead(
+  operation: TerminalViewOperation,
+): operation is TerminalReadRequest['type'] {
+  return operation !== 'session_terminal_open' && operation !== 'session_terminal_close';
+}
+export function terminalReadMatches(
+  request: TerminalReadRequest,
+  reply: TerminalReadReply,
+): boolean {
+  if (reply.requestId !== request.id || reply.sessionId !== request.sessionId) return false;
+  if (reply.type === 'session_terminal_refused') return reply.operation === request.type;
+  if (reply.viewId !== request.viewId) return false;
+  if (reply.type === 'session_terminal_history_page')
+    return (
+      request.type === 'session_terminal_read_history' &&
+      reply.position.generation === request.position.generation &&
+      reply.position.before === request.position.before
+    );
+  if (request.type === 'session_terminal_read_history') return false;
+  if (reply.type === 'session_terminal_unchanged') return reply.revision === request.afterRevision;
+  return (
+    reply.type ===
+      (request.type === 'session_terminal_read'
+        ? 'session_terminal_snapshot'
+        : 'session_terminal_styled_snapshot') &&
+    (request.afterRevision === null || reply.revision > request.afterRevision)
+  );
+}
+export function isTerminalPicture(type: string): boolean {
+  return (
+    type === 'session_terminal_snapshot' ||
+    type === 'session_terminal_styled_snapshot' ||
+    type === 'session_terminal_history_page'
+  );
+}
+export function terminalReadCapabilities(type: TerminalViewOperation): readonly string[] {
+  if (type === 'session_terminal_read_history')
+    return [TERMINAL_STYLED_CAPABILITY, TERMINAL_HISTORY_CAPABILITY];
+  return type === 'session_terminal_read_styled' ? [TERMINAL_STYLED_CAPABILITY] : [];
+}
 
 const viewId = encoded(16, 16);
 const revision = integer(0, Number.MAX_SAFE_INTEGER);
@@ -142,6 +268,88 @@ function screenLines(value: unknown, columns: number, rows: number): boolean {
   });
 }
 
+const historyPosition: Guard = (value) => exact(value, { generation: revision, before: revision });
+const columnsGuard = integer(TERMINAL_VIEW_LIMITS.minimumColumns, TERMINAL_VIEW_LIMITS.columns);
+const bool: Guard = (value) => typeof value === 'boolean';
+
+function packed(value: unknown, stride: number, max: number): DataView | null {
+  if (!encoded(0, stride * max)(value)) return null;
+  const bytes = fromB64u(value as string);
+  return bytes.length % stride === 0
+    ? new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+    : null;
+}
+
+function pictureLines(value: unknown, columns: number, rows: number): boolean {
+  if (!Array.isArray(value) || value.length !== rows) return false;
+  let bytes = 0;
+  return value.every((row) => {
+    if (
+      !exact(row, {
+        text: (text) => typeof text === 'string' && scalar(text) && !unsafeText.test(text),
+        geometry: (field) => typeof field === 'string',
+        palette: (field) => typeof field === 'string',
+        runs: (field) => typeof field === 'string',
+      })
+    )
+      return false;
+    const text = row['text'] as string;
+    bytes += utf8(text).length;
+    if (bytes > TERMINAL_VIEW_LIMITS.textBytes) return false;
+    const geometry = packed(row['geometry'], 2, columns);
+    const palette = packed(row['palette'], 4, columns * 2);
+    const runs = packed(row['runs'], 4, columns);
+    if (!geometry || !palette || !runs) return false;
+    const scalars = [...text];
+    let index = 0;
+    let offset = 0;
+    const continuations = new Set<number>();
+    for (let column = 0; column < columns; column++) {
+      if (offset < geometry.byteLength && geometry.getUint8(offset) < column) return false;
+      if (offset < geometry.byteLength && geometry.getUint8(offset) === column) {
+        const shape = geometry.getUint8(offset + 1);
+        const width = (shape >> 6) + 1;
+        const count = (shape & 63) + 1;
+        if (
+          shape === 0 ||
+          width > 2 ||
+          column + width > columns ||
+          index + count > scalars.length ||
+          utf8(scalars.slice(index, index + count).join('')).length > TERMINAL_VIEW_LIMITS.cellBytes
+        )
+          return false;
+        index += count;
+        offset += 2;
+        if (width === 2) continuations.add(++column);
+      } else {
+        index += Number(index < scalars.length);
+      }
+    }
+    if (offset !== geometry.byteLength || index !== scalars.length) return false;
+    for (let i = 0; i < palette.byteLength; i += 4) {
+      const color = palette.getUint32(i, true);
+      if (color < 1 || color > 0x1000100) return false;
+    }
+    let previous = -1;
+    for (let i = 0; i < runs.byteLength; i += 4) {
+      const word = runs.getUint32(i, true);
+      const column = word & 255;
+      const count = palette.byteLength / 4;
+      if (
+        word >>> 27 ||
+        column <= previous ||
+        column >= columns ||
+        continuations.has(column) ||
+        ((word >>> 8) & 511) > count ||
+        ((word >>> 17) & 511) > count
+      )
+        return false;
+      previous = column;
+    }
+    return true;
+  });
+}
+
 function validated(value: unknown): TerminalViewMessage | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const object = value as Record<string, unknown>;
@@ -157,13 +365,43 @@ function validated(value: unknown): TerminalViewMessage | null {
   if (type === 'session_terminal_open') valid = exact(object, { ...envelope, binding });
   else if (type === 'session_terminal_opened')
     valid = exact(object, { ...response, viewId, expiresAt: date });
-  else if (type === 'session_terminal_read')
+  else if (type === 'session_terminal_read' || type === 'session_terminal_read_styled')
     valid = exact(object, {
       ...envelope,
       viewId,
       afterRevision: (value) => value === null || revision(value),
     });
-  else if (type === 'session_terminal_close') valid = exact(object, { ...envelope, viewId });
+  else if (type === 'session_terminal_read_history')
+    valid = exact(object, { ...envelope, viewId, position: historyPosition });
+  else if (type === 'session_terminal_history_page') {
+    const { columns, lines, position, start, earlier, expired } = object;
+    if (
+      !columnsGuard(columns) ||
+      !historyPosition(position) ||
+      !Array.isArray(lines) ||
+      lines.length > TERMINAL_VIEW_LIMITS.pageRows ||
+      !revision(start)
+    )
+      return null;
+    const { before } = position as TerminalHistoryPosition;
+    if (
+      lines.length || !expired
+        ? (start as number) + lines.length !== before
+        : start !== 0 || earlier !== false
+    )
+      return null;
+    if (earlier === true && (lines.length === 0 || start === 0 || expired === true)) return null;
+    valid = exact(object, {
+      ...response,
+      viewId,
+      position: historyPosition,
+      start: revision,
+      columns: columnsGuard,
+      earlier: bool,
+      expired: bool,
+      lines: (value) => pictureLines(value, columns as number, lines.length),
+    });
+  } else if (type === 'session_terminal_close') valid = exact(object, { ...envelope, viewId });
   else if (type === 'session_terminal_closed') valid = exact(object, { ...response, viewId });
   else if (type === 'session_terminal_unchanged')
     valid = exact(object, { ...response, viewId, revision });
@@ -173,7 +411,7 @@ function validated(value: unknown): TerminalViewMessage | null {
       operation: (value) => TERMINAL_VIEW_OPERATIONS.some((operation) => operation === value),
       code: (value) => TERMINAL_VIEW_REFUSAL_CODES.some((code) => code === value),
     });
-  else if (type === 'session_terminal_snapshot') {
+  else if (type === 'session_terminal_snapshot' || type === 'session_terminal_styled_snapshot') {
     const columns = object['columns'];
     const rows = object['rows'];
     if (
@@ -187,7 +425,11 @@ function validated(value: unknown): TerminalViewMessage | null {
       revision,
       columns: (value) => value === columns,
       rows: (value) => value === rows,
-      lines: (value) => screenLines(value, columns as number, rows as number),
+      ...(type === 'session_terminal_styled_snapshot' && { history: historyPosition }),
+      lines: (value) =>
+        type === 'session_terminal_snapshot'
+          ? screenLines(value, columns as number, rows as number)
+          : pictureLines(value, columns as number, rows as number),
       cursor: (value) =>
         value === null ||
         exact(value, {
@@ -201,7 +443,7 @@ function validated(value: unknown): TerminalViewMessage | null {
 
 /** Reject JSON coercions/accessors before validating or serializing an owned runtime value. */
 function jsonSafe(value: unknown, ancestors = new Set<object>(), budget = { nodes: 0 }): boolean {
-  if (++budget.nodes > 256 || ancestors.size > 8) return false;
+  if (++budget.nodes > 512 || ancestors.size > 8) return false;
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return true;
   if (typeof value === 'number') return Number.isFinite(value);
   if (!value || typeof value !== 'object' || 'toJSON' in value) return false;

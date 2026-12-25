@@ -11,6 +11,7 @@ import {
   type NativeAnswerMessage,
   type ProtocolMessage,
   type SessionListResponseMessage,
+  type TerminalReadRequest,
   type TerminalViewRequest,
   createHello,
   createPong,
@@ -21,10 +22,14 @@ import {
   hasUniqueRootType,
   hubSupport,
   isChatMediaCandidate,
+  isTerminalPicture,
+  isTerminalRead,
   isTerminalViewCandidate,
   relayV2,
   sanitizeClientCapabilities,
   serialize,
+  terminalReadCapabilities,
+  terminalReadMatches,
 } from '@remi/shared';
 import {
   RELAY_CHAT_AUTHORITY_HEADER,
@@ -58,7 +63,7 @@ interface ChildList {
 }
 
 interface TerminalReceipt {
-  read?: { id: string; viewId: string } | undefined;
+  read?: TerminalReadRequest | undefined;
   awaitingPong: boolean;
   finish?: () => void;
 }
@@ -339,7 +344,7 @@ export class ChildProxy {
   ) {}
 
   /** The child of a session that this device is attached to and that lists `capability`. */
-  private attachedChild(sessionId: string, capability: string) {
+  private attachedChild(sessionId: string, ...capabilities: string[]) {
     const live = this.registry.listLive().find((entry) => entry.sessionId === sessionId);
     const child = this.children.get(sessionId);
     return this.relayAuthority &&
@@ -350,16 +355,22 @@ export class ChildProxy {
       child.generation === incarnation(live) &&
       child.ws.readyState === WebSocket.OPEN &&
       child.hello?.attachState === 'attached' &&
-      hubSupport(child.hello, [capability]).supported
+      hubSupport(child.hello, capabilities).supported
       ? child
       : null;
   }
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
   sendTerminal(request: TerminalViewRequest, original: string): WebSocket | null {
-    const child = this.terminal && this.attachedChild(request.sessionId, 'terminal_view');
+    const child =
+      this.terminal &&
+      this.attachedChild(
+        request.sessionId,
+        'terminal_view',
+        ...terminalReadCapabilities(request.type),
+      );
     if (!child || child.ws.bufferedAmount !== 0) return null;
     child.ws.send(original);
-    if (request.type === 'session_terminal_read') child.receipt.read = request;
+    if (isTerminalRead(request.type)) child.receipt.read = request as TerminalReadRequest;
     return child.ws;
   }
   /**
@@ -504,7 +515,7 @@ export class ChildProxy {
       });
       let verified = false;
       /** Whether this very socket still has the conversation that it has now. */
-      const stillAttached = (capability: string) => {
+      const stillAttached = (...capabilities: string[]) => {
         const current = this.children.get(sessionId);
         const hello = current?.hello;
         return () =>
@@ -516,7 +527,7 @@ export class ChildProxy {
           current.hello?.harnessSessionId === hello?.harnessSessionId &&
           current.hello?.harness === hello?.harness &&
           current.hello?.attachState === 'attached' &&
-          hubSupport(current.hello, [capability]).supported;
+          hubSupport(current.hello, capabilities).supported;
       };
       const ready = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -572,21 +583,25 @@ export class ChildProxy {
               return;
             const message = decodeTerminalViewFrame(original);
             if (!message || !('requestId' in message) || message.sessionId !== sessionId) return;
+            const read = receipt.read;
             if (
-              receipt.read &&
-              (message.requestId === receipt.read.id ||
-                (message.type === 'session_terminal_closed' &&
-                  message.viewId === receipt.read.viewId))
-            )
+              read &&
+              (message.type === 'session_terminal_closed'
+                ? message.viewId === read.viewId
+                : message.type !== 'session_terminal_opened' && terminalReadMatches(read, message))
+            ) {
               receipt.read = undefined;
-            if (
-              message.type === 'session_terminal_snapshot' ||
-              message.type === 'session_terminal_unchanged'
-            )
-              receipt.awaitingPong = true;
+              if (isTerminalPicture(message.type) || message.type === 'session_terminal_unchanged')
+                receipt.awaitingPong = true;
+            }
             if (draining && !receipt.read && !receipt.awaitingPong) receipt.finish?.();
             if (draining || !current) return;
-            this.terminal.frame(ws, message, original, stillAttached('terminal_view'));
+            this.terminal.frame(
+              ws,
+              message,
+              original,
+              stillAttached('terminal_view', ...(read ? terminalReadCapabilities(read.type) : [])),
+            );
             return;
           }
           if (draining) return;
@@ -708,7 +723,10 @@ export class ChildProxy {
               child.hello = {
                 ...child.hello,
                 capabilities: child.hello.capabilities?.filter(
-                  (name) => name !== 'terminal_view' && name !== CHAT_MEDIA_CAPABILITY,
+                  (name) =>
+                    name !== 'terminal_view' &&
+                    !terminalReadCapabilities('session_terminal_read_history').includes(name) &&
+                    name !== CHAT_MEDIA_CAPABILITY,
                 ),
               };
             }
