@@ -431,6 +431,7 @@ extension MachineStore {
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         forgetProfileStatus(machineIDs: keyMachineIDs)
         forgetProfileUsage(machineIDs: keyMachineIDs)
+        if let removedMachine { forgetUsageNotices(of: removedMachine.durableMachinePublicKey ?? removedMachine.id) }
         return true
     }
 

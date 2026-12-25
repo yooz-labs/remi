@@ -38,6 +38,7 @@ struct SessionScreen: View {
     let clearComputerDraft: RemiComposerClearActions
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
+    let profileUsage: RemiSessionProfileUsage?
 
     /// What the person chose; `shown` is what the present width can show of it.
     @State private var chosenView: RemiSessionView
@@ -96,11 +97,13 @@ struct SessionScreen: View {
         imageAttachment: SessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
         clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
-        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
+        self.profileUsage = profileUsage
         self.panes = panes
         self.imageAttachment = imageAttachment
         _chosenView = State(initialValue: initialView)
@@ -202,7 +205,9 @@ struct SessionScreen: View {
                                 project: session.project,
                                 harness: session.harness,
                                 status: session.status,
-                                profile: session.profileBadge
+                                profile: session.profileBadge,
+                                profileUsage: profileUsage,
+                                usage: session.usage
                             )
 
                             subagentHeader
@@ -860,6 +865,9 @@ private struct SessionIdentityHeader: View {
     let status: RemiSessionStatus
     /// The session's profile (#1788); nil when its machine lacks `session_profiles`.
     var profile: RemiSessionProfileBadge?
+    /// What a tap on the profile opens; nil where the machine reports no usage.
+    var profileUsage: RemiSessionProfileUsage?
+    var usage: SessionUsageSignal?
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -874,7 +882,12 @@ private struct SessionIdentityHeader: View {
                     harness: RemiHarnessDisplay.name(harness)
                 )
                 if let profile {
-                    RemiSessionProfileHeader(badge: profile)
+                    RemiSessionProfileHeader(badge: profile, usage: profileUsage)
+                        .foregroundStyle(.secondary)
+                }
+                if let usage, usage.isWait {
+                    RemiSessionUsageLabel(usage)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }

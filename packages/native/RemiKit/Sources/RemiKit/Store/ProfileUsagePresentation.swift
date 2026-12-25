@@ -11,6 +11,8 @@ public struct ProfileUsageWindowPresentation: Sendable, Equatable, Identifiable 
     let inlineSource: String
     public let age: String
     public let accessibilityValue: String
+    let spokenName: String
+    let spokenAge: String
 
     public init(
         _ window: ProfileUsageWindow,
@@ -71,7 +73,7 @@ public struct ProfileUsageWindowPresentation: Sendable, Equatable, Identifiable 
 
         let elapsed = now.timeIntervalSince(window.observationDate)
         age = ProfileUsageCopy.ago(elapsed)
-        let spokenAge = ProfileUsageCopy.ago(elapsed, spoken: true)
+        spokenAge = ProfileUsageCopy.ago(elapsed, spoken: true)
         let spokenReset: String
         if let resetDate, !expired {
             let time = ProfileUsageCopy.localTime(resetDate, timeZone: timeZone)
@@ -81,7 +83,7 @@ public struct ProfileUsageWindowPresentation: Sendable, Equatable, Identifiable 
         } else {
             spokenReset = reset
         }
-        let spokenName = name == "Usage window" ? name : "\(name) window"
+        spokenName = name == "Usage window" ? name : "\(name) window"
         let warning = isAtWarningThreshold ? "At or above the warning threshold" : ""
         accessibilityValue = [spokenName, spokenReading, spokenReset, source, spokenAge, warning]
             .filter { !$0.isEmpty }.joined(separator: ", ")
@@ -193,7 +195,7 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
 
 }
 
-private enum ProfileUsageCopy {
+enum ProfileUsageCopy {
     static let sources: [String: (full: String, short: String, refresh: String, noSession: String, blocks: Bool)] = [
         "claude": ("Reported by Claude Code's status line", "Claude Code status line",
                    "Claude Code reports usage only when a session on this profile runs; this shows its latest report.",

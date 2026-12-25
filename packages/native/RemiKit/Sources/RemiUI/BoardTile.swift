@@ -90,6 +90,8 @@ public struct RemiBoardTileExtras {
     public var onPutBackOutgoing: ((String) -> Void)?
     /// Takes the image off the draft, as on the session screen.
     public var onRemoveImage: (() -> Void)?
+    /// Opens the usage of the session's profile, from the menu; nil where the badge opens none.
+    public var onShowUsage: (() -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -104,8 +106,10 @@ public struct RemiBoardTileExtras {
         onReconnectComposer: (() -> Void)? = nil,
         clearComputerDraft: RemiComposerClearActions? = nil,
         onPutBackOutgoing: ((String) -> Void)? = nil,
-        onRemoveImage: (() -> Void)? = nil
+        onRemoveImage: (() -> Void)? = nil,
+        onShowUsage: (() -> Void)? = nil
     ) {
+        self.onShowUsage = onShowUsage
         self.onSubagentControl = onSubagentControl
         self.onPrepareComposer = onPrepareComposer
         self.onReconnectComposer = onReconnectComposer
@@ -163,6 +167,8 @@ public struct RemiBoardTile<Question: View>: View {
     @ScaledMetric(relativeTo: .body) private var heightScale: CGFloat = 1
     /// The question's natural height, so its area is as tall as it needs up to a cap.
     @State private var questionHeight: CGFloat = 0
+    @State private var pinWidth: CGFloat = 0
+    @State private var activityWidth: CGFloat = 0
     @State private var moveHovered = false
     @State private var hoveredResize: PlacementControl?
     @GestureState private var placementDragging = false
@@ -333,13 +339,15 @@ public struct RemiBoardTile<Question: View>: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Pinned")
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { pinWidth = $0 }
             }
-            if let activity = RemiBoardOrder.activityDate(session.lastActivity) {
+            if let activity {
                 Text(activity, style: .relative)
                     .font(RemiTheme.Typography.metadata)
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { activityWidth = $0 }
             }
             if extras.placement != nil { movementGrip }
         }
@@ -347,13 +355,58 @@ public struct RemiBoardTile<Question: View>: View {
         .padding(.trailing, cornerResizeTrailingInset)
     }
 
+    private var activity: Date? { RemiBoardOrder.activityDate(session.lastActivity) }
+
+    /// The pin and the time stand beside the title only, so the lines below it also use their width.
+    private var widthBelowActivity: CGFloat {
+        (isPinned ? pinWidth + RemiTheme.Spacing.xs : 0) + (activity == nil ? 0 : activityWidth + RemiTheme.Spacing.xs)
+    }
+
     private var headerTitleContent: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(session.name).font(.headline).lineLimit(1)
-            Text(subtitle).font(RemiTheme.Typography.metadata).foregroundStyle(.secondary).lineLimit(1)
+            headerDetails.padding(.trailing, -widthBelowActivity)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
+    }
+
+    private var headerDetails: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            if let usage = session.usage, !usage.isWait {
+                // Beside the subtitle when both fit whole, else below it; gone only when the tile is
+                // narrower than the marker.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: RemiTheme.Spacing.xs) {
+                        subtitleLine
+                        usageLabel(usage)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        subtitleLine.frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        usageLabel(usage)
+                    }
+                    subtitleLine
+                }
+            } else {
+                subtitleLine
+                if let usage = session.usage {
+                    usageLabel(usage)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Hidden, because the tile's own label says it, also when the tile is too narrow to show it.
+    private func usageLabel(_ usage: SessionUsageSignal) -> some View {
+        RemiSessionUsageLabel(usage)
+            .font(RemiTheme.Typography.metadata)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+    }
+
+    private var subtitleLine: some View {
+        Text(subtitle).font(RemiTheme.Typography.metadata).foregroundStyle(.secondary).lineLimit(1)
     }
 
     @ViewBuilder private var headerTitle: some View {
@@ -597,6 +650,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     @ViewBuilder private var menu: some View {
         Button("Open conversation", systemImage: "arrow.up.forward.app", action: onOpen)
+        if let onShowUsage = extras.onShowUsage { RemiShowUsageButton(action: onShowUsage) }
         Divider()
         if !extras.sizeChoices.isEmpty {
             Picker("Size", selection: Binding(get: { size }, set: onSetSize)) {
@@ -753,6 +807,7 @@ public struct RemiBoardTile<Question: View>: View {
     private var accessibilityLabel: String {
         var parts = [session.name, session.machineName, session.project]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
+        if let usage = session.usage { parts.append(usage.accessibilityLabel) }
         if let subagent = session.subagent { parts.append(subagent.accessibilityLabel) }
         if let attention = session.subagentAttention { parts.append(attention.text) }
         if needsYou {

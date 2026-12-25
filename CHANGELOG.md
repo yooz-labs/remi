@@ -19,6 +19,13 @@ All notable changes to Remi are documented here.
 - **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.
   The machine's Profile Usage view includes all visible profiles and keeps each machine's readings separate.
   Refresh reads through a running Codex session or rereads Claude Code's latest report, and keeps the readings when it fails.
+- **Usage where you work, on iPhone, iPad and Mac (#1790):** A session whose profile comes close to a usage limit shows a small gauge with, for example, "Weekly 91%" on its row and Board tile, and nothing at other times.
+  When Claude Code waits for a reset by itself, the session says so when the updated session list arrives, and until when if the time is known.
+  With a hub or session from before this version, the wait can stay on the screen until the next session list.
+  A tap on the profile in a session's header opens that profile's usage, and so does **Show Usage** in the menu of a row or tile.
+  One notification warns you before a limit, and the Inbox shows one quiet row that you can dismiss on each device.
+  Turn the notification off with **Usage warning** in Preferences on the iPhone or in Settings on the Mac.
+- **No old percentage after a reset (#1790):** When Codex reports only a new reset time, the hub no longer shows the percentage of the period before.
 - **The agent's images and your own images after reload (web):** In a Claude session that supports chat history images, the web chat now shows the images the agent looked at or made as small previews under the step they belong to, and shows your own images in your messages again after a page reload, over both direct connections and the relay.
   Images load on screen only (newest first, one at a time over the relay and two direct), wait behind messages and answers, verify their length and SHA-256 before decoding, and live in memory only up to 64 MB.
   Older images load on demand via "Show older images", "One line" loads nothing before a tap, and older hubs or sessions keep working unchanged ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).

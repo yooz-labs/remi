@@ -46,6 +46,7 @@ struct MacPreferencesView: View {
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
+    @AppStorage(NativeNotificationPreferences.usageWarningKey) private var usageWarningNotifications = true
 
     init(
         store: MachineStore,
@@ -162,9 +163,11 @@ struct MacPreferencesView: View {
                     Divider()
                 }
 
-                MacNotificationSettingsControls(questions: $questionNotifications, turnComplete: $turnCompleteNotifications)
+                MacNotificationSettingsControls(questions: $questionNotifications, turnComplete: $turnCompleteNotifications,
+                                                usageWarning: $usageWarningNotifications)
                     .onChange(of: questionNotifications) { _, _ in relayNotifications.notificationPreferencesDidChange() }
                     .onChange(of: turnCompleteNotifications) { _, _ in relayNotifications.notificationPreferencesDidChange() }
+                    .onChange(of: usageWarningNotifications) { _, _ in relayNotifications.notificationPreferencesDidChange() }
                 Toggle("Concise question summaries", isOn: $summariesEnabled)
                     .font(.headline)
                 Text("Longer questions can be summarized on device when Apple Intelligence is available. The original conversation is never changed.")
