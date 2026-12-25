@@ -19,6 +19,7 @@ import {
   UNIFIED_COMPOSER_CAPABILITY,
   type UUID,
   generateId,
+  now,
   relayV2,
 } from '@remi/shared';
 import { DAEMON_CAPABILITIES } from '../../../../daemon/src/cli/capabilities.ts';
@@ -64,6 +65,7 @@ if (fixture.ca) writeFileSync(join(fixture.state, 'ca.pem'), fixture.ca);
 const acks = new Map<ComposerHarness, Map<UUID, HelloAckMessage>>();
 /** The sessions that speak as v0.9.7 does. */
 const older = new Set<ComposerHarness>(flags.includes('old-sessions') ? COMPOSER_HARNESSES : []);
+if (flags.includes('old-codex')) older.add('codex');
 /** The sessions that omit `composer_clear`. */
 const noClear = new Set<ComposerHarness>(
   flags.includes('no-clear-session') ? COMPOSER_HARNESSES : [],
@@ -190,6 +192,26 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
       await child.launched.print(report('idle'));
       await Bun.sleep(1_050);
       return;
+    case 'reattach':
+      return repeatAck(child, (ack) => ack);
+    case 'push-clear-result': {
+      const result: ProtocolMessage = {
+        type: 'composer_clear_result',
+        id: generateId(),
+        timestamp: now(),
+        sessionId: child.sessionId,
+        requestId: generateId(),
+        seq: 1,
+        outcome: 'cleared',
+      };
+      if (fixture.relay) {
+        const peers = Reflect.get(fixture.relay, 'peers') as Map<UUID, unknown>;
+        for (const id of peers.keys()) fixture.relay.sendRaw(id, result);
+      } else {
+        for (const { id } of child.adapter.directConnections()) child.adapter.sendRaw(id, result);
+      }
+      return;
+    }
     case 'no-input':
       return repeatAck(child, (ack) => ({
         ...ack,
