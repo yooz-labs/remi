@@ -4,10 +4,13 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **The agent's images and your own images after reload (web):** In a Claude session that supports chat history images, the web chat now shows the images the agent looked at or made as small previews under the step they belong to, and shows your own images in your messages again after a page reload, over both direct connections and the relay.
+  Images load on screen only (newest first, one at a time over the relay and two direct), wait behind messages and answers, verify their length and SHA-256 before decoding, and live in memory only up to 64 MB.
+  Older images load on demand via "Show older images", "One line" loads nothing before a tap, and older hubs or sessions keep working unchanged ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **Images from the chat history, for clients to come:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
   The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
   They come only from the session's own history, never from a path, and are never in a push notification or a log.
-  No app asks for them yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
+  The web app now asks for them; native apps do not yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
   Remi reads the phone's permission while other sessions use the file.
   If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.
