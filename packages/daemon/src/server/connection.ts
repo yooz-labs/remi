@@ -13,6 +13,7 @@
  *   Without auth: connecting -> connected -> disconnected
  */
 
+import { SESSION_CONTROLS_CAPABILITY, forSessionControlsClient } from '@remi/shared';
 import {
   MessageIdTracker,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
@@ -588,6 +589,17 @@ export class Connection {
           }
           this.sendAck(m.id, 'delivered');
           this.events.onSessionProfilesRequest(m.id, m.directory);
+        },
+        session_choices_request: (m) => {
+          if (
+            !this.events.onSessionChoicesRequest ||
+            !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)
+          ) {
+            this.sendError('UNSUPPORTED', 'Session choices are unavailable');
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          void this.events.onSessionChoicesRequest(m);
         },
         profile_status_request: (m) => {
           if (!this.events.onProfileStatusRequest) {
@@ -1179,7 +1191,8 @@ export class Connection {
    */
   send(message: ProtocolMessage): void {
     if (this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(serialize(message));
+      const visible = forSessionControlsClient(message, this.clientCapabilities);
+      if (visible) this.ws.send(serialize(visible));
     }
   }
 
@@ -1430,6 +1443,13 @@ export class Connection {
   }
 
   private handleCreateSessionRequest(message: CreateSessionRequestMessage): void {
+    if (
+      (message.model !== undefined || message.effort !== undefined) &&
+      !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)
+    ) {
+      this.sendError('UNSUPPORTED', 'Session choices are unavailable');
+      return;
+    }
     this.sendAck(message.id, 'delivered');
     this.events.onCreateSessionRequest?.(
       message.directory,

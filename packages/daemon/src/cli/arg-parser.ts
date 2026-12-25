@@ -7,7 +7,7 @@
  * Callers MUST check `error` before using any other field.
  */
 
-import { HARNESS_IDS, isHarnessId } from '@remi/shared';
+import { HARNESS_IDS, isHarnessId, isSessionChoiceText } from '@remi/shared';
 import type { HarnessId } from '@remi/shared';
 import {
   HARNESS_LAUNCH,
@@ -145,6 +145,8 @@ export interface ParsedArgs<Alias extends string = HarnessSubcommand> {
    */
   readonly harness: HarnessId | undefined;
   readonly remiProfile: string | undefined;
+  readonly sessionModel?: string | undefined;
+  readonly sessionEffort?: string | undefined;
   /**
    * `--internal-delegation` (M1): this session daemon was launched by the hub for interactive
    * subagents and waits for its launch descriptor on the inherited IPC channel. Without that
@@ -226,6 +228,8 @@ export function parseArgs(
   let sawAgyFlag = false;
   let sawHarnessFlag = false;
   let remiProfile: string | undefined;
+  let sessionModel: string | undefined;
+  let sessionEffort: string | undefined;
   let internalDelegation = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -419,6 +423,14 @@ export function parseArgs(
         host = nextArg;
         i++;
       }
+    } else if (arg === '--internal-session-model' || arg === '--internal-session-effort') {
+      if (!isSessionChoiceText(nextArg)) {
+        error = `Error: ${arg} requires a valid value.`;
+      } else {
+        if (arg === '--internal-session-model') sessionModel = nextArg;
+        else sessionEffort = nextArg;
+        i++;
+      }
     } else if (arg === '--remi-profile') {
       if (!nextArg || nextArg.startsWith('-')) {
         error = 'Error: --remi-profile requires a value.';
@@ -551,6 +563,8 @@ export function parseArgs(
 
   return {
     remiProfile,
+    ...(sessionModel !== undefined && { sessionModel }),
+    ...(sessionEffort !== undefined && { sessionEffort }),
     internalDelegation,
     port,
     noTelegram,

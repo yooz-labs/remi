@@ -220,3 +220,23 @@ Some existing tests pin today's three harnesses, or say that `opencode` has no a
 It also catches single entries in named arrays of ids or map entries, array literals used as receivers or passed to `new Set` or `new Map`, and object literals indexed directly.
 The guard checks exact counts for the entries in `allowed` and counts `harnessEntries` and `harnessHelp` as one match each regardless of their member counts.
 The exact-count scan skips `harness/` and the individual profile and delegation paths named in `featureFiles`, which have a separate check that each still names a harness.
+
+## Model and effort at session creation
+
+A hub that advertises `session_controls` accepts `session_choices_request` for a remotely selectable profile and harness.
+Opt in with `session_controls` in `hello.clientCapabilities` on Direct and Relay.
+Use the returned profile's catalog to choose a model and, optionally, one of that model's reported efforts.
+When a person changes profiles, reset both choices.
+Without a usable catalog, start with the profile's normal configuration by omitting both fields.
+
+Codex paginates `model/list` on a running session's profile app-server or opens a short-lived stdio app-server to read it.
+Listing and creation share the hub's in-memory observations for ten minutes.
+The hub refuses a choice it cannot validate with `CHOICE_UNAVAILABLE` before it reserves a port or creates a worktree.
+An effort choice requires a model because the catalog's default can differ from the machine's configured model.
+
+A Codex launch passes the selected model through `--model`.
+Remi sets the effort after binding the new thread, before sending a first remote message.
+The message writer waits up to two seconds for the reply.
+Codex reports configured controls on the attached session and its list row.
+A terminal model change updates the row through the same thread settings notification.
+See [ADR 0056](../../.context/decisions/0056-session-controls.md).

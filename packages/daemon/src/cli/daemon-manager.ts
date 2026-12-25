@@ -654,6 +654,7 @@ export async function spawnRemiDaemon(
   extraArgs: string[] = [],
   timeoutMs = 10000,
   delegated?: DelegatedSpawn,
+  selection?: import('@remi/shared').SessionChoiceSelection,
 ): Promise<SpawnResult> {
   ensureRemiDir();
   const { SessionRegistryFile } = await import('../session/session-registry-file.ts');
@@ -666,6 +667,9 @@ export async function spawnRemiDaemon(
   }
   // Before the caller's arguments, which end with `--harness <id> [-- <args>]`.
   if (delegated) spawnArgs.push('--internal-delegation');
+  if (selection?.model !== undefined) spawnArgs.push('--internal-session-model', selection.model);
+  if (selection?.effort !== undefined)
+    spawnArgs.push('--internal-session-effort', selection.effort);
   spawnArgs.push(...extraArgs);
 
   rotateIfNeeded(LOG_FILE);

@@ -104,12 +104,18 @@ import { createCodexInput } from './codex-input.ts';
 import { UntrustedSocketError, resolveCodexSocketPath } from './codex-socket.ts';
 import { CodexTextWriter } from './codex-text-writer.ts';
 import { createCodexTurns } from './codex-turns.ts';
+import { codexSessionControls } from './session-controls.ts';
 import { STARTUP_PIECE_CHARS, StartupOutput } from './startup-output.ts';
 import { TERMINAL, type TerminalWords, attachWords } from './terminal-words.ts';
 import type { ThreadStatus } from './thread-protocol.ts';
 import { ThreadClaimedError, ThreadTracker, type ThreadTrackerDeps } from './thread-tracker.ts';
 
 export interface CodexLaunchDeps {
+  selection?: import('@remi/shared').SessionChoiceSelection;
+  onControlsChanged?: (
+    id: UUID,
+    controls: import('@remi/shared').SessionControls | undefined,
+  ) => void;
   usage?: CodexUsageSink;
   profileMetadata?: Pick<StoredSession, 'profile' | 'profileSnapshot'>;
   completeEnv?: boolean;
@@ -296,11 +302,11 @@ export function findHeldThread(sessionStore: SessionStore, threadId: string): He
  * `realpath` resolves it, the one identity matching compares against.
  */
 export function checkCodexLaunch(
-  deps: Pick<CodexLaunchDeps, 'legacyWriters' | 'sessionStore'>,
+  deps: Pick<CodexLaunchDeps, 'legacyWriters' | 'sessionStore' | 'selection'>,
   userArgs: readonly string[],
   workingDirectory: string,
 ): CodexPreflight {
-  const parsed = validateCodexArgs(userArgs);
+  const parsed = validateCodexArgs(userArgs, deps.selection?.model);
   if (!parsed.ok) return { ok: false, exitCode: 2, message: parsed.error };
   const writers = deps.legacyWriters();
   if (writers.length > 0) return { ok: false, exitCode: 1, message: legacyWriterRefusal(writers) };
@@ -548,6 +554,7 @@ export function createCodexSession(
         if (version !== undefined) log(`app-server ${version}`);
         link.tracker?.handleReady();
       } else if (event.type === 'disconnected') {
+        controls.disconnected();
         usage?.disconnected();
         chatEpoch = {};
         clearTimeout(stableTimer);
@@ -557,6 +564,7 @@ export function createCodexSession(
         link.tracker?.handleDisconnected();
         armWatchdog();
       } else if (event.type === 'notification') {
+        controls.notification(event.method, event.params);
         usage?.notification(event.method, event.params);
         // #1773: app-server notifications are Codex's session activity stream.
         messageApi.noteWorkEvent({ type: 'activity' });
@@ -575,6 +583,12 @@ export function createCodexSession(
       }
     },
   );
+  const controls = codexSessionControls({
+    client,
+    effort: deps.selection?.effort,
+    publish: (value) => deps.onControlsChanged?.(sessionId, value),
+    notice: sendSystemMessage,
+  });
   const usage = deps.usage ? createAccountUsage(client, deps.usage, log) : undefined;
   const decisions = new CodexDecisions({
     sessionId,
@@ -690,6 +704,7 @@ export function createCodexSession(
       // nothing; a first identity has nothing stale to clear, and "unknown" is not "idle".
       const rotating = trackedId !== null;
       trackedId = threadId;
+      controls.bind(threadId);
       chatEpoch = {};
       identified = true;
       startupOutput.clear();
@@ -723,6 +738,7 @@ export function createCodexSession(
     },
     onAttachFailed: () => chat.attachFailed(),
     onAttached: () => {
+      void controls.refresh();
       usage?.attached();
       try {
         decisions.handleReattached();
@@ -744,15 +760,22 @@ export function createCodexSession(
       : null;
   const chatBlocked = () =>
     decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true;
-  const textWriter = new CodexTextWriter({ client, current: chatContext, blocked: chatBlocked });
+  const textWriter = new CodexTextWriter({
+    client,
+    current: chatContext,
+    blocked: chatBlocked,
+    beforeInput: controls.beforeInput,
+  });
   // M1: a delegated worker's agent input starts turns only; the human path keeps `textWriter`.
   const agentWriter = new CodexTextWriter({
     client: startOnlyClient(client),
+    beforeInput: controls.beforeInput,
     current: chatContext,
     blocked: chatBlocked,
   });
   const questionWriter = new CodexTextWriter({
     client,
+    beforeInput: controls.beforeInput,
     current: chatContext,
     blocked: () => decisions.blocksStructuredChat(),
   });
@@ -816,7 +839,12 @@ export function createCodexSession(
       sessionId,
       workingDirectory,
       // Host arguments (M1) precede the validated ones: those may end with `--` and prompt words.
-      extraArgs: ['--no-alt-screen', ...(ctx.hostArgs ?? []), ...checked.args],
+      extraArgs: [
+        '--no-alt-screen',
+        ...(ctx.hostArgs ?? []),
+        ...(deps.selection?.model === undefined ? [] : [`--model=${deps.selection.model}`]),
+        ...checked.args,
+      ],
       passThrough: ctx.passThrough,
       // Codex's inline mode manages its own scroll regions; the reserved status row was built for Claude's.
       reservedRows: 0,
@@ -950,6 +978,7 @@ export function createCodexSession(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      controls.close();
       activeCompaction?.settle({
         outcome: 'failed',
         code: 'unavailable',

@@ -4,6 +4,7 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Codex session controls:** Supporting clients can list model and effort choices for a profile, select them at creation, and read the session's configured values.
 - **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.
   The machine's Profile Usage view includes all visible profiles and keeps each machine's readings separate.
   Refresh reads through a running Codex session or rereads Claude Code's latest report, and keeps the readings when it fails.

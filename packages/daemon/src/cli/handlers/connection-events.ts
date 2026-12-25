@@ -72,6 +72,7 @@ export interface ConnectionHandlerDeps {
    */
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   /** What this connection may send through the composer (`SessionComposerService.supportFor`). */
+  controls?: ((sessionId: UUID) => import('@remi/shared').SessionControls | undefined) | undefined;
   composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
   /**
    * M2: a hosted delegated worker's Board fields, named on every ack for that session, as on its
@@ -135,6 +136,7 @@ export function createConnectionHello(
     | 'remiVersion'
     | 'acceptsTypedChat'
     | 'chatMode'
+    | 'controls'
     | 'composer'
     | 'subagentBoard'
   >,
@@ -158,6 +160,7 @@ export function createConnectionHello(
     ...options,
     acceptsTypedChat,
     chatMode,
+    controls: sessionId === null ? undefined : deps.controls?.(sessionId),
     composer: sessionId === null ? undefined : deps.composer?.(connectionId, sessionId),
     daemonVersion: deps.remiVersion,
     harnesses: machine?.harnesses ?? deps.harnesses(),

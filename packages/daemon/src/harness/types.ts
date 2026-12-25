@@ -399,7 +399,18 @@ export interface HarnessSession {
   dispose(): void;
 }
 
+export type ListSessionChoices = (context: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly command: string;
+  readonly running: boolean;
+  readonly signal: AbortSignal;
+}) => Promise<{
+  readonly status: import('@remi/shared').SessionChoicesStatus;
+  readonly models: readonly import('@remi/shared').SessionModelChoice[];
+}>;
+
 export interface Harness {
+  readonly listSessionChoices?: ListSessionChoices;
   /**
    * What a graceful Stop types into the harness's PTY (followed by Enter), or
    * `null` when the harness has no such input. `null` routes a Stop straight

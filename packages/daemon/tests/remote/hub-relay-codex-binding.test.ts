@@ -23,13 +23,16 @@ import {
   type ProtocolMessage,
   type QuestionMessage,
   type QuestionResolvedMessage,
+  SESSION_CONTROLS_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   type SessionListResponseMessage,
   type StructuredAgentOutputMessage,
   type UUID,
   createAuthResponse,
+  createCreateSessionRequest,
   createHello,
   createIdentity,
+  createSessionChoicesRequest,
   createSessionListRequest,
   deserialize,
   fromBase64,
@@ -669,6 +672,20 @@ describe('Encrypted Relay live Codex binding propagation', () => {
     const agents = installFakeAgents(root, { codex: true });
     const server = FakeAppServer.start();
     const { turnStarts } = wireStructuredChatHandlers(server);
+    server.onRequest('account/read', () => ({ account: null, requiresOpenaiAuth: false }));
+    server.onRequest('model/list', () => ({
+      data: [
+        {
+          id: 'configured',
+          hidden: false,
+          displayName: 'Configured',
+          isDefault: true,
+          defaultReasoningEffort: 'low',
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+        },
+      ],
+      nextCursor: null,
+    }));
 
     const trust = new IdentityStore(remiHome);
     await trust.generate();
@@ -762,7 +779,7 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       'codex child initialized against fake app-server',
     );
 
-    async function openRelayPeer(signer: relayV2.Signer, label: string) {
+    async function openRelayPeer(signer: relayV2.Signer, label: string, controls = false) {
       const socket = await Socket.open(clientUrl(worker, Buffer.from(rid).toString('hex')));
       sockets.push(socket);
       await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
@@ -815,7 +832,11 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       const send = async (msg: ProtocolMessage | ChatSubmitRequest) => {
         await channel.send(new TextEncoder().encode(JSON.stringify(msg)));
       };
-      await send(createHello(label, '2.0.0'));
+      await send(
+        createHello(label, '2.0.0', {
+          ...(controls && { clientCapabilities: [SESSION_CONTROLS_CAPABILITY] }),
+        }),
+      );
       await pollUntil(
         () => received.some((m) => isAck(m) && m.sessionId === null),
         8000,
@@ -824,7 +845,7 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       return { socket, channel, received, chatResults, send };
     }
 
-    const peer1 = await openRelayPeer(peer1Key.signer, 'relay-attached');
+    const peer1 = await openRelayPeer(peer1Key.signer, 'relay-attached', true);
     const peer2 = await openRelayPeer(peer2Key.signer, 'relay-unattached');
 
     // Both peers discover the live Codex child via session_list_request.
@@ -896,6 +917,73 @@ describe('Encrypted Relay live Codex binding propagation', () => {
           ),
       15000,
       'relay async bind propagation to attached and unattached peers',
+    );
+
+    expect(peer1.received.find(isAck)?.capabilities).toContain(SESSION_CONTROLS_CAPABILITY);
+    const choices = createSessionChoicesRequest('default', 'codex');
+    await peer1.send(choices);
+    await pollUntil(
+      () =>
+        peer1.received.some(
+          (m) =>
+            m.type === 'session_choices_response' &&
+            m.requestId === choices.id &&
+            m.status === 'listed' &&
+            m.models[0]?.id === 'configured',
+        ),
+      8000,
+      'relayed catalog',
+    );
+    const invalidChoice = createCreateSessionRequest(work, { harness: 'codex', model: 'missing' });
+    await peer1.send(invalidChoice);
+    await pollUntil(
+      () =>
+        peer1.received.some(
+          (m) =>
+            m.type === 'create_session_response' &&
+            m.requestId === invalidChoice.id &&
+            m.code === 'CHOICE_UNAVAILABLE',
+        ),
+      8000,
+      'relayed choice validation',
+    );
+    await peer2.send(createSessionChoicesRequest('default', 'codex'));
+    await pollUntil(
+      () => peer2.received.some((m) => m.type === 'error' && m.code === 'UNSUPPORTED'),
+      8000,
+      'legacy relay peer cannot ask',
+    );
+    expect(peer2.received.some((m) => m.type === 'session_choices_response')).toBe(false);
+
+    server.emit(
+      {
+        method: 'thread/settings/updated',
+        params: { threadId: THREAD_A, threadSettings: { model: 'configured', effort: 'low' } },
+      },
+      { broadcast: true },
+    );
+    await pollUntil(
+      () =>
+        peer1.received.some(
+          (m) =>
+            isList(m) &&
+            m.sessions.some((s) => s.sessionId === codexSessionId && s.controls?.effort === 'low'),
+        ),
+      8000,
+      'live configured controls in an aggregate list',
+    );
+    const oldListAfterControls = createSessionListRequest(false);
+    await peer2.send(oldListAfterControls);
+    await pollUntil(
+      () =>
+        peer2.received.some(
+          (m) =>
+            isList(m) &&
+            m.requestId === oldListAfterControls.id &&
+            m.sessions.some((s) => s.sessionId === codexSessionId && s.controls === undefined),
+        ),
+      8000,
+      'legacy relay row without controls',
     );
 
     const peer1BoundAck = peer1.received

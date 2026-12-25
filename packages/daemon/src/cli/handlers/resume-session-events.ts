@@ -479,6 +479,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               capabilities: selectedCapabilities,
               acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
               chatMode: deps.chatMode?.(targetSessionId as UUID),
+              controls: deps.sessionRegistry.getSession(targetSessionId as UUID)?.controls,
               composer: deps.composer?.(connectionId, targetSessionId as UUID),
               attachState: result.attachState,
               binding: (() => {
@@ -588,6 +589,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               capabilities: selectedCapabilities,
               acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
               chatMode: deps.chatMode?.(newSessionId),
+              controls: deps.sessionRegistry.getSession(newSessionId)?.controls,
               composer: deps.composer?.(connectionId, newSessionId),
               attachState: result.attachState,
               binding: (() => {

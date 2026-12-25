@@ -642,8 +642,10 @@ export class WebSocketServer {
   /**
    * Broadcast a message to all connected clients.
    */
-  broadcast(message: ProtocolMessage): void {
+  broadcast(message: ProtocolMessage, clientCapability?: string): void {
     for (const connection of this.connections.values()) {
+      if (clientCapability && !connection.connectionClientCapabilities.includes(clientCapability))
+        continue;
       if (connection.isConnected) {
         connection.send(message);
       }
