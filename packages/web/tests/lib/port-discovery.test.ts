@@ -27,13 +27,14 @@ function requirePort<T extends { port: number | undefined }>(server: T): T & { p
   return server as T & { port: number };
 }
 
-function authInfoServer() {
+function authInfoServer(beforeReply?: Promise<void>) {
   return requirePort(
     Bun.serve({
       port: 0,
-      fetch(req) {
+      async fetch(req) {
         const u = new URL(req.url);
         if (u.pathname === '/auth-info') {
+          await beforeReply;
           return new Response(JSON.stringify({ authRequired: false, fingerprint: null }), {
             headers: { 'Content-Type': 'application/json' },
           });
@@ -548,8 +549,10 @@ describe('discoverDaemonPort', () => {
     // controller, the handler hangs forever (no setTimeout success path)
     // and `slowAborted` stays false even though the fast port wins.
     let slowAborted = false;
-    const fast = authInfoServer();
+    const slowStarted = Promise.withResolvers<void>();
+    const fast = authInfoServer(slowStarted.promise);
     const slow = bindNear(fast.port, async (req) => {
+      slowStarted.resolve();
       await new Promise<void>((resolve) => {
         if (req.signal.aborted) {
           slowAborted = true;
@@ -579,6 +582,7 @@ describe('discoverDaemonPort', () => {
       await new Promise((r) => setTimeout(r, 50));
       expect(slowAborted).toBe(true);
     } finally {
+      slowStarted.resolve();
       slow.stop();
       fast.stop();
     }

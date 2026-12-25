@@ -4,6 +4,7 @@
  * Main application component wired to real daemon data.
  */
 
+import { usageConnectionLabel } from '@/lib/profile-usage';
 import { ChatView } from '@/components/chat';
 import { chatReconnectAvailable, chatUnavailableReason } from '@/components/chat/ChatView';
 import { AppLayout } from '@/components/layout';
@@ -147,7 +148,6 @@ function App() {
   } = profile;
   const { showConnectModal, setShowConnectModal, setModalConnectionId, openConnectModal } = modal;
 
-  const { usageMachines, profileStatusMachines } = useProfileSettingsViews({ profile, manager });
   protocol.connectionModeRef.current = getConnectionMode;
   protocol.directConnectionUrlRef.current = getDirectConnectionUrl;
   protocol.getSessionIdRef.current = getSessionId;
@@ -174,8 +174,14 @@ function App() {
     protocol,
     push,
   });
-  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus } =
+  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub } =
     useProfilePanelState({ manager, profile });
+  const { usageMachines, profileStatusMachines } = useProfileSettingsViews({
+    profile,
+    manager,
+    usageConnectionId: profileSheetState.open ? choicesHub?.connectionId : undefined,
+  });
+  const hubUsage = usageRef.current?.all().find((view) => view.connectionId === choicesHub?.connectionId);
 
   // Get active session. Derive connectionStatus from live connection state
   // at render time to avoid stale status from session_list_response merge timing.
@@ -651,6 +657,12 @@ function App() {
         profilesEnabled={newSessionProfilesEnabled}
         profileState={profileSheetState}
         profileStatusMachine={newSessionProfileStatus}
+        modelChoicesEnabled={choicesHub !== undefined}
+        machineLabel={hubUsage?.label ?? newSessionProfileStatus?.label ??
+          (choicesHub && usageConnectionLabel(choicesHub.mode, choicesHub.url, choicesHub.connectionId))}
+        profileUsage={hubUsage?.subscribed
+          ? hubUsage.profiles.find((row) => row.id === profileSheetState.selectedProfile)
+          : undefined}
         onProfileAction={dispatchProfileSheet}
         onRequestProfiles={handleRequestSessionProfiles}
         onStartSession={handleStartSessionInDir}

@@ -49,6 +49,7 @@ export interface HelloAckSessionUpdate {
     | 'acceptsTypedChat'
     | 'chatMode'
     | 'profile'
+    | 'controls'
     | 'attachState'
     | 'isResume'
     | 'parentSessionId'
@@ -87,6 +88,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
             ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
             ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
             profile: message.profile,
+            controls: message.controls,
             profileDisplay,
             // #662/#663: refresh on EVERY hello_ack, not just the
             // first -- this also fires when a queued connection is
@@ -117,6 +119,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
       ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
       ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
       profile: message.profile,
+      controls: message.controls,
       profileDisplay,
       ...(message.attachState !== undefined && { attachState: message.attachState }),
       ...(delegation !== undefined && { delegation }),
@@ -183,6 +186,7 @@ export function discoveredSessions(
         source: ds.source,
         canResume: showResume,
         profile: ds.profile,
+        controls: ds.controls,
         profileDisplay,
         ...(ds.claudeSessionId !== undefined && { claudeSessionId: ds.claudeSessionId }),
         ...(ds.transcriptPath !== undefined && { transcriptPath: ds.transcriptPath }),

@@ -1,3 +1,4 @@
+import { reportedControlsLabel } from '@/lib/session-choices';
 /**
  * ChatHeader component.
  *
@@ -158,6 +159,9 @@ export function ChatHeader({
             <ProfileBadge profile={session.profile} showChangedTitle />
           )}
         </div>
+        <p className="mt-0.5 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+          {reportedControlsLabel(session.controls)}
+        </p>
         {delegation && (
           <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2">
             <span

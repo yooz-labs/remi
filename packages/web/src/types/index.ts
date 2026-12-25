@@ -1,3 +1,4 @@
+import type { SessionControls } from '@remi/shared';
 /**
  * Frontend types for Remi web app.
  *
@@ -298,6 +299,7 @@ export interface UISession {
   readonly harness?: HarnessId;
   /** Visible configured profile associated with this session, when present. */
   readonly profile?: SessionProfileRef;
+  readonly controls?: SessionControls | undefined;
   /** Whether the profile identity belongs on the card, header, or neither. */
   readonly profileDisplay?: 'hidden' | 'header' | 'card';
   /** Current harness thread, kept separate from the Claude-specific identity. */

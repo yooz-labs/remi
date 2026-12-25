@@ -18,7 +18,6 @@ import {
 import { dedupeConnectionUrls } from '@/lib/connection-id';
 import { getIdentityRevision, loadIdentity, unlockStoredIdentity } from '@/lib/identity-client';
 import { nativeHubUrlToConnect } from '@/lib/native-host';
-import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
   PROFILE_CONNECTION_CLOSED,
   PROFILE_LOOKUP_FAILURE,
@@ -27,7 +26,7 @@ import {
 import { legacyPushPreferences } from '@/lib/push-preferences';
 import { type PendingFollow } from '@/lib/resume-follow';
 import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
-import { type HarnessId } from '@remi/shared';
+import type { HarnessId, SessionChoiceSelection } from '@remi/shared';
 import {
   createDetachSession,
   createKillSessionRequest,
@@ -329,7 +328,6 @@ export function useSessionLifecycleActions({
     | 'historyTimeoutRef'
     | 'setHistoryLoading'
     | 'profileSheetState'
-    | 'connectionProtocolVersionsRef'
   >;
   protocol: Pick<ReturnType<typeof useProtocolRefs>, 'connectionsRef'>;
   chat: Pick<ReturnType<typeof useChatState>, 'setReplyContexts'>;
@@ -375,7 +373,6 @@ export function useSessionLifecycleActions({
     historyTimeoutRef,
     setHistoryLoading,
     profileSheetState,
-    connectionProtocolVersionsRef,
   } = profile;
   const { connectionsRef } = protocol;
   const { setReplyContexts } = chat;
@@ -698,7 +695,7 @@ export function useSessionLifecycleActions({
   // home/cwd default; map that to undefined so the daemon uses its own default.
   // Close the sheet only when the request was actually sent.
   const handleStartSessionInDir = useCallback(
-    (directory: string, profileId?: string, harness?: HarnessId) => {
+    (directory: string, profileId?: string, harness?: HarnessId, choice?: SessionChoiceSelection) => {
       let conn: ConnectionState | null = null;
       let requestId: UUID | null = null;
       const chosenHarness = harness ?? profileSheetState.selectedHarness;
@@ -727,22 +724,10 @@ export function useSessionLifecycleActions({
               });
               return null;
             }
-            const targetConn = conn;
-            if (chosenHarness !== 'claude') {
-              return sendNewSessionRequest(
-                {
-                  protocolVersion: connectionProtocolVersionsRef.current.get(
-                    targetConn.connectionId,
-                  ),
-                  capabilities: targetConn.capabilities,
-                },
-                (message) => cmSendMessage(targetConn.connectionId, message),
-                directory.trim() || undefined,
-                { profile: profileId, harness: chosenHarness },
-              );
-            }
-            return requestNewSession(targetConn.connectionId, directory.trim() || undefined, {
+            return requestNewSession(conn.connectionId, directory.trim() || undefined, {
               profile: profileId,
+              harness: chosenHarness,
+              ...choice,
             });
           },
           chosenHarness,
@@ -755,21 +740,9 @@ export function useSessionLifecycleActions({
       } else {
         conn = connections.find((connection) => connection.status === 'connected') ?? null;
         if (!conn) return;
-        const targetConn = conn;
-        requestId =
-          chosenHarness !== 'claude'
-            ? sendNewSessionRequest(
-                {
-                  protocolVersion: connectionProtocolVersionsRef.current.get(
-                    targetConn.connectionId,
-                  ),
-                  capabilities: targetConn.capabilities,
-                },
-                (message) => cmSendMessage(targetConn.connectionId, message),
-                directory.trim() || undefined,
-                { harness: chosenHarness },
-              )
-            : requestNewSession(targetConn.connectionId, directory.trim() || undefined);
+        requestId = requestNewSession(conn.connectionId, directory.trim() || undefined, {
+          harness: chosenHarness,
+        });
       }
       if (!conn) return;
       if (!requestId) return;
@@ -790,7 +763,7 @@ export function useSessionLifecycleActions({
         dispatchProfileSheet({ type: 'close' });
       }
     },
-    [cmSendMessage, connections, profileSheetState, requestNewSession],
+    [connections, profileSheetState, requestNewSession],
   );
 
   // Surface a system message in a specific session's thread.

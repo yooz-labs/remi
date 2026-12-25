@@ -1,5 +1,6 @@
-import type { HarnessId } from '@remi/shared';
-import type { SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
+import { CHOICE_REFUSAL, type SessionChoices, sessionChoicesKey } from '@/lib/session-choices';
+import type { HarnessId, SessionChoiceSelection } from '@remi/shared';
+import type { SessionChoicesResponseMessage, SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
 import type { UUID } from '@remi/shared/types.ts';
 
 export type ProfileLookupState =
@@ -37,6 +38,8 @@ export interface ProfileSheetState {
   readonly lookup: ProfileLookupState;
   readonly create: ProfileCreateState;
   readonly createError: string | null;
+  readonly choices: Readonly<Record<string, SessionChoices>>;
+  readonly selection: SessionChoiceSelection;
 }
 
 export type ProfileSheetAction =
@@ -61,12 +64,22 @@ export type ProfileSheetAction =
       readonly requestId: UUID;
       readonly connectionId: string;
     }
+  | { readonly type: 'choices-started'; readonly key: string; readonly choices: SessionChoices }
+  | {
+      readonly type: 'choices-response';
+      readonly connectionId: string;
+      readonly response: SessionChoicesResponseMessage;
+      readonly receivedAt: number;
+    }
+  | { readonly type: 'choices-expired'; readonly key: string; readonly requestId: string }
+  | { readonly type: 'choice-selected'; readonly selection: SessionChoiceSelection }
   | { readonly type: 'create-start-rejected' }
   | {
       readonly type: 'create-response';
       readonly requestId: UUID;
       readonly success: boolean;
       readonly error?: string | undefined;
+      readonly code?: string | undefined;
     }
   | { readonly type: 'connection-lost'; readonly connectionId: string };
 
@@ -87,6 +100,8 @@ export function createInitialProfileSheetState(
     lookup: { status: 'idle' },
     create: { status: 'idle' },
     createError: null,
+    choices: {},
+    selection: {},
   };
 }
 
@@ -140,6 +155,20 @@ export function runProfileCreateIfAllowed<T>(
   return { allowed: true, result: request() };
 }
 
+export function activeChoicesKey(state: ProfileSheetState): string | undefined {
+  if (
+    !state.open ||
+    state.lookup.status !== 'ready' ||
+    state.lookup.response.refused ||
+    state.selectedProfile === null
+  ) return undefined;
+  return sessionChoicesKey(
+    state.lookup.connectionId,
+    state.selectedHarness,
+    state.selectedProfile,
+  );
+}
+
 export function profileSheetReducer(
   state: ProfileSheetState,
   action: ProfileSheetAction,
@@ -161,6 +190,7 @@ export function profileSheetReducer(
       return {
         ...state,
         selectedHarness: action.harness,
+        selection: action.harness === state.selectedHarness ? state.selection : {},
         selectedProfile: nextSelectedProfile,
         createError: null,
       };
@@ -171,6 +201,7 @@ export function profileSheetReducer(
         ...state,
         selectedDirectory: action.directory,
         selectedProfile: null,
+        selection: {},
         lookup: { status: 'idle' },
         create: { status: 'idle' },
         createError: null,
@@ -181,6 +212,7 @@ export function profileSheetReducer(
         ...state,
         selectedDirectory: null,
         selectedProfile: null,
+        selection: {},
         lookup: { status: 'idle' },
         createError: null,
       };
@@ -189,6 +221,7 @@ export function profileSheetReducer(
       return {
         ...state,
         selectedProfile: null,
+        selection: {},
         lookup: {
           status: 'loading',
           directory: action.directory,
@@ -202,6 +235,7 @@ export function profileSheetReducer(
       return {
         ...state,
         selectedProfile: null,
+        selection: {},
         lookup: { status: 'failed', directory: action.directory, message: action.message },
         create: { status: 'idle' },
         createError: null,
@@ -232,7 +266,31 @@ export function profileSheetReducer(
       ) {
         return state;
       }
-      return { ...state, selectedProfile: action.profileId || null, createError: null };
+      return {
+        ...state,
+        selectedProfile: action.profileId || null,
+        selection: action.profileId === state.selectedProfile ? state.selection : {},
+        createError: null,
+      };
+    case 'choices-started':
+      if (activeChoicesKey(state) !== action.key || state.choices[action.key]) return state;
+      return { ...state, choices: { ...state.choices, [action.key]: action.choices } };
+    case 'choices-response': {
+      const { response } = action;
+      const key = sessionChoicesKey(action.connectionId, response.harness, response.profileId);
+      const pending = state.choices[key];
+      if (pending?.status !== 'loading' || pending.requestId !== response.requestId) return state;
+      const choice = action.receivedAt < pending.deadline ? response : { status: 'unavailable' } as const;
+      return { ...state, choices: { ...state.choices, [key]: choice } };
+    }
+    case 'choices-expired': {
+      const pending = state.choices[action.key];
+      if (pending?.status !== 'loading' || pending.requestId !== action.requestId) return state;
+      return { ...state, choices: { ...state.choices, [action.key]: { status: 'unavailable' } } };
+    }
+    case 'choice-selected':
+      if (state.create.status === 'pending') return state;
+      return { ...state, selection: action.selection, createError: null };
     case 'create-started':
       if (!canStartCreate(state, action.directory, action.profileId, state.selectedHarness))
         return state;
@@ -250,15 +308,28 @@ export function profileSheetReducer(
     case 'create-start-rejected':
       if (state.create.status === 'pending') return state;
       return { ...state, createError: PROFILE_CHOOSE_REQUIRED };
-    case 'create-response':
+    case 'create-response': {
       if (state.create.status !== 'pending' || state.create.requestId !== action.requestId)
         return state;
       if (action.success) return createInitialProfileSheetState();
+      const key = activeChoicesKey(state);
+      if (action.code === 'CHOICE_UNAVAILABLE' && key !== undefined) {
+        const choices = { ...state.choices };
+        delete choices[key];
+        return {
+          ...state,
+          choices,
+          selection: {},
+          create: { status: 'idle' },
+          createError: CHOICE_REFUSAL,
+        };
+      }
       return {
         ...state,
         create: { status: 'idle' },
         createError: action.error || PROFILE_CREATE_FAILURE,
       };
+    }
     case 'connection-lost': {
       const lookupTracksConnection =
         state.lookup.status === 'loading' || state.lookup.status === 'ready';
@@ -278,6 +349,8 @@ export function profileSheetReducer(
         return {
           ...state,
           selectedProfile: null,
+          choices: {},
+          selection: {},
           create: createLost ? { status: 'idle' } : state.create,
           createError,
         };
@@ -285,6 +358,8 @@ export function profileSheetReducer(
       return {
         ...state,
         selectedProfile: null,
+        choices: {},
+        selection: {},
         lookup: { status: 'failed', directory, message: PROFILE_CONNECTION_CLOSED },
         create: createLost ? { status: 'idle' } : state.create,
         createError,

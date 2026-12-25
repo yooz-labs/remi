@@ -43,6 +43,7 @@ type Send = (
 export class ProfileUsageState {
   private readonly entries = new Map<string, Entry>();
   private open = false;
+  private connectionId: string | undefined;
   private readonly send: Send;
   private readonly changed: () => void;
   private readonly deadlineMs: number;
@@ -68,16 +69,17 @@ export class ProfileUsageState {
     for (const timer of entry.timers.values()) clearTimeout(timer);
     entry.timers.clear();
   }
-  setOpen(open: boolean): void {
-    if (this.open === open) return;
+  setOpen(open: boolean, connectionId?: string): void {
+    if (this.open === open && this.connectionId === connectionId) return;
     this.open = open;
+    this.connectionId = connectionId;
     for (const entry of this.entries.values()) {
       this.clearTimers(entry);
       entry.refresh.clear();
       entry.listId = null;
       entry.subscribed = false;
       entry.view = { ...entry.view, pending: {}, outcomes: {}, subscribed: false };
-      if (open && entry.view.connected && entry.view.supported) this.subscribe(entry);
+      if (this.isOpenFor(entry.view.connectionId) && entry.view.connected && entry.view.supported) this.subscribe(entry);
     }
     this.changed();
   }
@@ -109,8 +111,11 @@ export class ProfileUsageState {
       },
     };
     this.entries.set(connectionId, entry);
-    if (this.open && support.supported) this.subscribe(entry);
+    if (this.isOpenFor(connectionId) && support.supported) this.subscribe(entry);
     this.changed();
+  }
+  private isOpenFor(connectionId: string): boolean {
+    return this.open && (this.connectionId === undefined || this.connectionId === connectionId);
   }
   private subscribe(entry: Entry): void {
     const request = createProfileUsageRequest();
@@ -134,7 +139,7 @@ export class ProfileUsageState {
   refresh(connectionId: string, profileId: string): void {
     const entry = this.entries.get(connectionId);
     if (
-      !this.open ||
+      !this.isOpenFor(connectionId) ||
       !entry?.view.connected ||
       !entry.subscribed ||
       entry.refresh.has(profileId) ||
@@ -165,7 +170,7 @@ export class ProfileUsageState {
     message: ProfileUsageResponseMessage | ProfileUsageUpdateMessage,
   ): void {
     const entry = this.entries.get(connectionId);
-    if (!this.open || !entry?.view.connected || !entry.view.supported) return;
+    if (!this.isOpenFor(connectionId) || !entry?.view.connected || !entry.view.supported) return;
     let outcomes = entry.view.outcomes;
     if (message.type === 'profile_usage_response') {
       if (message.requestId === entry.listId && !message.refresh) {

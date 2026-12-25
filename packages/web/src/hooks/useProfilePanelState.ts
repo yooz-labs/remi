@@ -1,11 +1,16 @@
 import type { UseConnectionManagerReturn } from '@/hooks/useConnectionManager';
 import { removeProfileConnectionState } from '@/lib/profile-sharing';
 import type { ProfileSharingSources } from '@/lib/profile-sharing';
-import { createInitialProfileSheetState, profileSheetReducer } from '@/lib/profile-sheet-state';
+import {
+  activeChoicesKey,
+  createInitialProfileSheetState,
+  profileSheetReducer,
+} from '@/lib/profile-sheet-state';
 import { ProfileStatusState } from '@/lib/profile-status';
 import { ProfileUsageState } from '@/lib/profile-usage';
+import { CHOICE_TIMEOUT_MS, supportsSessionChoices } from '@/lib/session-choices';
 import type { ConnectionId } from '@/types';
-import { type HarnessId, hubSupport } from '@remi/shared';
+import { type HarnessId, createSessionChoicesRequest, hubSupport } from '@remi/shared';
 import type { ProtocolMessage, RecentDirectory } from '@remi/shared/protocol.ts';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 
@@ -77,7 +82,9 @@ export function useProfilePanelModel() {
 export function useProfileSettingsViews({
   profile,
   manager,
+  usageConnectionId,
 }: {
+  usageConnectionId?: ConnectionId | undefined;
   profile: Pick<
     ReturnType<typeof useProfilePanelModel>,
     | 'usageSendRef'
@@ -103,7 +110,12 @@ export function useProfileSettingsViews({
 
   usageSendRef.current = (id, message) => cmSendMessage(id as ConnectionId, message);
   useEffect(() => {
-    usageRef.current?.setOpen(showSettings);
+    usageRef.current?.setOpen(
+      showSettings || usageConnectionId !== undefined,
+      showSettings ? undefined : usageConnectionId,
+    );
+  }, [showSettings, usageConnectionId]);
+  useEffect(() => {
     profileStatusRef.current?.setOpen(showSettings);
   }, [showSettings]);
   useEffect(() => {
@@ -139,7 +151,7 @@ export function useProfilePanelState({
   manager,
   profile,
 }: {
-  manager: Pick<UseConnectionManagerReturn, 'connections'>;
+  manager: Pick<UseConnectionManagerReturn, 'connections' | 'sendMessage'>;
   profile: Pick<
     ReturnType<typeof useProfilePanelModel>,
     | 'connectionHarnesses'
@@ -243,5 +255,47 @@ export function useProfilePanelState({
     dispatchProfileSheet({ type: 'connection-lost', connectionId: pendingConnectionId });
   }, [connections, profileSheetState.create, profileSheetState.lookup]);
 
-  return { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus };
+  const lookup = profileSheetState.lookup;
+  const choicesHub = lookup.status === 'ready'
+    ? connections.find((connection) =>
+        connection.connectionId === lookup.connectionId &&
+        connection.status === 'connected' &&
+        connection.sessionId === null &&
+        supportsSessionChoices({
+          protocolVersion: connectionProtocolVersionsRef.current.get(connection.connectionId),
+          capabilities: connection.capabilities ?? [],
+        }),
+      )
+    : undefined;
+  const choicesConnectionId = choicesHub?.connectionId;
+  const key = choicesConnectionId === undefined ? undefined : activeChoicesKey(profileSheetState);
+  const choices = key === undefined ? undefined : profileSheetState.choices[key];
+  const { selectedProfile, selectedHarness } = profileSheetState;
+  const { sendMessage } = manager;
+  useEffect(() => {
+    if (
+      choicesConnectionId === undefined ||
+      key === undefined ||
+      choices ||
+      selectedProfile === null
+    ) return;
+    const request = createSessionChoicesRequest(selectedProfile, selectedHarness);
+    dispatchProfileSheet({
+      type: 'choices-started',
+      key,
+      choices: sendMessage(choicesConnectionId, request)
+        ? { status: 'loading', requestId: request.id, deadline: performance.now() + CHOICE_TIMEOUT_MS }
+        : { status: 'unavailable' },
+    });
+  }, [choicesConnectionId, key, choices, selectedProfile, selectedHarness, sendMessage, dispatchProfileSheet]);
+
+  useEffect(() => {
+    if (key === undefined || choices?.status !== 'loading') return;
+    const timer = setTimeout(() => {
+      dispatchProfileSheet({ type: 'choices-expired', key, requestId: choices.requestId });
+    }, Math.max(0, choices.deadline - performance.now()));
+    return () => clearTimeout(timer);
+  }, [key, choices, dispatchProfileSheet]);
+
+  return { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub };
 }

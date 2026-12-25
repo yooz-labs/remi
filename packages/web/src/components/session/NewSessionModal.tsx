@@ -7,14 +7,17 @@
  * Mirrors ConnectModal's sheet styling.
  */
 
-import { createInitialProfileSheetState } from '@/lib/profile-sheet-state';
+import { activeChoicesKey, createInitialProfileSheetState } from '@/lib/profile-sheet-state';
 import type { ProfileSheetAction, ProfileSheetState } from '@/lib/profile-sheet-state';
 import type { ProfileStatusMachine } from '@/lib/profile-status';
 import { harnessLabel } from '@/lib/session-display';
-import type { HarnessId } from '@remi/shared';
-import type { RecentDirectory } from '@remi/shared/protocol.ts';
+import { launchChoice } from '@/lib/session-choices';
+import { usageAge } from '@/components/settings/UsageSection';
+import type { HarnessId, SessionChoiceSelection } from '@remi/shared';
+import type { ProfileUsageRow, RecentDirectory } from '@remi/shared/protocol.ts';
 import { X } from 'lucide-react';
 import { useState } from 'react';
+import { ModelPicker } from './ModelPicker';
 import { ProfilePicker } from './ProfilePicker';
 import { RecentProjects } from './RecentProjects';
 
@@ -32,8 +35,11 @@ interface NewSessionModalProps {
   readonly profileStatusMachine?: ProfileStatusMachine | undefined;
   readonly onProfileAction?: (action: ProfileSheetAction) => void;
   readonly onRequestProfiles?: (directory: string) => void;
+  readonly modelChoicesEnabled?: boolean;
+  readonly machineLabel?: string;
+  readonly profileUsage?: ProfileUsageRow | undefined;
   /** Start a session in the given directory (empty string = home/cwd). */
-  readonly onStartSession: (directory: string, profileId?: string, harness?: HarnessId) => void;
+  readonly onStartSession: (directory: string, profileId?: string, harness?: HarnessId, choice?: SessionChoiceSelection) => void;
 }
 
 const NOOP_PROFILE_ACTION = (_action: ProfileSheetAction) => {};
@@ -64,6 +70,9 @@ export function NewSessionModal({
   profileStatusMachine,
   onProfileAction = NOOP_PROFILE_ACTION,
   onRequestProfiles,
+  modelChoicesEnabled = false,
+  machineLabel = 'this machine',
+  profileUsage,
   onStartSession,
 }: NewSessionModalProps) {
   const advertisedHarnesses = uniqueHarnesses(harnesses);
@@ -84,6 +93,15 @@ export function NewSessionModal({
     advertisedHarnesses.length > 0 && !advertisedHarnesses.includes(requestedHarness)
       ? fallbackHarness
       : requestedHarness;
+
+  const choiceKey = modelChoicesEnabled ? activeChoicesKey(profileState) : undefined;
+  const choices = choiceKey === undefined ? undefined : profileState.choices[choiceKey];
+  const time = Date.now();
+  const usage = profileUsage?.windows.find(
+    (window) => window.source === activeHarness &&
+      window.usedPercent !== undefined &&
+      (window.resetsAt === undefined || window.resetsAt * 1000 > time),
+  );
 
   const selectHarness = (next: HarnessId) => {
     if (creating) return;
@@ -209,7 +227,26 @@ export function NewSessionModal({
             onSelectProfile={(profileId) =>
               onProfileAction({ type: 'profile-selected', profileId })
             }
-            onStart={(profileId) => onStartSession(selectedDirectory, profileId, activeHarness)}
+            usage={usage?.usedPercent !== undefined && (
+              <p className="pt-1.5 text-xs text-[var(--color-text-muted)]">
+                {Math.round(usage.usedPercent)}% used · Checked {usageAge(usage.observedAt, time)} ago
+              </p>
+            )}
+            controls={choiceKey !== undefined && (
+              <ModelPicker
+                key={choiceKey}
+                choices={choices}
+                machineLabel={machineLabel}
+                selection={profileState.selection}
+                disabled={creating}
+                onSelect={(selection) => onProfileAction({ type: 'choice-selected', selection })}
+              />
+            )}
+            onStart={(profileId) => {
+              const choice = launchChoice(choices, profileState.selection);
+              if (choice.model === undefined) onStartSession(selectedDirectory, profileId, activeHarness);
+              else onStartSession(selectedDirectory, profileId, activeHarness, choice);
+            }}
           />
         )}
       </div>

@@ -1,3 +1,4 @@
+import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
 /**
  * Two-sided conformance test for the C6 daemon inbound-dispatch unification
  * (#899): the DIRECT WEBSOCKET transport.
@@ -223,7 +224,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     client.connect();
     await waitFor(() => client.isConnected || client.isTransportOpen);
 
-    client.send(createHello(generateId(), '0.0.0-test', { clientCapabilities: ['session_controls'] }));
+    client.send(createHello(generateId(), '0.0.0-test', { clientCapabilities: WEB_CLIENT_CAPABILITIES }));
     await waitFor(() => connectionId !== null);
   });
 

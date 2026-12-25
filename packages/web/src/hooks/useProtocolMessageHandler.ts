@@ -1127,12 +1127,15 @@ export function useProtocolMessageHandler({
           connectionId,
         );
         pendingCreateRequestsRef.current = pendingCreate.store;
-        dispatchProfileSheet({
-          type: 'create-response',
-          requestId: message.requestId,
-          success: message.success,
-          error: message.error,
-        });
+        if (pendingCreate.matched) {
+          dispatchProfileSheet({
+            type: 'create-response',
+            requestId: message.requestId,
+            success: message.success,
+            error: message.error,
+            code: message.code,
+          });
+        }
         if (message.success && message.sessionId) {
           if (
             pendingCreate.matched &&
@@ -1158,7 +1161,7 @@ export function useProtocolMessageHandler({
               reqList(conn.connectionId, conns.length === 1);
             }
           }
-        } else {
+        } else if (!(pendingCreate.matched && message.code === 'CHOICE_UNAVAILABLE')) {
           console.error(`Session creation failed: ${message.error}`);
           const errorMsg: UIMessage = {
             id: generateId(),
@@ -1906,6 +1909,18 @@ export function useProtocolMessageHandler({
       case 'config_write_request':
       case 'config_write_response':
         break;
+      case 'session_choices_request':
+        break;
+
+      case 'session_choices_response':
+        dispatchProfileSheet({
+          type: 'choices-response',
+          connectionId,
+          response: message,
+          receivedAt: performance.now(),
+        });
+        break;
+
       case 'session_profiles_request':
       case 'session_choices_request':
       case 'session_choices_response':
