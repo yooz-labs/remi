@@ -3,8 +3,8 @@ import Foundation
 // Usage where a person works (#1790, ADR 0051 A7 and A9): the marker and the wait of a session, and
 // the Inbox notice. All three follow from the numbers and the clock of the machine.
 
-/// What a session says about usage: its own wait for a reset, or else its profile's largest window
-/// near the limit.
+/// What a session says about usage: its own wait for a reset, or else the largest window near the limit
+/// that its profile has with its own agent.
 public struct SessionUsageSignal: Sendable, Equatable {
     public let text: String
     /// Part of the session's own accessibility label.
@@ -28,28 +28,29 @@ public struct SessionUsageSignal: Sendable, Equatable {
     }
 }
 
-/// The largest current window of a profile, at or above the profile's warning threshold.
+/// A current window of a profile, at or above the profile's warning threshold.
 struct ProfileUsageNearLimit: Sendable, Equatable {
     let window: ProfileUsageWindowPresentation
+    /// The agent that the machine ascribes the window to, as sent.
+    let source: String?
     let percent: Int
     /// Unix seconds on the machine's clock.
     let resetsAt: Double
 
-    /// Current: the machine reported a percentage, and a reset that is still ahead of `now`. The other
-    /// limits of Codex do not count, because nobody documents what they mean.
-    init?(_ row: ProfileUsageRow, now: Date, timeZone: TimeZone = .current) {
-        guard row.billing.known != .apiKey else { return nil }
-        let current = row.windows.compactMap { window -> (window: ProfileUsageWindow, used: Double, resetsAt: Double)? in
+    /// The largest first. Current: the machine reported a percentage, and a reset that is still ahead of
+    /// `now`. The other limits of Codex do not count, because nobody documents what they mean.
+    static func windows(of row: ProfileUsageRow, now: Date, timeZone: TimeZone = .current) -> [Self] {
+        guard row.billing.known != .apiKey else { return [] }
+        return row.windows.compactMap { window -> (used: Double, near: Self)? in
             guard let used = window.usedPercent, let resetsAt = window.resetsAt,
                   resetsAt > now.timeIntervalSince1970 else { return nil }
-            return (window, used, resetsAt)
+            let shown = ProfileUsageWindowPresentation(window, blocked: false, warningThreshold: row.thresholds.warn,
+                                                       now: now, timeZone: timeZone)
+            guard shown.isAtWarningThreshold else { return nil }
+            return (used, Self(window: shown, source: window.source.name, percent: Int(used), resetsAt: resetsAt))
         }
-        guard let largest = current.max(by: { ($0.used, $1.window.id) < ($1.used, $0.window.id) }) else { return nil }
-        window = ProfileUsageWindowPresentation(largest.window, blocked: false, warningThreshold: row.thresholds.warn,
-                                                now: now, timeZone: timeZone)
-        guard window.isAtWarningThreshold else { return nil }
-        percent = Int(largest.used)
-        resetsAt = largest.resetsAt
+        .sorted { ($1.used, $0.near.window.id) < ($0.used, $1.near.window.id) }
+        .map(\.near)
     }
 }
 
@@ -69,11 +70,17 @@ extension MachineStore {
     public func sessionUsageSignal(machineID: String, session: DiscoverableSession) -> SessionUsageSignal? {
         let now = usageSignalNow(machineID: machineID)
         if let wait = session.limitWait { return SessionUsageSignal(wait: wait, now: now) }
-        guard let machine = machine(withIdentifier: machineID), sessionProfilesCapable(machine) else { return nil }
+        guard let harness = session.harness, let machine = machine(withIdentifier: machineID),
+              sessionProfilesCapable(machine) else { return nil }
         let key = MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)
         let profileID = sessionProfileRecords[key]?.profile?.id ?? AccountProfileID.builtInDefault
+        // One profile can hold the limits of two agents. Those of the other agent say nothing about this session.
         return lastKnownProfileUsage(machineID: machineID).first { $0.id == profileID }
-            .flatMap { ProfileUsageNearLimit($0, now: now) }.map(SessionUsageSignal.init)
+            .flatMap { row in
+                ProfileUsageNearLimit.windows(of: row, now: now).first { near in
+                    near.source.map { WireGuards.same(harness, $0) } == true
+                }
+            }.map(SessionUsageSignal.init)
     }
 
     /// Only a session list carries the wait, and the machine sends none when the wait ends. A session that
@@ -87,7 +94,8 @@ extension MachineStore {
     /// The profiles near their limit that this device did not dismiss for the current period.
     public var profileUsageNotices: [ProfileUsageNotice] {
         machines.flatMap { machine in
-            nearLimits(of: machine).compactMap { row, near in
+            nearLimits(of: machine).compactMap { row, windows in
+                guard let near = windows.first else { return nil }
                 let key = [machine.durableMachinePublicKey ?? machine.id, row.id, near.window.id]
                     .joined(separator: "|")
                 guard near.resetsAt > dismissedUsageNotices[key] ?? 0 else { return nil }
@@ -126,8 +134,8 @@ extension MachineStore {
     /// while none shows.
     public var nextUsageSignalReset: Date? {
         machines.flatMap { machine in
-            nearLimits(of: machine).map {
-                Date(timeIntervalSince1970: $0.near.resetsAt - profileUsageClockOffset(machineID: machine.id))
+            nearLimits(of: machine).flatMap(\.windows).map {
+                Date(timeIntervalSince1970: $0.resetsAt - profileUsageClockOffset(machineID: machine.id))
             }
         }.min()
     }
@@ -139,10 +147,8 @@ extension MachineStore {
         return profileUsageHubTime(machineID: machineID, deviceNow: profileUsageNow())
     }
 
-    private func nearLimits(of machine: MachineState) -> [(row: ProfileUsageRow, near: ProfileUsageNearLimit)] {
+    private func nearLimits(of machine: MachineState) -> [(row: ProfileUsageRow, windows: [ProfileUsageNearLimit])] {
         let now = usageSignalNow(machineID: machine.id)
-        return lastKnownProfileUsage(machineID: machine.id).compactMap { row in
-            ProfileUsageNearLimit(row, now: now).map { (row, $0) }
-        }
+        return lastKnownProfileUsage(machineID: machine.id).map { ($0, ProfileUsageNearLimit.windows(of: $0, now: now)) }
     }
 }

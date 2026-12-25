@@ -65,12 +65,13 @@ final class SessionUsageMachines {
     private func generation(_ index: Int) throws -> UUID { try #require(store.connectionGenerations[endpoints[index]]) }
 
     /// One session for each profile id; nil is the default sign-in, which the wire leaves out.
-    func list(_ profiles: [String?], on index: Int = 0, wait: [String: Any]? = nil) throws {
+    func list(_ profiles: [String?], on index: Int = 0, harness: String? = "codex", wait: [String: Any]? = nil) throws {
         let base = try #require(JSONSerialization.jsonObject(with: FixtureConformanceTests.fixture("session_list_response_limit_wait")) as? [String: Any])
         let template = try #require((base["sessions"] as? [[String: Any]])?.first)
         let sessions = profiles.enumerated().map { offset, profile in
             var session = template
             session["sessionId"] = "session-\(offset)"
+            session["harness"] = harness
             session["limitWait"] = wait
             session["profile"] = profile.map { ["id": $0, "label": $0.capitalized] }
             return session
@@ -93,7 +94,7 @@ final class SessionUsageMachines {
             ["id": id, "label": id.capitalized, "billing": billing, "refreshSource": "codex",
              "thresholds": ["warn": warn, "offer": 95],
              "windows": windows.map { window in
-                 var object: [String: Any] = ["id": window.id, "source": "codex",
+                 var object: [String: Any] = ["id": window.id, "source": window.id.components(separatedBy: ":")[0],
                                               "observedAt": (now.timeIntervalSince1970 - 240) * 1_000]
                  object["lengthMinutes"] = window.minutes
                  object["usedPercent"] = window.used
@@ -168,6 +169,22 @@ struct SessionUsageTests {
         #expect(try machines.signal()?.text == expected.marker)
         #expect(machines.store.profileUsageNotices.count == (expected.marker == nil ? 0 : 1))
         #expect(try machines.signal(1) == nil, "The default sign-in reported nothing")
+    }
+
+    /// One profile can hold the limits of two agents.
+    @Test(arguments: [("claude", "Weekly 91%"), ("codex", "5-hour 96%"), ("new-agent", nil), (nil, nil)] as [(String?, String?)])
+    func usageMarkerCountsOnlyTheWindowsOfTheSessionsOwnAgent(harness: String?, marker: String?) throws {
+        let machines = try SessionUsageMachines()
+        defer { machines.close() }
+        try machines.list(["work"], harness: harness)
+        try machines.report(["work": [.init(id: "claude:sevenDay", used: 91, resetsIn: 900),
+                                      .init(id: "codex:primary", minutes: 300, used: 96, resetsIn: 600)]])
+        #expect(try machines.signal()?.text == marker)
+        #expect(machines.store.profileUsageNotices.map(\.text) == ["Work on Studio: 5-hour window 96% used"],
+                "The Inbox speaks of the profile")
+        machines.now += 600
+        #expect(try machines.signal()?.text == (harness == "claude" ? "Weekly 91%" : nil))
+        #expect(machines.store.profileUsageNotices.map(\.text) == ["Work on Studio: weekly window 91% used"])
     }
 
     @Test func markerGoesWhenTheMachinesClockReachesTheReset() throws {
