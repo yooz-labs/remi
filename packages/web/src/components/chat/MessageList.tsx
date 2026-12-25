@@ -226,6 +226,7 @@ export function MessageList({
         getItem={chatMedia.getItem}
         subscribeItem={chatMedia.subscribeItem}
         onVisible={chatMedia.onVisible}
+        onDialogOpen={chatMedia.onDialogOpen}
         onLoad={chatMedia.onLoad}
         onRetry={chatMedia.onRetry}
       />
@@ -312,6 +313,7 @@ export function MessageList({
                   getHistoryImageItem={chatMedia?.getItem}
                   subscribeHistoryImageItem={chatMedia?.subscribeItem}
                   onHistoryImageVisible={chatMedia?.onVisible}
+                  onHistoryImageDialogOpen={chatMedia?.onDialogOpen}
                   onHistoryImageLoad={chatMedia?.onLoad}
                   onHistoryImageRetry={chatMedia?.onRetry}
                 />

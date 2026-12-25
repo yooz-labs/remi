@@ -120,6 +120,7 @@ function App() {
     getChatMediaItem,
     subscribeChatMediaItem,
     setChatMediaVisible,
+    setChatMediaDialogOpen,
     loadChatMedia,
     retryChatMedia,
     loadOlderChatMedia,
@@ -329,6 +330,12 @@ function App() {
     },
     [activeSessionKey, setChatMediaVisible],
   );
+  const handleChatMediaDialogOpen = useCallback(
+    (ref: string | null) => {
+      if (activeSessionKey) setChatMediaDialogOpen(activeSessionKey, ref);
+    },
+    [activeSessionKey, setChatMediaDialogOpen],
+  );
   const handleChatMediaLoad = useCallback(
     (ref: string) => {
       if (activeSessionKey) loadChatMedia(activeSessionKey, ref);
@@ -352,6 +359,7 @@ function App() {
       getItem: handleChatMediaGetItem,
       subscribeItem: handleChatMediaSubscribeItem,
       onVisible: handleChatMediaVisible,
+      onDialogOpen: handleChatMediaDialogOpen,
       onLoad: handleChatMediaLoad,
       onRetry: handleChatMediaRetry,
       onLoadOlder: handleChatMediaLoadOlder,
@@ -363,6 +371,7 @@ function App() {
       handleChatMediaGetItem,
       handleChatMediaSubscribeItem,
       handleChatMediaVisible,
+      handleChatMediaDialogOpen,
       handleChatMediaLoad,
       handleChatMediaRetry,
       handleChatMediaLoadOlder,

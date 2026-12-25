@@ -6,13 +6,16 @@
  *   never by comparing text. Two equal texts with different images always stay apart.
  * - An agent or tool image stands under the entry that `afterEntryUuid` (or its own `entryUuid`)
  *   names, including inside a folded `tools` step group.
- * - `afterEntryUuid` omitted / null means before the first entry (`beforeAll`).
+ * - `afterEntryUuid` omitted / null means before the first entry (`beforeAll`), unless Clear
+ *   Messages is active (`requireVisibleEntry === true`).
  * - An `afterEntryUuid` that is not in the list yet stays hidden (pending) until its entry comes;
- *   if it still did not arrive with the next complete load (`anchorSettled === true`), it falls
- *   back under the latest entry before it in time ONLY when that entry belongs to the same
- *   conversation (`currentConversationId`), otherwise it is not shown.
+ *   if it still did not arrive after the final frame of a load and its complete transcript load
+ *   (`anchorSettled === true`), it falls back under the latest entry before it in time ONLY when
+ *   that entry belongs to the same conversation (`currentConversationId`), otherwise it is not shown.
+ * - After Clear Messages (`requireVisibleEntry === true`), one rule holds until the next complete
+ *   load or a new conversation: an image is shown only if its entry is in the list.
  * - `hasMore` places "Show older images" at the oldest placed image (or `beforeAll` if none is
- *   placed yet) so older history is always reachable.
+ *   placed yet and Clear Messages is not active).
  */
 import type { ChatMediaView, SessionChatMedia } from '@/lib/chat-media-store';
 import type { UIMessage } from '@/types';
@@ -150,8 +153,9 @@ export function placeChatMedia(
       }
     }
 
-    // 3. `afterEntryUuid` omitted / null means before the first entry.
+    // 3. `afterEntryUuid` omitted / null means before the first entry (suppressed after Clear).
     if (item.afterEntryUuid === undefined || item.afterEntryUuid === null) {
+      if (sessionMedia.requireVisibleEntry) continue;
       pushStrip(beforeAll, align, view);
       oldestAnchor ??= { where: 'beforeAll' };
       continue;
@@ -172,7 +176,12 @@ export function placeChatMedia(
       }
     }
 
-    // 5. Unresolved `afterEntryUuid`: keep pending until its entry arrives or the next complete load.
+    // 5. After Clear Messages, show an image only if its entry is in the list (no time fallback).
+    if (sessionMedia.requireVisibleEntry) {
+      continue;
+    }
+
+    // 6. Unresolved `afterEntryUuid`: keep pending until both the load's final frame and transcript load finish.
     if (view.anchorSettled === false) {
       continue;
     }
@@ -208,6 +217,8 @@ export function placeChatMedia(
     byUserEntryUuid,
     afterGroup,
     beforeAll,
-    olderAnchor: sessionMedia.hasMore ? (oldestAnchor ?? { where: 'beforeAll' }) : null,
+    olderAnchor: sessionMedia.hasMore
+      ? (oldestAnchor ?? (sessionMedia.requireVisibleEntry ? null : { where: 'beforeAll' }))
+      : null,
   };
 }

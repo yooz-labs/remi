@@ -62,6 +62,7 @@ interface MessageBubbleProps {
   readonly getHistoryImageItem?: ChatMediaItemReader | undefined;
   readonly subscribeHistoryImageItem?: ChatMediaItemSubscriber | undefined;
   readonly onHistoryImageVisible?: ((ref: string, visible: boolean) => void) | undefined;
+  readonly onHistoryImageDialogOpen?: ((ref: string | null) => void) | undefined;
   readonly onHistoryImageLoad?: ((ref: string) => void) | undefined;
   readonly onHistoryImageRetry?: ((ref: string) => void) | undefined;
   readonly viewMode?: ViewMode;
@@ -311,6 +312,7 @@ export function MessageBubble({
   getHistoryImageItem,
   subscribeHistoryImageItem,
   onHistoryImageVisible,
+  onHistoryImageDialogOpen,
   onHistoryImageLoad,
   onHistoryImageRetry,
   viewMode = 'compact',
@@ -385,6 +387,7 @@ export function MessageBubble({
       inBubble
       getItem={getHistoryImageItem}
       subscribeItem={subscribeHistoryImageItem}
+      onDialogOpen={onHistoryImageDialogOpen}
       onLoad={onHistoryImageLoad}
       onRetry={onHistoryImageRetry}
     />
@@ -423,6 +426,7 @@ export function MessageBubble({
           getItem={getHistoryImageItem}
           subscribeItem={subscribeHistoryImageItem}
           onVisible={onHistoryImageVisible}
+          onDialogOpen={onHistoryImageDialogOpen}
           onLoad={onHistoryImageLoad}
           onRetry={onHistoryImageRetry}
         />

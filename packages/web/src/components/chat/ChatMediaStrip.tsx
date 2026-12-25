@@ -46,6 +46,7 @@ export interface ChatMediaProps {
   readonly getItem?: ChatMediaItemReader;
   readonly subscribeItem?: ChatMediaItemSubscriber;
   readonly onVisible: (ref: string, visible: boolean) => void;
+  readonly onDialogOpen?: (ref: string | null) => void;
   readonly onLoad: (ref: string) => void;
   readonly onRetry?: (ref: string) => void;
   readonly onLoadOlder: () => void;
@@ -123,7 +124,7 @@ function useLiveItem(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-/** Live-updating dialog wrapper so only the open dialog re-renders as its images load. */
+/** Live-updating dialog wrapper using `useSyncExternalStore` like tiles, and counting as on screen. */
 function LiveImageViewer({
   items,
   start,
@@ -131,6 +132,7 @@ function LiveImageViewer({
   returnTo,
   subscribeItem,
   getItem,
+  onDialogOpen,
   onSelect,
   onRetry,
   onClose,
@@ -141,22 +143,57 @@ function LiveImageViewer({
   readonly returnTo: ReadonlyArray<HTMLElement | null>;
   readonly subscribeItem?: ChatMediaItemSubscriber;
   readonly getItem?: ChatMediaItemReader;
+  readonly onDialogOpen?: (ref: string | null) => void;
   readonly onSelect: (ref: string) => void;
   readonly onRetry: (ref: string) => void;
   readonly onClose: () => void;
 }) {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    if (!subscribeItem) return;
-    const unsubs = items.map((view) => subscribeItem(view.ref, () => setTick((t) => t + 1)));
-    return () => {
-      for (const unsub of unsubs) unsub();
-    };
-  }, [subscribeItem, items]);
+  const [shownId, setShownId] = useState(start);
+  const onDialogOpenRef = useRef(onDialogOpen);
+  onDialogOpenRef.current = onDialogOpen;
 
-  const liveItems = getItem
-    ? items.map((view) => getItem(view.ref) ?? view)
-    : items;
+  const activeInitial = items.find((view) => view.ref === shownId) ?? items[0];
+  const activeLive = useLiveItem(
+    activeInitial ??
+      ({
+        ref: shownId,
+        item: {
+          ref: shownId,
+          entryUuid: '',
+          at: '',
+          origin: 'tool',
+          mediaType: 'image/png',
+          byteLength: 0,
+        },
+        phase: 'idle',
+        url: null,
+        width: 0,
+        height: 0,
+        mediaType: 'image/png',
+        loadingSince: null,
+      } satisfies ChatMediaView),
+    subscribeItem,
+    getItem,
+  );
+
+  useEffect(() => {
+    onDialogOpenRef.current?.(activeLive.ref);
+  }, [activeLive.ref]);
+
+  useEffect(() => {
+    return () => {
+      onDialogOpenRef.current?.(null);
+    };
+  }, []);
+
+  const liveItems = items.map((view) =>
+    view.ref === activeLive.ref ? activeLive : (getItem?.(view.ref) ?? view),
+  );
+
+  const handleSelect = (ref: string) => {
+    setShownId(ref);
+    onSelect(ref);
+  };
 
   return (
     <ImageViewer
@@ -165,7 +202,7 @@ function LiveImageViewer({
       start={start}
       labelPrefix={labelPrefix}
       returnTo={returnTo}
-      onSelect={onSelect}
+      onSelect={handleSelect}
       onRetry={onRetry}
       onClose={onClose}
     />
@@ -207,7 +244,7 @@ function TileButton(props: ComponentProps<'button'>) {
     return () => {
       if (!button || document.activeElement !== button) return;
       queueMicrotask(() => {
-        if (button.isConnected || document.activeElement !== document.body) return;
+        if (typeof document === 'undefined' || button.isConnected || document.activeElement !== document.body) return;
         const next = [
           '[data-more-images]',
           '[data-history-image-line]',
@@ -372,6 +409,7 @@ export function HistoryImageLine({
   align = 'start',
   subscribeItem,
   getItem,
+  onDialogOpen,
   onLoad,
   onRetry,
 }: {
@@ -381,6 +419,7 @@ export function HistoryImageLine({
   readonly align?: 'start' | 'end';
   readonly subscribeItem?: ChatMediaItemSubscriber;
   readonly getItem?: ChatMediaItemReader;
+  readonly onDialogOpen?: (ref: string | null) => void;
   readonly onLoad: (ref: string) => void;
   readonly onRetry?: (ref: string) => void;
 }) {
@@ -420,6 +459,7 @@ export function HistoryImageLine({
       returnTo={[opened.from, rowRef.current]}
       subscribeItem={subscribeItem}
       getItem={getItem}
+      onDialogOpen={onDialogOpen}
       onSelect={onLoad}
       onRetry={onRetry ?? onLoad}
       onClose={() => setOpened(null)}
@@ -457,6 +497,7 @@ function SingleHistoryStrip({
   subscribeItem,
   getItem,
   onVisible,
+  onDialogOpen,
   onLoad,
   onRetry,
 }: {
@@ -467,6 +508,7 @@ function SingleHistoryStrip({
   readonly subscribeItem?: ChatMediaItemSubscriber;
   readonly getItem?: ChatMediaItemReader;
   readonly onVisible: (ref: string, visible: boolean) => void;
+  readonly onDialogOpen?: (ref: string | null) => void;
   readonly onLoad: (ref: string) => void;
   readonly onRetry: (ref: string) => void;
 }) {
@@ -521,6 +563,7 @@ function SingleHistoryStrip({
           returnTo={[opened.from, rowRef.current]}
           subscribeItem={subscribeItem}
           getItem={getItem}
+          onDialogOpen={onDialogOpen}
           onSelect={onLoad}
           onRetry={onRetry}
           onClose={() => setOpened(null)}
@@ -540,6 +583,7 @@ export function ChatMediaStrip({
   subscribeItem,
   getItem,
   onVisible,
+  onDialogOpen,
   onLoad,
   onRetry,
 }: {
@@ -551,6 +595,7 @@ export function ChatMediaStrip({
   readonly subscribeItem?: ChatMediaItemSubscriber;
   readonly getItem?: ChatMediaItemReader;
   readonly onVisible: (ref: string, visible: boolean) => void;
+  readonly onDialogOpen?: (ref: string | null) => void;
   readonly onLoad: (ref: string) => void;
   readonly onRetry?: (ref: string) => void;
 }) {
@@ -582,6 +627,7 @@ export function ChatMediaStrip({
         align={align}
         subscribeItem={subscribeItem}
         getItem={getItem}
+        onDialogOpen={onDialogOpen}
         onLoad={onLoad}
         onRetry={retryFn}
       />
@@ -603,6 +649,7 @@ export function ChatMediaStrip({
         subscribeItem={subscribeItem}
         getItem={getItem}
         onVisible={onVisible}
+        onDialogOpen={onDialogOpen}
         onLoad={onLoad}
         onRetry={retryFn}
       />
@@ -679,6 +726,7 @@ export function ChatMediaStrip({
           returnTo={[opened.from, rowRef.current]}
           subscribeItem={subscribeItem}
           getItem={getItem}
+          onDialogOpen={onDialogOpen}
           onSelect={onLoad}
           onRetry={retryFn}
           onClose={() => setOpened(null)}

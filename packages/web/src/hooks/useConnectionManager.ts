@@ -59,7 +59,6 @@ import {
 import { type SentImage, SentImages } from '@/lib/sent-images';
 import { ChatMediaClient } from '@/lib/chat-media-client';
 import { ChatMediaStore, type ChatMediaView, type SessionChatMedia } from '@/lib/chat-media-store';
-import { ImageMemoryBudget, KEPT_BYTES } from '@/lib/image-memory-budget';
 import { STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
@@ -457,7 +456,6 @@ function createChatMedia(
         if (alive()) mediaStore.sessionReady(mc.connectionId, sessionId);
       },
     },
-    { budget: mediaStore.budget },
   );
   mediaStore.attachClient(mc.connectionId, client);
   return client;
@@ -558,6 +556,8 @@ export interface UseConnectionManagerReturn {
   subscribeChatMediaItem: (sessionId: string, ref: string, listener: () => void) => () => void;
   /** Report whether a history image tile is on or near screen. */
   setChatMediaVisible: (sessionId: string, ref: string, visible: boolean) => void;
+  /** Report which history image is currently open in the full-screen dialog (null when closed). */
+  setChatMediaDialogOpen: (sessionId: string, ref: string | null) => void;
   /** Explicitly load one idle history image (One line tap, opening, or dialog navigation). */
   loadChatMedia: (sessionId: string, ref: string) => void;
   /** Explicitly retry one failed history image ("Try again"). */
@@ -748,15 +748,8 @@ export function useConnectionManager(
     new Map(),
   );
   const [sentImages, setSentImages] = useState<ReadonlyMap<string, readonly SentImage[]>>(new Map());
-  const imageBudgetRef = useRef<ImageMemoryBudget | null>(null);
-  imageBudgetRef.current ??= new ImageMemoryBudget(KEPT_BYTES);
-  const imageBudget = imageBudgetRef.current;
   const previewsRef = useRef<SentImages | null>(null);
-  previewsRef.current ??= new SentImages(
-    () => setSentImages(previewsRef.current?.all ?? new Map()),
-    KEPT_BYTES,
-    imageBudget,
-  );
+  previewsRef.current ??= new SentImages(() => setSentImages(previewsRef.current?.all ?? new Map()));
   const previews = previewsRef.current;
   const [chatMedia, setChatMedia] = useState<ReadonlyMap<string, SessionChatMedia>>(new Map());
   const retryTranscriptLoadRef = useRef<((connectionId: ConnectionId, sessionId: string) => boolean) | null>(
@@ -766,7 +759,6 @@ export function useConnectionManager(
   mediaStoreRef.current ??= new ChatMediaStore(
     () => setChatMedia(mediaStoreRef.current?.snapshot ?? new Map()),
     {
-      budget: imageBudget,
       onRetryLoad: (connId, sid) => retryTranscriptLoadRef.current?.(connId, sid) ?? false,
     },
   );
@@ -1239,7 +1231,11 @@ export function useConnectionManager(
           releasePriority(mc, message.requestId, message.questionId);
         }
         if (message.type === 'transcript_load_complete') {
-          mediaStore.noteTranscriptLoadComplete(mc.connectionId, message.sessionId);
+          mediaStore.noteTranscriptLoadComplete(
+            mc.connectionId,
+            message.sessionId,
+            message.requestId,
+          );
         }
 
         if (message.type === 'session_rotated') {
@@ -1247,8 +1243,12 @@ export function useConnectionManager(
           if (known) {
             const rotatedBinding = { ...known.binding, harnessSessionId: message.newClaudeSessionId };
             mc.composerRoutes.bind(message.sessionId, rotatedBinding);
-            mc.chatMedia?.bind(message.sessionId, rotatedBinding);
           }
+          mc.chatMedia?.rotateSession(
+            message.sessionId,
+            message.newClaudeSessionId,
+            known?.binding.harness ?? mc.harness,
+          );
           if (mc.mode === 'relay') syncState();
         }
         if (message.type === 'detach_session_ack' && message.success) {
@@ -2469,6 +2469,10 @@ export function useConnectionManager(
       mediaStore.setVisible(sessionId, ref, visible),
     [mediaStore],
   );
+  const setChatMediaDialogOpen = useCallback(
+    (sessionId: string, ref: string | null) => mediaStore.setDialogOpen(sessionId, ref),
+    [mediaStore],
+  );
   const loadChatMedia = useCallback(
     (sessionId: string, ref: string) => mediaStore.loadNow(sessionId, ref),
     [mediaStore],
@@ -2704,6 +2708,7 @@ export function useConnectionManager(
     getChatMediaItem,
     subscribeChatMediaItem,
     setChatMediaVisible,
+    setChatMediaDialogOpen,
     loadChatMedia,
     retryChatMedia,
     loadOlderChatMedia,
