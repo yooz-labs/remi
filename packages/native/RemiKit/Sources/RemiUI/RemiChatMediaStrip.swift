@@ -1,6 +1,18 @@
 import RemiKit
 import SwiftUI
 
+enum RemiChatMediaTileSize {
+    static func single(width pixelsWide: Int?, height pixelsHigh: Int?) -> CGSize {
+        guard let pixelsWide, let pixelsHigh, pixelsWide > 0, pixelsHigh > 0 else {
+            return CGSize(width: 112, height: 112)
+        }
+        let width = CGFloat(pixelsWide)
+        let height = CGFloat(pixelsHigh)
+        let scale = min(1, 200 / width, 112 / height)
+        return CGSize(width: max(44, (width * scale).rounded()), height: max(44, (height * scale).rounded()))
+    }
+}
+
 extension ChatMediaItemState {
     var historyImageError: String? {
         switch phase {
@@ -17,17 +29,11 @@ extension ChatMediaItemState {
     }
 
     func historyImageSize(single: Bool) -> CGSize {
+        if single { return RemiChatMediaTileSize.single(width: item.width, height: item.height) }
         guard let pixelsWide = item.width, let pixelsHigh = item.height, pixelsWide > 0, pixelsHigh > 0 else {
-            let side: CGFloat = single ? 112 : 68
-            return CGSize(width: side, height: side)
+            return CGSize(width: 68, height: 68)
         }
-        let width = CGFloat(pixelsWide)
-        let height = CGFloat(pixelsHigh)
-        if single {
-            let scale = min(1, 200 / width, 112 / height)
-            return CGSize(width: max(44, (width * scale).rounded()), height: max(44, (height * scale).rounded()))
-        }
-        return CGSize(width: min(160, max(44, (width / height * 68).rounded())), height: 68)
+        return CGSize(width: min(160, max(44, (CGFloat(pixelsWide) / CGFloat(pixelsHigh) * 68).rounded())), height: 68)
     }
 }
 
@@ -111,6 +117,91 @@ struct RemiChatMediaStrip: View {
         RemiChatMediaTrigger(id: "\(strip.id):\(kind)", context: context, action: { id in
             context.open(strip.items, position, id)
         }, label: label())
+    }
+}
+
+private struct RemiChatMediaOneLineLabel: View {
+    let count: Int
+
+    var countText: String { count == 1 ? "1 image" : "\(count) images" }
+
+    var body: some View {
+        Label(countText, systemImage: "photo")
+            .font(.footnote)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary, in: .rect(cornerRadius: 6))
+    }
+}
+
+struct RemiOwnImageStrip: View {
+    let state: OwnSentImageState
+    let context: RemiChatMediaContext
+
+    private var countText: String { state.count == 1 ? "1 image" : "\(state.count) images" }
+
+    var body: some View {
+        Group {
+            if context.oneLine {
+                if state.canOpen {
+                    RemiChatMediaTrigger(
+                        id: "own:\(state.presentationID):line",
+                        context: context,
+                        action: { id in context.openOwn(state.presentationID, id) },
+                        label: RemiChatMediaOneLineLabel(count: state.count).frame(minHeight: 44)
+                    )
+                    .accessibilityLabel(countText)
+                } else {
+                    countOnly
+                }
+            } else if state.canOpen {
+                let size = RemiChatMediaTileSize.single(width: state.pixelWidth, height: state.pixelHeight)
+                RemiChatMediaTrigger(
+                    id: "own:\(state.presentationID):tile",
+                    context: context,
+                    action: { id in context.openOwn(state.presentationID, id) },
+                    label: RemiOwnImageTile(state: state, context: context)
+                        .frame(width: size.width, height: size.height)
+                        .modifier(RemiChatMediaTileSurface())
+                )
+                .accessibilityLabel("Your image")
+            } else {
+                countOnly
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private var countOnly: some View {
+        RemiChatMediaOneLineLabel(count: state.count)
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(countText)
+    }
+}
+
+private struct RemiOwnImageTile: View {
+    let state: OwnSentImageState
+    let context: RemiChatMediaContext
+
+    private var shouldDecode: Bool { context.visible && !context.oneLine && state.canOpen }
+
+    var body: some View {
+        ZStack {
+            if context.visible, let image = context.ownPreview(state.presentationID) {
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
+                    .accessibilityIdentifier("own-image-preview")
+            } else {
+                Color.clear
+            }
+        }
+        .accessibilityHidden(true)
+        .onChange(of: shouldDecode, initial: true) { _, decode in
+            if decode { context.requestOwnPreview(state.presentationID) }
+        }
+        .onChange(of: state.openToken) { _, token in
+            if token != nil, shouldDecode { context.requestOwnPreview(state.presentationID) }
+        }
     }
 }
 

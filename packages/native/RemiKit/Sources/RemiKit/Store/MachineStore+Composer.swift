@@ -178,6 +178,16 @@ extension MachineStore {
         // The next words of the box are about the connection as it is now.
         clearComposerNotice(.connecting, sessionID: sessionID, machineID: machineID)
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        if let attachment {
+            if let currentBinding = attachment.binding,
+               let harness = AttachedHarness(rawValue: currentBinding.harness),
+               let conversationID = currentBinding.harnessSessionID, !conversationID.isEmpty {
+                clearOwnImages(
+                    session: key,
+                    keepingBinding: AttachedBinding(harness: harness, harnessSessionId: conversationID)
+                )
+            }
+        }
         reconcileClearState(for: key, endpoint: endpoint, attachment: attachment)
         retireUnroutedComposerImage(key)
         terminalFactsChanged(key)
@@ -308,15 +318,30 @@ extension MachineStore {
         composerNotices[intent.key] = notice
         if draft.revision == left {
             if draft.isEmpty { draft.text = intent.text }
-            if let image { returnComposerImage(image, notice) }
+            if let image {
+                returnComposerImage(image, notice, from: row.map { ($0.group, $0.id) })
+            }
             if let row { dismissOutgoing(groupID: row.group, messageID: row.id) }
             return
         }
+        let createdRow = row == nil
         let row = row ?? trackUnsent(intent, notice)
         let kept = row.map { row in
             outgoingByGroup[row.group]?.keepUnsent(id: row.id, origin: row.origin, UnsentMessage(
                 text: intent.text, image: image != nil ? .kept : intent.image.isOnDraft ? .dropped : .none)) == true
         } == true
+        if createdRow, kept, let row, let image,
+           let presentationID = outgoingByGroup[row.group]?.message(id: row.id, origin: row.origin)?.presentationID {
+            bindOwnImage(
+                uploadID: image.runtime.id,
+                groupID: row.group,
+                requestID: row.id,
+                presentationID: presentationID,
+                key: intent.key,
+                binding: image.runtime.binding,
+                isImageOnly: intent.text.isEmpty
+            )
+        }
         if let image { setAsideComposerImage(image, notice, for: kept ? row?.id : nil) }
     }
 
@@ -328,7 +353,8 @@ extension MachineStore {
                                     connection: UUID(), socket: UUID())
         guard trackOutgoing(key: intent.key, id: id, content: intent.text.isEmpty ? "[Image]" : intent.text, origin: origin,
                             scope: scope, relayAwaitsAcceptance: false, delivery: .notSent(notice),
-                            hasImage: intent.image.isOnDraft) else { return nil }
+                            hasImage: intent.image.isOnDraft,
+                            isImageOnly: intent.text.isEmpty && intent.image.isOnDraft) else { return nil }
         return (OutgoingGroupID(profile: scope, sessionID: intent.key.sessionID), id, origin)
     }
 
@@ -358,8 +384,22 @@ extension MachineStore {
         let refusal = controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
                                         binding: binding, timeout: composerTimeout) { request in
             requestID = request.header.id
-            return trackOutgoing(key: key, id: requestID, content: content.isEmpty ? "[Image]" : content, origin: origin,
-                                 scope: scope, relayAwaitsAcceptance: false, delivery: .composerPending, hasImage: image != nil)
+            let tracked = trackOutgoing(key: key, id: requestID, content: content.isEmpty ? "[Image]" : content, origin: origin,
+                                        scope: scope, relayAwaitsAcceptance: false, delivery: .composerPending,
+                                        hasImage: image != nil, isImageOnly: content.isEmpty && image != nil)
+            if tracked, let image,
+               let presentationID = outgoingByGroup[group]?.message(id: requestID, origin: origin)?.presentationID {
+                bindOwnImage(
+                    uploadID: image.runtime.id,
+                    groupID: group,
+                    requestID: requestID,
+                    presentationID: presentationID,
+                    key: key,
+                    binding: image.runtime.binding,
+                    isImageOnly: content.isEmpty
+                )
+            }
+            return tracked
         } send: { submission in
             let result = await connection.sendComposer(submission, socket: socket)
             priority?.endPriority()
@@ -505,7 +545,7 @@ extension MachineStore {
             messages.items.first { $0.presentationID == presentationID }.map { (group, $0) }
         }).first, putBackState(of: message) == .offered, let unsent = message.unsent, let key = outgoingLabels[group]?.key else { return }
         drafts[key].text = unsent.text
-        if unsent.image != .none { putBackSetAsideComposerImage(of: message.id, for: key) }
+        if unsent.image != .none { putBackSetAsideComposerImage(of: message.id, in: group, for: key) }
         composerNotices[key] = nil
         dismissOutgoing(groupID: group, messageID: message.id)
     }

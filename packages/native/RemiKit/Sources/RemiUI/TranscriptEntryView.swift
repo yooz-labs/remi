@@ -39,10 +39,10 @@ public struct RemiTranscriptEntryView: View {
     public var body: some View {
         Group {
             switch entry {
-            case .user(_, let text): TranscriptMessage(text: text, role: .user, forceExpanded: isSearchMatch)
+            case .user(let id, let text): TranscriptMessage(entryID: id, text: text, role: .user, forceExpanded: isSearchMatch)
             case .pending(let id, let text, let state):
                 VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xs) {
-                    TranscriptMessage(text: text, role: .user, forceExpanded: isSearchMatch, pending: state)
+                    TranscriptMessage(entryID: id, text: text, role: .user, forceExpanded: isSearchMatch, pending: state)
                     RemiPutBackControl(state: state, onPutBack: putBackOutgoing.map { putBack in { putBack(id) } })
                     outcomeActionsLayout {
                         Button("Copy message", systemImage: "doc.on.doc") { copy(copyPayload ?? text) }
@@ -118,6 +118,7 @@ private struct TranscriptMessage: View {
     @State private var isExpanded = false
     @Environment(\.remiChatMedia) private var media
     @Environment(\.remiPersonalMedia) private var personalMedia
+    let entryID: String?
     let text: String
     let role: Role
     /// A search match is never hidden inside a collapsed message.
@@ -129,9 +130,10 @@ private struct TranscriptMessage: View {
     private let collapse: RemiMessageCollapse
 
     init(
-        text: String, role: Role, forceExpanded: Bool = false, pending: RemiOutgoingState? = nil,
-        attribution: RemiInputAttribution? = nil
+        entryID: String? = nil, text: String, role: Role, forceExpanded: Bool = false,
+        pending: RemiOutgoingState? = nil, attribution: RemiInputAttribution? = nil
     ) {
+        self.entryID = entryID
         self.text = text
         self.role = role
         self.forceExpanded = forceExpanded
@@ -142,6 +144,13 @@ private struct TranscriptMessage: View {
 
     private var showsFullText: Bool { isExpanded || forceExpanded || !collapse.isCollapsible }
     private var showUnconfirmedSurface: Bool { pending.map { !$0.confirmsAcceptance } ?? false }
+    private var ownImage: OwnSentImageState? {
+        guard role == .user, attribution == nil, personalMedia == nil,
+              let media, let entryID
+        else { return nil }
+        return media.ownImage(entryID)
+    }
+    private var showsTextBubble: Bool { !(ownImage?.isImageOnly == true) }
 
     var body: some View {
         VStack(alignment: role == .user ? .trailing : .leading, spacing: RemiTheme.Spacing.xs) {
@@ -153,40 +162,44 @@ private struct TranscriptMessage: View {
             if let attribution {
                 RemiInputAttributionLabel(attribution: attribution)
             }
-            Text(RemiTranscriptMarkup.attributed(showsFullText ? text : collapse.preview + "…"))
-                .font(.body)
-                .textSelection(.enabled)
-                .padding(.horizontal, role == .user ? RemiTheme.Spacing.s : 0)
-                .padding(.vertical, role == .user ? RemiTheme.Spacing.xs : 0)
-                .background(
-                    role == .user ? AnyShapeStyle(RemiTheme.Color.attentionWash) : AnyShapeStyle(.clear),
-                    in: .rect(cornerRadius: RemiTheme.Radius.control)
-                )
-                .overlay {
-                    if role == .user {
-                        RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-                            .stroke(
-                                RemiTheme.Color.attention.opacity(showUnconfirmedSurface ? 0.7 : 0.28),
-                                style: StrokeStyle(lineWidth: 1, dash: showUnconfirmedSurface ? [4, 3] : [])
-                            )
-                            .allowsHitTesting(false)
-                    }
-                }
-                .background {
-                    if showUnconfirmedSurface {
-                        HatchPattern()
-                            .stroke(RemiTheme.Color.attention.opacity(0.18), lineWidth: 1)
-                            .clipShape(.rect(cornerRadius: RemiTheme.Radius.control))
-                            .allowsHitTesting(false)
-                    }
-                }
-                .foregroundStyle(.primary)
-                .frame(
-                    maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : messageMaximumWidth,
-                    alignment: role == .user ? .trailing : .leading
-                )
             if let media, let personalMedia {
                 RemiChatMediaStrip(strip: personalMedia, context: media)
+            } else if let media, let ownImage {
+                RemiOwnImageStrip(state: ownImage, context: media)
+            }
+            if showsTextBubble {
+                Text(RemiTranscriptMarkup.attributed(showsFullText ? text : collapse.preview + "…"))
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, role == .user ? RemiTheme.Spacing.s : 0)
+                    .padding(.vertical, role == .user ? RemiTheme.Spacing.xs : 0)
+                    .background(
+                        role == .user ? AnyShapeStyle(RemiTheme.Color.attentionWash) : AnyShapeStyle(.clear),
+                        in: .rect(cornerRadius: RemiTheme.Radius.control)
+                    )
+                    .overlay {
+                        if role == .user {
+                            RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+                                .stroke(
+                                    RemiTheme.Color.attention.opacity(showUnconfirmedSurface ? 0.7 : 0.28),
+                                    style: StrokeStyle(lineWidth: 1, dash: showUnconfirmedSurface ? [4, 3] : [])
+                                )
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .background {
+                        if showUnconfirmedSurface {
+                            HatchPattern()
+                                .stroke(RemiTheme.Color.attention.opacity(0.18), lineWidth: 1)
+                                .clipShape(.rect(cornerRadius: RemiTheme.Radius.control))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .frame(
+                        maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : messageMaximumWidth,
+                        alignment: role == .user ? .trailing : .leading
+                    )
             }
             if let pending {
                 Text(pending.title)
@@ -195,7 +208,7 @@ private struct TranscriptMessage: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if collapse.isCollapsible, !forceExpanded {
+            if showsTextBubble, collapse.isCollapsible, !forceExpanded {
                 expandButton
             }
         }
@@ -431,6 +444,7 @@ public struct RemiTranscriptRowsView<EntryContent: View>: View {
             case .entry(.pending):
                 return ChatMediaPlacementRow(entryUUIDs: [])
             case .entry(.user(let id, _)):
+                if media.ownImage(id) != nil { return ChatMediaPlacementRow(entryUUIDs: []) }
                 return ChatMediaPlacementRow(entryUUIDs: [id], userEntryUUID: id)
             case .entry, .groupMember:
                 return ChatMediaPlacementRow(entryUUIDs: [row.id])

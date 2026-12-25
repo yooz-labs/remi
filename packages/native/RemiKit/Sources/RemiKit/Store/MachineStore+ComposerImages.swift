@@ -25,7 +25,7 @@ struct RelayImageAdmission: Sendable, Equatable {
 /// The staged image that one composer request names.
 @MainActor
 struct ClaimedComposerImage {
-    fileprivate let runtime: SessionImageAttachmentRuntime
+    let runtime: SessionImageAttachmentRuntime
     fileprivate let recordID: UUID
     /// The chip as it was before the send.
     fileprivate let staged: ImageAttachmentState
@@ -167,8 +167,21 @@ extension MachineStore {
     }
 
     /// Back onto the draft that it was sent from, or an expired chip in its place.
-    func returnComposerImage(_ image: ClaimedComposerImage, _ notice: ComposerNotice) {
-        if recoverComposerImage(image, notice) { offerComposerImage(image.staged, of: image.runtime) } else {
+    func returnComposerImage(
+        _ image: ClaimedComposerImage,
+        _ notice: ComposerNotice,
+        from row: (group: OutgoingGroupID, id: String)? = nil
+    ) {
+        if recoverComposerImage(image, notice) {
+            if let row {
+                returnOwnImageToStaged(uploadID: image.runtime.id, groupID: row.group, requestID: row.id)
+            }
+            offerComposerImage(image.staged, of: image.runtime)
+        } else {
+            if let row {
+                forgetOwnImage(groupID: row.group, requestID: row.id)
+            }
+            discardStagedOwnImage(uploadID: image.runtime.id)
             dropComposerImage(image)
             showExpiredComposerImage(for: image.runtime.key)
         }
@@ -189,10 +202,11 @@ extension MachineStore {
     }
 
     /// Onto the draft again, or an expired chip once the connection that staged it is gone.
-    func putBackSetAsideComposerImage(of messageID: String, for key: MachineSessionKey) {
+    func putBackSetAsideComposerImage(of messageID: String, in groupID: OutgoingGroupID, for key: MachineSessionKey) {
         drafts[key].touch()
         guard let runtime = imageAttachmentRuntimes[key], let kept = runtime.setAside, kept.messageID == messageID,
               holds(runtime.admission) else { return showExpiredComposerImage(for: key) }
+        returnOwnImageToStaged(uploadID: runtime.id, groupID: groupID, requestID: messageID)
         offerComposerImage(kept.state, of: runtime)
     }
 

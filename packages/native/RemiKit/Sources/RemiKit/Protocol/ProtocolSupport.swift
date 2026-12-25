@@ -75,7 +75,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .unifiedComposer: "take a message through the shared message box"
         case .composerClear: "clear unsent text at the computer"
         case .chatMedia: "show the images of the attached session"
-        case .sessionControls: "list choices and report configured session controls"
+        case .sessionControls: "list launch choices and report session model and effort"
         }
     }
 
