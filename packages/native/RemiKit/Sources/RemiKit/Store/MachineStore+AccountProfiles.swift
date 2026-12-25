@@ -374,6 +374,7 @@ extension MachineStore {
     /// already have reached the machine, and any other request as lost.
     func failAccountProfileRequests(where matches: (AccountProfileRoute) -> Bool) {
         failProfileStatusRequests(where: matches)
+        failProfileUsageRequests(where: matches)
         for (id, pending) in pendingProfileLookups where matches(pending.route) {
             finishProfileLookup(id, .failed(.connectionLost))
         }

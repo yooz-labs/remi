@@ -1066,6 +1066,7 @@ final class OwnedProfilePeer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "owned-profile-peer")
     private let listener: NWListener
     private let hello: Data
+    private let afterHello: [Data]
     private let lock = NSLock()
     private var port: UInt16?
     private var connections: [NWConnection] = []
@@ -1084,8 +1085,9 @@ final class OwnedProfilePeer: @unchecked Sendable {
         return createID
     }
 
-    init(hello: Data) throws {
+    init(hello: Data, afterHello: [Data] = []) throws {
         self.hello = hello
+        self.afterHello = afterHello
         let websocket = NWProtocolWebSocket.Options()
         websocket.setClientRequestHandler(queue) { _, _ in NWProtocolWebSocket.Response(status: .accept, subprotocol: nil) }
         let parameters = NWParameters.tcp
@@ -1142,6 +1144,7 @@ final class OwnedProfilePeer: @unchecked Sendable {
             switch type {
             case "hello":
                 self.send(self.hello, on: connection)
+                for frame in self.afterHello { self.send(frame, on: connection) }
             case "session_list_request":
                 self.reply(["type": "session_list_response", "requestId": requestID, "sessions": []], on: connection)
             case "session_profiles_request":

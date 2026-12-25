@@ -878,6 +878,7 @@ extension MachineStore {
         machines.remove(at: removed)
         let finalIndex = other > removed ? other - 1 : other
         mergeProfileStatus(from: [source.id, targetID], into: machines[finalIndex])
+        forgetProfileUsage(machineIDs: [source.id, targetID])
         // #1561: both profiles' routes are retained. Keep each socket's actual
         // owning route so child discovery and dispatch follow that transport.
         return finalIndex

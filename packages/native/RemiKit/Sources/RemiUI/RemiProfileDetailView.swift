@@ -185,6 +185,7 @@ public struct RemiProfileDetailView: View {
     @Bindable private var model: RemiProfileManagerModel
     @Environment(\.remiProfileTouchTargetFloor) private var enforceTouchTarget
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.remiProfileUsageLargePreview) private var largeUsagePreview
     private let entry: ProfileStatusEntry
     private let sessions: [RemiSessionSummary]
     private let onOpenSession: ((RemiSessionSummary) -> Void)?
@@ -273,27 +274,52 @@ public struct RemiProfileDetailView: View {
                 }
             }
             .padding(RemiTheme.Spacing.m)
+            #if os(macOS)
+            .frame(maxWidth: remiMacProfileUsageWidth, alignment: .leading)
+            #else
             .frame(maxWidth: RemiTheme.Size.readableContentWidth, alignment: .leading)
+            #endif
         }
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
-            HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
-                Text(verbatim: row.label)
-                    .font(.title2.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                if model.isOffline {
-                    Text("Offline")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(RemiTheme.Color.answerDetail)
+        let store = model.store
+        let machineID = model.machineID
+        let supportsUsage = store.supportsProfileUsage(machineID: machineID)
+        let usage = store.lastKnownProfileUsage(machineID: machineID).first { $0.id == entry.id }
+        return VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+            if let usage {
+                RemiProfileUsageClock(store: store, machineID: machineID, profiles: [usage],
+                                      fixedNow: previewNow) { usageNow in
+                    RemiProfileUsageSection(store: store, machineID: machineID, row: usage, now: usageNow) {
+                        profileTitle
+                    }
+                    .id(usage.id)
                 }
+            } else {
+                profileTitle
             }
-            // Design point (b): show id only on detail, and only when it differs from name ignoring case.
+            // Show an id only in the profile detail when it differs from the name.
             if let idLine = row.idLine {
                 Text(verbatim: idLine)
                     .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(RemiTheme.Color.answerDetail)
+            }
+            if supportsUsage, usage == nil || !model.isOffline {
+                RemiProfileUsageConnectionNote(store: store, machineID: machineID)
+            }
+        }
+    }
+
+    private var profileTitle: some View {
+        HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
+            Text(verbatim: row.label)
+                .font(largeUsagePreview ? .system(size: 32, weight: .semibold) : .title2.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            if model.isOffline {
+                Text("Offline")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(RemiTheme.Color.answerDetail)
             }
         }

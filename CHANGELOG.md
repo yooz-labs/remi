@@ -9,6 +9,9 @@ All notable changes to Remi are documented here.
   - **It is view only,** asked for only while it is on screen, and hidden when the app is not in front. You can still write and send from the message box below it.
   - **Without a picture the app says why,** in one sentence with one step, such as the two lines to copy when terminal viewing is off on the computer.
   - **To turn it on,** set `terminal_view = true` under `[daemon.panes]` on the computer, then restart the hub and your sessions. It stays off by default.
+- **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.
+  The machine's Profile Usage view includes all visible profiles and keeps each machine's readings separate.
+  Refresh reads through a running Codex session or rereads Claude Code's latest report, and keeps the readings when it fails.
 - **The agent's images and your own images after reload (web):** In a Claude session that supports chat history images, the web chat now shows the images the agent looked at or made as small previews under the step they belong to, and shows your own images in your messages again after a page reload, over both direct connections and the relay.
   Images load on screen only (newest first, one at a time over the relay and two direct), wait behind messages and answers, verify their length and SHA-256 before decoding, and live in memory only up to 64 MB.
   Older images load on demand via "Show older images", "One line" loads nothing before a tap, and older hubs or sessions keep working unchanged ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).

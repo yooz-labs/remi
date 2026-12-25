@@ -27,6 +27,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     case sessionProfiles = "session_profiles"
     /// Sign-in status, Check, settings and guides of a machine's profiles (#1789). Only a hub lists it.
     case profileStatus = "profile_status"
+    case profileUsage = "profile_usage"
     /// Listed by a session with `[daemon.panes].terminal_view` on and a usable capture, to a signed
     /// public WSS connection (#1641) or an enrolled relay device (ADR 0047).
     case terminalView = "terminal_view"
@@ -56,6 +57,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .notifications: "manage paired-device background notifications"
         case .sessionProfiles: "list profiles and start a session in a chosen profile"
         case .profileStatus: "show or check the sign-in of its profiles"
+        case .profileUsage: "show or refresh profile usage"
         case .terminalView: "show the terminal of the attached session"
         case .terminalViewRelay: "route terminal views through Relay"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
