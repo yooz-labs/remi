@@ -629,15 +629,19 @@ describe('a permission that cannot be read for a moment', () => {
     test(
       `${what} changes nothing for a load, a list and a transfer`,
       async () => {
-        const { running, client, everything } = await open();
+        const { running, client, refusals, everything } = await open();
         const holder = await grantLockProcess(running.state);
         cleanups.push(holder.close);
         const { media } = peerOf(running);
         await everything(async () => {
           await holder.lock();
-          const from = performance.now();
+          const [from, before] = [performance.now(), refusals().length];
           return async () => {
-            await client.until(() => media.waiting, 'an answer to wait for the lock');
+            // The hub waits for the lock with what it has. The session says `busy` at once.
+            await client.until(
+              () => media.waiting || refusals().length > before,
+              'the lock to be in the way',
+            );
             await client.until(() => performance.now() - from >= ms, 'the end of the lock');
             await holder.release();
           };
