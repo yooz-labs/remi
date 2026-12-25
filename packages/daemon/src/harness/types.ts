@@ -296,7 +296,14 @@ export interface CodexUsageSink {
   update(generation: number, patch: CodexPatch): boolean;
 }
 
+export interface BriefHistory {
+  readonly users: readonly string[];
+  readonly final?: string;
+  readonly truncated: boolean;
+}
+
 export interface CompactionRequest {
+  readonly commit?: (effect: () => void) => boolean;
   readonly instructions?: string | undefined;
   readonly timeoutMs?: number | undefined;
 }
@@ -381,6 +388,10 @@ export interface HarnessSession {
    * on an idle thread and refuses `busy` while one runs, never steering it.
    */
   readonly agentChat?: HarnessStructuredChat | undefined;
+  /** A link-backed harness retires this identity on app-server loss. */
+  readonly actionContext?: () => object | null;
+  readonly readBrief?: (binding: string, signal: AbortSignal) => Promise<BriefHistory>;
+  readonly compactAvailable?: () => boolean;
   readonly compact?:
     | ((
         request: CompactionRequest,

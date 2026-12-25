@@ -163,7 +163,8 @@ extension MachineStore {
     func updateComposerAttachment(_ sessionID: String, _ attachment: ComposerAttachment?, on endpoint: MachineEndpoint,
                                   socket: UUID, machineID: String) {
         guard composerRoutes[endpoint]?.controller.socket == socket else { return }
-        let previousAttachmentID = composerRoutes[endpoint]?.attachments[sessionID]?.id
+        let previous = composerRoutes[endpoint]?.attachments[sessionID]
+        let previousAttachmentID = previous?.id
         if attachment == nil || (previousAttachmentID != nil && attachment?.id != previousAttachmentID) {
             composerRoutes[endpoint]?.controller.disconnectClear(sessionID: sessionID)
         }
@@ -188,6 +189,13 @@ extension MachineStore {
                 )
             }
         }
+        if attachment?.isAttached != true || (previous != nil && previous?.binding != attachment?.binding) {
+            sessionContextReports[key] = nil
+        }
+        retireSessionActions { target, candidate in
+            candidate == key && target.endpoint == endpoint &&
+                (attachment?.id != target.attachment || attachment?.binding != target.binding || attachment?.isAttached != true)
+        }
         reconcileClearState(for: key, endpoint: endpoint, attachment: attachment)
         reconcileComposerModel(machineID: machineID, sessionID: sessionID)
         retireUnroutedComposerImage(key)
@@ -196,6 +204,8 @@ extension MachineStore {
 
     /// The socket ended. What was on its way is unknown, and only the person may go on after that.
     func loseComposerTransport(_ endpoint: MachineEndpoint) {
+        retireSessionActions(showUnconfirmed: true) { target, _ in target.endpoint == endpoint }
+        sessionContextReports = sessionContextReports.filter { routeBySession[$0.key] != endpoint }
         guard let route = composerRoutes.removeValue(forKey: endpoint) else { return }
         route.controller.transportLost()
         for key in routeBySession.keys where routeBySession[key] == endpoint {

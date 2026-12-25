@@ -477,6 +477,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
           send(
             connectionId,
             createHelloAck('1.0.0', targetSessionId as UUID, {
+              contextUsage: sessionRegistry.getSession(targetSessionId as UUID)?.contextUsage,
               profile: deps.profileForSession?.(targetSessionId as UUID),
               resumeInfo: {
                 isResume: true,
@@ -595,6 +596,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
           send(
             connectionId,
             createHelloAck('1.0.0', newSessionId, {
+              contextUsage: sessionRegistry.getSession(newSessionId)?.contextUsage,
               // Creation writes a new record, so its ack is a separate read phase.
               profile: deps.profileForSession?.(newSessionId),
               resumeInfo: { isResume: false, replayCount: 0, nextBulletId: 1 },

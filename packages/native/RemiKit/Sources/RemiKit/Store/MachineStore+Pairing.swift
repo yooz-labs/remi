@@ -439,6 +439,9 @@ extension MachineStore {
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
         sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
+        retireSessionActions { _, key in keyMachineIDs.contains(key.machineID) }
+        sessionActionNotices = sessionActionNotices.filter { !keyMachineIDs.contains($0.key.machineID) }
+        sessionContextReports = sessionContextReports.filter { !keyMachineIDs.contains($0.key.machineID) }
         sessionControlsBySession = sessionControlsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         firstSessionHelloControlsBySession = firstSessionHelloControlsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         forgetUncertainProfileCreates(machineIDs: keyMachineIDs)

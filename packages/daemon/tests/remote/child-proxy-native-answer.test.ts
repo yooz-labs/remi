@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import {
   type AnswerResultOutcome,
   type NativeAnswerMessage,
+  type ProtocolMessage,
   createAnswer,
   createAnswerResult,
   createHello,
@@ -16,6 +17,7 @@ import {
   createIdentity,
   createPing,
   createSessionListResponse,
+  createSessionRotated,
   deserialize,
   generateId,
   relayV2,
@@ -35,7 +37,8 @@ type ChildBehavior =
   | 'close-after-hello'
   | 'ack-then-hold'
   | 'ack-then-answer'
-  | 'reject-first-hello';
+  | 'reject-first-hello'
+  | 'context-observation';
 
 async function fixture(behavior: ChildBehavior, delayMs: number) {
   const dir = mkdtempSync(join(tmpdir(), 'remi-child-native-'));
@@ -45,6 +48,8 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
   const token = loadOrCreateCapabilityToken(join(dir, 'capability.key'));
   const sessionId = generateId();
   const received: string[] = [];
+  const downstream: ProtocolMessage[] = [];
+  let publish: ((message: ProtocolMessage) => void) | undefined;
   let hellos = 0;
   const server = Bun.serve({
     port: 0,
@@ -60,11 +65,26 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
         const message = deserialize(String(data));
         if (!message) throw new Error('INVALID_FIXTURE_REQUEST');
         received.push(message.type);
+        publish = (frame) => ws.send(serialize(frame));
         if (message.type === 'hello') {
           const id = behavior === 'reject-first-hello' && ++hellos === 1 ? generateId() : sessionId;
           setTimeout(() => {
             if (behavior === 'close-after-hello') ws.close();
-            else ws.send(serialize(createHelloAck('2.0.0', id, { attachState: 'attached' })));
+            else
+              ws.send(
+                serialize(
+                  createHelloAck('2.0.0', id, {
+                    attachState: 'attached',
+                    ...(behavior === 'context-observation' && {
+                      binding: {
+                        identity: { harness: 'claude', harnessSessionId: 'previous-binding' },
+                        transcriptPath: null,
+                      },
+                      contextUsage: { usedTokens: 10, windowTokens: 100, observedAt: 1000 },
+                    }),
+                  }),
+                ),
+              );
           }, delayMs);
         } else if (message.type === 'session_list_request') {
           ws.send(serialize(createSessionListResponse([], message.id)));
@@ -99,7 +119,7 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
   const proxy = new ChildProxy(
     registry,
     'owned-device',
-    () => {},
+    (message) => downstream.push(message),
     (id, stateOwnerLost) => stateOwnerLost && lost.push(id),
     () => true,
     undefined,
@@ -152,7 +172,20 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
     };
   }
   const answers = () => (proxy as unknown as { answers: Map<string, unknown> }).answers;
-  return { proxy, registry, entry, received, proof, answers, lost };
+  return {
+    proxy,
+    registry,
+    entry,
+    received,
+    proof,
+    answers,
+    lost,
+    downstream,
+    publish(message: ProtocolMessage) {
+      if (!publish) throw new Error('Child has no socket');
+      publish(message);
+    },
+  };
 }
 
 async function settled(
@@ -260,3 +293,38 @@ test('a numbered message that was not sent ends the channel, and an answer does 
   await expect(next).rejects.toThrow('CHILD_UNAVAILABLE');
   expect(f.lost).toEqual([sessionId]);
 });
+
+test.each(['rotation', 'detach'])(
+  'cached child hello retires context on %s',
+  async (retirement) => {
+    const { proxy, entry, downstream, publish } = await fixture('context-observation', 0);
+    const hello = () => proxy.send(entry.sessionId, createHello(generateId(), 'test'));
+    await hello();
+    expect(downstream.at(-1)).toMatchObject({
+      type: 'hello_ack',
+      contextUsage: { usedTokens: 10 },
+    });
+    const retired: ProtocolMessage =
+      retirement === 'rotation'
+        ? createSessionRotated(entry.sessionId, 'next-binding', undefined)
+        : {
+            type: 'detach_session_ack',
+            id: generateId(),
+            timestamp: new Date().toISOString(),
+            sessionId: entry.sessionId,
+            success: true,
+          };
+    publish(retired);
+    for (
+      let attempt = 0;
+      attempt < 100 && !downstream.some((frame) => frame.id === retired.id);
+      attempt++
+    )
+      await Bun.sleep(10);
+    expect(downstream.some((frame) => frame.id === retired.id)).toBe(true);
+    await hello();
+    expect(downstream.at(-1)?.type).toBe('hello_ack');
+    expect(downstream.at(-1)).not.toHaveProperty('contextUsage');
+    if (retirement === 'rotation') expect(downstream.at(-1)).not.toHaveProperty('harnessSessionId');
+  },
+);

@@ -7,6 +7,9 @@
 import type { ConnectionState } from '@/types';
 import {
   COMPOSER_CLEAR_CAPABILITY,
+  HANDOFF_BRIEF_CAPABILITY,
+  SESSION_ACTIONS_RELAY_CAPABILITY,
+  SESSION_COMPACTION_CAPABILITY,
   type ComposerBinding,
   type ComposerPath,
   SESSION_CONTROLS_CAPABILITY,
@@ -30,7 +33,12 @@ export interface ComposerRoute {
   readonly attachState: 'attached' | 'queued' | null;
   readonly binding: ComposerBinding;
   readonly clear?: boolean;
-  readonly modelSelection?: { readonly mode: 'message' | 'thread'; readonly epoch: object } | undefined;
+  readonly actionScope?: object | undefined;
+  readonly compact?: boolean;
+  readonly brief?: boolean;
+  readonly modelSelection?:
+    | { readonly mode: 'message' | 'thread'; readonly epoch: object }
+    | undefined;
 }
 
 /** The path of one session. One that no ack named waits. */
@@ -127,7 +135,9 @@ export class ComposerRoutes {
       return;
     }
     const previous = this.get(sessionId);
-    const attachment = message.attachState === 'attached' ? this.attachment(sessionId) ?? {} : undefined;
+    const attachment = message.attachState === 'attached'
+      ? (previous && sameComposerBinding(previous.binding, binding) ? this.attachment(sessionId) : undefined) ?? {}
+      : undefined;
     if (!previous) this.makeRoom(owner);
     const route: ComposerRoute = {
       sessionId,
@@ -135,6 +145,7 @@ export class ComposerRoutes {
       composer: supportOf(message.composer),
       attachState: message.attachState ?? null,
       binding,
+      actionScope: attachment,
     };
     this.entries.delete(sessionId); // To the end: opened last.
     this.entries.set(sessionId, { ack, route: this.decided(ack, route,
@@ -160,20 +171,52 @@ export class ComposerRoutes {
     if (message.code !== 'SESSION_NOT_FOUND' || typeof id !== 'string') return;
     const entry = this.entries.get(id);
     if (entry)
-      this.entries.set(id, { ...entry, route: { ...entry.route, clear: false, modelSelection: undefined }, left: true });
+      this.entries.set(id, {
+        ...entry,
+        route: {
+          ...entry.route,
+          actionScope: undefined,
+          clear: false,
+          compact: false,
+          brief: false,
+          modelSelection: undefined,
+        },
+        left: true,
+      });
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {
     const entry = this.entries.get(sessionId);
-    if (entry && !entry.left && !sameComposerBinding(entry.route.binding, binding))
-      this.entries.set(sessionId, { ...entry, route: this.decided(entry.ack, { ...entry.route, binding, modelSelection: undefined }) });
+    if (entry && !entry.left && !sameComposerBinding(entry.route.binding, binding)) {
+      const { attachment: _attachment, ...previous } = entry;
+      this.entries.set(sessionId, {
+        ...previous,
+        route: this.decided(entry.ack, {
+          ...entry.route,
+          binding,
+          actionScope: undefined,
+          compact: false,
+          brief: false,
+          modelSelection: undefined,
+        }),
+      });
+    }
   }
 
   /** The session ended, or this connection left it. Its path stays until a full table forgets it. */
   detach(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
-    const route = { ...entry.route, composer: null, attachState: null, clear: false, modelSelection: undefined };
+    const route = {
+      ...entry.route,
+      composer: null,
+      attachState: null,
+      clear: false,
+      compact: false,
+      brief: false,
+      actionScope: undefined,
+      modelSelection: undefined,
+    };
     this.entries.set(sessionId, { ack: entry.ack, route, left: true });
   }
 
@@ -199,14 +242,34 @@ export class ComposerRoutes {
       hubSupport(ack, [COMPOSER_CLEAR_CAPABILITY]).supported &&
       (this.mode === 'direct' ||
         (this.hub !== null && hubSupport(this.hub, [COMPOSER_CLEAR_CAPABILITY]).supported));
+    const actions =
+      route.attachState === 'attached' &&
+      route.actionScope &&
+      (this.mode === 'direct' ||
+        (this.hub && hubSupport(this.hub, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported));
     const mode = ack.composerModelSelection;
-    const modelSelection = path === 'unified' && route.attachState === 'attached' &&
-      route.composer?.input && route.binding.harnessSessionId != null &&
+    const modelSelection =
+      path === 'unified' &&
+      route.attachState === 'attached' &&
+      route.composer?.input &&
+      route.binding.harnessSessionId != null &&
       hubSupport(ack, [UNIFIED_COMPOSER_CAPABILITY]).supported &&
       (mode === 'thread' || mode === 'message') &&
-      (this.mode === 'direct' || (this.hub?.composerModelSelection === 'relay' &&
-        hubSupport(this.hub, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY]).supported))
-      ? (previous?.mode === mode ? previous : { mode, epoch: {} }) : undefined;
-    return { ...route, path, ...(clear || route.clear !== undefined ? { clear } : {}), modelSelection };
+      (this.mode === 'direct' ||
+        (this.hub?.composerModelSelection === 'relay' &&
+          hubSupport(this.hub, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY])
+            .supported))
+        ? previous?.mode === mode
+          ? previous
+          : { mode, epoch: {} }
+        : undefined;
+    return {
+      ...route,
+      path,
+      compact: !!actions && hubSupport(ack, [SESSION_COMPACTION_CAPABILITY]).supported,
+      brief: !!actions && hubSupport(ack, [HANDOFF_BRIEF_CAPABILITY]).supported,
+      ...(clear || route.clear !== undefined ? { clear } : {}),
+      modelSelection,
+    };
   }
 }

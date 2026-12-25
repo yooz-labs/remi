@@ -1,3 +1,4 @@
+import type { HandoffBriefRequest, HandoffBriefResult } from '@remi/shared';
 /**
  * The one declaration of the client-to-daemon per-message event contract
  * (#900, C7 of epic #883).
@@ -144,6 +145,7 @@ export interface ClientMessageEventArgs {
   ];
 
   /** Request compaction of the attached session (#1751). */
+  onHandoffBrief: [request: HandoffBriefRequest, deliver: (result: HandoffBriefResult) => void];
   onCompactRequest: [sessionId: UUID, requestId: UUID, instructions?: string];
 
   /** Take over or hand back a delegated worker (M2); the host decides authority. */
@@ -239,6 +241,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onNativeAnswer',
   'onNotificationHostRequest',
   'onUserInput',
+  'onHandoffBrief',
   'onCompactRequest',
   'onSubagentControl',
   'onAnswer',

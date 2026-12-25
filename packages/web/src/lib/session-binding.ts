@@ -29,11 +29,11 @@ export function bindingRotated(
 }
 
 /** Apply a rotation without retaining a path the daemon withheld. */
-export function applySessionRotation<T extends { claudeSessionId?: string | undefined; transcriptPath?: string | undefined }>(
+export function applySessionRotation<T extends { claudeSessionId?: string | undefined; transcriptPath?: string | undefined; contextUsage?: unknown }>(
   session: T,
   rotation: { newClaudeSessionId: string; newTranscriptPath?: string | undefined },
-): Omit<T, 'transcriptPath'> & { transcriptPath?: string | undefined } {
-  const { transcriptPath: _oldPath, ...rest } = session;
+): Omit<T, 'transcriptPath' | 'contextUsage'> & { transcriptPath?: string | undefined } {
+  const { transcriptPath: _oldPath, contextUsage: _usage, ...rest } = session;
   return { ...rest, claudeSessionId: rotation.newClaudeSessionId,
     ...(rotation.newTranscriptPath !== undefined && { transcriptPath: rotation.newTranscriptPath }) };
 }

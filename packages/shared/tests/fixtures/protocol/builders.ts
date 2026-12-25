@@ -559,6 +559,22 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   secure_push_unregister_response: () =>
     createSecurePushUnregisterResponse(REQUEST_ID, { success: true }),
   user_input_result: () => createUserInputResult(SESSION_ID, MESSAGE_ID, 'accepted'),
+  handoff_brief_request: () => ({
+    type: 'handoff_brief_request',
+    id: REQUEST_ID,
+    timestamp: FIXED_TIME,
+    sessionId: SESSION_ID,
+  }),
+  handoff_brief_result: () => ({
+    type: 'handoff_brief_result',
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+    sessionId: SESSION_ID,
+    requestId: REQUEST_ID,
+    outcome: 'ready',
+    brief: 'Directory: /fixture',
+    omitted: ['branch'],
+  }),
   compact_request: () => ({
     ...createCompactRequest(SESSION_ID, 'Focus on remaining test failures'),
     id: REQUEST_ID,

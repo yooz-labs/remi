@@ -142,8 +142,33 @@ The hub advertises `profile_status` (`HUB_CAPABILITIES`) to list visible profile
 
 In the native iPhone, iPad and Mac apps (`RemiProfileManagerModel.swift`, `RemiProfileManagerViews.swift`, `RemiProfileDetailView.swift`, `RemiProfileFilterChip.swift`, `RemiProfileGuideViews.swift`), `RemiProfileManagerView` consumes `MachineStore+ProfileStatus` over `profile_status` (falling back to the read-only selectable list on older `session_profiles`-only hubs). Both apps call `store.restoreProfileStatus(from: .shared)` at start (`FileProtectionType.complete`, backup excluded, email-shaped labels replaced by profile id before persistence or display) so offline machines show an explicit Offline header with readable contrast and "when last checked" status until checked on the current connection. A list omitting a profile voids open check and settings requests for it, and Forget or removal clears both store and open manager state. `Check` sits beside `Sign-in`, stays non-blocking across checks up to 130 seconds, follows the hub's interval without a fixed client lockout, and uses `ProfileCheckResult.isEarlierResult` to report check age. Every command shown comes verbatim from `profile_guide_request`, places Copy inside the command box (plus Share on iPhone and iPad), and suppresses Copy if the command contains default-ignorable, format or control scalars; the apps never execute commands or write configuration. In `NewSessionDraft`, opening the sheet requests a fresh status list even when a cache exists, only a current `signed_out` or `not_own_login` for the selected agent disables Create (stale, failed or unknown states leave Create enabled), failed guide requests can be retried, and login steps filter to the selected agent. Session lists (iPhone/iPad drawer, Mac session list, and Board) share `RemiProfileFilterState` and `RemiProfileFilterChip`, reconciling on eligible option keys without filtering Inbox or notifications.
 
-Session daemons advertise `session_compaction` (`!serveMode && (harnessId === 'codex' || (harnessId === 'claude' && hookServer !== null))`) to compact the attached session on its current account (`compact_request` -> `compact_result`, #1751 phase 4A). Pre-text refusals (`not_attached`, `unavailable`, `already_running`, `prompt_up`, `limit_wait`, `turn_running`, `stale_binding`, `rejected`) type zero bytes and send no RPC; if a Claude refusal trips during the `'enter'` phase of `submitInput`, remi withholds Enter and warns that `/compact` text may remain in the terminal. Optional `instructions` are Claude-only and ignored by Codex. Claude types `/compact` through guarded `submitInput` and completes on a non-blocking `PostCompact` hook (`timeout: 1`, with `PreCompact` and `SessionStart` kept unregistered); Codex calls `thread/compact/start` on the main thread and completes on main-thread `contextCompaction` or `thread/compacted`; if no completion is confirmed within 60 seconds, the outcome is unknown (`not_confirmed`); `compact_result` goes only to the requesting authenticated connection.
+Session daemons advertise `session_compaction` when `captureSessionAction` verifies the current attachment and the harness supplies `compact` with `compactAvailable?.() !== false` to compact the attached session on its current account (`compact_request` -> `compact_result`, #1751 phase 4A). Pre-text refusals (`not_attached`, `unavailable`, `already_running`, `prompt_up`, `limit_wait`, `turn_running`, `stale_binding`, `rejected`) type zero bytes and send no RPC; if a Claude refusal trips during the `'enter'` phase of `submitInput`, remi withholds Enter and warns that `/compact` text may remain in the terminal. Optional `instructions` are Claude-only and ignored by Codex. Claude types `/compact` through guarded `submitInput` and completes on a non-blocking `PostCompact` hook (`timeout: 1`, with `PreCompact` and `SessionStart` kept unregistered); Codex calls `thread/compact/start` on the main thread and completes on main-thread `contextCompaction` or `thread/compacted`; if no completion is confirmed within 60 seconds, the outcome is unknown (`not_confirmed`); `compact_result` goes only to the requesting authenticated connection.
 
 Warnings name potentially relevant Anthropic profiles and managed, user or project settings without displaying values. macOS managed preferences are not inspected. Unknown expectation kinds load but their sign-in is not checked in this build.
 
 A profile id is a lowercase letter or digit followed by up to 31 lowercase letters, digits or hyphens and must contain a letter; at most 32 profiles can be configured. `[profiles] check_interval_seconds` and `check_timeout_seconds` clamp out-of-range numbers or fall back to defaults for non-finite values with notices printed at boot, while `continuation_target` remains a reserved per-profile key accepted with a notice. A bad profile table makes `remi profile` commands print the error and exit; `remi config` shows `check_interval_seconds`, `check_timeout_seconds`, and profile ids and labels or the error. Unknown expectation kinds report `unknown (not_checked)`.
+
+
+## Compact and handoff
+
+Open **More options** on the web or **Session actions** in the native apps while attached to a live session.
+**Compact now** asks the agent to compact the current conversation on its current profile.
+While compaction runs, the action reads **Compacting…**.
+Wait for a running turn to finish, resolve any prompt or approval, or wait for a usage limit to reset before compacting.
+If another compaction is running, wait for it to finish.
+If the app reports a changed conversation or missing attachment, open the current session again.
+If the terminal still contains text from an interrupted command, check it before continuing.
+**Compaction could not be confirmed** means that the app did not receive completion.
+The command may still take effect.
+A Claude Code summary appears in a read-only sheet when the agent provides one.
+
+**Handoff brief** works during a usage-limit wait.
+The brief includes the session directory, branch, changed-entry count, up to three recent user messages, and the latest final answer the app can identify.
+The sheet lists omissions and marks truncated excerpts.
+The daemon reads the bound history and Git status without asking the agent to generate a response.
+The sheet closes when you leave the conversation.
+Use **Copy** to put its text on the clipboard.
+
+Session details show **Context used** when the agent reports it.
+The value shows the active context tokens, the context window, and when the daemon observed the report.
+A profile's usage describes its separate quota and reset window.

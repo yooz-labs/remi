@@ -30,6 +30,7 @@ import {
  * `chat_media` for chat history images (ADR 0054), and `session_controls` for model reports (ADR 0056).
  */
 export const WEB_CLIENT_CAPABILITIES: readonly string[] = [
+  'session_context_usage',
   CHAT_ACCEPTANCE_CAPABILITY,
   SUBAGENT_BOARD_CAPABILITY,
   CHAT_MEDIA_CAPABILITY,

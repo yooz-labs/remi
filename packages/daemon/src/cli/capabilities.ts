@@ -1,6 +1,7 @@
 import {
   CHAT_MEDIA_CAPABILITY,
   COMPOSER_CLEAR_CAPABILITY,
+  SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_CONTROLS_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
 } from '@remi/shared';
@@ -37,6 +38,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
 
 /** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
 export const HUB_CAPABILITIES: readonly string[] = [
+  SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_CONTROLS_CAPABILITY,
   'profile_status',
   'terminal_view_relay',

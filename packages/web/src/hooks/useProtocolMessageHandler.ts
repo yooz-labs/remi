@@ -1859,6 +1859,8 @@ export function useProtocolMessageHandler({
         break;
 
       // #1751: session compaction wire messages (UI sheet ships separately in A4).
+      case 'handoff_brief_request':
+      case 'handoff_brief_result':
       case 'compact_request':
       case 'compact_result':
         break;

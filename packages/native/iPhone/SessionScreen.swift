@@ -210,10 +210,14 @@ struct SessionScreen: View {
                                 status: session.status,
                                 profile: session.profileBadge,
                                 controls: session.controls,
+                                contextUsage: chatMediaStore?.contextUsage(machineID: session.machineID, sessionID: session.id),
                                 profileUsage: profileUsage,
                                 usage: session.usage
                             )
 
+                            if let notice = sessionActionState?.notice {
+                                Text(verbatim: notice).accessibilityAddTraits(.updatesFrequently)
+                            }
                             subagentHeader
 
                             if !views.isEmpty {
@@ -373,6 +377,8 @@ struct SessionScreen: View {
                        session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
                        showing: shown != .terminal && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
+        .remiSessionActionSheet(store: chatMediaStore, machineID: session.machineID,
+                                sessionID: session.id, conversation: selectedViewID)
         .sheet(isPresented: $isShowingFiles) { FilesPane(panes: panes) }
         .phoneImageAttachmentPickers(
             attachment: imageAttachment,
@@ -493,8 +499,16 @@ struct SessionScreen: View {
         }
     }
 
+    private var sessionActionState: SessionActionPresentation? {
+        guard selectedViewID.isEmpty else { return nil }
+        return chatMediaStore?.sessionActions(machineID: session.machineID, sessionID: session.id)
+    }
+
     private var sessionActions: some View {
         Menu("Session actions", systemImage: "ellipsis.circle") {
+            RemiSessionActionMenu(actions: sessionActionState) { kind in
+                chatMediaStore?.startSessionAction(kind, machineID: session.machineID, sessionID: session.id)
+            }
             if !width.usesWords, canSearch { searchButton }
             if panes.filesBlock == nil {
                 Button("Files", systemImage: "arrow.down.doc") { isShowingFiles = true }
@@ -508,7 +522,8 @@ struct SessionScreen: View {
     }
 
     private var showsSessionActions: Bool {
-        session.canTerminate || panes.filesBlock == nil || (!width.usesWords && canSearch)
+        sessionActionState?.compact == true || sessionActionState?.brief == true ||
+            session.canTerminate || panes.filesBlock == nil || (!width.usesWords && canSearch)
     }
 
     private var latestActivityID: String? {
@@ -874,6 +889,7 @@ private struct SessionIdentityHeader: View {
     var profile: RemiSessionProfileBadge?
     /// Configured model and optional effort reported by the session (ADR 0056).
     var controls: SessionControls?
+    var contextUsage: SessionContextUsage?
     /// What a tap on the profile opens; nil where the machine reports no usage.
     var profileUsage: RemiSessionProfileUsage?
     var usage: SessionUsageSignal?
@@ -901,6 +917,7 @@ private struct SessionIdentityHeader: View {
                 }
                 RemiSessionModelHeader(controls: controls)
                     .foregroundStyle(.secondary)
+                RemiSessionContextLabel(contextUsage)
             }
             .layoutPriority(1)
 

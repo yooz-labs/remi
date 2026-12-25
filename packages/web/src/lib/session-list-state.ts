@@ -51,6 +51,7 @@ export interface HelloAckSessionUpdate {
     | 'chatMode'
     | 'profile'
     | 'controls'
+    | 'contextUsage'
     | 'attachState'
     | 'isResume'
     | 'parentSessionId'
@@ -90,6 +91,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
             ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
             profile: message.profile,
             controls: message.controls,
+            contextUsage: message.contextUsage,
             reportsModel,
             profileDisplay,
             // #662/#663: refresh on EVERY hello_ack, not just the
@@ -122,6 +124,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
       ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
       profile: message.profile,
       controls: message.controls,
+            contextUsage: message.contextUsage,
       reportsModel,
       profileDisplay,
       ...(message.attachState !== undefined && { attachState: message.attachState }),
@@ -191,6 +194,7 @@ export function discoveredSessions(
         canResume: showResume,
         profile: ds.profile,
         controls: ds.controls,
+        contextUsage: ds.contextUsage,
         reportsModel: isInteractable && context.reportsModel,
         profileDisplay,
         ...(ds.claudeSessionId !== undefined && { claudeSessionId: ds.claudeSessionId }),

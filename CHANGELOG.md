@@ -4,6 +4,7 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- Add Compact now, Handoff brief, and reported context usage to live session controls.
 - **Next-message model on Antigravity:** Select a model from the current profile in the web, Mac, iPhone and iPad composer, and see when Antigravity reports it.
 - **Your own sent image in chat on iPhone, iPad and Mac:** When you send an image through the unified composer on a supporting WSS or relay connection, the chat now shows it above your words as soon as the outgoing row appears, including while sending, queued, accepted, uncertain, or kept on a refused row (and omits the `[Image]` placeholder on image-only sends).
   One tap opens the shared full-screen or 900-point side viewer with zoom, Escape or Close dismissal, and focus return.

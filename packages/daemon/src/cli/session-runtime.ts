@@ -317,6 +317,27 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
       logError(`[SessionControls] Could not publish reported controls: ${errorToString(error)}`);
     }
   }
+  function publishContextUsage(
+    id: UUID,
+    usage: import('@remi/shared').ContextUsage | undefined,
+  ): void {
+    const session = sessionRegistry.getSession(id);
+    if (!session || (session.contextUsage === undefined && usage === undefined)) return;
+    session.contextUsage = usage;
+    try {
+      const adapter = deps.registry.getAdapter('websocket');
+      if (adapter instanceof WebSocketAdapter) {
+        remotePolicy.run(() =>
+          broadcastSessionList({
+            ...sessionListBroadcastDeps(),
+            broadcast: (message) => adapter.broadcast(message, 'session_context_usage'),
+          }),
+        );
+      }
+    } catch (error) {
+      logError(`[ContextUsage] Could not publish observation: ${errorToString(error)}`);
+    }
+  }
   const bindingStore = new SessionBindingStore(
     sessionStore,
     transcriptIndex,
@@ -333,6 +354,67 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
             terminalViewService.current?.forgetSession(id);
           },
           afterCommit: (id, expected, mirrorVerified) => {
+            if (expected && mirrorVerified) {
+              queueMicrotask(() => {
+                try {
+                  remotePolicy.run(() => {
+                    const current = deps.currentOwnedSession();
+                    const session = sessionRegistry.getSession(id);
+                    if (
+                      !session ||
+                      current?.sessionId !== id ||
+                      current.identity.harnessSessionId !== expected
+                    )
+                      return;
+                    for (const connectionId of session.attachedConnections) {
+                      const action = deps.endpoints.composerService?.captureSessionAction(
+                        connectionId,
+                        id,
+                      );
+                      if (!action) continue;
+                      action.commit(() =>
+                        deps.sendToConnection(
+                          connectionId,
+                          createConnectionHello(
+                            {
+                              machine: machineDescriptor,
+                              capabilitiesForConnection,
+                              harnesses: () => deps.harnessRegistry.available(),
+                              remiVersion: REMI_VERSION,
+                              acceptsTypedChat: sessionAcceptsChat,
+                              chatMode: sessionChatModeFor,
+                              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
+                              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
+                              composerModelSelection: (connId, sid) =>
+                                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+                              composer: (connId, sid) =>
+                                deps.endpoints.composerService?.supportFor(connId, sid),
+                              terminalUnavailable: (sid) =>
+                                deps.terminalViewService.current?.whyUnavailable(sid),
+                              subagentBoard: deps.subagentBoardFor,
+                            },
+                            connectionId,
+                            id,
+                            {
+                              attachState: 'attached',
+                              binding: {
+                                identity: current.identity,
+                                transcriptPath: current.transcriptPath,
+                              },
+                              ...(current.profile && { profile: current.profile }),
+                            },
+                          ),
+                        ),
+                      );
+                    }
+                  });
+                } catch (error) {
+                  logError(
+                    `[SessionActions] Could not refresh attachment: ${errorToString(error)}`,
+                  );
+                }
+              });
+            }
             deps.delegation.delegatedSession?.noteIncarnation();
             if (!bindingObserversWanted) return;
             deps.endpoints.browserSessionHost?.afterBindingCommit(id, expected, mirrorVerified);
@@ -381,6 +463,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,
                               chatMode: sessionChatModeFor,
+                              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
                               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
@@ -616,6 +699,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     transcriptIndex,
     pendingHarnessBindingPush,
     publishSessionControls: publishReportedSessionControls,
+    publishContextUsage,
     publishSessionList,
   };
 }

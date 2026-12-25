@@ -33,6 +33,8 @@ extension MachineStore {
     func assignSessionRoute(_ endpoint: MachineEndpoint, for key: MachineSessionKey) {
         let previous = routeBySession.updateValue(endpoint, forKey: key)
         if let previous, previous != endpoint {
+            retireSessionActions { target, candidate in candidate == key && target.endpoint == previous }
+            sessionContextReports[key] = nil
             if terminalWatches[key]?.route?.endpoint == previous { retireTerminalViews { $0 == key } }
             chatMediaRouteChanged(key, previous: previous, current: endpoint)
         }

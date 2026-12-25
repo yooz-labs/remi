@@ -1,3 +1,10 @@
+import { Authenticator } from '../../src/auth/authenticator.ts';
+import { loadOrCreateCapabilityToken } from '../../src/auth/capability-token.ts';
+import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { SessionComposerService } from '../../src/cli/handlers/composer-events.ts';
+import { createHandoffHandler } from '../../src/cli/handlers/handoff-events.ts';
+import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
+import { relayMachineFixture } from '../helpers/browser-link-service-fixture.ts';
 /**
  * End-to-end Claude compaction integration test (#1751, P4A).
  *
@@ -17,11 +24,20 @@ import {
   type CompactResultMessage,
   type ProtocolMessage,
   type UUID,
+  type UnlockedIdentity,
+  createAuthResponse,
   createCompactRequest,
+  createDetachSession,
   createHello,
+  createHelloAck,
+  createIdentity,
   deserialize,
+  fromBase64,
   generateId,
+  now,
   serialize,
+  sign,
+  unlockIdentity,
 } from '@remi/shared';
 import { WebSocketAdapter } from '../../src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
@@ -92,7 +108,19 @@ describe('Claude session compaction integration (#1751)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  async function bootRig(compactTimeoutMs = 5000) {
+  async function bootRig(
+    compactTimeoutMs = 5000,
+    relayReady = false,
+    rawFixture = false,
+    actionCapabilities = ['session_compaction', 'handoff_brief'],
+  ) {
+    if (rawFixture) {
+      fs.writeFileSync(
+        path.join(tmpDir, 'bin', 'claude'),
+        `#!/bin/sh\nstty raw -echo || exit 1\ntouch "${stdinLogPath}.ready"\ncat >> "${stdinLogPath}"\n`,
+        { mode: 0o755 },
+      );
+    }
     hookPort = await reserveRange(1, 50, '127.0.0.1');
     wsPort = await reserveRange(1, 50, '127.0.0.1');
     hookServer = new HookServer({ port: hookPort });
@@ -168,7 +196,20 @@ describe('Claude session compaction integration (#1751)', () => {
     const claudeId = bindingStore.get(sessionId)?.claudeSessionId;
     if (!claudeId) throw new Error('expected pre-assigned claudeSessionId');
 
+    const trust = new IdentityStore(tmpDir);
+    if (relayReady) await trust.generate();
+    const service = new SessionComposerService({
+      authEnabled: relayReady,
+      identityStore: trust,
+      ...(relayReady && { relayAuthority: new SecurePushStore(tmpDir, trust) }),
+      sessions: registry,
+      bindings: bindingStore,
+      harnessFor: (id) => harnessSessions.get(id),
+      directAdapter: () => adapter,
+    });
+    const capture = service.captureSessionAction.bind(service);
     const compactHandlers = createCompactEventHandlers({
+      ...(relayReady && { capture }),
       sessionRegistry: registry,
       bindingStore,
       harnessSessionFor: (id) => harnessSessions.get(id),
@@ -181,18 +222,49 @@ describe('Claude session compaction integration (#1751)', () => {
 
     let attachedCount = 0;
     adapter = new WebSocketAdapter(
-      { port: wsPort, host: '127.0.0.1' },
+      {
+        port: wsPort,
+        host: '127.0.0.1',
+        ...(relayReady && {
+          authenticator: new Authenticator({
+            identity: await trust.unlock(),
+            identityStore: trust,
+          }),
+          capabilityToken: loadOrCreateCapabilityToken(path.join(tmpDir, 'capability.key')),
+        }),
+      },
       {
         onConnect: (connectionId) => {
           registry.attachConnection(sessionId, connectionId);
           attachedCount += 1;
+          if (relayReady)
+            adapter.sendRaw(
+              connectionId,
+              createHelloAck('owned', sessionId, {
+                attachState: 'attached',
+                capabilities: capture(connectionId, sessionId) ? actionCapabilities : [],
+                binding: {
+                  identity: { harness: 'claude', harnessSessionId: claudeId },
+                  transcriptPath: null,
+                },
+              }),
+            );
         },
+        onDetachSession: (connectionId) => {
+          registry.detachConnection(connectionId);
+        },
+        onDisconnect: (connectionId) => {
+          registry.detachConnection(connectionId);
+        },
+        ...(relayReady && {
+          onHandoffBrief: createHandoffHandler(registry, (id) => harnessSessions.get(id), capture),
+        }),
         onCompactRequest: compactHandlers.onCompactRequest,
       },
     );
     await adapter.start();
 
-    const connectClient = async () => {
+    const connectClient = async (device?: UnlockedIdentity) => {
       const targetAttached = attachedCount + 1;
       const received: ProtocolMessage[] = [];
       const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`);
@@ -203,9 +275,19 @@ describe('Claude session compaction integration (#1751)', () => {
       });
       ws.onmessage = (e) => {
         const msg = deserialize(String(e.data));
-        if (msg) received.push(msg);
+        if (!msg) return;
+        received.push(msg);
+        if (device && msg.type === 'auth_challenge') {
+          void sign(device.privateKey, fromBase64(msg.challenge)).then((signature) =>
+            ws.send(
+              serialize(createAuthResponse(device.publicKeyRaw, signature, device.fingerprint)),
+            ),
+          );
+        } else if (device && msg.type === 'auth_result' && msg.success) {
+          ws.send(serialize(createHello(generateId(), '1.0.0')));
+        }
       };
-      ws.send(serialize(createHello(generateId(), '1.0.0')));
+      if (!device) ws.send(serialize(createHello(generateId(), '1.0.0')));
       await waitFor(
         () => attachedCount >= targetAttached && received.some((m) => m.type === 'ack'),
         'client attached',
@@ -213,8 +295,327 @@ describe('Claude session compaction integration (#1751)', () => {
       return { ws, received };
     };
 
-    return { sessionId, claudeId, replayLog, connectClient };
+    return { sessionId, claudeId, replayLog, connectClient, trust };
   }
+
+  test.each(['prompt', 'revocation'] as const)(
+    'signed Direct withholds Enter after %s between writes',
+    async (interruption) => {
+      const { sessionId, connectClient, trust } = await bootRig(1000, true, true);
+      const device = await unlockIdentity(await createIdentity());
+      await trust.addAuthorizedKey(device.publicKeyRaw, 'fixture-device');
+      const client = await connectClient(device);
+      expect(client.received.find((message) => message.type === 'hello_ack')).toMatchObject({
+        sessionId,
+        capabilities: ['session_compaction', 'handoff_brief'],
+      });
+      const pty = session?.pty;
+      if (!pty) throw new Error('Fixture terminal missing');
+      await waitFor(() => fs.existsSync(`${stdinLogPath}.ready`), 'fixture raw PTY ready');
+      const expected = `${pty.input.beforeText}/compact`;
+      let interposed = false;
+      Reflect.set(pty, 'submitDelay', async () => {
+        await waitFor(
+          () => fs.readFileSync(stdinLogPath, 'utf8') === expected,
+          'only compact text written',
+        );
+        if (interruption === 'prompt') {
+          registry.addQuestion(
+            sessionId,
+            {
+              id: 'fixture-prompt',
+              text: 'Allow the fixture command?',
+              options: [],
+              allowsFreeText: false,
+              isAnswered: false,
+            },
+            'permission_request',
+          );
+        } else {
+          expect(trust.removeAuthorizedKey(device.fingerprint)).toBe(true);
+        }
+        interposed = true;
+      });
+      const req = createCompactRequest(sessionId);
+      client.ws.send(serialize(req));
+      await waitFor(
+        () =>
+          interposed ||
+          client.received.some(
+            (message) => message.type === 'compact_result' && message.requestId === req.id,
+          ),
+        'between-writes guard interposition',
+      );
+      expect(
+        interposed,
+        JSON.stringify(client.received.filter((m) => m.type === 'compact_result')),
+      ).toBe(true);
+      await waitFor(
+        () =>
+          client.received.some(
+            (message) => message.type === 'ack' && message.ack.messageId === req.id,
+          ),
+        'compaction receipt',
+      );
+      if (interruption === 'prompt') {
+        await waitFor(
+          () =>
+            client.received.some(
+              (message) => message.type === 'compact_result' && message.requestId === req.id,
+            ),
+          'prompt refusal',
+        );
+        expect(client.received.find((message) => message.type === 'compact_result')).toMatchObject({
+          outcome: 'refused',
+          code: 'prompt_up',
+          reason: expect.stringContaining('may remain in the terminal'),
+        });
+      } else {
+        await sleep(140);
+        expect(client.received.some((message) => message.type === 'compact_result')).toBe(false);
+      }
+      const bytes = fs.readFileSync(stdinLogPath);
+      expect(bytes).toEqual(Buffer.from(expected));
+      if (process.env['REMI_SESSION_ACTIONS_ARTIFACTS'])
+        fs.appendFileSync(
+          path.join(process.env['REMI_SESSION_ACTIONS_ARTIFACTS'], 'daemon-ledger.txt'),
+          `Signed Direct ${interruption} between writes: ${bytes.toString('hex')}; no Enter\n`,
+        );
+    },
+    15000,
+  );
+
+  test.each(['legacy hub', 'legacy child'] as const)(
+    'Relay refuses an action through a %s',
+    async (legacy) => {
+      const childCapabilities = legacy === 'legacy child' ? [] : ['session_compaction'];
+      const hubCapabilities = legacy === 'legacy hub' ? [] : ['session_actions_relay'];
+      const { sessionId, trust } = await bootRig(1000, true, false, childCapabilities);
+      const storedIdentity = await createIdentity();
+      const identity = await unlockIdentity(storedIdentity);
+      await trust.addAuthorizedKey(identity.publicKeyRaw, 'fixture-device');
+      const relay = await relayMachineFixture(
+        {
+          files: { home: tmpDir, work: workDir },
+          trust,
+          storedIdentity,
+          identity,
+          sessionId,
+          port: wsPort,
+          close: async () => {},
+        },
+        [],
+        hubCapabilities,
+      );
+      try {
+        const peer = await relay.connect();
+        expect(await peer.next()).toMatchObject({
+          type: 'hello_ack',
+          sessionId: null,
+          capabilities: hubCapabilities,
+        });
+        await peer.send(createHello('attached', 'test', { resumeSessionId: sessionId }));
+        expect(await peer.next()).toMatchObject({
+          type: 'hello_ack',
+          sessionId,
+          capabilities: childCapabilities,
+        });
+        await peer.send(createCompactRequest(sessionId));
+        expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
+        expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
+      } finally {
+        await relay.close();
+      }
+    },
+    30000,
+  );
+
+  test('Relay drops completion from a retired child generation', async () => {
+    const { sessionId, claudeId, trust } = await bootRig(1000, true);
+    const storedIdentity = await createIdentity();
+    const identity = await unlockIdentity(storedIdentity);
+    await trust.addAuthorizedKey(identity.publicKeyRaw, 'fixture-device');
+    const relay = await relayMachineFixture(
+      {
+        files: { home: tmpDir, work: workDir },
+        trust,
+        storedIdentity,
+        identity,
+        sessionId,
+        port: wsPort,
+        close: async () => {},
+      },
+      [],
+      ['session_actions_relay'],
+    );
+    try {
+      const peer = await relay.connect();
+      await peer.next();
+      await peer.send(createHello('attached', 'test', { resumeSessionId: sessionId }));
+      expect(await peer.next()).toMatchObject({ type: 'hello_ack', sessionId });
+      await peer.send(createCompactRequest(sessionId));
+      await waitFor(
+        () => fs.readFileSync(stdinLogPath, 'utf8') === '/compact\n',
+        'compact dispatched',
+      );
+      const child = relay.liveRegistry.listLive().find((entry) => entry.sessionId === sessionId);
+      if (!child) throw new Error('No live child');
+      relay.liveRegistry.register({
+        ...child,
+        startedAt: new Date(Date.parse(child.startedAt) + 1000).toISOString(),
+      });
+      const response = await fetch(`http://127.0.0.1:${hookPort}/hooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: claudeId,
+          transcript_path: path.join(workDir, `${claudeId}.jsonl`),
+          cwd: workDir,
+          hook_event_name: 'PostCompact',
+          trigger: 'manual',
+          permission_mode: 'default',
+          compact_summary: 'RETIRED_RESULT_SENTINEL',
+        }),
+      });
+      expect(response.status).toBe(200);
+      const oldChannelRequest = createCompactRequest(sessionId);
+      await peer.send(oldChannelRequest);
+      const first = await peer.next();
+      if (first.type === 'error' && first.code === 'SESSION_NOT_FOUND') {
+        expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
+      } else {
+        expect(first).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
+      }
+      expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('/compact\n');
+    } finally {
+      await relay.close();
+    }
+  }, 30000);
+
+  test('verified Relay forwards actions to the existing child only', async () => {
+    const { sessionId, claudeId, trust } = await bootRig(1000, true);
+    const storedIdentity = await createIdentity();
+    const identity = await unlockIdentity(storedIdentity);
+    await trust.addAuthorizedKey(identity.publicKeyRaw, 'fixture-device');
+    const relay = await relayMachineFixture(
+      {
+        files: { home: tmpDir, work: workDir },
+        trust,
+        storedIdentity,
+        identity,
+        sessionId,
+        port: wsPort,
+        close: async () => {},
+      },
+      [],
+      ['session_actions_relay'],
+    );
+    try {
+      const peer = await relay.connect();
+      expect(await peer.next()).toMatchObject({ type: 'hello_ack', sessionId: null });
+      const detached = createCompactRequest(sessionId);
+      await peer.send(detached);
+      expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
+      expect(registry.getSession(sessionId)?.attachedConnections.size).toBe(0);
+      await peer.send(createHello('attached', 'test', { resumeSessionId: sessionId }));
+      expect(await peer.next()).toMatchObject({
+        type: 'hello_ack',
+        sessionId,
+        capabilities: ['session_compaction', 'handoff_brief'],
+      });
+
+      const requestId = generateId();
+      await peer.send({
+        type: 'handoff_brief_request',
+        sessionId,
+        id: requestId,
+        timestamp: now(),
+      });
+      expect(await peer.next()).toMatchObject({
+        type: 'handoff_brief_result',
+        requestId,
+        sessionId,
+        outcome: 'ready',
+        omitted: ['branch', 'git_status', 'user_messages', 'final_answer', 'history_truncated'],
+      });
+      expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
+
+      const compact = createCompactRequest(sessionId);
+      await peer.send(compact);
+      await waitFor(
+        () => fs.readFileSync(stdinLogPath, 'utf8') === '/compact\n',
+        'one compact command',
+      );
+      const hook = async (trigger: string) => {
+        const response = await fetch(`http://127.0.0.1:${hookPort}/hooks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: claudeId,
+            transcript_path: path.join(workDir, `${claudeId}.jsonl`),
+            cwd: workDir,
+            hook_event_name: 'PostCompact',
+            trigger,
+            permission_mode: 'default',
+            compact_summary: trigger === 'auto' ? 'UNRELATED_AUTO' : 'FIXTURE_COMPLETION',
+          }),
+        });
+        expect(response.status).toBe(200);
+      };
+      await hook('auto');
+      await hook('manual');
+      expect(await peer.next()).toMatchObject({
+        type: 'compact_result',
+        requestId: compact.id,
+        outcome: 'completed',
+        summary: 'FIXTURE_COMPLETION',
+      });
+      await peer.send(compact);
+      expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
+      expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('/compact\n');
+      const childConnection = [...(registry.getSession(sessionId)?.attachedConnections ?? [])][0];
+      if (!childConnection) throw new Error('Missing verified child connection');
+      await peer.send(createDetachSession(sessionId));
+      await peer.send(createCompactRequest(sessionId));
+      expect(await peer.next()).toMatchObject({ type: 'error', code: 'REQUEST_REFUSED' });
+      expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('/compact\n');
+      await waitFor(() => !registry.getSessionForConnection(childConnection), 'child detach');
+      await peer.send(createHello('reattached', 'test', { resumeSessionId: sessionId }));
+      expect(await peer.next()).toMatchObject({ type: 'hello_ack', sessionId });
+      registry.attachConnection(sessionId, childConnection);
+      adapter.sendRaw(
+        childConnection,
+        createHelloAck('owned', sessionId, {
+          attachState: 'attached',
+          capabilities: ['session_compaction', 'handoff_brief'],
+          binding: {
+            identity: { harness: 'claude', harnessSessionId: claudeId },
+            transcriptPath: null,
+          },
+        }),
+      );
+      expect(await peer.next()).toMatchObject({ type: 'hello_ack', sessionId });
+      const reattached = generateId();
+      await peer.send({
+        type: 'handoff_brief_request',
+        id: reattached,
+        timestamp: now(),
+        sessionId,
+      });
+      expect(await peer.next()).toMatchObject({
+        type: 'handoff_brief_result',
+        requestId: reattached,
+        outcome: 'ready',
+      });
+      if (process.env['REMI_SESSION_ACTIONS_ARTIFACTS'])
+        fs.appendFileSync(
+          path.join(process.env['REMI_SESSION_ACTIONS_ARTIFACTS'], 'daemon-ledger.txt'),
+          'Relay Claude: one /compact line, auto observation ignored, replay and detach refused\n',
+        );
+    } finally {
+      await relay.close();
+    }
+  }, 30000);
 
   test('types /compact with single-line instructions, completes on PostCompact, and delivers ONLY to requester', async () => {
     const { sessionId, claudeId, replayLog, connectClient } = await bootRig(5000);

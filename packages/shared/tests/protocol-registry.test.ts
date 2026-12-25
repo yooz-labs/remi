@@ -141,6 +141,8 @@ const GOLDEN_TYPES = [
   'user_input_result', // #1818
   'compact_request', // #1751
   'compact_result', // #1751
+  'handoff_brief_request', // #1791
+  'handoff_brief_result', // #1791
   'subagent_session_state', // M2
   'subagent_control_request', // M2
   'subagent_control_result', // M2
@@ -148,9 +150,9 @@ const GOLDEN_TYPES = [
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 123 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(123);
-    expect(new Set(GOLDEN_TYPES).size).toBe(123);
+  test('GOLDEN_TYPES has exactly 125 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(125);
+    expect(new Set(GOLDEN_TYPES).size).toBe(125);
   });
 
   test('MESSAGE_DIRECTION keys are exactly the golden types, no more, no fewer', () => {
@@ -209,6 +211,7 @@ describe('protocol registry golden equality (#895)', () => {
     'hello',
     'user_input',
     'compact_request', // #1751
+    'handoff_brief_request', // #1791
     'subagent_control_request', // M2
     'answer',
     'bullet_expand_request',

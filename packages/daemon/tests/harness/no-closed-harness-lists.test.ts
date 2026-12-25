@@ -197,13 +197,8 @@ const allowed: readonly Allowed[] = [
   {
     file: 'cli/session-endpoints.ts',
     within: 'capabilitiesForConnection',
-    why: 'image insertion and chat acceptance (Claude), session compaction (Claude and Codex)',
-    matches: [
-      "harnessId === 'claude'",
-      "harnessId === 'claude'",
-      "harnessId === 'codex'",
-      "harnessId === 'claude'",
-    ],
+    why: 'image insertion and chat acceptance use the Claude terminal and hooks',
+    matches: ["harnessId === 'claude'", "harnessId === 'claude'"],
   },
   {
     file: 'cli/session-endpoints.ts',

@@ -621,6 +621,8 @@ export interface UseConnectionManagerReturn {
   ) => boolean;
   /** Send a raw protocol message to a specific connection */
   sendMessage: (connectionId: ConnectionId, message: ProtocolMessage) => boolean;
+  sessionActionScope: (connectionId: ConnectionId, sessionId: string) => object | undefined;
+  sendSessionAction: (connectionId: ConnectionId, attachment: object, message: ProtocolMessage) => boolean;
   /** Request bullet expand via a specific connection */
   requestBulletExpand: (connectionId: ConnectionId, sessionId: UUID, bulletId: number) => boolean;
   /** Request session list from a specific connection */
@@ -2645,6 +2647,15 @@ export function useConnectionManager(
     sendAuqAnswer,
     sendCancelQuestion,
     sendMessage,
+    sessionActionScope: (id, sessionId) => getMc(id)?.composerRoutes.get(sessionId)?.actionScope,
+    sendSessionAction: (id: ConnectionId, attachment: object, message: ProtocolMessage) => {
+      if (message.type !== 'compact_request' && message.type !== 'handoff_brief_request') return false;
+      const mc = getMc(id);
+      const route = mc?.composerRoutes.get(message.sessionId);
+      if (route?.actionScope !== attachment || !(message.type === 'compact_request' ? route.compact : route.brief))
+        return false;
+      return sendToConnection(id, message);
+    },
     downloadFile: (id, sessionId, relativePath) => {
       const mc = connectionsMapRef.current.get(id);
       if (!mc || (mc.mode === 'direct' && mc.sessionId !== sessionId)) return;

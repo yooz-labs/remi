@@ -1,4 +1,12 @@
 import { validateProfileLabel } from './profile-label.ts';
+import {
+  type ContextUsage,
+  type HandoffBriefRequest,
+  type HandoffBriefResult,
+  SESSION_CONTEXT_USAGE_CAPABILITY,
+  isContextUsage,
+  isHandoffMessage,
+} from './session-actions.ts';
 /**
  * Messaging protocol for Remi.
  *
@@ -249,6 +257,8 @@ export interface ProtocolMessageMap {
   user_input: UserInputMessage;
   ack: AckMessage;
   user_input_result: UserInputResultMessage;
+  handoff_brief_request: HandoffBriefRequest;
+  handoff_brief_result: HandoffBriefResult;
   compact_request: CompactRequestMessage;
   compact_result: CompactResultMessage;
   subagent_session_state: SubagentSessionStateMessage;
@@ -443,6 +453,8 @@ export const MESSAGE_DIRECTION = {
   // daemon's own router the moment C6 (#899) uses it to gate inbound messages.
   ack: 'both',
   user_input_result: 'd2c',
+  handoff_brief_request: 'c2d',
+  handoff_brief_result: 'd2c',
   compact_request: 'c2d',
   compact_result: 'd2c',
   subagent_session_state: 'd2c',
@@ -586,6 +598,7 @@ export type TerminalUnavailable =
 
 /** Server hello ack - confirms connection */
 export interface HelloAckMessage {
+  readonly contextUsage?: ContextUsage | undefined;
   readonly controls?: SessionControls | undefined;
   /** Visible configured profile of the attached session, if any. */
   readonly profile?: SessionProfileRef | undefined;
@@ -2317,12 +2330,46 @@ export function deserialize(data: string): ProtocolMessage | null {
     if (record?.['type'] === 'create_session_response' && !hasUniqueRootKeys(data, ['code']))
       return null;
     if (record?.['type'] === 'hello_ack' && !hasUniqueRootKeys(data, ['controls'])) return null;
+    if (
+      record?.['type'] === 'handoff_brief_request' ||
+      record?.['type'] === 'handoff_brief_result'
+    ) {
+      parseStrictJson(data, 128 * 1024, 64);
+      return isHandoffMessage(parsed) ? parsed : null;
+    }
+    const usageRows =
+      record?.['type'] === 'hello_ack'
+        ? [record]
+        : record?.['type'] === 'session_list_response' && Array.isArray(record['sessions'])
+          ? record['sessions'].map(choiceRecord)
+          : [];
+    if (usageRows.some((row) => row && Object.hasOwn(row, 'contextUsage'))) {
+      try {
+        parseStrictJson(data, 1024 * 1024, 32768);
+      } catch {
+        // An ambiguous frame cannot supply context observations. Keep its session metadata.
+        for (const row of usageRows) if (row) Reflect.deleteProperty(row, 'contextUsage');
+      }
+    }
+    if (
+      record?.['type'] === 'hello_ack' &&
+      (!isWireId(record['sessionId']) || !isContextUsage(record['contextUsage']))
+    )
+      Reflect.deleteProperty(record, 'contextUsage');
+    if (
+      record?.['type'] === 'compact_result' &&
+      typeof record['code'] === 'string' &&
+      !(COMPACT_RESULT_CODES as readonly string[]).includes(record['code'])
+    )
+      Reflect.deleteProperty(record, 'code');
     if (!isValidMessage(parsed)) {
       return null;
     }
     if (parsed.type === 'session_list_response' && Array.isArray(parsed.sessions)) {
       for (const entry of parsed.sessions) {
         const row = choiceRecord(entry);
+        if (row && !isContextUsage(row['contextUsage']))
+          Reflect.deleteProperty(row, 'contextUsage');
         if (row?.['controls'] !== undefined && !isSessionControls(row['controls']))
           Reflect.deleteProperty(row, 'controls');
       }
@@ -2669,6 +2716,9 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   )
     return isValidSecurePushResponse(obj);
 
+  if (obj['type'] === 'handoff_brief_request' || obj['type'] === 'handoff_brief_result')
+    return isHandoffMessage(obj);
+
   if (obj['type'] === 'compact_request') {
     if (typeof obj['sessionId'] !== 'string' || obj['sessionId'].length === 0) return false;
     if (obj['instructions'] !== undefined) {
@@ -2817,6 +2867,7 @@ export function createHello(
  *  new optionals never requires threading `undefined` through positional
  *  callsites (same rationale as {@link CreateHelloOptions}). */
 export interface CreateHelloAckOptions {
+  contextUsage?: ContextUsage | undefined;
   controls?: SessionControls | undefined;
   /** The connection's session's visible profile (#1749); omitted for the default or a hidden one. */
   profile?: SessionProfileRef | undefined;
@@ -2904,6 +2955,8 @@ export function createHelloAck(
     ...(sessionId !== null &&
       options.acceptsTypedChat !== undefined && { acceptsTypedChat: options.acceptsTypedChat }),
     ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
+    ...(sessionId !== null &&
+      options.contextUsage !== undefined && { contextUsage: options.contextUsage }),
     ...(sessionId !== null && options.controls !== undefined && { controls: options.controls }),
     ...(sessionId !== null && options.composer !== undefined && { composer: options.composer }),
     ...((sessionId === null
@@ -4626,9 +4679,25 @@ export function createConfigWriteResponse(
 
 /** Keep session controls off connections that did not opt into the contract. */
 export function forSessionControlsClient(
-  message: ProtocolMessage,
+  original: ProtocolMessage,
   capabilities: readonly string[],
 ): ProtocolMessage | undefined {
+  let message = original;
+  if (!capabilities.includes(SESSION_CONTEXT_USAGE_CAPABILITY)) {
+    if (message.type === 'hello_ack' && message.contextUsage !== undefined) {
+      const { contextUsage: _usage, ...rest } = message;
+      message = rest;
+    }
+    if (
+      message.type === 'session_list_response' &&
+      message.sessions.some((row) => row.contextUsage !== undefined)
+    ) {
+      message = {
+        ...message,
+        sessions: message.sessions.map(({ contextUsage: _usage, ...row }) => row),
+      };
+    }
+  }
   if (capabilities.includes(SESSION_CONTROLS_CAPABILITY)) return message;
   if (message.type === 'session_choices_response') return undefined;
   if (message.type === 'create_session_response' && message.code !== undefined) {

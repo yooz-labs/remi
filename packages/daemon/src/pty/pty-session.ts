@@ -531,6 +531,10 @@ export class PTYSession {
     text: string,
     guard?: SubmitInputGuard,
     target: SubmitTarget = 'message',
+    commit: (effect: () => void) => boolean = (effect) => {
+      effect();
+      return true;
+    },
   ): Promise<void> {
     if (this.state !== 'running' || !this.process?.terminal) {
       throw new Error(`Cannot write to session in state: ${this.state}`);
@@ -547,11 +551,18 @@ export class PTYSession {
       if (guard && !guard('text')) return;
       const wasEmpty = this.input.state === 'clean';
       let tried = false;
+      let pasted = false;
       let entered = false;
       const before = target === 'message' ? this.input.beforeText : '';
       try {
         // Write the text first. A write that fails may have left a part of it.
-        this.termWrite(before + text);
+        if (
+          !commit(() => {
+            pasted = true;
+            this.termWrite(before + text);
+          })
+        )
+          return;
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -561,13 +572,15 @@ export class PTYSession {
         // A prompt can also appear during the text-to-Enter delay (#1488).
         if (guard && !guard('enter')) return;
         // Send CR (Enter key) separately
-        tried = true;
-        this.termWrite('\r');
-        entered = true;
+        commit(() => {
+          tried = true;
+          this.termWrite('\r');
+          entered = true;
+        });
       } finally {
         if (target === 'message') {
           if (entered) this.noteMessageEnter(text, wasEmpty, before !== '');
-          else this.input.noteUnsent(text, 'message', tried);
+          else if (pasted) this.input.noteUnsent(text, 'message', tried);
         }
       }
     });
