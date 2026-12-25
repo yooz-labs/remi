@@ -55,8 +55,9 @@ The last readings stay visible while the request runs and if it fails.
 ### Usage on sessions, and the warning
 
 The iPhone, iPad and Mac apps say something about usage outside the Profiles screen only when there is something to notice.
-- **Near a limit.** A Board tile and a session row show a gauge and, for example, "Weekly 91%" while the largest current window of the session's profile is at or above the warning threshold and its reset is still ahead.
-  A profile that is used with both Claude Code and Codex has the windows of both; the largest one counts, whichever agent the session runs.
+- **Near a limit.** A Board tile and a session row show a gauge and, for example, "Weekly 91%" while the largest current window that the session's profile has with the session's own agent is at or above the warning threshold and its reset is still ahead.
+  The app compares the window's `source` with the session's `harness`, and knows no names; a session without a harness has no marker.
+  The wire does not mark a session that runs in a profile hidden from devices, so its row reads like the default sign-in and can show the marker of the default sign-in.
   A window without a reset time and the "Other limits reported by Codex" never count.
   On a narrow tile the marker is left out first; VoiceOver still reads it.
 - **Waiting.** While the machine lists a session with `limitWait`, its row, tile and header say "Waiting for the usage reset; Claude Code continues at 7:00 PM" in place of the marker.
