@@ -173,6 +173,16 @@ public final class MachineStore {
     public internal(set) var chatMediaSnapshots: [MachineSessionKey: SessionChatMediaSnapshot] = [:]
     /// Bumps when a preview image is stored in `NSCache` for a session so views re-read it.
     public internal(set) var chatMediaPreviewRevisions: [MachineSessionKey: UInt64] = [:]
+    /// Bumps when local sent-image state, previews, or viewer display change so views re-read.
+    public internal(set) var ownImageRevision: UInt64 = 0
+    /// Bumps whenever an open own-image viewer must close (background, lock, clear, sign-out).
+    public internal(set) var ownImageViewerEpoch: UInt64 = 0
+    @ObservationIgnored lazy var ownImages: OwnSentImageStore = {
+        let store = OwnSentImageStore()
+        store.onChange = { [weak self] in self?.ownImageRevision &+= 1 }
+        store.onViewerReleased = { [weak self] in self?.ownImageViewerEpoch &+= 1 }
+        return store
+    }()
     @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRoute] = [:]
     @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSession] = [:]
     @ObservationIgnored var chatMediaClearedBindings: [MachineSessionKey: ChatMediaBinding] = [:]
@@ -776,7 +786,12 @@ public final class MachineStore {
             case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
                 let machineID = machines[index].id
                 // Without the computer's own admission no connection to it may show anything.
-                if endpoint.id == machines[index].endpoint.id { endTerminals(of: machineID) }
+                if endpoint.id == machines[index].endpoint.id {
+                    endTerminals(of: machineID)
+                    clearOwnImages(machineIDs: [machineID])
+                } else {
+                    clearOwnImages(onEndpoint: endpoint, machineID: machineID)
+                }
                 retireTerminalViews(on: [endpoint])
                 retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
             default:
@@ -1004,6 +1019,7 @@ public final class MachineStore {
             receiveChatMedia(message, on: endpoint, socket: socket, machineID: machines[index].id)
         case .sessionRotated(let message):
             handleChatMediaSessionRotated(message, on: endpoint, machineID: machines[index].id)
+            clearOwnImages(session: MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId))
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
@@ -1061,6 +1077,7 @@ public final class MachineStore {
                 let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id)
                 drafts.end(endedKey)
                 dropAcceptedOutgoing(for: endedKey)
+                clearOwnImages(session: endedKey)
                 composerClearStates[endedKey] = nil
             }
         case .detachSessionAck(let message):
@@ -1165,10 +1182,22 @@ public final class MachineStore {
             }
             if !supportsNativeImages || identityChanged {
                 let machineID = machines[index].id
+                if identityChanged {
+                    clearOwnImages(onEndpoint: endpoint, machineID: machineID)
+                }
                 // On the composer's path the session's own attachment decides, in the event after this one.
                 retireImageAttachments(where: {
                     $0.machineID == machineID && routeBySession[$0] == endpoint && !isReachedThroughComposer($0)
                 })
+            }
+            if let sessionID = acknowledgment.sessionId,
+               let harnessName = acknowledgment.harness,
+               let harness = AttachedHarness(rawValue: harnessName),
+               let conversationID = acknowledgment.harnessSessionId, !conversationID.isEmpty {
+                clearOwnImages(
+                    session: MachineSessionKey(machineID: machines[index].id, sessionID: sessionID),
+                    keepingBinding: AttachedBinding(harness: harness, harnessSessionId: conversationID)
+                )
             }
             let sameSocket = previousHello.flatMap { before in
                 before.generation == generation && before.socketEpoch == callbackEpoch && before.authorityKey == authority
@@ -1267,7 +1296,8 @@ public final class MachineStore {
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
             for key in Set(terminalWatches.keys)
                 .union(imageAttachmentRuntimes.keys)
-                .union(activeImageAdmissions.values.map(\.key)) where key.machineID == machineID {
+                .union(activeImageAdmissions.values.map(\.key))
+                .union(ownImages.sessionsWithEntries(machineID: machineID)) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
             }
             if activeOrigin {
@@ -1296,6 +1326,7 @@ public final class MachineStore {
                 if currentBinding == nil || currentBinding != previousBinding {
                     retireTerminalViews { $0 == key }
                     retireImageAttachments(where: { $0 == key }, sessionEnded: currentBinding == nil)
+                    clearOwnImages(session: key, keepingBinding: currentBinding)
                 }
             }
             if activeOrigin {
@@ -1311,6 +1342,10 @@ public final class MachineStore {
                 retireImageAttachments(where: { key in
                     key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
                 }, sessionEnded: true)
+                for key in ownImages.sessionsWithEntries(machineID: machineID)
+                where routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID) {
+                    clearOwnImages(session: key)
+                }
             }
             // Every route's own list is census for what it lists: in hub mode the hub lists no
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
@@ -1362,6 +1397,7 @@ public final class MachineStore {
                         sessionControlsBySession[key] = nil
                         firstSessionHelloControlsBySession[key] = nil
                         forgetChatMediaForSession(key)
+                        clearOwnImages(session: key)
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
                         }
@@ -1533,6 +1569,7 @@ public final class MachineStore {
                 composerClearStates[killedKey] = nil
                 if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
                 forgetChatMediaForSession(killedKey)
+                clearOwnImages(session: killedKey)
                 routeBySession[killedKey] = nil
                 if let questionEndpointID,
                    !machines[index].questionConnectionSnapshots.values.contains(where: { $0.endpointID == questionEndpointID }),
@@ -1568,6 +1605,7 @@ public final class MachineStore {
                 endBoardAttachment(attached, on: endpoint)
                 let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: attached)
                 drafts.end(endedKey)
+                clearOwnImages(session: endedKey)
                 composerClearStates[endedKey] = nil
             }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
@@ -1585,6 +1623,7 @@ public final class MachineStore {
             }
             finishTranscriptLoadFailed(by: error, machineID: machines[index].id)
             if error.code == "AUTH_REQUIRED" {
+                clearOwnImages(machineIDs: [machines[index].id])
                 let requestIDs = resumeAttemptsByRequest.compactMap { requestID, attempt in
                     attempt.parent == endpoint ? requestID : nil
                 }

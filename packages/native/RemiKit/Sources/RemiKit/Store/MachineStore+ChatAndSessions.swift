@@ -312,7 +312,7 @@ extension MachineStore {
     func trackOutgoing(key: MachineSessionKey, id: String, content: String, origin: OutgoingOrigin,
                        scope suppliedScope: OutgoingProfileScope? = nil,
                        relayAwaitsAcceptance: Bool? = nil, delivery: OutgoingMessage.Delivery = .sending,
-                       hasImage: Bool = false) -> Bool {
+                       hasImage: Bool = false, isImageOnly: Bool = false) -> Bool {
         let machine = machine(withIdentifier: key.machineID)
         guard let scope = suppliedScope ?? machine.map({ ensureOutgoingScope(for: $0) }) else { return false }
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
@@ -325,7 +325,8 @@ extension MachineStore {
             (chatAcceptanceGenerations[origin.endpoint] == origin.connection)
         guard outgoingByGroup[groupID, default: OutgoingMessages()].add(
             id: id, content: content, origin: origin, groupID: groupID, awaitsAcceptance: awaitsAcceptance,
-            delivery: delivery, arrivalAtSend: userArrivals[key]?.count ?? 0, hasImage: hasImage) else { return false }
+            delivery: delivery, arrivalAtSend: userArrivals[key]?.count ?? 0,
+            hasImage: hasImage, isImageOnly: isImageOnly) else { return false }
         if outgoingLabels[groupID] == nil {
             outgoingLabels[groupID] = (key, machine?.displayName ?? key.machineID,
                 machine?.sessions.first { $0.sessionId == key.sessionID }?.name ?? key.sessionID)
@@ -347,6 +348,7 @@ extension MachineStore {
 
     public func dismissOutgoing(groupID: OutgoingGroupID, messageID: String) {
         outgoingByGroup[groupID]?.dismiss(id: messageID)
+        forgetOwnImage(groupID: groupID, requestID: messageID)
         retireOutgoingGroupIfEmpty(groupID)
         dropSetAsideComposerImage(of: messageID)
     }
@@ -396,6 +398,7 @@ extension MachineStore {
         userArrivals[key] = arrivals
         for (groupID, ids) in retired {
             outgoingByGroup[groupID]?.removeAccepted(ids: ids)
+            forgetOwnImages(groupID: groupID, requestIDs: ids)
             retireOutgoingGroupIfEmpty(groupID)
         }
     }
@@ -403,7 +406,9 @@ extension MachineStore {
     /// The session is gone: its accepted messages were proven delivered and have nothing left to show.
     func dropAcceptedOutgoing(for key: MachineSessionKey) {
         for groupID in Array(outgoingByGroup.keys) where outgoingLabels[groupID]?.key == key {
+            let removed = Set((outgoingByGroup[groupID]?.acceptedMessages ?? []).map(\.id))
             outgoingByGroup[groupID]?.removeAccepted { _ in true }
+            forgetOwnImages(groupID: groupID, requestIDs: removed)
             retireOutgoingGroupIfEmpty(groupID)
         }
     }
@@ -455,7 +460,12 @@ extension MachineStore {
         guard outgoingFits(plan, groupID: groupID, scopes: scopes, sessionID: sessionID) else { return }
         let before = outgoingByGroup
         outgoingByGroup = plan
-        for id in before.keys where before[id]?.items.count != plan[id]?.items.count { retireOutgoingGroupIfEmpty(id) }
+        for id in before.keys where before[id]?.items.count != plan[id]?.items.count {
+            let previousIDs = Set(before[id]?.items.map(\.id) ?? [])
+            let remainingIDs = Set(plan[id]?.items.map(\.id) ?? [])
+            forgetOwnImages(groupID: id, requestIDs: previousIDs.subtracting(remainingIDs))
+            retireOutgoingGroupIfEmpty(id)
+        }
     }
 
     /// A group with no message left is forgotten, whether its last message was dismissed or accepted.

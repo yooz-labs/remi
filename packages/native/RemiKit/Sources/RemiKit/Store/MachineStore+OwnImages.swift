@@ -1,0 +1,133 @@
+import CoreGraphics
+import Foundation
+
+/// Local sent-image previews for outgoing composer messages in `MachineStore` (Card I1n).
+///
+/// Bytes stay in memory only under one 64 MiB app-wide cap (`OwnSentImageStore`), bound strictly
+/// to the upload runtime and then to `(OutgoingGroupID, requestID, session, conversation)`.
+/// Nothing here touches disk, journals, user defaults, history cache, or logs.
+extension MachineStore {
+    // MARK: - Public Read & Viewer API
+
+    /// Observable state of a locally sent image for one outgoing row in `session`.
+    public func ownImage(presentationID: String, session: MachineSessionKey) -> OwnSentImageState? {
+        _ = ownImageRevision
+        return ownImages.state(presentationID: presentationID, session: session)
+    }
+
+    /// Decoded small preview (<= 640 px long side) for one outgoing row, or nil if not decoded yet.
+    public func ownImagePreview(presentationID: String, session: MachineSessionKey) -> CGImage? {
+        _ = ownImageRevision
+        return ownImages.preview(presentationID: presentationID, session: session)
+    }
+
+    /// Starts an off-main-actor strip preview decode (<= 640 px) when Small previews is showing.
+    /// Never called in One line mode before a tap.
+    public func requestOwnImagePreview(presentationID: String, session: MachineSessionKey) {
+        ownImages.requestPreview(presentationID: presentationID, session: session)
+    }
+
+    /// Decodes a bounded viewer surface (<= 2,048 px) off the main actor, charging the 64 MiB cap
+    /// before allocating. Returns nil if the row or viewer was closed, cleared, or evicted.
+    public func loadOwnImageForViewer(
+        presentationID: String,
+        token: UUID,
+        session: MachineSessionKey
+    ) async -> CGImage? {
+        await ownImages.loadViewerImage(presentationID: presentationID, token: token, session: session)
+    }
+
+    /// Releases any open own-image viewer surface and notifies session screens to close it.
+    public func releaseOwnImageViewerDisplay() {
+        ownImages.releaseViewerDisplay()
+    }
+
+    /// Current and peak in-memory byte accounting across encoded bytes, previews, viewer, and in-flight work.
+    public var ownImageMemoryStats: OwnSentImageMemoryStats {
+        _ = ownImageRevision
+        return ownImages.memoryStats
+    }
+
+    /// Clears all local sent-image bytes, previews, viewer surfaces, and pending decode work
+    /// (for example on app sign-out).
+    public func clearLocalSentImages() {
+        ownImages.clearAll()
+    }
+
+    /// Signs out of the local foreground session state, retiring connections and clearing local sent images.
+    public func signOut() {
+        stop()
+    }
+
+    // MARK: - Store Wiring Helpers
+
+    func offerStagedOwnImage(
+        uploadID: UUID,
+        key: MachineSessionKey,
+        binding: AttachedBinding,
+        normalized: RemiImageNormalizer.Result
+    ) {
+        ownImages.offerStaged(
+            uploadID: uploadID,
+            key: key,
+            binding: binding,
+            mediaType: normalized.mediaType,
+            data: normalized.data,
+            pixelWidth: normalized.pixelWidth,
+            pixelHeight: normalized.pixelHeight
+        )
+    }
+
+    func discardStagedOwnImage(uploadID: UUID) {
+        ownImages.discardStaged(uploadID: uploadID)
+    }
+
+    @discardableResult
+    func bindOwnImage(
+        uploadID: UUID,
+        groupID: OutgoingGroupID,
+        requestID: String,
+        presentationID: String,
+        key: MachineSessionKey,
+        binding: AttachedBinding,
+        isImageOnly: Bool
+    ) -> Bool {
+        ownImages.bindToOutgoing(
+            uploadID: uploadID,
+            groupID: groupID,
+            requestID: requestID,
+            presentationID: presentationID,
+            key: key,
+            binding: binding,
+            isImageOnly: isImageOnly
+        )
+    }
+
+    func returnOwnImageToStaged(uploadID: UUID, groupID: OutgoingGroupID, requestID: String) {
+        ownImages.returnToStaged(uploadID: uploadID, groupID: groupID, requestID: requestID)
+    }
+
+    func forgetOwnImage(groupID: OutgoingGroupID, requestID: String) {
+        ownImages.forget(groupID: groupID, requestID: requestID)
+    }
+
+    func forgetOwnImages(groupID: OutgoingGroupID, requestIDs: Set<String>) {
+        guard !requestIDs.isEmpty else { return }
+        ownImages.forget(groupID: groupID, requestIDs: requestIDs)
+    }
+
+    func clearOwnImages(session: MachineSessionKey, keepingBinding: AttachedBinding? = nil) {
+        ownImages.clear(session: session, keepingBinding: keepingBinding)
+    }
+
+    func clearOwnImages(machineIDs: Set<String>, profileScopes: Set<OutgoingProfileScope> = []) {
+        ownImages.clear(machineIDs: machineIDs, profileScopes: profileScopes)
+    }
+
+    func clearOwnImages(onEndpoint endpoint: MachineEndpoint, machineID: String) {
+        for key in ownImages.sessionsWithEntries(machineID: machineID)
+        where routeBySession[key] == endpoint || endpoint.relayPin != nil {
+            ownImages.clear(session: key)
+        }
+    }
+}
