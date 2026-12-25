@@ -17,7 +17,7 @@ All notable changes to Remi are documented here.
   The machine's Profile Usage view includes all visible profiles and keeps each machine's readings separate.
   Refresh reads through a running Codex session or rereads Claude Code's latest report, and keeps the readings when it fails.
 - **Usage where you work, on iPhone, iPad and Mac (#1790):** A session whose profile comes close to a usage limit shows a small gauge with, for example, "Weekly 91%" on its row and Board tile, and nothing at other times.
-  When Claude Code waits for a reset by itself, the session says so at once, and until when if the time is known.
+  When Claude Code waits for a reset by itself, the session says so when the updated session list arrives, and until when if the time is known.
   With a hub or session from before this version, the wait can stay on the screen until the next session list.
   A tap on the profile in a session's header opens that profile's usage, and so does **Show Usage** in the menu of a row or tile.
   One notification warns you before a limit, and the Inbox shows one quiet row that you can dismiss on each device.

@@ -15,15 +15,20 @@ public struct ProfileUsageRefreshState: Sendable, Equatable {
 }
 
 struct ProfileUsageState {
+    struct Snapshot {
+        var profiles: [ProfileUsageRow] = []
+        var hasSnapshot = false
+        var listFailure: ProfileRequestFailure?
+        var refresh: [String: ProfileUsageRefreshState] = [:]
+        var hubClockOffset: TimeInterval = 0
+        var hasClockOffset = false
+    }
+
     struct Machine {
         let lifetime: UUID
         let machineKey: String?
         var profiles: [ProfileUsageRow] = []
-        var route: AccountProfileRoute
-        var listFailure: ProfileRequestFailure?
-        var refresh: [String: ProfileUsageRefreshState] = [:]
         var hubClockOffset: TimeInterval = 0
-        var clockRoute: AccountProfileRoute?
     }
 
     struct Pending {
@@ -33,6 +38,8 @@ struct ProfileUsageState {
     }
 
     var machines: [String: Machine] = [:]
+    /// Live per-socket snapshots and request states, cleared when that socket closes or is replaced.
+    var sockets: [AccountProfileRoute: Snapshot] = [:]
     var pending: [String: Pending] = [:]
 }
 
@@ -40,8 +47,9 @@ extension MachineStore {
     public static let profileUsageRefreshInterval: TimeInterval = 30
 
     public func supportsProfileUsage(machineID: String) -> Bool {
-        guard let machine = machine(withIdentifier: machineID), let ack = machine.helloAck,
-              HubSupport.check(ack, needs: [.profileStatus, .profileUsage]).isSupported else { return false }
+        guard let machine = machine(withIdentifier: machineID) else { return false }
+        let ack = machine.status == .connected ? (helloAcksByEndpoint[machine.endpoint]?.ack ?? machine.helloAck) : machine.helloAck
+        guard let ack, HubSupport.check(ack, needs: [.profileStatus, .profileUsage]).isSupported else { return false }
         return machine.status != .connected || helloAcksByEndpoint[machine.endpoint]?.authorityKey != nil
     }
 
@@ -54,6 +62,29 @@ extension MachineStore {
                                    admission: helloAcksByEndpoint[route.endpoint]?.socket.id ?? route.admission)
     }
 
+    /// Route for any live, admitted parent socket of `machines[index]`, active or inactive.
+    func profileUsageRoute(for endpoint: MachineEndpoint, generation: UUID, machineIndex index: Int) -> AccountProfileRoute? {
+        let machine = machines[index]
+        guard connections[endpoint] != nil, connectionGenerations[endpoint] == generation,
+              let hello = helloAcksByEndpoint[endpoint], hello.generation == generation,
+              hello.authorityKey != nil,
+              HubSupport.check(hello.ack, needs: [.profileStatus, .profileUsage]).isSupported
+        else { return nil }
+        return AccountProfileRoute(machineID: machine.id, endpoint: endpoint, lifetime: machine.pairingLifetime,
+                                   generation: generation, admission: hello.socket.id)
+    }
+
+    private func isLiveUsageRoute(_ route: AccountProfileRoute) -> Bool {
+        guard let index = machineIndex(containing: route.endpoint),
+              machines[index].id == route.machineID else { return false }
+        return profileUsageRoute(for: route.endpoint, generation: route.generation, machineIndex: index) == route
+    }
+
+    private func socketIsSubscribed(_ route: AccountProfileRoute) -> Bool {
+        profileUsage.sockets[route]?.hasSnapshot == true
+            && helloAcksByEndpoint[route.endpoint]?.socket.usage == .subscribed
+    }
+
     private func knownProfileUsage(machineID: String) -> ProfileUsageState.Machine? {
         guard let machine = machine(withIdentifier: machineID),
               let known = profileUsage.machines[machine.id],
@@ -64,25 +95,34 @@ extension MachineStore {
 
     public func lastKnownProfileUsage(machineID: String) -> [ProfileUsageRow] {
         guard supportsProfileUsage(machineID: machineID) else { return [] }
+        if let route = profileUsageRoute(machineID: machineID),
+           let snapshot = profileUsage.sockets[route], snapshot.hasSnapshot {
+            return snapshot.profiles
+        }
         return knownProfileUsage(machineID: machineID)?.profiles ?? []
     }
 
     public func profileUsageIsCurrent(machineID: String) -> Bool {
-        guard let route = profileUsageRoute(machineID: machineID), knownProfileUsage(machineID: machineID) != nil
-        else { return false }
-        return helloAcksByEndpoint[route.endpoint]?.socket.usage == .subscribed
+        guard let route = profileUsageRoute(machineID: machineID) else { return false }
+        return socketIsSubscribed(route)
     }
 
     public func profileUsageListFailure(machineID: String) -> ProfileRequestFailure? {
-        knownProfileUsage(machineID: machineID)?.listFailure
+        guard let route = profileUsageRoute(machineID: machineID) else { return nil }
+        return profileUsage.sockets[route]?.listFailure
     }
 
     public func profileUsageRefreshState(machineID: String, profileID: String) -> ProfileUsageRefreshState {
-        knownProfileUsage(machineID: machineID)?.refresh[profileID] ?? .init()
+        guard let route = profileUsageRoute(machineID: machineID) else { return .init() }
+        return profileUsage.sockets[route]?.refresh[profileID] ?? .init()
     }
 
     public func profileUsageClockOffset(machineID: String) -> TimeInterval {
-        knownProfileUsage(machineID: machineID)?.hubClockOffset ?? 0
+        if let route = profileUsageRoute(machineID: machineID),
+           let snapshot = profileUsage.sockets[route], snapshot.hasSnapshot {
+            return snapshot.hubClockOffset
+        }
+        return knownProfileUsage(machineID: machineID)?.hubClockOffset ?? 0
     }
 
     public func profileUsageHubTime(machineID: String, deviceNow: Date) -> Date {
@@ -94,12 +134,9 @@ extension MachineStore {
     public func requestProfileUsage(machineID: String) {
         guard let route = profileUsageRoute(machineID: machineID),
               !profileUsageIsCurrent(machineID: machineID),
-              !profileUsage.pending.values.contains(where: { $0.route == route && $0.profileID == nil }),
-              let machine = machine(withIdentifier: route.machineID) else { return }
-        profileUsage.machines[route.machineID] = knownProfileUsage(machineID: route.machineID)
-            ?? .init(lifetime: machine.pairingLifetime, machineKey: machine.durableMachinePublicKey, route: route)
-        profileUsage.machines[route.machineID]?.route = route
-        profileUsage.machines[route.machineID]?.listFailure = nil
+              !profileUsage.pending.values.contains(where: { $0.route == route && $0.profileID == nil })
+        else { return }
+        profileUsage.sockets[route, default: .init()].listFailure = nil
         helloAcksByEndpoint[route.endpoint]?.socket.usage = .asked
         sendUsageRequest(on: route, profileID: nil)
     }
@@ -107,7 +144,7 @@ extension MachineStore {
     /// For a list of sessions on the screen: one request for each socket, also when it failed.
     public func requestProfileUsageOnce(machineID: String) {
         guard let route = profileUsageRoute(machineID: machineID),
-              helloAcksByEndpoint[route.endpoint]?.socket.usage == .notAsked || knownProfileUsage(machineID: machineID) == nil
+              helloAcksByEndpoint[route.endpoint]?.socket.usage == .notAsked
         else { return }
         requestProfileUsage(machineID: machineID)
     }
@@ -128,7 +165,7 @@ extension MachineStore {
         var refresh = ProfileUsageRefreshState()
         refresh.isPending = true
         refresh.availableAt = now.advanced(by: .seconds(Self.profileUsageRefreshInterval))
-        profileUsage.machines[route.machineID]?.refresh[profileID] = refresh
+        profileUsage.sockets[route, default: .init()].refresh[profileID] = refresh
         sendUsageRequest(on: route, profileID: profileID)
     }
 
@@ -142,7 +179,7 @@ extension MachineStore {
         }
         profileUsage.pending[request.id] = .init(route: route, profileID: profileID, timeout: timer)
         sendProfileFrame(request, on: route, isCurrent: { [weak self] in
-            self?.profileUsageRoute(machineID: route.machineID) == route
+            self?.isLiveUsageRoute(route) == true
         }) { [weak self] result in
             switch result {
             case .handedOff: break
@@ -159,23 +196,23 @@ extension MachineStore {
     }
 
     private func failUsageRequest(_ id: String, _ failure: ProfileRequestFailure) {
-        guard let pending = takeUsageRequest(id) else { return }
-        let machineID = pending.route.machineID
+        guard let pending = takeUsageRequest(id), isLiveUsageRoute(pending.route) else { return }
+        var snapshot = profileUsage.sockets[pending.route] ?? .init()
         if let profileID = pending.profileID {
-            profileUsage.machines[machineID]?.refresh[profileID]?.isPending = false
-            profileUsage.machines[machineID]?.refresh[profileID]?.result = .failed(failure)
+            snapshot.refresh[profileID]?.isPending = false
+            snapshot.refresh[profileID]?.result = .failed(failure)
         } else {
-            profileUsage.machines[machineID]?.listFailure = failure
+            snapshot.listFailure = failure
         }
+        profileUsage.sockets[pending.route] = snapshot
     }
 
     func failProfileUsageRequests(where matches: (AccountProfileRoute) -> Bool) {
         for (id, pending) in profileUsage.pending where matches(pending.route) {
             _ = takeUsageRequest(id)
         }
-        for (id, machine) in profileUsage.machines where matches(machine.route) {
-            profileUsage.machines[id]?.listFailure = nil
-            profileUsage.machines[id]?.refresh = [:]
+        for route in Array(profileUsage.sockets.keys) where matches(route) {
+            profileUsage.sockets[route] = nil
         }
     }
 
@@ -185,17 +222,28 @@ extension MachineStore {
     }
 
     private func replaceUsage(_ rows: [ProfileUsageRow], timestamp: String, on route: AccountProfileRoute) {
-        guard var machine = profileUsage.machines[route.machineID] else { return }
+        guard let machine = machine(withIdentifier: route.machineID),
+              machine.pairingLifetime == route.lifetime else { return }
+        var snapshot = profileUsage.sockets[route] ?? .init()
         let seen = Set(rows.map(\.id))
-        machine.profiles = rows
-        machine.refresh = machine.refresh.filter { seen.contains($0.key) }
+        snapshot.profiles = rows
+        snapshot.hasSnapshot = true
+        snapshot.refresh = snapshot.refresh.filter { seen.contains($0.key) }
         if let sentAt = WireTimestamp.date(from: timestamp) ?? (try? Date(timestamp, strategy: .iso8601)) {
             // Delayed frames only lower this estimate. Device wall-clock jumps are not handled.
             let offset = sentAt.timeIntervalSince(profileUsageNow())
-            machine.hubClockOffset = machine.clockRoute == route ? max(machine.hubClockOffset, offset) : offset
-            machine.clockRoute = route
+            snapshot.hubClockOffset = snapshot.hasClockOffset ? max(snapshot.hubClockOffset, offset) : offset
+            snapshot.hasClockOffset = true
         }
-        profileUsage.machines[route.machineID] = machine
+        profileUsage.sockets[route] = snapshot
+        if machine.endpoint == route.endpoint || knownProfileUsage(machineID: machine.id) == nil {
+            profileUsage.machines[machine.id] = .init(
+                lifetime: machine.pairingLifetime,
+                machineKey: machine.durableMachinePublicKey,
+                profiles: snapshot.profiles,
+                hubClockOffset: snapshot.hubClockOffset
+            )
+        }
         for (id, pending) in profileUsage.pending where pending.route == route {
             if let profileID = pending.profileID, !seen.contains(profileID) { _ = takeUsageRequest(id) }
         }
@@ -210,15 +258,15 @@ extension MachineStore {
         _ = takeUsageRequest(response.requestId)
         replaceUsage(response.profiles, timestamp: response.timestamp, on: route)
         if let refresh = response.refresh {
-            profileUsage.machines[route.machineID]?.refresh[refresh.id]?.isPending = false
-            profileUsage.machines[route.machineID]?.refresh[refresh.id]?.result = .reported(refresh.outcome)
+            profileUsage.sockets[route]?.refresh[refresh.id]?.isPending = false
+            profileUsage.sockets[route]?.refresh[refresh.id]?.result = .reported(refresh.outcome)
         } else {
             helloAcksByEndpoint[route.endpoint]?.socket.usage = .subscribed
         }
     }
 
     func receiveProfileUsage(_ update: ProfileUsageUpdateMessage, on route: AccountProfileRoute) {
-        guard profileUsageIsCurrent(machineID: route.machineID) else { return }
+        guard socketIsSubscribed(route) else { return }
         replaceUsage(update.profiles, timestamp: update.timestamp, on: route)
     }
 
@@ -234,7 +282,7 @@ extension MachineStore {
         if error.code == "AUTH_REQUIRED" {
             // Like profile status, keep the last-known rows and stop treating the route as current.
             helloAcksByEndpoint[route.endpoint]?.socket.usage = .asked
-            profileUsage.machines[route.machineID]?.listFailure = .machineError
+            profileUsage.sockets[route, default: .init()].listFailure = .machineError
         }
         return true
     }

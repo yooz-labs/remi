@@ -52,7 +52,7 @@ final class SessionUsageMachines {
 
     func id(_ index: Int = 0) -> String { store.machines.first { $0.endpoint == endpoints[index] }?.id ?? "" }
 
-    func admit(_ index: Int, name: String) throws {
+    func admit(_ index: Int, name: String, callbackEpoch: UUID? = nil) throws {
         let endpoint = endpoints[index]
         let key = machines[index].provesKey ? Data(repeating: machines[index].key ?? UInt8(index + 1), count: 32) : nil
         store.ownedObserveParentHello(endpoint, key: key)
@@ -64,7 +64,7 @@ final class SessionUsageMachines {
             "profile": nil, "sessionId": nil, "capabilities": machines[index].capabilities, "machine": machine,
         ])
         store.receive(.hello(try JSONDecoder().decode(HelloAckMessage.self, from: hello), authorityPublicKey: key),
-                      from: endpoint, generation: try generation(index))
+                      from: endpoint, generation: try generation(index), callbackEpoch: callbackEpoch)
     }
 
     /// The socket of a machine goes, as when the network changes. The next hello is on a new one.
@@ -88,7 +88,8 @@ final class SessionUsageMachines {
     private func generation(_ index: Int) throws -> UUID { try #require(store.connectionGenerations[endpoints[index]]) }
 
     /// One session for each profile id; nil is the default sign-in, which the wire leaves out.
-    func list(_ profiles: [String?], on index: Int = 0, harness: String? = "codex", wait: [String: Any]? = nil) throws {
+    func list(_ profiles: [String?], on index: Int = 0, harness: String? = "codex", wait: [String: Any]? = nil,
+              callbackEpoch: UUID? = nil) throws {
         let base = try #require(JSONSerialization.jsonObject(with: FixtureConformanceTests.fixture("session_list_response_limit_wait")) as? [String: Any])
         let template = try #require((base["sessions"] as? [[String: Any]])?.first)
         let sessions = profiles.enumerated().map { offset, profile in
@@ -101,7 +102,46 @@ final class SessionUsageMachines {
         }
         let list = try JSONDecoder().decode(SessionListResponse.self,
             from: FixtureConformanceTests.edited("session_list_response_limit_wait", ["sessions": sessions]))
-        store.receive(.sessions(list), from: endpoints[index], generation: try generation(index))
+        store.receive(.sessions(list), from: endpoints[index], generation: try generation(index),
+                      callbackEpoch: callbackEpoch)
+    }
+
+    func usagePayload(_ rows: [String: [Window]], billing: String = "subscription", warn: Int = 90,
+                      clock: TimeInterval = 0) -> (profiles: [[String: Any]], timestamp: String) {
+        let now = now.addingTimeInterval(clock)
+        let profiles: [[String: Any]] = rows.sorted { $0.key < $1.key }.map { id, windows in
+            ["id": id, "label": id.capitalized, "billing": billing, "refreshSource": "codex",
+             "thresholds": ["warn": warn, "offer": 95],
+             "windows": windows.map { window in
+                 var object: [String: Any] = ["id": window.id, "source": window.id.components(separatedBy: ":")[0],
+                                              "observedAt": (now.timeIntervalSince1970 - 240) * 1_000]
+                 object["lengthMinutes"] = window.minutes
+                 object["usedPercent"] = window.used
+                 object["resetsAt"] = window.resetsIn.map { (now.timeIntervalSince1970 + $0).rounded(.up) }
+                 return object
+             }]
+        }
+        return (profiles, WireTimestamp.string(from: now))
+    }
+
+    func deliverUsageResponse(_ rows: [String: [Window]], requestID: String, on index: Int,
+                              billing: String = "subscription", warn: Int = 90, clock: TimeInterval = 0) throws {
+        let payload = usagePayload(rows, billing: billing, warn: warn, clock: clock)
+        let response = try JSONDecoder().decode(ProfileUsageResponseMessage.self,
+            from: FixtureConformanceTests.edited("profile_usage_response", [
+                "requestId": requestID, "profiles": payload.profiles, "timestamp": payload.timestamp,
+            ]))
+        store.receive(.profileUsageResponse(response), from: endpoints[index], generation: try generation(index))
+    }
+
+    func deliverUsageUpdate(_ rows: [String: [Window]], on index: Int,
+                            billing: String = "subscription", warn: Int = 90, clock: TimeInterval = 0) throws {
+        let payload = usagePayload(rows, billing: billing, warn: warn, clock: clock)
+        let update = try JSONDecoder().decode(ProfileUsageUpdateMessage.self,
+            from: FixtureConformanceTests.edited("profile_usage_update", [
+                "profiles": payload.profiles, "timestamp": payload.timestamp,
+            ]))
+        store.receive(.profileUsageUpdate(update), from: endpoints[index], generation: try generation(index))
     }
 
     struct Window {
@@ -481,6 +521,131 @@ struct SessionUsageTests {
         store.machines[0].activate(machines.endpoints[0])
         store.requestProfileUsageOnce(machineID: id)
         #expect(machines.requests.count == 2 && store.profileUsageIsCurrent(machineID: id))
+    }
+
+    /// Regression for socket evidence: a retired epoch's list is rejected before merging, and an
+    /// inactive socket's list cannot overwrite the active socket's wait or profile evidence.
+    @Test func retiredEpochAndInactiveSocketListsCannotOverwriteActiveSocketSignals() throws {
+        // 1. Retired epoch rejected before merging into sessions.
+        let single = try SessionUsageMachines()
+        defer { single.close() }
+        let endpoint = single.endpoints[0]
+        let oldEpoch = try #require(single.store.ownedParentEpoch(endpoint))
+        try single.admit(0, name: "Studio", callbackEpoch: oldEpoch)
+        try single.list(["work"], harness: "claude", wait: Self.wait, callbackEpoch: oldEpoch)
+        #expect(try single.signal()?.isWait == true)
+
+        single.store.ownedResetParentHello(endpoint)
+        let newEpoch = try #require(single.store.ownedParentEpoch(endpoint))
+        #expect(newEpoch != oldEpoch)
+        try single.admit(0, name: "Studio", callbackEpoch: newEpoch)
+        try single.list(["work"], harness: "claude", wait: nil, callbackEpoch: newEpoch)
+        #expect(try single.signal() == nil)
+        // Late list from the retired epoch arrives after the new epoch's list.
+        try single.list(["work"], harness: "claude", wait: Self.wait, callbackEpoch: oldEpoch)
+        #expect(single.store.machines[0].sessions.first?.limitWait == nil, "Retired epoch must not merge")
+        #expect(try single.signal() == nil, "Retired epoch must not revive a wait")
+
+        // 2. Inactive route's list cannot overwrite active route's wait or profile.
+        let dual = try SessionUsageMachines([.init(key: 1), .init(key: 1)])
+        defer { dual.close() }
+        let store = dual.store
+        store.machines[0].activate(dual.endpoints[0])
+        try dual.admit(0, name: "Studio")
+        try dual.report(["work": [.init(id: "claude:sevenDay", used: 91, resetsIn: 900)],
+                         "default": [.init(id: "claude:sevenDay", used: 10, resetsIn: 900)]], on: 0)
+        try dual.list(["work"], on: 0, harness: "claude", wait: Self.wait)
+        #expect(try dual.signal(on: 0)?.isWait == true)
+
+        // Inactive socket B sends a list without wait and with a different profile/harness.
+        try dual.list([nil], on: 1, harness: "codex", wait: nil)
+        #expect(try dual.signal(on: 0)?.isWait == true, "Inactive socket must not clear active socket wait")
+
+        // Active socket A clears its wait -> falls back to A's profile marker.
+        try dual.list(["work"], on: 0, harness: "claude", wait: nil)
+        #expect(try dual.signal(on: 0)?.text == "Weekly 91%")
+
+        // Inactive socket B tries to inject a wait and swap profile to default.
+        try dual.list([nil], on: 1, harness: "claude", wait: Self.wait)
+        #expect(try dual.signal(on: 0)?.text == "Weekly 91%", "Inactive socket must not inject a wait or replace profile")
+        #expect(try dual.signal(on: 0)?.isWait == false)
+    }
+
+    /// Regression for A->B->A usage isolation: snapshots and pending replies belong to each live
+    /// socket, replies are accepted on their originating socket while another route is active, and
+    /// closing a socket clears its state without disturbing the other live socket.
+    @Test func usageSnapshotsAndPendingRepliesStayPerLiveSocketAcrossRouteSwitches() throws {
+        let machines = try SessionUsageMachines([.init(key: 1), .init(key: 1)])
+        defer { machines.close() }
+        let store = machines.store, id = store.machines[0].id
+        #expect(store.machines.count == 1 && store.machines[0].routes.count == 2)
+
+        // Activate A, ask once (do not answer yet).
+        store.machines[0].activate(machines.endpoints[0])
+        try machines.admit(0, name: "Studio")
+        try machines.list(["work"], on: 0)
+        store.requestProfileUsageOnce(machineID: id)
+        let reqA = try #require(machines.requests.last?.id)
+        #expect(!store.profileUsageIsCurrent(machineID: id))
+
+        // Switch to B while reqA is still pending; B subscribes with 95% and clock -300.
+        store.machines[0].activate(machines.endpoints[1])
+        try machines.admit(1, name: "Studio")
+        try machines.list(["work"], on: 1)
+        store.requestProfileUsageOnce(machineID: id)
+        let reqB = try #require(machines.requests.last?.id)
+        #expect(reqB != reqA)
+        try machines.deliverUsageResponse(["work": [.init(used: 95, resetsIn: 900)]], requestID: reqB, on: 1, clock: -300)
+        #expect(store.profileUsageIsCurrent(machineID: id))
+        #expect(store.lastKnownProfileUsage(machineID: id).first?.windows.first?.usedPercent == 95)
+
+        // Switching back to A before A replied must NOT display B's usage as current on A.
+        store.machines[0].activate(machines.endpoints[0])
+        #expect(!store.profileUsageIsCurrent(machineID: id), "A has no snapshot yet; B's snapshot is not current on A")
+        #expect(try machines.signal(on: 0) == nil)
+
+        // Switch back to B; A's first reply arrives while B is active.
+        store.machines[0].activate(machines.endpoints[1])
+        try machines.deliverUsageResponse(["work": [.init(used: 91, resetsIn: 900)]], requestID: reqA, on: 0, clock: 300)
+        #expect(store.lastKnownProfileUsage(machineID: id).first?.windows.first?.usedPercent == 95,
+                "While B is active, B keeps showing its own snapshot")
+
+        // Switch back to A: A is now subscribed with its own 91% snapshot and +300 clock offset.
+        store.machines[0].activate(machines.endpoints[0])
+        #expect(store.profileUsageIsCurrent(machineID: id), "A's reply while B was active subscribed A")
+        #expect(store.lastKnownProfileUsage(machineID: id).first?.windows.first?.usedPercent == 91)
+        #expect(store.profileUsageClockOffset(machineID: id) == 300)
+        // Session route still belonged to B until A lists it again; once A lists it, A's 91% shows.
+        #expect(try machines.signal(on: 0) == nil)
+        try machines.list(["work"], on: 0)
+        #expect(try machines.signal(on: 0)?.text == "Weekly 91%")
+        store.requestProfileUsageOnce(machineID: id)
+        #expect(machines.requests.count == 2, "A is already subscribed; do not ask again")
+
+        // Live update on A while B is active updates A's snapshot without touching B.
+        store.machines[0].activate(machines.endpoints[1])
+        try machines.deliverUsageUpdate(["work": [.init(used: 93, resetsIn: 900)]], on: 0, clock: 300)
+        #expect(store.lastKnownProfileUsage(machineID: id).first?.windows.first?.usedPercent == 95)
+        store.machines[0].activate(machines.endpoints[0])
+        #expect(store.lastKnownProfileUsage(machineID: id).first?.windows.first?.usedPercent == 93)
+
+        // Closing A clears A's live snapshot and pending replies while B keeps its own live snapshot.
+        store.machines[0].activate(machines.endpoints[1])
+        try machines.disconnect(0)
+        #expect(store.profileUsage.sockets.keys.map(\.endpoint) == [machines.endpoints[1]])
+        #expect(store.profileUsageIsCurrent(machineID: id))
+        #expect(store.lastKnownProfileUsage(machineID: id).first?.windows.first?.usedPercent == 95)
+        #expect(store.profileUsageClockOffset(machineID: id) == -300)
+
+        // Reconnecting A starts a fresh socket that asks once again; closing it clears its pending reply.
+        store.machines[0].activate(machines.endpoints[0])
+        try machines.admit(0, name: "Studio")
+        #expect(!store.profileUsageIsCurrent(machineID: id))
+        store.requestProfileUsageOnce(machineID: id)
+        #expect(machines.requests.count == 3 && store.profileUsage.pending.count == 1)
+        try machines.disconnect(0)
+        #expect(store.profileUsage.pending.isEmpty)
+        #expect(store.profileUsage.sockets.keys.map(\.endpoint) == [machines.endpoints[1]])
     }
 
     /// A tap on a warning can start the app while the machine is away: no hello, so no capabilities yet.

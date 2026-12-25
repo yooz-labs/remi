@@ -166,10 +166,10 @@ struct ProfileUsageStoreTests {
         #expect(store.lastKnownProfileUsage(machineID: replacement.id).isEmpty)
         #expect(store.profileUsageClockOffset(machineID: replacement.id) == 0)
         store.profileUsage.machines[replacement.id] = .init(lifetime: replacement.pairingLifetime,
-            machineKey: cached.machineKey, profiles: cached.profiles, route: cached.route)
+            machineKey: cached.machineKey, profiles: cached.profiles)
         #expect(store.lastKnownProfileUsage(machineID: replacement.id).isEmpty, "A changed key alone retires readings")
         store.profileUsage.machines[replacement.id] = .init(lifetime: cached.lifetime,
-            machineKey: replacement.durableMachinePublicKey, profiles: cached.profiles, route: cached.route)
+            machineKey: replacement.durableMachinePublicKey, profiles: cached.profiles)
         #expect(store.lastKnownProfileUsage(machineID: replacement.id).isEmpty, "A new pairing alone retires readings")
     }
 }

@@ -73,20 +73,21 @@ extension MachineStore {
     public func sessionUsageSignal(machineID: String, session: DiscoverableSession) -> SessionUsageSignal? {
         guard let machine = machine(withIdentifier: machineID), session.source == "daemon",
               let route = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)],
-              helloAcksByEndpoint[route]?.socket.listedSessions.contains(session.sessionId) == true
+              parentByConnection[route]?.id == machine.endpoint.id,
+              let listed = helloAcksByEndpoint[route]?.socket.listedSessions[session.sessionId]
         else { return nil }
         let now = usageSignalNow(machineID: machine.id)
         var usage: ProfileUsageRow?
         if sessionProfilesCapable(machine), profileUsageIsCurrent(machineID: machine.id) {
-            let profileID = session.profile?.id ?? AccountProfileID.builtInDefault
+            let profileID = listed.profile?.id ?? AccountProfileID.builtInDefault
             usage = lastKnownProfileUsage(machineID: machine.id).first { $0.id == profileID }
         }
         // One profile can hold the limits of two agents. Those of the other agent say nothing about this session.
         func isOwn(_ reportedFor: String?) -> Bool {
-            guard let reportedFor, let own = session.harness else { return false }
+            guard let reportedFor, let own = listed.harness else { return false }
             return WireGuards.same(own, reportedFor)
         }
-        if let wait = session.limitWait {
+        if let wait = listed.limitWait {
             let usedUp = (usage?.windows ?? []).filter { isOwn($0.source.name) && $0.usedPercent ?? 0 >= 100 }
             // It goes on when the last of them resets, so the reset of each must be known.
             let known = wait.continuesAt.map { $0 / 1_000 }
@@ -144,7 +145,14 @@ extension MachineStore {
     public var nextUsageSignalReset: Date? {
         machines.flatMap { machine -> [Date] in
             let now = usageSignalNow(machineID: machine.id).timeIntervalSince1970
-            let waits = machine.sessions.compactMap { $0.limitWait?.continuesAt }.map { $0 / 1_000 }.filter { $0 > now }
+            let waits = machine.sessions.compactMap { session -> Double? in
+                guard session.source == "daemon",
+                      let route = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)],
+                      parentByConnection[route]?.id == machine.endpoint.id,
+                      let continuesAt = helloAcksByEndpoint[route]?.socket.listedSessions[session.sessionId]?.limitWait?.continuesAt
+                else { return nil }
+                return continuesAt / 1_000
+            }.filter { $0 > now }
             return (nearLimits(of: machine).flatMap(\.windows).map(\.resetsAt) + waits).map {
                 Date(timeIntervalSince1970: $0 - profileUsageClockOffset(machineID: machine.id))
             }

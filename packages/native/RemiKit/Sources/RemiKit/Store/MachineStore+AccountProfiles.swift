@@ -10,7 +10,7 @@ struct AccountProfileAdmission: Equatable {
 
 /// The admitted, active machine route a profile lookup or create is bound to. Two values are
 /// equal only for the same machine lifetime, route, connection generation and admission.
-public struct AccountProfileRoute: Sendable, Equatable {
+public struct AccountProfileRoute: Sendable, Equatable, Hashable {
     public let machineID: String
     public let endpoint: MachineEndpoint
     let lifetime: UUID
