@@ -112,7 +112,7 @@ The sealed path exposes delivery metadata such as token, room, class, timing, si
 Neither payload contains a session route or action controls.
 See ADR 0019 for the APNS collapse metadata and compatibility details.
 
-The Claude limit-wait observer uses the documented adjacent footer lines in the bottom six rows of a bounded live screen. A `rate_limit` failure alone is not a wait. The three `quota_auto_resume_*` notifications clear an observed wait, and remi does not infer an absolute continuation time from the displayed clock. The footer signature is covered with synthetic screen tests; behavior on a real limited account remains owner gate G16 and OG-5A.
+The Claude limit-wait observer uses the documented adjacent footer lines in the bottom six rows of a bounded live screen when `[daemon.panes].terminal_view = true`. A `rate_limit` failure alone is not a wait. The three `quota_auto_resume_*` notifications clear an observed wait, and remi does not infer an absolute continuation time from the displayed clock. The footer signature is covered with synthetic screen tests; behavior on a real limited account remains owner gate G16 and OG-5A.
 
 ## Visibility and remote sessions
 
