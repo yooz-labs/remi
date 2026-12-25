@@ -31,12 +31,17 @@ import type { SessionRegistry } from '../session/index.ts';
 import type { TranscriptDiscovery } from '../transcript/index.ts';
 import type { TranscriptWatcher } from '../transcript/index.ts';
 import { log, logError } from './logger.ts';
-import { type TranscriptMediaSink, startTranscriptWatcher } from './transcript-watcher-setup.ts';
+import {
+  type TranscriptMediaSink,
+  type WatcherControls,
+  startTranscriptWatcher,
+} from './transcript-watcher-setup.ts';
 
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const DEFAULT_POLL_TIMEOUT_MS = 120000;
 
 export interface TranscriptFallbackDeps {
+  controls?: WatcherControls;
   sessionRegistry: SessionRegistry;
   transcriptDiscovery: TranscriptDiscovery;
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
@@ -136,6 +141,7 @@ export function startTranscriptFallback(
         startTranscriptWatcher(
           {
             transcriptWatchers,
+            ...(deps.controls && { controls: deps.controls }),
             ...(deps.onQueuedCommand && { onQueuedCommand: deps.onQueuedCommand }),
             ...(deps.onMedia && { onMedia: deps.onMedia }),
           },

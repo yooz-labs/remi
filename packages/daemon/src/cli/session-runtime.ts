@@ -317,7 +317,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
         }),
       );
     } catch (error) {
-      logError(`[SessionControls] Could not publish configured controls: ${errorToString(error)}`);
+      logError(`[SessionControls] Could not publish reported controls: ${errorToString(error)}`);
     }
   }
   const bindingStore = new SessionBindingStore(

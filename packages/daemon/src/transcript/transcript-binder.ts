@@ -45,6 +45,7 @@ import { normalizeProjectPath } from '../cli/path-resolver.ts';
 import { startTranscriptFallback } from '../cli/transcript-fallback.ts';
 import {
   type TranscriptMediaSink,
+  type WatcherControls,
   startTranscriptWatcher,
 } from '../cli/transcript-watcher-setup.ts';
 import { classifySessionEvent } from '../hooks/session-lock-classifier.ts';
@@ -108,6 +109,10 @@ export interface BinderDecision {
 export type BinderMode = 'shadow' | 'drive';
 
 export interface TranscriptBinderDeps {
+  onControlsChanged?: (
+    id: UUID,
+    controls: import('@remi/shared').SessionControls | undefined,
+  ) => void;
   withholdTranscriptPath: boolean;
   sessionRegistry: SessionRegistry;
   bindingStore: SessionBindingStore;
@@ -630,6 +635,21 @@ export class TranscriptBinder {
   // Watcher lifecycle.
   // =========================================================================
 
+  private watcherControls(fallbackId?: string): { controls?: WatcherControls } {
+    const publish = this.deps.onControlsChanged;
+    if (!publish) return {};
+    const owner = this.currentBoundId ?? fallbackId;
+    return {
+      controls: {
+        binding: () => {
+          const current = this.currentBoundId ?? fallbackId;
+          return !this.closed && current !== undefined && current === owner ? current : null;
+        },
+        publish,
+      },
+    };
+  }
+
   /**
    * Idempotent watcher ensure (subsumes old `ensureWatcher` + the init start).
    * No-op if a watcher exists; else cancel the fallback timer, replace a
@@ -654,6 +674,7 @@ export class TranscriptBinder {
     startTranscriptWatcher(
       {
         transcriptWatchers: this.deps.transcriptWatchers,
+        ...this.watcherControls(),
         ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
         ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
       },
@@ -689,6 +710,7 @@ export class TranscriptBinder {
       startTranscriptWatcher(
         {
           transcriptWatchers: this.deps.transcriptWatchers,
+          ...this.watcherControls(),
           ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
           ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
         },
@@ -707,8 +729,9 @@ export class TranscriptBinder {
    */
   private teardownWatcher(label: string): void {
     const watcher = this.deps.transcriptWatchers.get(this.sessionId);
-    if (!watcher) return;
     this.deps.transcriptWatchers.delete(this.sessionId); // Remove FIRST.
+    this.deps.onControlsChanged?.(this.sessionId, undefined);
+    if (!watcher) return;
     try {
       watcher.stop();
     } catch (stopErr) {
@@ -970,6 +993,7 @@ export class TranscriptBinder {
         transcriptDiscovery: this.deps.transcriptDiscovery,
         transcriptWatchers: this.deps.transcriptWatchers,
         transcriptFallbackTimers: this.deps.transcriptFallbackTimers,
+        ...this.watcherControls(claudeId),
         ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
         ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
       },

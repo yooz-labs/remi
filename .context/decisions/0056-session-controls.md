@@ -44,7 +44,7 @@ If a reply is lost, the notice says the update could not be confirmed. A later r
 An effort selection names a model because the catalog's default can differ from the configured one.
 
 The session row carries the live `controls` value for new and resumed sessions.
-Every session `hello_ack` carries the controls reported at the time it is sent. A settings change triggers a row update.
+Every session `hello_ack` carries the controls reported at the time it is sent. A report change triggers a row update.
 For Codex the source is `thread/read` and subsequent `thread/settings/updated` reports, including changes made in the terminal.
 These fields describe the thread's configured values. A provider can use different values for an individual turn.
 An absent field means the agent did not report that value.
@@ -52,9 +52,15 @@ A lost app-server connection clears the row's report.
 A malformed controls field is omitted without discarding the row or limiting the rest of the list.
 The relay carries the same contract for supporting clients.
 
+Claude Code lists the machine's bounded `[[claude.models]]` catalog, loaded at hub startup.
+Antigravity lists the ordered rows returned by `agy models` in the selected sign-in's launch environment. An effort variant remains part of its model ID.
+Default omits both fields. Explicit choices replace model and effort options before the literal prompt tail, using an optional `--effort` for Claude and only `--model` for Antigravity.
+
+Claude reports the latest main-conversation assistant answer in the bound transcript, including on resume.
+The model comes from `message.model` and the effort from `perTurnEffort` or `effort` on that entry.
+Antigravity reports the model from its latest root `PreInvocation` hook without a separate effort.
+A binding change or session disposal clears the old report. Until there is an observation the session shows “Model unreported.”
 A later control for a running session takes effect with its next message.
-Claude's creation list will contain its default plus the machine's configured list.
-S3a implements the Codex creation and reporting paths.
 
 ## Evidence
 

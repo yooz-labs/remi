@@ -78,7 +78,11 @@ import type {
 } from '../session/index.ts';
 import type { TranscriptDiscovery, TranscriptWatcher } from '../transcript/index.ts';
 import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
-import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
+import {
+  ClaudeLaunchRefusal,
+  claudeArgsWithSelection,
+  validateClaudeLocalArgs,
+} from './claude-args.ts';
 import { type ClaudeInput, createClaudeInput } from './claude-input.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import { isPromptUp } from './managed-pty-driver.ts';
@@ -100,6 +104,8 @@ import type {
  * terminal-notice closures of the hook bridge.
  */
 export interface ClaudeLaunchDeps {
+  selection?: import('@remi/shared').SessionChoiceSelection;
+  onControlsChanged?: HookBridgeDeps['onControlsChanged'];
   usageFor?: (sessionId: UUID) =>
     | {
         readonly destination: string;
@@ -415,7 +421,11 @@ export async function createClaudeSession(
     const promptArgs = separator === -1 ? [] : extraArgs.slice(separator);
     // Host arguments go after the caller's and before the binding's `--session-id` and `-n`,
     // so a variadic host flag (`--mcp-config <file>`) is always followed by a flag or nothing.
-    const binding = resolveClaudeBinding([...optionArgs, ...(ctx.hostArgs ?? [])], {
+    const options = claudeArgsWithSelection(
+      [...optionArgs, ...(ctx.hostArgs ?? [])],
+      deps.selection,
+    );
+    const binding = resolveClaudeBinding(options, {
       displayName: `remi:${deps.wsPort()}`,
     });
     log(
@@ -496,6 +506,7 @@ export async function createClaudeSession(
             });
           },
           ...(deps.onMedia && { onMedia: deps.onMedia }),
+          ...(deps.onControlsChanged && { onControlsChanged: deps.onControlsChanged }),
           chatAcceptance: {
             promptSubmitted: (sid, prompt) => chatAcceptance?.promptSubmitted(sid, prompt) ?? false,
             queuedCommand: (...command) => {
