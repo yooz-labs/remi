@@ -1,20 +1,25 @@
 /**
  * In-memory store for chat history images (ADR 0054).
  *
- * Holds announced item metadata, decoded object URLs bounded by KEPT_BYTES (64 MB, shared constant
- * with SentImages), LRU eviction, viewport visibility with a leave grace window, and per-session /
- * per-connection / sign-out cleanup. Never writes to localStorage, sessionStorage, IndexedDB, or
- * logs. No React imports.
+ * Shares one 64 MB `ImageMemoryBudget` with `SentImages` and running `ChatMediaClient` transfers
+ * (counting shown history previews by encoded file size + decoded RGBA pixels, sent previews,
+ * in-flight transfer buffers, and files currently being pixel-verified). Separates structural
+ * session updates from per-ref phase/URL notifications so `MessageList` never re-renders while a
+ * single image loads, decodes, completes, or fails. Never writes to storage or logs. No React imports.
  */
 import type { ConnectionId } from '@/types';
-import type { ChatMediaItem, ChatMediaType } from '@remi/shared';
+import type { ChatMediaItem, ChatMediaRefusalCode, ChatMediaType } from '@remi/shared';
 import type {
   ChatMediaBatchUpdate,
   ChatMediaClient,
   ChatMediaFetchStatus,
   ChatMediaFetched,
 } from './chat-media-client';
-import { KEPT_BYTES } from './sent-images';
+import {
+  ImageMemoryBudget,
+  KEPT_BYTES,
+  decodedPreviewBytes,
+} from './image-memory-budget';
 
 const DEFAULT_LEAVE_GRACE_MS = 300;
 
@@ -39,6 +44,11 @@ export interface ChatMediaView {
   readonly mediaType: ChatMediaType;
   /** `performance.now()` when loading started, so UI delays the spinner by 400 ms. */
   readonly loadingSince: number | null;
+  /**
+   * True for items from a transcript load/list or after a subsequent complete load has landed.
+   * False for live items whose `afterEntryUuid` has not appeared yet before the next complete load.
+   */
+  readonly anchorSettled?: boolean;
 }
 
 export interface SessionChatMedia {
@@ -51,17 +61,12 @@ export interface SessionChatMedia {
 
 export interface ChatMediaStoreOptions {
   readonly maxBytes?: number;
+  readonly budget?: ImageMemoryBudget;
   readonly leaveGraceMs?: number;
   /** Optional custom pixel-decode check (defaults to createImageBitmap + close). */
   readonly verifyPixels?: (blob: Blob) => Promise<boolean>;
-}
-
-interface HeldUrl {
-  readonly key: string;
-  readonly sessionId: string;
-  readonly ref: string;
-  readonly url: string;
-  readonly bytes: number;
+  /** Fallback when a transcript load was refused before any item arrived and the user clicks retry. */
+  readonly onRetryLoad?: (connectionId: ConnectionId, sessionId: string) => boolean;
 }
 
 interface Entry {
@@ -72,8 +77,17 @@ interface Entry {
   height: number;
   mediaType: ChatMediaType;
   loadingSince: number | null;
+  anchorSettled: boolean;
+  hidden: boolean;
   /** Generation token incremented on revoke/reset to invalidate in-flight async decodes. */
   decodeToken: number;
+  /** Cached immutable snapshot for `useSyncExternalStore`. */
+  view: ChatMediaView;
+}
+
+interface LiveBatch {
+  readonly baseLength: number;
+  refs: string[];
 }
 
 interface SessionState {
@@ -85,8 +99,14 @@ interface SessionState {
   hasMore: boolean;
   loadingMore: boolean;
   moreError: boolean;
-  /** Open batches keyed by requestId, assembling newest-frame-first pages in history order. */
+  /** Ref before which `loadOlder` asks when a live burst skipped older items mid-session. */
+  olderBefore: string | null;
+  /** Active `list` request's `before` anchor so pages insert in history order before it. */
+  activeListBefore: string | null;
+  /** Open load/list batches keyed by requestId. */
   readonly batches: Map<string, { readonly kind: 'load' | 'list'; refs: string[] }>;
+  /** Open multi-frame live batch (newest frame first -> assembled in history order). */
+  liveBatch: LiveBatch | null;
   /** Refs currently on or near screen. */
   readonly visible: Set<string>;
   /** Pending timers to unrequest refs that left the viewport. */
@@ -95,6 +115,24 @@ interface SessionState {
 
 function entryKey(sessionId: string, ref: string): string {
   return `${sessionId}\0${ref}`;
+}
+
+function budgetKey(sessionId: string, ref: string): string {
+  return `history:${sessionId}\0${ref}`;
+}
+
+function buildView(ref: string, entry: Omit<Entry, 'view'>): ChatMediaView {
+  return {
+    ref,
+    item: entry.item,
+    phase: entry.phase,
+    url: entry.url,
+    width: entry.width,
+    height: entry.height,
+    mediaType: entry.mediaType,
+    loadingSince: entry.loadingSince,
+    anchorSettled: entry.anchorSettled,
+  };
 }
 
 async function defaultVerifyPixels(blob: Blob): Promise<boolean> {
@@ -109,32 +147,40 @@ async function defaultVerifyPixels(blob: Blob): Promise<boolean> {
 }
 
 export class ChatMediaStore {
+  readonly budget: ImageMemoryBudget;
   private _eager = true;
   private readonly changed: () => void;
-  private readonly maxBytes: number;
   private readonly leaveGraceMs: number;
   private readonly verifyPixels: (blob: Blob) => Promise<boolean>;
+  private readonly onRetryLoad?: (connectionId: ConnectionId, sessionId: string) => boolean;
   private readonly clients = new Map<ConnectionId, ChatMediaClient>();
   private readonly sessions = new Map<string, SessionState>();
-  /** LRU map of currently held object URLs (oldest at front, newest at back). */
-  private readonly held = new Map<string, HeldUrl>();
-  private heldBytes = 0;
+  /** Live object URLs owned by this store, keyed by `entryKey`. */
+  private readonly urls = new Map<string, string>();
+  /** Per-ref subscribers for fine-grained tile/dialog updates without re-rendering MessageList. */
+  private readonly itemListeners = new Map<string, Set<() => void>>();
 
   constructor(changed: () => void, options: ChatMediaStoreOptions = {}) {
     this.changed = changed;
-    this.maxBytes = options.maxBytes ?? KEPT_BYTES;
+    this.budget = options.budget ?? new ImageMemoryBudget(options.maxBytes ?? KEPT_BYTES);
     this.leaveGraceMs = options.leaveGraceMs ?? DEFAULT_LEAVE_GRACE_MS;
     this.verifyPixels = options.verifyPixels ?? defaultVerifyPixels;
+    this.onRetryLoad = options.onRetryLoad;
   }
 
-  /** Total bytes of object URLs currently held in memory. */
+  /** Total accounted bytes held across the shared 64 MB budget. */
   get bytesHeld(): number {
-    return this.heldBytes;
+    return this.budget.bytesHeld;
   }
 
-  /** Number of live object URLs currently held in memory. */
+  /** Number of live object URLs currently held by this store. */
   get urlCount(): number {
-    return this.held.size;
+    return this.urls.size;
+  }
+
+  /** Number of attached connection clients. */
+  get clientCount(): number {
+    return this.clients.size;
   }
 
   /** Whether visible tiles load automatically (Small previews) vs only on tap (One line). */
@@ -171,24 +217,45 @@ export class ChatMediaStore {
     this.forgetConnection(connectionId);
   }
 
-  /** Immutable snapshot of all sessions with announced chat media. */
+  /** Unregister every connection's client and drop all sessions, URLs, and timers. */
+  detachAll(): void {
+    this.clients.clear();
+    this.clear();
+  }
+
+  /** Subscribe to phase/URL updates for one `(sessionId, ref)` without re-rendering MessageList. */
+  subscribeItem(sessionId: string, ref: string, listener: () => void): () => void {
+    const key = entryKey(sessionId, ref);
+    let set = this.itemListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.itemListeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.itemListeners.get(key);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.itemListeners.delete(key);
+    };
+  }
+
+  /** Current immutable `ChatMediaView` for one `(sessionId, ref)`. */
+  getItem(sessionId: string, ref: string): ChatMediaView | undefined {
+    const entry = this.sessions.get(sessionId)?.entries.get(ref);
+    if (!entry || entry.hidden) return undefined;
+    return entry.view;
+  }
+
+  /** Immutable structural snapshot of all sessions with visible announced chat media. */
   get snapshot(): ReadonlyMap<string, SessionChatMedia> {
     const map = new Map<string, SessionChatMedia>();
     for (const session of this.sessions.values()) {
       const items: ChatMediaView[] = [];
       for (const ref of session.order) {
         const entry = session.entries.get(ref);
-        if (!entry) continue;
-        items.push({
-          ref,
-          item: entry.item,
-          phase: entry.phase,
-          url: entry.url,
-          width: entry.width,
-          height: entry.height,
-          mediaType: entry.mediaType,
-          loadingSince: entry.loadingSince,
-        });
+        if (!entry || entry.hidden) continue;
+        items.push(entry.view);
       }
       if (items.length > 0 || session.hasMore || session.loadingMore) {
         map.set(session.sessionId, {
@@ -207,27 +274,52 @@ export class ChatMediaStore {
   applyItems(connectionId: ConnectionId, sessionId: string, update: ChatMediaBatchUpdate): void {
     const session = this.ensureSession(connectionId, sessionId);
     const frameRefs: string[] = [];
+    const settled = update.kind !== 'live';
+
     for (const item of update.items) {
       frameRefs.push(item.ref);
       const existing = session.entries.get(item.ref);
       if (existing) {
         existing.item = item;
+        if (settled) existing.anchorSettled = true;
+        existing.view = buildView(item.ref, existing);
       } else {
-        session.entries.set(item.ref, {
+        const base = {
           item,
-          phase: 'idle',
+          phase: 'idle' as const,
           url: null,
           width: item.width ?? 0,
           height: item.height ?? 0,
           mediaType: item.mediaType,
           loadingSince: null,
+          anchorSettled: settled,
+          hidden: false,
           decodeToken: 0,
-        });
+        };
+        session.entries.set(item.ref, { ...base, view: buildView(item.ref, base) });
       }
     }
 
     if (update.kind === 'live') {
-      this.appendUnique(session, frameRefs);
+      // Live batches also arrive newest frame first, with items in history order inside each frame.
+      if (!session.liveBatch) {
+        session.liveBatch = { baseLength: session.order.length, refs: [] };
+      }
+      const prefix = session.order.slice(0, session.liveBatch.baseLength);
+      const seen = new Set([...prefix, ...session.liveBatch.refs]);
+      const fresh = frameRefs.filter((ref) => !seen.has(ref));
+      session.liveBatch.refs = [...fresh, ...session.liveBatch.refs];
+      session.order = [...prefix, ...session.liveBatch.refs];
+
+      if (update.final) {
+        if (update.more) {
+          session.hasMore = true;
+          if (session.liveBatch.baseLength > 0 && session.liveBatch.refs[0]) {
+            session.olderBefore = session.liveBatch.refs[0];
+          }
+        }
+        session.liveBatch = null;
+      }
     } else {
       const batchId = update.requestId ?? '__anon__';
       let batch = session.batches.get(batchId);
@@ -235,21 +327,26 @@ export class ChatMediaStore {
         batch = { kind: update.kind, refs: [] };
         session.batches.set(batchId, batch);
       }
-      // Frames of a batch arrive newest frame first; prepend each frame before earlier frames.
       batch.refs = [...frameRefs, ...batch.refs];
 
       if (update.kind === 'list') {
-        this.prependUnique(session, frameRefs);
+        const anchorRef = session.activeListBefore;
+        const insertAt = anchorRef ? session.order.indexOf(anchorRef) : 0;
+        this.insertUniqueAt(session, frameRefs, insertAt >= 0 ? insertAt : 0);
       } else {
-        // Load batch: prepend older frames before newer frames of the same load.
-        this.prependUnique(session, frameRefs);
+        this.insertUniqueAt(session, frameRefs, 0);
       }
 
       if (update.final) {
         session.batches.delete(batchId);
-        session.hasMore = update.more;
         if (update.kind === 'list') {
           session.loadingMore = false;
+          session.moreError = false;
+          session.activeListBefore = null;
+          if (!update.more) session.olderBefore = null;
+          session.hasMore = update.more;
+        } else {
+          session.hasMore = update.more;
           session.moreError = false;
         }
       }
@@ -257,6 +354,36 @@ export class ChatMediaStore {
 
     this.scheduleVisible(session);
     this.changed();
+  }
+
+  /** End an open transcript load batch after a refusal; "Show older images" asks again. */
+  applyLoadRefused(
+    connectionId: ConnectionId,
+    sessionId: string,
+    requestId: string,
+    code: ChatMediaRefusalCode,
+  ): void {
+    const session = this.ensureSession(connectionId, sessionId);
+    session.batches.delete(requestId);
+    session.loadingMore = false;
+    session.hasMore = code !== 'gone';
+    session.moreError = code !== 'gone';
+    this.changed();
+  }
+
+  /** Mark pending live anchors as settled once a subsequent complete transcript load finishes. */
+  noteTranscriptLoadComplete(connectionId: ConnectionId, sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.connectionId !== connectionId) return;
+    let dirty = false;
+    for (const [ref, entry] of session.entries) {
+      if (!entry.anchorSettled) {
+        entry.anchorSettled = true;
+        entry.view = buildView(ref, entry);
+        dirty = true;
+      }
+    }
+    if (dirty) this.changed();
   }
 
   /** Update list-older loading / error state from `ChatMediaClient`. */
@@ -269,11 +396,15 @@ export class ChatMediaStore {
     if (!session || session.connectionId !== connectionId) return;
     session.loadingMore = state.loading;
     session.moreError = state.error === true;
-    if (state.gone) session.hasMore = false;
+    if (!state.loading) session.activeListBefore = null;
+    if (state.gone) {
+      session.hasMore = false;
+      session.olderBefore = null;
+    }
     this.changed();
   }
 
-  /** Update one item's fetch status from `ChatMediaClient`. */
+  /** Update one item's fetch status from `ChatMediaClient` (notifies only that item, not MessageList). */
   applyFetchStatus(
     connectionId: ConnectionId,
     sessionId: string,
@@ -298,10 +429,11 @@ export class ChatMediaStore {
       entry.phase = status;
       entry.loadingSince = null;
     }
-    this.changed();
+    entry.view = buildView(ref, entry);
+    this.notifyItem(sessionId, ref);
   }
 
-  /** Receive verified image bytes from `ChatMediaClient`, check pixel decode, and store URL. */
+  /** Receive verified image bytes, keep them counted in the shared 64 MB budget during decode, and store URL. */
   async applyFetched(
     connectionId: ConnectionId,
     sessionId: string,
@@ -310,14 +442,43 @@ export class ChatMediaStore {
     const session = this.sessions.get(sessionId);
     if (!session || session.connectionId !== connectionId) return;
     const entry = session.entries.get(fetched.ref);
-    if (!entry) return;
+    if (!entry || entry.hidden) return;
     const token = ++entry.decodeToken;
+    const bKey = budgetKey(sessionId, fetched.ref);
 
-    if (fetched.byteLength > this.maxBytes) {
+    // Claim the transfer reservation synchronously before any await so no gap opens for another transfer.
+    fetched.claimReservation();
+    if (fetched.reservationId && fetched.reservationId !== bKey) {
+      this.budget.release(fetched.reservationId);
+    }
+
+    if (fetched.byteLength > this.budget.limit) {
       this.revokeEntry(sessionId, fetched.ref, entry);
       entry.phase = 'too_large';
       entry.loadingSince = null;
-      this.changed();
+      entry.view = buildView(fetched.ref, entry);
+      this.notifyItem(sessionId, fetched.ref);
+      return;
+    }
+
+    const previewBytes = decodedPreviewBytes(
+      fetched.byteLength,
+      fetched.width,
+      fetched.height,
+      this.budget.limit,
+    );
+    const decodeReserve = Math.max(fetched.byteLength, previewBytes);
+    this.revokeEntry(sessionId, fetched.ref, entry);
+
+    if (!this.budget.tryReserve(bKey, decodeReserve, { kind: 'decoding', pinned: true })) {
+      // Everything currently held is pinned on screen -> wait until room frees up.
+      entry.phase = 'idle';
+      entry.loadingSince = null;
+      entry.view = buildView(fetched.ref, entry);
+      this.notifyItem(sessionId, fetched.ref);
+      if (session.visible.has(fetched.ref) && this._eager) {
+        this.requestIfIdle(session, fetched.ref, false, decodeReserve);
+      }
       return;
     }
 
@@ -326,44 +487,71 @@ export class ChatMediaStore {
 
     // Re-check lifecycle after async decode: session/connection/entry may have changed or reset.
     const currentSession = this.sessions.get(sessionId);
-    if (!currentSession || currentSession.connectionId !== connectionId) return;
+    if (!currentSession || currentSession.connectionId !== connectionId) {
+      this.budget.release(bKey);
+      return;
+    }
     const currentEntry = currentSession.entries.get(fetched.ref);
-    if (!currentEntry || currentEntry !== entry || currentEntry.decodeToken !== token) return;
-
-    if (!decodable) {
-      this.revokeEntry(sessionId, fetched.ref, currentEntry);
-      currentEntry.phase = 'unsupported';
-      currentEntry.loadingSince = null;
-      this.changed();
+    if (
+      !currentEntry ||
+      currentEntry !== entry ||
+      currentEntry.decodeToken !== token ||
+      currentEntry.hidden
+    ) {
+      this.budget.release(bKey);
       return;
     }
 
-    this.revokeEntry(sessionId, fetched.ref, currentEntry);
-    this.trimFor(file.size);
-    const url = URL.createObjectURL(file);
-    const key = entryKey(sessionId, fetched.ref);
-    this.held.set(key, {
-      key,
-      sessionId,
-      ref: fetched.ref,
-      url,
-      bytes: file.size,
-    });
-    this.heldBytes += file.size;
+    if (!decodable) {
+      this.budget.release(bKey);
+      this.revokeEntry(sessionId, fetched.ref, currentEntry);
+      currentEntry.phase = 'unsupported';
+      currentEntry.loadingSince = null;
+      currentEntry.view = buildView(fetched.ref, currentEntry);
+      this.notifyItem(sessionId, fetched.ref);
+      return;
+    }
 
+    const url = URL.createObjectURL(file);
+    const finalBytes = decodedPreviewBytes(
+      file.size,
+      fetched.width,
+      fetched.height,
+      this.budget.limit,
+    );
+    const pinned = currentSession.visible.has(fetched.ref);
+    const reserved = this.budget.tryReserve(bKey, finalBytes, {
+      kind: 'preview',
+      pinned,
+      onEvict: () => this.evictFromBudget(sessionId, fetched.ref, url),
+    });
+    if (!reserved) {
+      URL.revokeObjectURL(url);
+      this.budget.release(bKey);
+      currentEntry.phase = 'idle';
+      currentEntry.loadingSince = null;
+      currentEntry.view = buildView(fetched.ref, currentEntry);
+      this.notifyItem(sessionId, fetched.ref);
+      return;
+    }
+
+    this.urls.set(entryKey(sessionId, fetched.ref), url);
     currentEntry.phase = 'ready';
     currentEntry.url = url;
     currentEntry.width = fetched.width;
     currentEntry.height = fetched.height;
     currentEntry.mediaType = fetched.mediaType;
     currentEntry.loadingSince = null;
-    this.changed();
+    currentEntry.view = buildView(fetched.ref, currentEntry);
+    this.notifyItem(sessionId, fetched.ref);
   }
 
   /** Update whether `ref` is on or near screen. */
   setVisible(sessionId: string, ref: string, visible: boolean): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
+    const entry = session.entries.get(ref);
+    if (entry?.hidden) return;
     const existingTimer = session.leaveTimers.get(ref);
     if (visible) {
       if (existingTimer) {
@@ -371,12 +559,16 @@ export class ChatMediaStore {
         session.leaveTimers.delete(ref);
       }
       session.visible.add(ref);
+      const bKey = budgetKey(sessionId, ref);
+      this.budget.setPinned(bKey, true);
+      this.budget.touch(bKey);
       if (this._eager) this.requestIfIdle(session, ref, false);
     } else {
       if (!session.visible.has(ref) || existingTimer) return;
       const timer = setTimeout(() => {
         session.leaveTimers.delete(ref);
         session.visible.delete(ref);
+        this.budget.setPinned(budgetKey(sessionId, ref), false);
         const client = this.clients.get(session.connectionId);
         client?.unrequestFetch(sessionId, ref);
       }, this.leaveGraceMs);
@@ -384,34 +576,59 @@ export class ChatMediaStore {
     }
   }
 
-  /** Explicit user load (tap in One line mode, opening in dialog, or clicking Try again). */
-  loadNow(sessionId: string, ref: string): void {
+  /**
+   * Explicit user action to load one image (opening a tile/One line, moving in dialog, or Try again).
+   * A failed image waits for `retry: true` ("Try again") and never auto-retries on open/render.
+   */
+  loadNow(sessionId: string, ref: string, options: { readonly retry?: boolean } = {}): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     const entry = session.entries.get(ref);
-    if (!entry) return;
+    if (!entry || entry.hidden) return;
     if (entry.phase === 'gone' || entry.phase === 'unsupported' || entry.phase === 'too_large') {
       return;
     }
     if (entry.phase === 'ready') {
-      this.touchLru(sessionId, ref);
+      this.budget.touch(budgetKey(sessionId, ref));
+      return;
+    }
+    if (entry.phase === 'failed' && !options.retry) {
       return;
     }
     const client = this.clients.get(session.connectionId);
     if (!client) return;
     const order = session.order.indexOf(ref);
-    client.requestFetch(sessionId, ref, { priority: true, order: order >= 0 ? order : 0 });
+    const estimatedBytes = this.estimatedBytesFor(entry);
+    client.requestFetch(sessionId, ref, {
+      priority: true,
+      order: order >= 0 ? order : 0,
+      estimatedBytes,
+    });
   }
 
-  /** Ask for one page of older images before the oldest currently announced item. */
+  /** Ask for one page of older images before the oldest currently announced item (or retry refused load). */
   loadOlder(sessionId: string): boolean {
     const session = this.sessions.get(sessionId);
     if (!session || !session.hasMore || session.loadingMore) return false;
-    const oldest = session.order[0];
-    if (!oldest) return false;
+    const before = session.olderBefore ?? session.order.find((r) => !session.entries.get(r)?.hidden);
+    if (!before) {
+      if (this.onRetryLoad) {
+        const started = this.onRetryLoad(session.connectionId, sessionId);
+        if (started) {
+          session.loadingMore = true;
+          session.moreError = false;
+          this.changed();
+        }
+        return started;
+      }
+      return false;
+    }
     const client = this.clients.get(session.connectionId);
     if (!client) return false;
-    return client.requestList(sessionId, oldest);
+    session.activeListBefore = before;
+    const started = client.requestList(sessionId, before);
+    if (!started) session.activeListBefore = null;
+    return started;
   }
 
   /** Called when a session becomes capable and bound (e.g., after reconnect). */
@@ -421,9 +638,44 @@ export class ChatMediaStore {
     if (this._eager) this.scheduleVisible(session);
   }
 
+  /** Re-enter a previously left session so live updates and fetches can resume. */
+  enterSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.clients.get(session.connectionId)?.enterSession(sessionId);
+  }
+
   /**
-   * User left the session (switched away or went back): cancel active transfers, revoke previews
-   * and reset ready/loading items to idle, while keeping announced item refs so returning asks again.
+   * User cleared messages from the chat view: hide currently known images for the cleared rows,
+   * revoke their previews, and cancel unstarted fetches while keeping the session open for new ones.
+   */
+  clearShownItems(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const client = this.clients.get(session.connectionId);
+    let dirty = session.hasMore || session.moreError;
+    for (const [ref, entry] of session.entries) {
+      if (entry.hidden) continue;
+      entry.hidden = true;
+      entry.decodeToken++;
+      client?.unrequestFetch(sessionId, ref);
+      this.revokeEntry(sessionId, ref, entry);
+      entry.phase = 'idle';
+      entry.loadingSince = null;
+      entry.view = buildView(ref, entry);
+      dirty = true;
+    }
+    this.clearLeaveTimers(session);
+    session.visible.clear();
+    session.hasMore = false;
+    session.moreError = false;
+    session.olderBefore = null;
+    if (dirty) this.changed();
+  }
+
+  /**
+   * User left the session (switched away or went back): cancel active transfers, close open
+   * requests, revoke previews and reset ready/loading items to idle while keeping announced refs.
    */
   leaveSession(sessionId: string): void {
     const session = this.sessions.get(sessionId);
@@ -431,6 +683,9 @@ export class ChatMediaStore {
     this.clients.get(session.connectionId)?.cancelSession(sessionId);
     this.clearLeaveTimers(session);
     session.visible.clear();
+    session.batches.clear();
+    session.liveBatch = null;
+    session.activeListBefore = null;
     let dirty = false;
     for (const [ref, entry] of session.entries) {
       if (entry.url || entry.phase === 'loading' || entry.phase === 'ready') {
@@ -438,6 +693,8 @@ export class ChatMediaStore {
         this.revokeEntry(sessionId, ref, entry);
         entry.phase = 'idle';
         entry.loadingSince = null;
+        entry.view = buildView(ref, entry);
+        this.notifyItem(sessionId, ref);
         dirty = true;
       }
     }
@@ -470,6 +727,9 @@ export class ChatMediaStore {
     for (const session of this.sessions.values()) {
       if (session.connectionId !== connectionId) continue;
       session.loadingMore = false;
+      session.batches.clear();
+      session.liveBatch = null;
+      session.activeListBefore = null;
       for (const [ref, entry] of session.entries) {
         entry.decodeToken++;
         if (entry.url) {
@@ -479,6 +739,8 @@ export class ChatMediaStore {
         if (entry.phase === 'ready' || entry.phase === 'loading' || entry.phase === 'failed') {
           entry.phase = 'idle';
           entry.loadingSince = null;
+          entry.view = buildView(ref, entry);
+          this.notifyItem(session.sessionId, ref);
           dirty = true;
         }
       }
@@ -499,15 +761,14 @@ export class ChatMediaStore {
 
   /** Sign-out or unmount: revoke every URL, cancel every timer, drop everything. */
   clear(): void {
-    const hadAny = this.sessions.size > 0 || this.held.size > 0;
+    const hadAny = this.sessions.size > 0 || this.urls.size > 0;
     for (const session of [...this.sessions.values()]) {
       this.dropSession(session);
     }
-    for (const held of this.held.values()) {
-      URL.revokeObjectURL(held.url);
+    for (const url of this.urls.values()) {
+      URL.revokeObjectURL(url);
     }
-    this.held.clear();
-    this.heldBytes = 0;
+    this.urls.clear();
     if (hadAny) this.changed();
   }
 
@@ -528,7 +789,10 @@ export class ChatMediaStore {
         hasMore: false,
         loadingMore: false,
         moreError: false,
+        olderBefore: null,
+        activeListBefore: null,
         batches: new Map(),
+        liveBatch: null,
         visible: new Set(),
         leaveTimers: new Map(),
       };
@@ -542,10 +806,12 @@ export class ChatMediaStore {
     for (const [ref, entry] of session.entries) {
       entry.decodeToken++;
       this.revokeEntry(session.sessionId, ref, entry);
+      this.itemListeners.delete(entryKey(session.sessionId, ref));
     }
     session.entries.clear();
     session.order = [];
     session.batches.clear();
+    session.liveBatch = null;
     session.visible.clear();
     this.sessions.delete(session.sessionId);
   }
@@ -555,7 +821,7 @@ export class ChatMediaStore {
     session.leaveTimers.clear();
   }
 
-  private prependUnique(session: SessionState, refs: readonly string[]): void {
+  private insertUniqueAt(session: SessionState, refs: readonly string[], index: number): void {
     if (refs.length === 0) return;
     const existing = new Set(session.order);
     const fresh: string[] = [];
@@ -564,17 +830,21 @@ export class ChatMediaStore {
       existing.add(ref);
       fresh.push(ref);
     }
-    if (fresh.length > 0) session.order = [...fresh, ...session.order];
+    if (fresh.length > 0) {
+      session.order.splice(index, 0, ...fresh);
+    }
   }
 
-  private appendUnique(session: SessionState, refs: readonly string[]): void {
-    if (refs.length === 0) return;
-    const existing = new Set(session.order);
-    for (const ref of refs) {
-      if (existing.has(ref)) continue;
-      existing.add(ref);
-      session.order.push(ref);
-    }
+  private estimatedBytesFor(entry: Entry): number {
+    return Math.max(
+      entry.item.byteLength,
+      decodedPreviewBytes(
+        entry.item.byteLength,
+        entry.item.width ?? 0,
+        entry.item.height ?? 0,
+        this.budget.limit,
+      ),
+    );
   }
 
   private scheduleVisible(session: SessionState): void {
@@ -584,49 +854,59 @@ export class ChatMediaStore {
     }
   }
 
-  private requestIfIdle(session: SessionState, ref: string, priority: boolean): void {
+  private requestIfIdle(
+    session: SessionState,
+    ref: string,
+    priority: boolean,
+    overrideBytes?: number,
+  ): void {
     const entry = session.entries.get(ref);
-    if (!entry || entry.phase !== 'idle') return;
+    if (!entry || entry.hidden || entry.phase !== 'idle') return;
     const client = this.clients.get(session.connectionId);
     if (!client) return;
     const order = session.order.indexOf(ref);
-    client.requestFetch(session.sessionId, ref, { priority, order: order >= 0 ? order : 0 });
+    client.requestFetch(session.sessionId, ref, {
+      priority,
+      order: order >= 0 ? order : 0,
+      estimatedBytes: overrideBytes ?? this.estimatedBytesFor(entry),
+    });
   }
 
-  private touchLru(sessionId: string, ref: string): void {
+  private evictFromBudget(sessionId: string, ref: string, expectedUrl: string): void {
     const key = entryKey(sessionId, ref);
-    const item = this.held.get(key);
-    if (!item) return;
-    this.held.delete(key);
-    this.held.set(key, item);
-  }
-
-  private trimFor(incomingBytes: number): void {
-    for (const [key, item] of this.held) {
-      if (this.heldBytes + incomingBytes <= this.maxBytes) return;
-      this.held.delete(key);
-      this.heldBytes -= item.bytes;
-      URL.revokeObjectURL(item.url);
-      const session = this.sessions.get(item.sessionId);
-      const entry = session?.entries.get(item.ref);
-      if (entry && entry.url === item.url) {
-        entry.url = null;
-        entry.phase = 'idle';
-        entry.loadingSince = null;
-      }
+    if (this.urls.get(key) === expectedUrl) {
+      this.urls.delete(key);
+    }
+    URL.revokeObjectURL(expectedUrl);
+    const session = this.sessions.get(sessionId);
+    const entry = session?.entries.get(ref);
+    if (entry && entry.url === expectedUrl) {
+      entry.url = null;
+      entry.phase = 'idle';
+      entry.loadingSince = null;
+      entry.view = buildView(ref, entry);
+      this.notifyItem(sessionId, ref);
     }
   }
 
   private revokeEntry(sessionId: string, ref: string, entry: Entry): void {
     const key = entryKey(sessionId, ref);
-    const held = this.held.get(key);
-    if (held) {
-      this.held.delete(key);
-      this.heldBytes -= held.bytes;
-      URL.revokeObjectURL(held.url);
+    const storedUrl = this.urls.get(key);
+    if (storedUrl) {
+      this.urls.delete(key);
+      URL.revokeObjectURL(storedUrl);
     } else if (entry.url) {
       URL.revokeObjectURL(entry.url);
     }
     entry.url = null;
+    this.budget.release(budgetKey(sessionId, ref));
+  }
+
+  private notifyItem(sessionId: string, ref: string): void {
+    const listeners = this.itemListeners.get(entryKey(sessionId, ref));
+    if (!listeners) return;
+    for (const listener of [...listeners]) {
+      listener();
+    }
   }
 }
