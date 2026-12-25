@@ -405,10 +405,10 @@ describe('older ends', () => {
         live.step([pngOf(png(5, 5))]);
         live.says('the last one');
         appendFileSync(it.child.transcript?.file ?? '', live.text);
-        await client.until(
-          () => channel.texts.some((text) => text.includes('the last one')),
-          'the live entries',
-        );
+        // The same text comes as an older frame first, and this is the last frame of the entry.
+        const last = (text: string) =>
+          text.includes('"transcript_content"') && text.includes('the last one');
+        await client.until(() => channel.texts.some(last), 'the live entries');
         // The lane of the images keeps its order. Its refusal is behind whatever it had before.
         if (chatMedia)
           expect(await client.ask({ type: 'chat_media_list_request', before: 'AAAA' })).toEqual(
