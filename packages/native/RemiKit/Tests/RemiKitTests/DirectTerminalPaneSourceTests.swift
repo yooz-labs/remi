@@ -161,7 +161,7 @@ struct DirectTerminalPaneSourceTests {
     }
 
     @MainActor
-    private final class FixtureIPC {
+    final class FixtureIPC {
         let process: OwnedFixtureProcess
         let folder: URL
         var meta: [String: Any]
@@ -254,15 +254,6 @@ struct DirectTerminalPaneSourceTests {
         return try await condition()
     }
 
-    private func availability(for store: MachineStore, machineID: String, sessionID: String) -> RemiPaneAvailability {
-        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
-        return RemiPaneAvailability(
-            ack: inputs.ack,
-            isConnected: inputs.isConnected,
-            terminalBlock: inputs.terminalBlock,
-            filesBlock: inputs.filesBlock)
-    }
-
     private func makeSecureStore(_ scope: OwnedScope, client: ClientIdentity, session: URLSession?, fixtureControl: Bool = true) throws -> MachineStore {
         let dir = try scope.makeDirectory()
         let store = scope.keep(MachineStore(profiles: [], identity: client, clientVersion: "test", clientId: "owned-pane-test"))
@@ -312,16 +303,16 @@ struct DirectTerminalPaneSourceTests {
             if harness == "codex" {
                 // Before thread assignment, Codex refuses terminal view without borrowing any wrong ID.
                 try #require(await waitUntil {
-                    store.paneBlock(machineID: machineID, sessionID: sessionID, needs: .terminalView) != nil
+                    !store.terminalIsReady(machineID: machineID, sessionID: sessionID)
                 })
-                #expect(availability(for: store, machineID: machineID, sessionID: sessionID).offeredPanes == [.chat])
+                #expect(store.terminalReason(machineID: machineID, sessionID: sessionID) == .notStarted)
                 _ = try await fixture.command(["cmd": "commit_codex_thread"])
             }
 
             // Once attached + binding committed, child WSS advertises terminal_view and Files remains off.
             try #require(await waitUntil(15) {
-                let avail = availability(for: store, machineID: machineID, sessionID: sessionID)
-                return avail.terminal.isAvailable && !avail.files.isAvailable && avail.offeredPanes == [.chat, .terminal]
+                store.terminalIsReady(machineID: machineID, sessionID: sessionID)
+                    && store.fileDownloadBlock(machineID: machineID, sessionID: sessionID) != nil
             })
 
             #expect(store.openTerminal(machineID: machineID, sessionID: sessionID) == .started)
@@ -365,7 +356,7 @@ struct DirectTerminalPaneSourceTests {
                     store.terminalView(machineID: machineID, sessionID: sessionID) == nil
                 })
                 try #require(await waitUntil {
-                    store.paneBlock(machineID: machineID, sessionID: sessionID, needs: .terminalView) == nil
+                    store.terminalIsReady(machineID: machineID, sessionID: sessionID)
                 })
                 #expect(store.openTerminal(machineID: machineID, sessionID: sessionID) == .started)
                 try #require(await pumpReadsUntil(10, store: store) {
@@ -407,7 +398,7 @@ struct DirectTerminalPaneSourceTests {
 
             try #require(await waitUntil {
                 guard let id = store.machines.first?.id else { return false }
-                return store.paneBlock(machineID: id, sessionID: sessionID, needs: .terminalView) == nil
+                return store.terminalIsReady(machineID: id, sessionID: sessionID)
             })
             let machineID = try #require(store.machines.first?.id)
             #expect(store.openTerminal(machineID: machineID, sessionID: sessionID) == .started)
@@ -454,7 +445,7 @@ struct DirectTerminalPaneSourceTests {
 
             try #require(await waitUntil(20) {
                 guard let id = store.machines.first?.id else { return false }
-                return store.paneBlock(machineID: id, sessionID: sessionID, needs: .terminalView) == nil
+                return store.terminalIsReady(machineID: id, sessionID: sessionID)
             })
             let machineID = try #require(store.machines.first?.id)
             let originalProfile = try #require(store.machines.first?.secureProfile)
@@ -471,7 +462,7 @@ struct DirectTerminalPaneSourceTests {
             #expect(nextProfile.id != originalProfile.id && nextProfile.incarnation > originalProfile.incarnation)
             try #require(await waitUntil(15) {
                 guard let id = store.machines.first?.id else { return false }
-                return store.paneBlock(machineID: id, sessionID: sessionID, needs: .terminalView) == nil
+                return store.terminalIsReady(machineID: id, sessionID: sessionID)
             })
             let nextID = try #require(store.machines.first?.id)
             #expect(store.openTerminal(machineID: nextID, sessionID: sessionID) == .started)
@@ -489,7 +480,7 @@ struct DirectTerminalPaneSourceTests {
                 return false
             })
             #expect(store.terminalViews.isEmpty)
-            #expect(store.paneBlock(machineID: nextID, sessionID: sessionID, needs: .terminalView) != nil)
+            #expect(!store.terminalIsReady(machineID: nextID, sessionID: sessionID))
         }
     }
 
@@ -533,7 +524,7 @@ struct DirectTerminalPaneSourceTests {
 
             try #require(await waitUntil(20) {
                 store.machines.count == 2
-                    && store.machines.allSatisfy { store.paneBlock(machineID: $0.id, sessionID: sharedSessionID, needs: .terminalView) == nil }
+                    && store.machines.allSatisfy { store.terminalIsReady(machineID: $0.id, sessionID: sharedSessionID) }
             })
             let alphaID = try #require(store.machines.first { $0.displayName == "Alpha" }?.id)
             let betaID = try #require(store.machines.first { $0.displayName == "Beta" }?.id)
@@ -582,10 +573,8 @@ struct DirectTerminalPaneSourceTests {
             try #require(await waitUntil { store.machines.first?.status == .connected })
             let mID = try #require(store.machines.first?.id)
             let fakeSession = UUID().uuidString.lowercased()
-            #expect(availability(for: store, machineID: mID, sessionID: fakeSession).offeredPanes == [.chat])
-            guard case .blocked = store.openTerminal(machineID: mID, sessionID: fakeSession) else {
-                Issue.record("Unattached hub root must not open terminal"); return
-            }
+            try #require(await waitUntil { store.terminalReason(machineID: mID, sessionID: fakeSession) == .sessionEnded })
+            #expect(store.openTerminal(machineID: mID, sessionID: fakeSession) == .blocked(.sessionEnded))
         }
 
         // 2. Plaintext ws:// even with terminal_view = true
@@ -603,9 +592,12 @@ struct DirectTerminalPaneSourceTests {
                 return store.ownedSessionRoutes[store.sessionKey(machineID: m.id, sessionID: sessionID)] != nil
             })
             let mID = try #require(store.machines.first?.id)
-            let avail = availability(for: store, machineID: mID, sessionID: sessionID)
-            #expect(avail.offeredPanes == [.chat])
-            #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(PaneTransportPolicy.insecureDirectReason))
+            #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(.needsEncryption))
+            store.tickPanes()
+            #expect(store.terminalPane(machineID: mID, sessionID: sessionID) == .reason(.needsEncryption))
+            #expect(store.terminalLinks.isEmpty && store.terminalViews.isEmpty)
+            let stats = try await plain.command(["cmd": "stats"])
+            #expect(stats["plainTerminals"] as? Int == 0)
         }
 
         // 3. No-auth WSS server fails closed under secure profile
@@ -640,10 +632,7 @@ struct DirectTerminalPaneSourceTests {
                 store.addMachine(.secureDirect(host: "127.0.0.1", port: rootPort, expectedPublicKey: key))
                 try #require(await waitUntil { store.machines.first?.status == .connected && !(store.machines.first?.sessions.isEmpty ?? true) })
                 let mID = try #require(store.machines.first?.id)
-                #expect(availability(for: store, machineID: mID, sessionID: sessionID).offeredPanes == [.chat])
-                guard case .blocked = store.openTerminal(machineID: mID, sessionID: sessionID) else {
-                    Issue.record("Old hub must block terminal"); return
-                }
+                #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(legacyFlag ? .sessionOutdated : .unavailable))
             }
         }
 
@@ -665,10 +654,8 @@ struct DirectTerminalPaneSourceTests {
                 store.machines.first?.status == .connected && !(store.machines.first?.sessions.isEmpty ?? true)
             })
             let mID = try #require(store.machines.first?.id)
-            let avail = availability(for: store, machineID: mID, sessionID: sessionID)
-            #expect(avail.offeredPanes == [.chat])
-            #expect(avail.terminal == .unavailable(reason: PaneTransportPolicy.relayBlockedReason))
-            #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(PaneTransportPolicy.relayBlockedReason))
+            // This root is a session's own daemon, which routes no terminal and says no more.
+            #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(.unavailable))
             let relayStats = try await relayFix.command(["cmd": "stats"])
             #expect(relayStats["relayTerminals"] as? Int == 0)
         }
@@ -704,7 +691,7 @@ struct DirectTerminalPaneSourceTests {
             store.addMachine(.secureDirect(host: "127.0.0.1", port: rootPort, expectedPublicKey: key))
             try #require(await waitUntil(20) {
                 guard let id = store.machines.first?.id else { return false }
-                return store.paneBlock(machineID: id, sessionID: sessionID, needs: .terminalView) == nil
+                return store.terminalIsReady(machineID: id, sessionID: sessionID)
             })
             let machineID = try #require(store.machines.first?.id)
             #expect(store.openTerminal(machineID: machineID, sessionID: sessionID) == .started)
@@ -787,7 +774,7 @@ struct DirectTerminalPaneSourceTests {
             store.addMachine(.secureDirect(host: "127.0.0.1", port: rootPort, expectedPublicKey: key))
             try #require(await waitUntil(20) {
                 guard let id = store.machines.first?.id else { return false }
-                return store.paneBlock(machineID: id, sessionID: sessionID, needs: .terminalView) == nil
+                return store.terminalIsReady(machineID: id, sessionID: sessionID)
             })
             let machineID = try #require(store.machines.first?.id)
             #expect(store.openTerminal(machineID: machineID, sessionID: sessionID) == .started)
@@ -805,11 +792,8 @@ struct DirectTerminalPaneSourceTests {
                 return store.ownedSessionRoutes[store.sessionKey(machineID: m.id, sessionID: newSessionID)] != nil
             })
             #expect(store.terminalView(machineID: machineID, sessionID: sessionID)?.screen == nil)
-            let avail = availability(for: store, machineID: machineID, sessionID: newSessionID)
-            #expect(avail.offeredPanes == [.chat])
-            guard case .blocked = store.openTerminal(machineID: machineID, sessionID: newSessionID) else {
-                Issue.record("Disabled after restart must withdraw terminal_view"); return
-            }
+            try #require(await waitUntil(20) { store.terminalReason(machineID: machineID, sessionID: newSessionID) == .viewingOff })
+            #expect(store.openTerminal(machineID: machineID, sessionID: newSessionID) == .blocked(.viewingOff))
             let stats = try await fixture.command(["cmd": "stats", "markers": [marker]])
             #expect(stats["reservedViews"] as? Int == 0)
             #expect(stats["stdinBytes"] as? Int == 0)
@@ -865,7 +849,7 @@ struct DirectTerminalPaneSourceTests {
             store.addMachine(.secureDirect(host: hostB, port: portB), displayName: "OG B")
             try #require(await waitUntil(20) {
                 store.machines.count == 2
-                    && store.machines.allSatisfy { store.paneBlock(machineID: $0.id, sessionID: sessionID, needs: .terminalView) == nil }
+                    && store.machines.allSatisfy { store.terminalIsReady(machineID: $0.id, sessionID: sessionID) }
             })
             let idA = try #require(store.machines.first { $0.displayName == "OG A" }?.id)
             let idB = try #require(store.machines.first { $0.displayName == "OG B" }?.id)

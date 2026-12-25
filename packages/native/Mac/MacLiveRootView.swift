@@ -258,7 +258,8 @@ struct MacLiveRootView: View {
                             onTerminate: { store.terminateSession(machineID: session.machineID, sessionId: session.id) },
                             draft: draft(of: session),
                             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
-                            panes: sessionPanes(for: session),
+                            route: sessionRoute(for: session),
+                            terminal: sessionTerminal(for: session),
                             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? sessionImageAttachment(for: session) : nil,
                             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
                             onSubagentControl: { requestSubagentControl(session, $0) }
@@ -588,48 +589,22 @@ struct MacLiveRootView: View {
         displayedSessionGuard.isDisplayed(machineID: machineID, sessionID: sessionID)
     }
 
-    /// Machine- and route-qualified terminal pane bridge for the displayed session (#1641).
-    private func sessionPanes(for session: RemiSessionSummary) -> MacSessionPanes {
-        let machineID = session.machineID
-        let sessionID = session.id
-        let routeGeneration = store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
-        let route = RemiSessionPaneRoute(
-            machineID: machineID,
-            sessionID: sessionID,
-            routeGeneration: routeGeneration
-        )
-        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
-        return MacSessionPanes(
-            route: route,
-            availability: RemiPaneAvailability(
-                ack: inputs.ack,
-                isConnected: inputs.isConnected,
-                terminalBlock: inputs.terminalBlock,
-                filesBlock: inputs.filesBlock
-            ),
-            terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
-            openTerminal: {
-                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
-                    return .blocked("This session is no longer active.")
-                }
-                return store.openTerminal(machineID: machineID, sessionID: sessionID)
-            },
-            leaveTerminalForRoute: { leavingRoute in
-                store.leaveTerminal(machineID: leavingRoute.machineID, sessionID: leavingRoute.sessionID)
-            },
-            tick: { store.tickPanes() }
-        )
+    private func sessionRoute(for session: RemiSessionSummary) -> RemiSessionPaneRoute {
+        RemiSessionPaneRoute(
+            machineID: session.machineID, sessionID: session.id,
+            routeGeneration: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: session.id))
+    }
+
+    private func sessionTerminal(for session: RemiSessionSummary) -> RemiSessionTerminal {
+        RemiSessionTerminal(store: store, machineID: session.machineID, sessionID: session.id,
+                            onPairRelay: { showingAddMachine = true })
     }
 
     /// Machine- and session-qualified image attachment bridge (#1313, #1641).
     private func sessionImageAttachment(for session: RemiSessionSummary) -> MacSessionImageAttachment {
         let machineID = session.machineID
         let sessionID = session.id
-        let route = RemiSessionPaneRoute(
-            machineID: machineID,
-            sessionID: sessionID,
-            routeGeneration: store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
-        )
+        let route = sessionRoute(for: session)
         return MacSessionImageAttachment(
             route: route,
             state: store.imageAttachment(machineID: machineID, sessionID: sessionID),

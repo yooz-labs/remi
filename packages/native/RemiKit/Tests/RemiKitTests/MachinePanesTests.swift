@@ -15,6 +15,11 @@ struct MachinePanesTests {
     static let stamp = "2026-10-22T00:00:00.000Z"
     static let view = "AAECAwQFBgcICQoLDA0ODw"
 
+    static let picture = SessionTerminalSnapshot(
+        header: WireHeader(id: "00000000-0000-4000-8000-000000000001", timestamp: stamp, sessionId: sessionA),
+        requestId: "00000000-0000-4000-8000-000000000002", viewId: view, revision: 1, columns: 10, rows: 1,
+        lines: ["hello"], cursor: nil)
+
     final class Sent { var frames: [String] = [] }
 
     @MainActor struct Fixture {
@@ -153,11 +158,7 @@ struct MachinePanesTests {
     @Test func machineWithoutTheCapabilityIsToldToUpdate() throws {
         let f = try fixture(capabilities: ["workspaces"], allowFileDownloads: true)
         defer { f.cleanup() }
-        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
-            Issue.record("started")
-            return
-        }
-        #expect(reason.contains("cannot show the terminal of the attached session"))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .blocked(.unavailable))
         guard case .blocked(let files) = f.store.beginFileDownload(machineID: f.machine, sessionID: Self.sessionA, path: "a.txt")
         else {
             Issue.record("started")
@@ -177,11 +178,11 @@ struct MachinePanesTests {
                 == .blocked(PaneTransportPolicy.current.reason(for: secure.childA, needs: .fileDownload)!))
         #expect(secure.store.fileDownloads.isEmpty)
 
-        let plain = try fixture(secure: false, useFrameSink: false)
+        let plain = try fixture(rootCapabilities: ["terminal_view_relay"], secure: false, useFrameSink: false)
         defer { plain.cleanup() }
         #expect(
             plain.store.openTerminal(machineID: plain.machine, sessionID: Self.sessionA)
-                == .blocked(PaneTransportPolicy.current.reason(for: plain.childA, needs: .terminalView)!))
+                == .blocked(.needsEncryption))
         #expect(
             plain.store.beginFileDownload(machineID: plain.machine, sessionID: Self.sessionA, path: "a.txt")
                 == .blocked(PaneTransportPolicy.current.reason(for: plain.childA, needs: .fileDownload)!))
@@ -191,11 +192,7 @@ struct MachinePanesTests {
     @Test func hubOnlyCapabilityDoesNotAdmitAChildWithoutIt() throws {
         let f = try fixture(capabilities: ["workspaces"], rootCapabilities: ["terminal_view"])
         defer { f.cleanup() }
-        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
-            Issue.record("hub ack must not unlock child terminal")
-            return
-        }
-        #expect(reason.contains("cannot show the terminal of the attached session"))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .blocked(.unavailable))
         #expect(f.store.terminalViews.isEmpty && f.sent.frames.isEmpty)
     }
 
@@ -208,11 +205,7 @@ struct MachinePanesTests {
             "machine": try Self.descriptor(),
         ])
         try f.deliver(.hello(wrongAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
-        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
-            Issue.record("wrong session ack must block")
-            return
-        }
-        #expect(reason.contains("does not match"))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .blocked(.identityChanged))
         #expect(f.store.terminalViews.isEmpty)
     }
 
@@ -238,20 +231,10 @@ struct MachinePanesTests {
     @Test func agyPTYOpensTerminalOnASecureDirectRoute() throws {
         let f = try fixture(a: ["harness": "agy", "harnessSessionId": "agy-1", "claudeSessionId": NSNull()])
         defer { f.cleanup() }
-        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView) == nil)
+        #expect(f.store.terminalIsReady(machineID: f.machine, sessionID: Self.sessionA))
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         guard case .open(let open)? = try f.decodedTerminal().first else { Issue.record("no open"); return }
         #expect(open.binding == AttachedBinding(harness: .agy, harnessSessionId: "agy-1"))
-    }
-
-    @Test func transportClassifierMatchesOnlyRouteBlocks() {
-        #expect(PaneTransportBlock(terminalBlock: PaneTransportPolicy.relayBlockedReason) == .relay)
-        #expect(PaneTransportBlock(terminalBlock: PaneTransportPolicy.insecureDirectReason) == .notSecureDirect)
-        // Admission failures on a secure profile are not "set up TLS": the caller keeps them verbatim.
-        for ineligibility: SecureDirectIneligibility in [.notSecureProfile, .loopbackCompanion, .keyMismatch] {
-            #expect(PaneTransportBlock(terminalBlock: ineligibility.unavailableMessage) == nil)
-        }
-        #expect(PaneTransportBlock(terminalBlock: "This session is not connected.") == nil)
     }
 
     @Test func agyNeverStartsAFileDownload() throws {
@@ -269,10 +252,8 @@ struct MachinePanesTests {
     @Test func codexWithoutAHarnessSessionIdDoesNotBorrowClaudesId() throws {
         let f = try fixture(a: ["harness": "codex", "claudeSessionId": "claude-a"])
         defer { f.cleanup() }
-        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
-            Issue.record("started"); return
-        }
-        #expect(reason.contains("not reported its conversation"))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .waiting)
+        #expect(f.store.terminalReason(machineID: f.machine, sessionID: Self.sessionA) == .notStarted)
         #expect(f.sent.frames.isEmpty)
     }
 
@@ -281,10 +262,7 @@ struct MachinePanesTests {
         defer { f.cleanup() }
         // Give it a route anyway, so the binding is the check that stops it.
         f.store.routeBySession[f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)] = f.childA
-        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
-            Issue.record("started"); return
-        }
-        #expect(reason.contains("not reported its conversation"))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .blocked(.sessionEnded))
     }
 
     // MARK: Terminal sending and receiving
@@ -566,36 +544,33 @@ struct MachinePanesTests {
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .interrupted)
     }
 
-    @Test func paneBlockAndAvailabilityAreReadOnlyAndHonorInjectedPolicy() throws {
-        let f = try fixture(useFrameSink: true)
+    @Test func anAdmissionThatNoLongerHoldsEndsTheViewAndItsPicture() throws {
+        let f = try fixture()
         defer { f.cleanup() }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         let key = f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)
-        let baseline = f.store.paneAvailabilityInputs(machineID: f.machine, sessionID: Self.sessionA)
-        #expect(baseline.filesBlock == PaneTransportPolicy.fileDownloadDisabledReason)
-
-        f.store.paneTransportPolicy = PaneTransportPolicy(
-            directTerminalView: true, directFileDownload: true, relaySemanticChild: false)
-        let overridden = f.store.paneAvailabilityInputs(machineID: f.machine, sessionID: Self.sessionA)
-        #expect(overridden.filesBlock == nil)
-
-        // Simulate revoked admission on an active view: read-only checks report blocked WITHOUT mutating store state.
-        let staleProfile = SecureDirectProfileIdentity(id: UUID(), incarnation: 99)
-        let staleAdmission = SecureDirectAdmission(
-            profile: staleProfile, machineID: f.machine, sessionID: Self.sessionA,
+        f.store.terminalWatches[key]?.lastPicture = Self.picture
+        // As if the sockets or the key under the view had been replaced without a word.
+        f.store.terminalWatches[key]?.admission = SecureDirectAdmission(
+            profile: SecureDirectProfileIdentity(id: UUID(), incarnation: 99), machineID: f.machine, sessionID: Self.sessionA,
             root: f.origin, child: f.childA, machinePublicKey: Data(repeating: 1, count: 32),
             lifetime: UUID(), rootGeneration: UUID(), childGeneration: UUID(),
             rootEpoch: UUID(), childEpoch: UUID())
-        f.store.terminalAdmissions[key] = staleAdmission
 
-        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView) != nil)
-        #expect(f.store.paneAvailabilityInputs(machineID: f.machine, sessionID: Self.sessionA).terminalBlock != nil)
-        #expect(f.store.terminalViews[key] != nil, "Read-only pane probes must not mutate terminalViews")
-
-        // A state-mutating tick revalidates active admissions and retires the view cleanly.
+        #expect(f.store.terminalReason(machineID: f.machine, sessionID: Self.sessionA) == .identityChanged)
+        #expect(f.store.terminalViews[key] != nil, "Asking for the reason changes nothing")
         f.store.tickPanes()
-        #expect(f.store.terminalViews[key] == nil)
-        #expect(f.store.terminalAdmissions[key] == nil)
+        #expect(f.store.terminalViews[key] == nil && f.store.terminalWatches[key]?.lastPicture == nil)
+        #expect(f.store.terminalWatches[key]?.admission == nil)
+    }
+
+    @Test func fileDownloadsHaveTheirOwnGate() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        #expect(f.store.fileDownloadBlock(machineID: f.machine, sessionID: Self.sessionA) == PaneTransportPolicy.fileDownloadDisabledReason)
+        f.store.paneTransportPolicy = PaneTransportPolicy(
+            directTerminalView: true, directFileDownload: true, relaySemanticChild: false)
+        #expect(f.store.fileDownloadBlock(machineID: f.machine, sessionID: Self.sessionA) == nil)
     }
 
     @Test func missingSessionIdOrHelloBindingMismatchBlocksTerminalView() throws {
@@ -609,7 +584,7 @@ struct MachinePanesTests {
             "machine": try Self.descriptor(),
         ])
         try f.deliver(.hello(missingSessionAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
-        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView)?.contains("does not match") == true)
+        #expect(f.store.terminalReason(machineID: f.machine, sessionID: Self.sessionA) == .identityChanged)
 
         // hello_ack reporting an older harnessSessionId than session_list_response blocks until synchronized.
         let staleThreadAck: HelloAckMessage = try Self.frame([
@@ -619,11 +594,8 @@ struct MachinePanesTests {
             "machine": try Self.descriptor(),
         ])
         try f.deliver(.hello(staleThreadAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
-        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView)?.contains("syncing") == true)
-        guard case .blocked = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
-            Issue.record("Mismatched hello harnessSessionId must block")
-            return
-        }
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .waiting)
+        #expect(f.store.terminalViews.isEmpty && f.sent.frames.isEmpty, "Two names for the conversation open nothing")
 
         // Once hello_ack agrees with attachedBinding, open succeeds, then sessionId -> nil retires it.
         let syncedAck: HelloAckMessage = try Self.frame([
@@ -640,26 +612,23 @@ struct MachinePanesTests {
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA) == nil)
     }
 
-    @Test func leaveDuringOpeningRetainsAdmissionAndRetireCancelsOldSendTask() async throws {
-        let f = try fixture(useFrameSink: true)
+    @Test func leavingDuringTheOpenClosesTheViewThatStillArrives() async throws {
+        let f = try fixture()
         defer { f.cleanup() }
         let key = f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
 
-        // Leaving during .opening preserves admission until late .opened produces .close.
         f.store.leaveTerminal(machineID: f.machine, sessionID: Self.sessionA)
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .closed)
-        #expect(f.store.terminalAdmissions[key] != nil)
-        #expect(f.store.abandonedTerminalOpenRequestIDs[key] == open.header.id)
+        #expect(f.store.terminalWatches[key]?.admission != nil, "The close still needs its connection")
 
         try f.deliver(.terminalView(openedFor(open)), from: f.childA)
         guard case .close(let close)? = try f.decodedTerminal().last else { Issue.record("no abandoned close"); return }
         #expect(close.viewId == Self.view)
-        #expect(f.store.terminalAdmissions[key] == nil)
-        #expect(f.store.abandonedTerminalOpenRequestIDs[key] == nil)
+        #expect(f.store.terminalWatches[key] == nil)
 
-        // A cancelled/stale send task from a retired controller lifetime cannot interrupt a newly opened view.
+        // A stale send task of a retired view cannot interrupt the next one.
         f.store.paneFrameSender = nil
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         let firstTask = try #require(f.store.paneSendTails[key])

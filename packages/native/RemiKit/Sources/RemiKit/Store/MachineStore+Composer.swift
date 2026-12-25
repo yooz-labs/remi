@@ -130,7 +130,9 @@ extension MachineStore {
         }
         // The next words of the box are about the connection as it is now.
         clearComposerNotice(.connecting, sessionID: sessionID, machineID: machineID)
-        retireUnroutedComposerImage(MachineSessionKey(machineID: machineID, sessionID: sessionID))
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        retireUnroutedComposerImage(key)
+        terminalFactsChanged(key)
     }
 
     /// The socket ended. What was on its way is unknown, and only the person may go on after that.

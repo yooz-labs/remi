@@ -108,6 +108,10 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
     /// A secure profile's socket (#1641): only `wss://` is dialed, with the session's normal OS
     /// certificate and hostname validation, and admission needs a signed Hello on that socket.
     public let secureTransport: Bool
+    /// A relay channel beside a direct connection, for terminal pictures alone (ADR 0047). It asks for
+    /// nothing else, sends nothing else, and drops everything else that arrives, so chat, answers and
+    /// their order stay with the connection that carries them.
+    let terminalOnly: Bool
 
     public init(
         url: URL,
@@ -126,6 +130,31 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         directRetryPolicy: DirectRetryPolicy = .runtime,
         secureTransport: Bool = false
     ) {
+        self.init(url: url, clientVersion: clientVersion, clientId: clientId, deviceId: deviceId,
+            expectedServerFingerprint: expectedServerFingerprint, expectedServerPublicKey: expectedServerPublicKey,
+            pairingNonce: pairingNonce, pairingLabel: pairingLabel, expectedMachineID: expectedMachineID,
+            relayPin: relayPin, directConnectTimeout: directConnectTimeout,
+            directAuthenticationTimeout: directAuthenticationTimeout, directHelloTimeout: directHelloTimeout,
+            directRetryPolicy: directRetryPolicy, secureTransport: secureTransport, terminalOnly: false)
+    }
+
+    /// The connection of a terminal picture: always an enrolled relay route.
+    static func terminalPictures(over relay: RelayMachinePin, url: URL, clientVersion: String, clientId: String,
+                                 expectedMachineID: String?) -> Self {
+        Self(url: url, clientVersion: clientVersion, clientId: clientId, deviceId: clientId,
+            expectedServerFingerprint: nil, expectedServerPublicKey: nil, pairingNonce: nil, pairingLabel: nil,
+            expectedMachineID: expectedMachineID, relayPin: relay, directConnectTimeout: .seconds(5),
+            directAuthenticationTimeout: .seconds(30), directHelloTimeout: .seconds(5),
+            directRetryPolicy: .runtime, secureTransport: false, terminalOnly: true)
+    }
+
+    private init(
+        url: URL, clientVersion: String, clientId: String, deviceId: String?, expectedServerFingerprint: String?,
+        expectedServerPublicKey: String?, pairingNonce: String?, pairingLabel: String?, expectedMachineID: String?,
+        relayPin: RelayMachinePin?, directConnectTimeout: Duration, directAuthenticationTimeout: Duration,
+        directHelloTimeout: Duration, directRetryPolicy: DirectRetryPolicy, secureTransport: Bool, terminalOnly: Bool
+    ) {
+        self.terminalOnly = terminalOnly && relayPin != nil
         self.url = url
         self.clientVersion = clientVersion
         self.clientId = clientId
@@ -146,9 +175,10 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
     func admittedConfiguration() -> Self {
         Self(url: url, clientVersion: clientVersion, clientId: clientId, deviceId: deviceId,
             expectedServerFingerprint: expectedServerFingerprint, expectedServerPublicKey: expectedServerPublicKey,
-            expectedMachineID: expectedMachineID, relayPin: relayPin,
+            pairingNonce: nil, pairingLabel: nil, expectedMachineID: expectedMachineID, relayPin: relayPin,
             directConnectTimeout: directConnectTimeout, directAuthenticationTimeout: directAuthenticationTimeout,
-            directHelloTimeout: directHelloTimeout, directRetryPolicy: .runtime, secureTransport: secureTransport)
+            directHelloTimeout: directHelloTimeout, directRetryPolicy: .runtime, secureTransport: secureTransport,
+            terminalOnly: terminalOnly)
     }
 }
 
@@ -345,6 +375,8 @@ public actor RemiConnection {
     private var imageBeginOperation: ImageBeginOperation?
     private var imageProgressWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var imageTransportPolicy: PaneTransportPolicy = .current
+    /// Tests may read pictures under another policy; the app never changes it.
+    private var terminalPolicy: PaneTransportPolicy { imageTransportPolicy }
     private var relayHelloBuffer = RelayHelloBuffer()
     private var initialDirectHelloPending = false
     private var directOpeningCompleted = false
@@ -639,6 +671,10 @@ public actor RemiConnection {
         do { frameType = try OutgoingFrameTypeClassifier.topLevelType(in: data) }
         catch { throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing message type.") }
 
+        if configuration.terminalOnly, !Self.isTerminalOnlyFrame(frameType, outgoing: true) {
+            throw PaneTransportBlocked(reason: "This connection carries terminal pictures only.")
+        }
+
         if let frameType, ImageIngressPreflight.isStructuredChatType(frameType),
            chatAttempt?.structuredThread == nil || frameType != StructuredChatFrame.requestType {
             throw RemiConnectionError.structuredChatViolation
@@ -678,25 +714,18 @@ public actor RemiConnection {
         }
 
         if let frameType, frameType.hasPrefix("session_terminal_") {
-            guard configuration.relayPin == nil else {
-                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
-            }
-            guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
-                throw PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)
-            }
-            guard panePolicy.directTerminalView else {
-                throw PaneTransportBlocked(reason: PaneTransportPolicy.terminalDisabledReason)
-            }
-            guard authenticatedServerPublicKey != nil, applicationAdmitted else {
-                throw PaneTransportBlocked(reason: "Terminal views require a signed, admitted connection.")
-            }
+            if let reason = terminalCarrierBlock(panePolicy) { throw PaneTransportBlocked(reason: reason) }
             guard data.count <= TerminalViewLimits.frameBytes else {
                 throw PaneTransportBlocked(reason: "Terminal frame exceeds the 64 KiB limit.")
             }
-            switch try? TerminalViewMessage.decode(data) {
+            let request = try? TerminalViewMessage.decode(data)
+            switch request {
             case .open, .read, .close: break
             default:
                 throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing terminal request.")
+            }
+            guard configuration.relayPin == nil || request?.sessionId.map(relaysTerminal(of:)) == true else {
+                throw PaneTransportBlocked(reason: "This session does not offer its terminal on this connection.")
             }
             return
         }
@@ -707,6 +736,40 @@ public actor RemiConnection {
             }
             throw PaneTransportBlocked(reason: "Only verified pane frames can be sent on this path.")
         }
+    }
+
+    /// Why this connection carries no `session_terminal_*` frame, in either direction. Only an admitted
+    /// signed `wss://` connection and an admitted relay channel do; plain `ws://` never does.
+    private func terminalCarrierBlock(_ policy: PaneTransportPolicy) -> String? {
+        if configuration.relayPin != nil {
+            guard policy.relayTerminalView else { return PaneTransportPolicy.relayBlockedReason }
+            guard applicationAdmitted, relayChannel != nil, !relayClosing else {
+                return "Terminal views require an admitted relay channel."
+            }
+            return nil
+        }
+        guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
+            return PaneTransportPolicy.insecureDirectReason
+        }
+        guard policy.directTerminalView else { return PaneTransportPolicy.terminalDisabledReason }
+        guard authenticatedServerPublicKey != nil, applicationAdmitted else {
+            return "Terminal views require a signed, admitted connection."
+        }
+        return nil
+    }
+
+    /// Over the relay the hub has to route this family, and the session's own ack has to offer it.
+    private func relaysTerminal(of sessionID: String) -> Bool {
+        guard let admittedHello, let attachment = composerAttachments[sessionID], attachment.isAttached else { return false }
+        return HubSupport.check(HubSupportAck(admittedHello), needs: [.terminalViewRelay]).isSupported
+            && HubSupport.check(attachment.ack, needs: [.terminalView]).isSupported
+    }
+
+    /// The types of a connection that is there for terminal pictures alone.
+    private static func isTerminalOnlyFrame(_ type: String?, outgoing: Bool) -> Bool {
+        guard let type else { return false }
+        if type.hasPrefix("session_terminal_") { return true }
+        return (outgoing ? ["hello", "pong"] : ["hello_ack", "ping", "error", "detach_session_ack"]).contains(type)
     }
 
     /// A local socket identity, never a wire field or an authorization grant (#1710).
@@ -856,7 +919,8 @@ public actor RemiConnection {
         let message = HelloMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
                                    clientVersion: configuration.clientVersion, clientId: configuration.clientId,
                                    resumeSessionId: sessionID, deviceId: configuration.deviceId,
-                                   clientCapabilities: Self.helloCapabilities(advertiseNativeImages: advertisesNativeImages))
+                                   clientCapabilities: Self.helloCapabilities(advertiseNativeImages: advertisesNativeImages,
+                                                                           terminalOnly: configuration.terminalOnly))
         do {
             try await deliver(encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
             return true
@@ -1677,6 +1741,11 @@ public actor RemiConnection {
                 try ImageIngressPreflight.classifyInbound(data)
             }
         }
+        if configuration.terminalOnly {
+            guard inboundClass != .structuredChat, inboundClass != .composer else { return }
+            if case .image = inboundClass { return }
+            guard Self.isTerminalOnlyFrame(try decoder.decode(Envelope.self, from: data).type, outgoing: false) else { return }
+        }
         if inboundClass == .structuredChat {
             guard applicationAdmitted, let generation = structuredChatGeneration,
                   let frame = try? StructuredChatFrame.decode(data), case .result(let result) = frame else {
@@ -2040,8 +2109,9 @@ public actor RemiConnection {
             eventHandler(.pushRegistration(result))
         case "session_terminal_opened", "session_terminal_snapshot", "session_terminal_unchanged",
             "session_terminal_closed", "session_terminal_refused":
-            // Relay semantic children are disabled (B4); direct routes decode through the strict codec.
-            if configuration.relayPin == nil, let message = try? TerminalViewMessage.decode(data) {
+            // A picture is read only from an encrypted connection, whoever sends one.
+            if terminalCarrierBlock(terminalPolicy) == nil, let message = try? TerminalViewMessage.decode(data),
+               configuration.relayPin == nil || message.sessionId.map(relaysTerminal(of:)) == true {
                 eventHandler(.terminalView(message))
             } else {
                 eventHandler(.unsupported(type: envelope.type))
@@ -2104,7 +2174,8 @@ public actor RemiConnection {
     /// What every Hello asks for: `chat_acceptance` (#1818) and `subagent_board` (M2, the Board's
     /// delegated-worker messages and attributed transcript rows, on every route; a takeover itself
     /// still needs a signed direct route), plus `native_image_ingress` where the app may carry images.
-    static func helloCapabilities(advertiseNativeImages: Bool) -> [String] {
+    static func helloCapabilities(advertiseNativeImages: Bool, terminalOnly: Bool = false) -> [String] {
+        guard !terminalOnly else { return [] }
         var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
         return capabilities
@@ -2139,7 +2210,8 @@ public actor RemiConnection {
     }
 
     private func sendHello(on task: URLSessionWebSocketTask) async throws {
-        let clientCapabilities = Self.helloCapabilities(advertiseNativeImages: advertisesNativeImages)
+        let clientCapabilities = Self.helloCapabilities(advertiseNativeImages: advertisesNativeImages,
+                                                                           terminalOnly: configuration.terminalOnly)
         let message = HelloMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),

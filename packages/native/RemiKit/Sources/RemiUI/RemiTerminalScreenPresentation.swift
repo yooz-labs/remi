@@ -11,7 +11,7 @@ public struct RemiTerminalCell: Sendable, Equatable {
 /// The snapshot of a read-only terminal view prepared for drawing and for VoiceOver (#1639).
 ///
 /// Pure: it escapes every cell for display (`RemiDisplayText`), measures wide characters so the
-/// grid stays aligned, places the cursor in a cell, and writes the accessibility summary. There
+/// grid stays aligned, places the cursor in a cell, and has the words for VoiceOver. There
 /// is no color: the screen is monochrome (ADR 0046).
 public struct RemiTerminalScreenPresentation: Sendable, Equatable {
     public struct Row: Sendable, Equatable, Identifiable {
@@ -22,13 +22,6 @@ public struct RemiTerminalScreenPresentation: Sendable, Equatable {
 
         /// True when every cell is one column wide, so the row can be drawn as a single run of text.
         public var isUniformWidth: Bool { cells.allSatisfy { $0.width == 1 } }
-        /// What VoiceOver reads for the row: its text (or "blank row") and, on the cursor's row, where
-        /// the cursor is, so the cursor is reachable even though it is drawn as a block.
-        public var accessibilityLabel: String {
-            var label = text.isEmpty ? "blank row" : text
-            if let cursorColumn { label += ", cursor at column \(cursorColumn + 1)" }
-            return label
-        }
         /// The row's text, escaped, as it would be copied.
         public var text: String { cells.map(\.text).joined() }
         /// The columns the row uses.
@@ -60,23 +53,20 @@ public struct RemiTerminalScreenPresentation: Sendable, Equatable {
         }.joined(separator: "\n")
     }
 
-    /// What VoiceOver says for the whole screen; the text itself is reachable by row.
-    public var accessibilitySummary: String {
-        let shown = rows.map { row -> String in
-            var text = row.text
-            while text.last == " " { text.removeLast() }
-            return text
-        }
-        let used = shown.filter { !$0.isEmpty }
-        var parts = ["Terminal screen, read only", "\(rows.count) rows, \(columns) columns"]
-        if let cursor { parts.append("cursor on row \(cursor.row + 1), column \(cursor.column + 1)") }
-        if let last = used.last {
-            parts.append("last line: \(Self.clip(last))")
-        } else {
-            parts.append("the screen is blank")
-        }
-        return parts.joined(separator: ". ") + "."
+    /// The rows to draw: blank ones after the last text and the cursor say nothing.
+    public var shownRows: ArraySlice<Row> {
+        let last = rows.lastIndex { $0.cursorColumn != nil || $0.text.contains { $0 != " " } } ?? 0
+        return rows.prefix(last + 1)
     }
+
+    private var usedLines: [String] {
+        plainText.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// What VoiceOver says for the picture: what it is, then its last line. The lines come on demand.
+    public var accessibilityLabel: String { "Terminal, view only" }
+    public var lastLine: String { usedLines.last.map(Self.clip) ?? "blank" }
+    public var spokenText: String { usedLines.isEmpty ? "The screen is blank" : usedLines.joined(separator: "\n") }
 
     /// The text of the cell the cursor is on, if any: the cursor can sit past the row's text.
     public func cursorCellIndex(in row: Row) -> Int? {

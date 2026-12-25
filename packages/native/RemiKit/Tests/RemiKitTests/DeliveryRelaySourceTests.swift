@@ -75,10 +75,7 @@ struct DeliveryRelaySourceTests {
         #expect(Set(codex.map(\.acceptsTypedChat)) == [nil, true, false])
         for row in codex {
             #expect(!store.nativeChatAvailable(machineID: machine.id, session: row))
-            let inputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: row.sessionId)
-            let panes = RemiPaneAvailability(ack: inputs.ack, isConnected: inputs.isConnected,
-                terminalBlock: inputs.terminalBlock, filesBlock: inputs.filesBlock)
-            #expect(!panes.terminal.isAvailable)
+            #expect(store.terminalReason(machineID: machine.id, sessionID: row.sessionId) == .machineOutdated)
             #expect(await !store.sendChat(machineID: machine.id, sessionId: row.sessionId, content: "owned unsent relay draft"))
         }
         let agy = try #require(machine.activeSessions.first { $0.harness == "agy" })
@@ -87,11 +84,7 @@ struct DeliveryRelaySourceTests {
         #expect(store.composerReadiness(machineID: machine.id, session: agy)
             == .readOnly(chatMode: .readOnly, routeMode: .relay))
         #expect(!store.nativeChatAvailable(machineID: machine.id, session: agy))
-        let agyInputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: agy.sessionId)
-        let agyPanes = RemiPaneAvailability(ack: agyInputs.ack, isConnected: agyInputs.isConnected,
-            terminalBlock: agyInputs.terminalBlock, filesBlock: agyInputs.filesBlock)
-        #expect(!agyPanes.terminal.isAvailable)
-        #expect(agyPanes.terminalUnavailableReason(isLiveSession: true) == RemiPaneAvailability.TerminalMenuReason.relay)
+        #expect(store.terminalReason(machineID: machine.id, sessionID: agy.sessionId) == .machineOutdated)
         #expect(await !store.sendChat(machineID: machine.id, sessionId: agy.sessionId, content: "owned relay agy PTY draft"))
         #expect(store.outgoingHistory.isEmpty)
         try await process.writeLine("stats")

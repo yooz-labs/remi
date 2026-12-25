@@ -68,7 +68,8 @@ import Testing
             let own = Element(
                 role: Self.value(node, "accessibilityRole") as? String ?? "",
                 text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
-                value: Self.value(node, "accessibilityValue").map { "\($0)" } ?? "",
+                value: Self.value(node, "accessibilityValue").map { "\($0)" }
+                    ?? Self.value(node, "accessibilityValueDescription") as? String ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true, node: node)
             let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
@@ -87,6 +88,19 @@ import Testing
     func press(_ label: String) async throws {
         try await settle()
         try pressNow(label)
+        try await settle()
+    }
+
+    /// Chooses a part of the one segmented control, as a click on it does. An accessibility press on such
+    /// a part leaves the main run loop stopped, which ends the whole test process with success.
+    func choose(segment: Int) async throws {
+        func find(_ view: NSView) -> NSSegmentedControl? {
+            view as? NSSegmentedControl ?? view.subviews.lazy.compactMap(find).first
+        }
+        try await settle()
+        let control = try #require(find(host))
+        control.selectedSegment = segment
+        #expect(control.sendAction(control.action, to: control.target))
         try await settle()
     }
 

@@ -21,7 +21,8 @@ struct MacSessionDetail: View {
     let onTerminate: () -> Void
     private let sessionDraft: SessionDraft?
     let onPutBackOutgoing: (String) -> Void
-    let panes: MacSessionPanes
+    let route: RemiSessionPaneRoute
+    let terminal: RemiSessionTerminal
     let imageAttachment: MacSessionImageAttachment?
     /// Reconnects structured chat for this session.
     let onComposerReconnect: (() -> Void)?
@@ -31,7 +32,11 @@ struct MacSessionDetail: View {
     /// Only where no session store gives one, as in a preview.
     @State private var ownDraft = SessionDraft()
     @State private var selectedViewID = ""
-    @State private var sessionCoordinator = RemiMacPaneSessionCoordinator(viewerRegistry: .shared)
+    /// What the person chose; `shown` is what the present width can show of it.
+    @State private var chosenView = RemiSessionView.chat
+    @State private var width = RemiSessionViewWidth(0)
+    @State private var answerRequest = 0
+    @State private var sessionCoordinator = RemiMacPaneSessionCoordinator()
     @State private var sendController = RemiSessionSendController()
     @State private var photoPickerPresentationID: UUID?
     @State private var filePickerPresentationID: UUID?
@@ -72,7 +77,8 @@ struct MacSessionDetail: View {
         onTerminate: @escaping () -> Void = {},
         draft: SessionDraft? = nil,
         onPutBackOutgoing: @escaping (String) -> Void = { _ in },
-        panes: MacSessionPanes = .chatOnly,
+        route: RemiSessionPaneRoute = RemiSessionPaneRoute(machineID: "", sessionID: "", routeGeneration: nil),
+        terminal: RemiSessionTerminal = .none,
         imageAttachment: MacSessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil
@@ -81,7 +87,8 @@ struct MacSessionDetail: View {
         self.onSubagentControl = onSubagentControl
         sessionDraft = draft
         self.onPutBackOutgoing = onPutBackOutgoing
-        self.panes = panes
+        self.route = route
+        self.terminal = terminal
         self.imageAttachment = imageAttachment
         self.session = session
         self.transcript = transcript
@@ -125,35 +132,60 @@ struct MacSessionDetail: View {
         VStack(spacing: 0) {
             MacSessionToolbarHeader(
                 session: session,
-                offeredPanes: panes.offeredPanes,
-                terminalUnavailableReason: panes.availability.terminalUnavailableReason(
-                    isLiveSession: session.isLive
-                ),
-                selectedPane: paneSelectionBinding,
+                offeredViews: width.offered(isLive: session.isLive),
+                usesWords: width.usesWords,
+                selectedView: Binding(get: { shown }, set: { chosenView = $0 }),
                 onCopyID: { copyToPasteboard(session.id) },
                 onCopyDirectory: { copyToPasteboard(session.projectPath) },
                 onResume: onResume,
                 onTerminate: { confirmingTermination = true },
-                canJumpToFirst: sessionCoordinator.selectedPane == .chat && firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
-                canJumpToLatest: sessionCoordinator.selectedPane == .chat && latestActivityID != nil && !atLatest,
+                canJumpToFirst: showsConversation && firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
+                canJumpToLatest: showsConversation && latestActivityID != nil && !atLatest,
                 onJumpToFirst: jumpToFirstActivity,
                 onJumpToLatest: jumpToLatestActivity
             )
             subagentHeader
-            if sessionCoordinator.selectedPane == .chat && !views.isEmpty {
+            if showsConversation && !views.isEmpty {
                 MacConversationPicker(views: views, selectedViewID: $selectedViewID)
                     .padding(.horizontal, RemiTheme.Spacing.m)
                     .padding(.vertical, RemiTheme.Spacing.xxs)
             }
             Divider()
 
-            paneContent
+            RemiSessionPanes(shown: shown, width: width) {
+                conversation
+                    .remiTerminalInPlace(shown == .terminal) { terminalPane }
+                    .remiWaitingQuestionLine(waitingQuestion, onAnswer: answerWaitingQuestion)
+                    .remiSessionInteractionBar(
+                        draft: draft,
+                        state: interactionState,
+                        composer: session.composer,
+                        structuredChat: session.structuredChat,
+                        onReconnect: onComposerReconnect,
+                        atLatest: atLatest || !showsConversation,
+                        onJumpToLatest: jumpToLatestActivity,
+                        imageAttachment: imageAttachmentActions,
+                        sendController: sendController,
+                        onSend: onSend,
+                        onInterrupt: nil
+                    )
+                    .macImageAttachmentPickers(
+                        attachment: imageAttachment,
+                        coordinator: sessionCoordinator,
+                        allowsDrop: allowsImageDrop,
+                        photoPickerPresentationID: $photoPickerPresentationID,
+                        filePickerPresentationID: $filePickerPresentationID,
+                        localErrorMessage: $localImagePickerError
+                    )
+            } terminal: {
+                terminalPane
+            }
         }
-        .onChange(of: panes.route, initial: true) { _, _ in
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
+        .onChange(of: route, initial: true) { old, new in
+            // A connection that comes back keeps the view; another session starts with its conversation.
+            if old.sessionKey != new.sessionKey { chosenView = .chat }
             localImagePickerError = nil
-            synchronizeSessionCoordinator()
-        }
-        .onChange(of: panes.availability) { _, _ in
             synchronizeSessionCoordinator()
         }
         .onDisappear {
@@ -210,7 +242,7 @@ struct MacSessionDetail: View {
         // list has focus. The toolbar's search button works regardless of focus.
         .focusedValue(
             \.macConversations,
-            sessionCoordinator.selectedPane == .chat && !views.isEmpty ? MacConversationActions(move: { offset in
+            showsConversation && !views.isEmpty ? MacConversationActions(move: { offset in
                 selectedViewID = RemiConversationSelection.shiftedViewID(
                     selectedViewID: selectedViewID,
                     views: views,
@@ -220,7 +252,7 @@ struct MacSessionDetail: View {
         )
         .focusedValue(
             \.macFind,
-            sessionCoordinator.selectedPane == .chat && RemiMacCommandAvailability.canFind(
+            showsConversation && RemiMacCommandAvailability.canFind(
                 hasOpenConversation: true,
                 entryCount: visibleTranscript.count
             ) ? MacFindActions(find: openSearch) : nil
@@ -242,27 +274,32 @@ struct MacSessionDetail: View {
     /// Navigation and search only mean something once there is a conversation to move through.
     @ViewBuilder
     private var transcriptToolbarButtons: some View {
-        if sessionCoordinator.selectedPane == .chat && (!visibleTranscript.isEmpty || !visibleQuestions.isEmpty) {
+        if showsConversation && (!visibleTranscript.isEmpty || !visibleQuestions.isEmpty) {
             searchButton
         }
     }
 
-    @ViewBuilder
-    private var paneContent: some View {
-        switch sessionCoordinator.selectedPane {
-        case .chat, .files:
-            chatPane
-        case .terminal:
-            MacSessionTerminalPane(
-                panes: panes,
-                startIssue: sessionCoordinator.terminalStartIssue,
-                onRetry: retryTerminal,
-                onReturnToChat: { selectPane(.chat) }
-            )
-        }
+    private var shown: RemiSessionView { width.shown(chosenView, isLive: session.isLive) }
+    private var showsConversation: Bool { shown != .terminal }
+
+    private var terminalPane: some View {
+        RemiTerminalPaneView(terminal: terminal, onOpenChat: { chosenView = .chat })
+            .id(route.sessionKey)
     }
 
-    private var chatPane: some View {
+    /// The question that waits while the conversation is not on screen.
+    private var waitingQuestion: String? {
+        showsConversation ? nil : questions.first?.text
+    }
+
+    private func answerWaitingQuestion() {
+        guard let question = questions.first else { return }
+        chosenView = .chat
+        focusedQuestionID = question.questionID
+        answerRequest += 1
+    }
+
+    private var conversation: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if isSearchPresented {
@@ -368,6 +405,10 @@ struct MacSessionDetail: View {
                         accessibilityQuestionID = nil
                     }
                 }
+                .onChange(of: answerRequest) { _, _ in
+                    accessibilityQuestionID = nil
+                    Task { @MainActor in focusQuestion(using: proxy) }
+                }
                 .onChange(of: reviewState.selectedEntryID) { _, entryID in
                     scrollToSearchResult(entryID, using: proxy)
                 }
@@ -382,43 +423,11 @@ struct MacSessionDetail: View {
                 }
             }
         }
-        .remiSessionInteractionBar(
-            draft: draft,
-            state: interactionState,
-            terminalAvailable: panes.availability.terminal.isAvailable,
-            composer: session.composer,
-            structuredChat: session.structuredChat,
-            onReconnect: onComposerReconnect,
-            atLatest: atLatest,
-            onJumpToLatest: jumpToLatestActivity,
-            imageAttachment: imageAttachmentActions,
-            sendController: sendController,
-            onSend: onSend,
-            onInterrupt: nil
-        )
-        .macImageAttachmentPickers(
-            attachment: imageAttachment,
-            coordinator: sessionCoordinator,
-            allowsDrop: allowsImageDrop,
-            photoPickerPresentationID: $photoPickerPresentationID,
-            filePickerPresentationID: $filePickerPresentationID,
-            localErrorMessage: $localImagePickerError
-        )
-    }
-
-    private var paneSelectionBinding: Binding<RemiSessionPane> {
-        Binding(
-            get: { sessionCoordinator.selectedPane },
-            set: { selectPane($0) }
-        )
     }
 
     private func synchronizeSessionCoordinator() {
         sessionCoordinator.synchronize(
-            route: panes.route,
-            availability: panes.availability,
-            openTerminal: panes.openTerminal,
-            leaveTerminal: panes.leaveTerminalForRoute,
+            route: route,
             releaseAdmission: { token in imageAttachment?.onReleaseSelection(token) },
             imagePhase: { route in imageAttachment?.imagePhaseForRoute(route) ?? .idle },
             retireInFlightStaging: { route in imageAttachment?.onRetireInFlightStaging(route) },
@@ -429,26 +438,8 @@ struct MacSessionDetail: View {
         )
     }
 
-    private func selectPane(_ pane: RemiSessionPane) {
-        sessionCoordinator.selectPane(
-            pane,
-            route: panes.route,
-            availability: panes.availability,
-            openTerminal: panes.openTerminal,
-            leaveTerminal: panes.leaveTerminalForRoute
-        )
-    }
-
-    private func retryTerminal() {
-        sessionCoordinator.retryTerminal(
-            route: panes.route,
-            openTerminal: panes.openTerminal
-        )
-    }
-
     private func leaveCurrentSession() {
         sessionCoordinator.leaveCurrentSession(
-            leaveTerminal: panes.leaveTerminalForRoute,
             releaseAdmission: { token in imageAttachment?.onReleaseSelection(token) },
             imagePhase: { route in imageAttachment?.imagePhaseForRoute(route) ?? .idle },
             retireInFlightStaging: { route in imageAttachment?.onRetireInFlightStaging(route) },
@@ -844,10 +835,9 @@ private struct MacConversationEmptyState: View {
 private struct MacSessionToolbarHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: RemiSessionSummary
-    let offeredPanes: [RemiSessionPane]
-    /// Why Terminal is not offered, shown as a disabled menu item; nil when it is offered (T1).
-    let terminalUnavailableReason: String?
-    @Binding var selectedPane: RemiSessionPane
+    let offeredViews: [RemiSessionView]
+    let usesWords: Bool
+    @Binding var selectedView: RemiSessionView
     let onCopyID: () -> Void
     let onCopyDirectory: () -> Void
     let onResume: (() -> Void)?
@@ -904,8 +894,8 @@ private struct MacSessionToolbarHeader: View {
 
     private var sessionControls: some View {
         HStack(spacing: RemiTheme.Spacing.xs) {
-            MacSessionPanePicker(offered: offeredPanes, selection: $selectedPane)
             RemiStatusBadge(status: session.status)
+            RemiSessionViewSwitch(offered: offeredViews, usesWords: usesWords, selection: $selectedView)
             if let onResume {
                 Button(action: onResume) {
                     if session.isResuming {
@@ -921,22 +911,6 @@ private struct MacSessionToolbarHeader: View {
                 .help("Resume this session")
             }
             Menu {
-                if offeredPanes.count > 1 {
-                    Section("View") {
-                        ForEach(offeredPanes, id: \.self) { pane in
-                            Button {
-                                selectedPane = pane
-                            } label: {
-                                Label(
-                                    MacSessionPanePicker.title(pane),
-                                    systemImage: MacSessionPanePicker.systemImage(pane)
-                                )
-                            }
-                            .disabled(pane == selectedPane)
-                        }
-                    }
-                    Divider()
-                }
                 // Not toolbar buttons or Command-arrow shortcuts: those moved the text cursor in
                 // the message field.
                 Button("Jump to first activity", systemImage: "arrow.up.to.line", action: onJumpToFirst)
@@ -946,18 +920,6 @@ private struct MacSessionToolbarHeader: View {
                 Divider()
                 Button("Copy session ID", systemImage: "doc.on.doc", action: onCopyID)
                 Button("Copy directory", systemImage: "folder", action: onCopyDirectory)
-                // Terminal is never silently missing: when it cannot be offered, say why.
-                if !offeredPanes.contains(.terminal), let terminalUnavailableReason {
-                    Divider()
-                    Button {} label: {
-                        Label(
-                            MacSessionPanePicker.title(.terminal),
-                            systemImage: MacSessionPanePicker.systemImage(.terminal)
-                        )
-                        Text(terminalUnavailableReason)
-                    }
-                    .disabled(true)
-                }
                 if session.canTerminate {
                     Divider()
                     Button("Exit session", systemImage: "xmark.circle", role: .destructive) {

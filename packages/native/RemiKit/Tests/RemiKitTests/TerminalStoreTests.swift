@@ -1,0 +1,544 @@
+import Foundation
+import Testing
+@testable import RemiKit
+
+#if DEBUG
+/// The store's terminal against decoded frames, with the owner's shape: a computer with a plain direct
+/// route and a paired relay. No socket is involved; `TerminalRelaySourceTests` has the real ones.
+@MainActor
+struct TerminalStoreTests {
+    static let session = "00000000-0000-4000-8000-0000000000a1"
+    static let other = "00000000-0000-4000-8000-0000000000b2"
+    static let conversation = "conversation-a"
+    static let view = "AAECAwQFBgcICQoLDA0ODw"
+    static let key = Data(repeating: 9, count: 32)
+
+    final class Clock { var now = 1000.0 }
+    final class Sent { var frames: [String] = [] }
+
+    @MainActor struct Home {
+        let store: MachineStore
+        let direct: MachineEndpoint
+        let machineID: String
+        let clock: Clock
+        let sent: Sent
+
+        var key: MachineSessionKey { store.sessionKey(machineID: machineID, sessionID: TerminalStoreTests.session) }
+        var pane: TerminalPane { store.terminalPane(machineID: machineID, sessionID: TerminalStoreTests.session) }
+        var reason: TerminalReason? {
+            if case .reason(let reason) = pane { return reason }
+            return nil
+        }
+        var picture: [String]? {
+            if case .picture(let screen, _) = pane { return screen.lines }
+            return nil
+        }
+        var isStale: Bool {
+            if case .picture(_, .some) = pane { return true }
+            return false
+        }
+        var link: TerminalRelayLink? { store.terminalLinks[machineID] }
+        var requests: [TerminalViewMessage] { sent.frames.compactMap { try? TerminalViewMessage.decode($0) } }
+
+        @discardableResult func open(_ viewer: UUID = MachineStore.soleTerminalViewer, session: String = TerminalStoreTests.session) -> MachineStore.TerminalStart {
+            store.openTerminal(machineID: machineID, sessionID: session, viewer: viewer)
+        }
+        func leave(_ viewer: UUID = MachineStore.soleTerminalViewer) {
+            store.leaveTerminal(machineID: machineID, sessionID: TerminalStoreTests.session, viewer: viewer)
+        }
+        func wait(_ seconds: TimeInterval) {
+            clock.now += seconds
+            store.tickPanes()
+        }
+        func deliver(_ event: RemiInboundEvent, from endpoint: MachineEndpoint? = nil) throws {
+            let endpoint = endpoint ?? direct
+            store.receive(event, from: endpoint, generation: try #require(store.connectionGenerations[endpoint]))
+        }
+        func deliver(_ state: RemiConnectionState, from endpoint: MachineEndpoint? = nil) throws {
+            let endpoint = endpoint ?? direct
+            store.receive(state, from: endpoint, generation: try #require(store.connectionGenerations[endpoint]))
+        }
+
+        /// The relay channel beside chat is admitted, and the session answers on it.
+        func admitLink(hub: [String: Any] = [:], child: [String: Any]? = [:], session: String = TerminalStoreTests.session) throws {
+            let link = try #require(link), socket = UUID()
+            link.deliver(.composerAdmission(socket: socket, hub: HubSupportAck(try TerminalStoreTests.hubAck(hub))))
+            try answer(child: child, session: session, socket: socket)
+        }
+        func answer(child: [String: Any]? = [:], session: String = TerminalStoreTests.session, socket: UUID? = nil) throws {
+            let link = try #require(link)
+            guard case .admitted(let current, _) = link.phase else { return }
+            let attachment = try child.map { ComposerAttachment(try TerminalStoreTests.sessionAck(session, $0)) }
+            link.deliver(.composerAttachment(sessionID: session, attachment, socket: socket ?? current))
+        }
+
+        /// The host answers the last request, as it would on this channel.
+        func answerOpen(session: String = TerminalStoreTests.session) throws {
+            guard case .open(let open)? = requests.last(where: { $0.sessionId == session }) else { Issue.record("no open: \(requests)"); return }
+            try #require(link).deliver(.terminalView(.opened(SessionTerminalOpened(
+                header: TerminalStoreTests.header(session), requestId: open.header.id, viewId: TerminalStoreTests.view,
+                expiresAt: "2099-01-01T00:00:00.000Z"))))
+        }
+        func answerRead(_ line: String, revision: Int = 1, session: String = TerminalStoreTests.session) throws {
+            guard case .read(let read)? = requests.last(where: { $0.sessionId == session }) else { Issue.record("no read: \(requests)"); return }
+            try #require(link).deliver(.terminalView(.snapshot(SessionTerminalSnapshot(
+                header: TerminalStoreTests.header(session), requestId: read.header.id, viewId: read.viewId, revision: revision,
+                columns: 40, rows: 1, lines: [line], cursor: nil))))
+        }
+        func refuse(_ code: TerminalViewRefusalCode) throws {
+            let (id, operation): (String, TerminalViewOperation) = switch try #require(requests.last) {
+            case .open(let open): (open.header.id, .open)
+            case .read(let read): (read.header.id, .read)
+            default: throw CancellationError()
+            }
+            try #require(link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: TerminalStoreTests.header(), requestId: id, operation: operation, code: code))))
+        }
+        /// A live picture over the channel beside chat.
+        func show(_ line: String = "ALPHA") throws {
+            open()
+            if link?.phase == .connecting { try admitLink() }
+            try answerOpen()
+            try answerRead(line)
+            #expect(picture == [line] && !isStale)
+        }
+    }
+
+    static func header(_ session: String = session) -> WireHeader {
+        WireHeader(id: UUID().uuidString.lowercased(), timestamp: "2026-10-22T00:00:00.000Z", sessionId: session)
+    }
+
+    private static func decode<T: Decodable>(_ fields: [String: Any], _ changes: [String: Any]) throws -> T {
+        var object: [String: Any] = ["id": UUID().uuidString, "timestamp": "2026-10-20T06:00:00Z"]
+        object.merge(fields) { $1 }
+        object.merge(changes) { $1 }
+        return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: object.filter { !($0.value is NSNull) }))
+    }
+
+    static func hubAck(_ changes: [String: Any] = [:]) throws -> HelloAckMessage {
+        try decode(["type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1, "capabilities": ["terminal_view_relay"],
+                    "machine": ["id": try MachineIdentityVerifier.machineID(forPublicKey: key), "name": "Studio", "platform": "darwin",
+                                "remiVersion": "0.9.8", "harnesses": ["claude"], "capabilities": ["terminal_view_relay"]]], changes)
+    }
+
+    static func sessionAck(_ session: String, _ changes: [String: Any] = [:]) throws -> HelloAckMessage {
+        try decode(["type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1, "capabilities": ["terminal_view"],
+                    "sessionId": session, "harness": "claude", "harnessSessionId": conversation, "claudeSessionId": conversation,
+                    "attachState": "attached"], changes)
+    }
+
+    static func list(_ sessions: [[String: Any]]) throws -> SessionListResponse {
+        try decode(["type": "session_list_response", "requestId": "list", "sessions": sessions, "daemonPorts": [28051, 28052]], [:])
+    }
+
+    static func row(_ id: String = session, port: Int = 28051, _ changes: [String: Any] = [:]) -> [String: Any] {
+        ["sessionId": id, "projectPath": "/p", "status": "active", "source": "daemon", "wsPort": port, "canAttach": true,
+         "claudeSessionId": conversation, "harness": "claude", "harnessSessionId": conversation].merging(changes) { $1 }
+            .filter { !($0.value is NSNull) }
+    }
+
+    /// The plain direct child ack says nothing about a terminal by itself, as on `ws://`.
+    private func home(relay: Bool = true, preference: MachineConnectionPreference = .automatic, hub: [String: Any] = [:],
+                      child: [String: Any] = [:], rows: [[String: Any]]? = nil) throws -> Home {
+        let raw = Self.key.base64EncodedString()
+        let direct = MachineEndpoint(host: "192.0.2.50", port: 28050, expectedPublicKey: raw)
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Self.key))
+        let relayRoute = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let store = MachineStore(
+            profiles: [MachineRouteProfile(
+                machineID: try MachineIdentityVerifier.machineID(forPublicKey: Self.key), routes: relay ? [direct, relayRoute] : [direct],
+                displayName: "Studio", connectionPreference: preference, machinePublicKey: RelayCrypto.b64(Self.key))],
+            identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        let clock = Clock(), sent = Sent()
+        store.terminalClock = { clock.now }
+        store.paneFrameSender = { sent.frames.append($0) }
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        let generation = try #require(store.connectionGenerations[direct])
+        store.ownedObserveParentHello(direct, key: Self.key)
+        store.receive(.hello(try Self.hubAck(hub), authorityPublicKey: Self.key), from: direct, generation: generation)
+        store.receive(.connected(sessionId: nil), from: direct, generation: generation)
+        store.receive(.sessions(try Self.list(rows ?? [Self.row(), Self.row(Self.other, port: 28052)])), from: direct, generation: generation)
+        for (session, port) in [(Self.session, 28051), (Self.other, 28052)] {
+            let endpoint = direct.sessionChild(port: port)
+            let generation = try #require(store.connectionGenerations[endpoint])
+            store.ownedObserveParentHello(endpoint, key: Self.key)
+            store.receive(.hello(try Self.sessionAck(session, ["capabilities": []].merging(child) { $1 }), authorityPublicKey: Self.key),
+                          from: endpoint, generation: generation)
+            store.routeBySession[store.sessionKey(machineID: store.machines[0].id, sessionID: session)] = endpoint
+            store.receive(.connected(sessionId: session), from: endpoint, generation: generation)
+        }
+        let machine = try #require(store.machines.first)
+        #expect(machine.status == .connected && machine.endpoint == direct)
+        return Home(store: store, direct: direct, machineID: machine.id, clock: clock, sent: sent)
+    }
+
+    private func with(_ home: Home, _ body: (Home) throws -> Void) rethrows {
+        defer { home.store.stop() }
+        try body(home)
+    }
+
+    // MARK: The way
+
+    @Test func thePictureComesOverTheRelayAndChatKeepsItsConnection() throws {
+        try with(home()) { home in
+            let connections = home.store.connectionGenerations, routes = home.store.routeBySession
+            #expect(home.open() == .waiting)
+            #expect(home.pane == .opening && home.requests.isEmpty)
+            try home.admitLink()
+            #expect(home.requests.count == 1)
+            try home.answerOpen()
+            try home.answerRead("ALPHA")
+            #expect(home.picture == ["ALPHA"])
+            #expect(home.store.connectionGenerations == connections && home.store.routeBySession == routes)
+            #expect(home.store.machines[0].endpoint == home.direct)
+        }
+    }
+
+    @Test func onlyTheChannelThatTheViewWasOpenedOnMayAnswer() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            guard case .open(let open)? = home.requests.last, let link = home.link else { Issue.record("no open"); return }
+            let answer = TerminalViewMessage.opened(SessionTerminalOpened(
+                header: Self.header(), requestId: open.header.id, viewId: Self.view, expiresAt: "2099-01-01T00:00:00.000Z"))
+            // The plain connections of the same computer, with their real generations.
+            for endpoint in [home.direct, home.direct.sessionChild(port: 28051)] {
+                try home.deliver(.terminalView(answer), from: endpoint)
+            }
+            home.store.receiveTerminalView(answer, on: link.relay, connection: UUID(), machineID: home.machineID)
+            #expect(home.requests.count == 1 && home.store.terminalViews[home.key]?.state == .opening)
+        }
+    }
+
+    @Test func twoSessionsShareOneChannelAndReadInTurn() throws {
+        try with(home()) { home in
+            try home.show()
+            #expect(home.open(session: Self.other) == .waiting)
+            try home.answer(session: Self.other)
+            try home.answerOpen(session: Self.other)
+            #expect(home.store.terminalLinks.count == 1)
+            // The other session's first read is out, so this one waits although it is due.
+            let before = home.requests.count
+            home.wait(1.1)
+            #expect(home.requests.count == before)
+            try home.answerRead("BETA", session: Self.other)
+            #expect(home.store.terminalPane(machineID: home.machineID, sessionID: Self.other)
+                == home.store.terminalPanes[home.store.sessionKey(machineID: home.machineID, sessionID: Self.other)])
+            home.wait(0.1)
+            #expect(home.requests.count == before + 1 && home.requests.last?.sessionId == Self.session)
+            #expect(home.picture == ["ALPHA"])
+        }
+    }
+
+    // MARK: Reasons, each from a state of the store
+
+    @Test func aComputerThatIsAwaySaysSo() throws {
+        try with(home()) { home in
+            home.open()
+            try home.deliver(.reachabilityFailed(attempt: 9))
+            #expect(home.reason == nil || home.reason == .offline)
+            home.wait(20)
+            #expect(home.reason == .offline)
+            #expect(home.open() != .started)
+        }
+    }
+
+    @Test func aDeviceThatIsNotAllowedSaysSo() throws {
+        try with(home()) { home in
+            home.open()
+            try home.deliver(.awaitingLocalApproval(fingerprint: "f"))
+            home.wait(0.1)
+            #expect(home.reason == .approval)
+        }
+    }
+
+    @Test func aHubThatRoutesNoTerminalNeedsAnUpdate() throws {
+        try with(home(hub: ["capabilities": ["workspaces"]])) { home in
+            #expect(home.open() == .blocked(.machineOutdated) && home.reason == .machineOutdated)
+            #expect(home.link == nil, "No channel is opened for nothing")
+        }
+    }
+
+    @Test func aNewerProtocolNeedsANewerApp() throws {
+        try with(home(hub: ["protocolVersion": 2])) { home in
+            #expect(home.open() == .blocked(.appOutdated) && home.reason == .appOutdated)
+        }
+    }
+
+    @Test func aSessionOfAnOlderRemiSaysSo() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(child: ["protocolVersion": NSNull(), "capabilities": NSNull()])
+            #expect(home.reason == .sessionOutdated)
+        }
+    }
+
+    @Test func aComputerWithoutTheRelayNeedsAnEncryptedConnection() throws {
+        try with(home(relay: false)) { home in
+            #expect(home.open() == .blocked(.needsEncryption) && home.reason == .needsEncryption)
+            #expect(home.requests.isEmpty)
+        }
+    }
+
+    @Test func aPreferenceWithoutTheRelayAsksToAllowIt() throws {
+        try with(home(preference: .localOnly)) { home in
+            #expect(home.open() == .blocked(.relayNotAllowed) && home.reason == .relayNotAllowed)
+            home.store.setConnectionPreference(.automatic, for: home.direct)
+            home.wait(0.1)
+            #expect(home.reason != .relayNotAllowed)
+        }
+    }
+
+    @Test func aRelayThatDoesNotAnswerSaysSoAfterAWhileAndStillComes() throws {
+        try with(home()) { home in
+            home.open()
+            home.wait(14)
+            #expect(home.pane == .opening)
+            home.wait(2)
+            #expect(home.reason == .relayUnreachable)
+            try home.admitLink()
+            try home.answerOpen()
+            try home.answerRead("LATE")
+            #expect(home.picture == ["LATE"])
+        }
+    }
+
+    @Test func aRelayThatRefusesSaysSoAndTriesAgainWhenAsked() throws {
+        try with(home()) { home in
+            home.open()
+            let refused = try #require(home.link)
+            refused.deliver(.rejected(reason: "no"))
+            #expect(home.reason == .relayUnreachable)
+            home.wait(5)
+            #expect(home.link === refused, "It does not try by itself")
+            home.open()
+            #expect(home.link !== refused && home.link != nil)
+        }
+    }
+
+    @Test func aRelayThatWaitsForApprovalSaysSo() throws {
+        try with(home()) { home in
+            home.open()
+            try #require(home.link).deliver(.awaitingLocalApproval(fingerprint: "f"))
+            #expect(home.reason == .approval)
+        }
+    }
+
+    @Test func aSessionThatTheHubCannotReachSaysSo() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(child: nil)
+            #expect(home.reason == .sessionUnreachable)
+        }
+    }
+
+    @Test func aSessionWithoutAConversationSaysSo() throws {
+        let empty = Self.row(Self.session, ["claudeSessionId": NSNull(), "harnessSessionId": NSNull(), "harness": "codex"])
+        try with(home(rows: [empty])) { home in
+            home.open()
+            try home.admitLink(child: ["harness": "codex", "harnessSessionId": NSNull(), "claudeSessionId": NSNull()])
+            #expect(home.pane == .opening)
+            home.wait(0.1)
+            home.wait(2.1)
+            #expect(home.reason == .notStarted && home.requests.isEmpty)
+        }
+    }
+
+    @Test(arguments: [(TerminalUnavailable.off, TerminalReason.viewingOff), (.notCaptured, .notCaptured),
+                      (.noTerminal, .noTerminal), (.noPlace, .allPlacesTaken)])
+    func whatTheSessionSaysIsHeardOnTheChatConnectionAlready(_ said: TerminalUnavailable, _ reason: TerminalReason) throws {
+        try with(home(child: ["terminalUnavailable": said.rawValue])) { home in
+            #expect(home.open() == .blocked(reason) && home.reason == reason)
+            #expect(home.link == nil, "No channel is opened for nothing")
+        }
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(child: ["capabilities": [], "terminalUnavailable": said.rawValue])
+            #expect(home.reason == reason)
+        }
+    }
+
+    @Test func aSessionThatOffersNoneAndGivesNoReasonIsNotExplained() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(child: ["capabilities": []])
+            #expect(home.reason == .unavailable)
+        }
+    }
+
+    @Test func anEndedSessionSaysSo() throws {
+        try with(home()) { home in
+            try home.show()
+            // Its daemon is gone, and what is listed is the transcript it left.
+            try home.deliver(.sessions(try Self.list([Self.row(Self.session, ["source": "transcript", "canAttach": false, "wsPort": NSNull()])])))
+            home.wait(0.1)
+            #expect(home.reason == .sessionEnded, "\(home.pane) \(home.store.machines[0].sessions.map(\.sessionId))")
+            #expect(home.store.terminalWatches[home.key]?.lastPicture == nil)
+        }
+    }
+
+    @Test func busyIsAReasonOnlyAfterThreeMoreTries() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            for delay in [0.3, 0.6, 1.2] {
+                let before = home.requests.count
+                try home.refuse(.busy)
+                #expect(home.pane == .opening)
+                home.wait(delay - 0.05)
+                #expect(home.requests.count == before)
+                home.wait(0.06)
+                #expect(home.requests.count == before + 1)
+            }
+            try home.refuse(.busy)
+            #expect(home.reason == .busy)
+            let before = home.requests.count
+            home.wait(5)
+            #expect(home.requests.count == before)
+            #expect(home.open() == .started)
+        }
+    }
+
+    /// A host whose pong got lost has its lane taken: every read is refused as busy. The view is closed
+    /// there, and the person's next try gets a new one.
+    @Test func aLostPongKeepsThePictureThroughTheTriesAndEndsInBusy() throws {
+        try with(home()) { home in
+            try home.show()
+            home.wait(1)
+            for delay in [0.3, 0.6, 1.2] {
+                try home.refuse(.busy)
+                #expect(home.picture == ["ALPHA"])
+                home.wait(delay + 0.01)
+            }
+            try home.refuse(.busy)
+            #expect(home.reason == .busy)
+            guard case .close? = home.requests.last else { Issue.record("The view stays open there"); return }
+            home.open()
+            try home.answerOpen()
+            try home.answerRead("BACK")
+            #expect(home.picture == ["BACK"])
+        }
+    }
+
+    @Test(arguments: [(TerminalViewRefusalCode.unsupportedScreen, TerminalReason.unsupportedScreen), (.unavailable, .unavailable)])
+    func aRefusalIsNamed(_ code: TerminalViewRefusalCode, _ reason: TerminalReason) throws {
+        try with(home()) { home in
+            try home.show()
+            home.wait(1)
+            try home.refuse(code)
+            #expect(home.reason == reason && home.store.terminalWatches[home.key]?.lastPicture == nil)
+        }
+    }
+
+    @Test func aMalformedRequestIsTriedOnceMoreAndThenBlamedOnTheApp() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            try home.refuse(.malformed)
+            home.wait(0.1)
+            #expect(home.requests.count == 2 && home.reason == nil)
+            try home.refuse(.malformed)
+            #expect(home.reason == .appOutdated)
+        }
+    }
+
+    @Test func aChangedConversationSaysSoAndItsPictureGoes() throws {
+        try with(home()) { home in
+            try home.show()
+            home.wait(1)
+            try home.refuse(.bindingChanged)
+            #expect(home.reason == .conversationChanged)
+            // The list names the new one, and its terminal opens by itself.
+            let new = "conversation-b"
+            try home.deliver(.sessions(try Self.list([Self.row(Self.session, ["claudeSessionId": new, "harnessSessionId": new])])))
+            try home.answer(child: ["harnessSessionId": new, "claudeSessionId": new])
+            home.wait(0.1)
+            guard case .open(let open)? = home.requests.last else { Issue.record("no new view"); return }
+            #expect(open.binding.harnessSessionId == new)
+        }
+    }
+
+    @Test func aHostThatStopsAnsweringIsNamedAfterItsTime() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            home.wait(14.9)
+            #expect(home.pane == .opening)
+            home.wait(0.2)
+            #expect(home.reason == .stopped)
+            #expect(home.open() == .started)
+        }
+    }
+
+    // MARK: The last picture
+
+    @Test func aLostChannelDimsThePictureForTenSecondsAtMost() throws {
+        try with(home()) { home in
+            try home.show()
+            try #require(home.link).deliver(.retrying(attempt: 1, delaySeconds: 1))
+            #expect(home.picture == ["ALPHA"] && home.isStale)
+            home.store.terminalWatches[home.key]?.lastAnswerAt = Date().addingTimeInterval(-9)
+            home.wait(0.1)
+            #expect(home.isStale)
+            home.store.terminalWatches[home.key]?.lastAnswerAt = Date().addingTimeInterval(-10.1)
+            home.wait(0.1)
+            #expect(home.pane == .opening)
+
+            try home.admitLink()
+            try home.answerOpen()
+            try home.answerRead("BACK")
+            #expect(home.picture == ["BACK"] && !home.isStale)
+        }
+    }
+
+    @Test func anotherRouteTakesThePictureAwayAtOnce() throws {
+        try with(home()) { home in
+            try home.show()
+            home.store.setConnectionPreference(.localOnly, for: home.direct)
+            home.wait(0.1)
+            #expect(home.picture == nil && !home.requests.isEmpty, "\(home.pane) \(home.store.machines[0].status)")
+            #expect(home.link == nil && home.store.terminalWatches[home.key]?.lastPicture == nil)
+        }
+    }
+
+    @Test func aForgottenComputerKeepsNothing() throws {
+        try with(home()) { home in
+            try home.show()
+            #expect(home.store.removeMachine(home.direct))
+            #expect(home.store.terminalLinks.isEmpty && home.store.terminalViews.isEmpty)
+            #expect(home.store.terminalWatches[home.key]?.lastPicture == nil && home.picture == nil)
+        }
+    }
+
+    @Test func nothingIsKeptOnceNobodyLooks() throws {
+        try with(home()) { home in
+            let first = UUID(), second = UUID()
+            home.open(first)
+            home.open(second)
+            try home.admitLink()
+            try home.answerOpen()
+            try home.answerRead("ALPHA")
+            home.leave(first)
+            #expect(home.picture == ["ALPHA"])
+            home.leave(second)
+            guard case .close(let close)? = home.requests.last else { Issue.record("no close"); return }
+            #expect(close.viewId == Self.view)
+            #expect(home.store.terminalPanes.isEmpty && home.store.terminalWatches.isEmpty)
+            #expect(home.store.terminalViews[home.key]?.screen == nil)
+            let before = home.requests.count
+            home.wait(5)
+            #expect(home.requests.count == before)
+        }
+    }
+
+    @Test func theBackgroundEndsEverything() async throws {
+        let home = try home()
+        try home.show()
+        await home.store.suspendForegroundConnectionsAndDrain()
+        #expect(home.store.terminalLinks.isEmpty && home.store.terminalPanes.isEmpty && home.store.terminalViews.isEmpty
+            && home.store.terminalWatches.isEmpty)
+        home.store.stop()
+    }
+}
+#endif

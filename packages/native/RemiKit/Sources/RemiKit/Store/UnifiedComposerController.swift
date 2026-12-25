@@ -7,7 +7,7 @@ import Observation
 struct ComposerPaths: Sendable, Equatable {
     private let route: ComposerPath.Route
     /// The hub's own ack on the relay channel. Nil on a direct connection, which has none.
-    private let hub: HubSupportAck?
+    let hub: HubSupportAck?
     private var sessions: [String: HubSupportAck] = [:]
 
     init(route: ComposerPath.Route, hub: HubSupportAck?) {
@@ -29,6 +29,7 @@ struct ComposerPaths: Sendable, Equatable {
 public struct ComposerAttachment: Sendable, Equatable {
     let ack: HubSupportAck
     let support: ComposerSupport?
+    let terminalUnavailable: TerminalUnavailable?
     private(set) var binding: ComposerBinding?
     private let attached: Bool
     private var listed = true
@@ -36,6 +37,7 @@ public struct ComposerAttachment: Sendable, Equatable {
     init(_ acknowledgment: HelloAckMessage) {
         ack = HubSupportAck(acknowledgment)
         support = acknowledgment.composer
+        terminalUnavailable = acknowledgment.terminalUnavailable
         attached = acknowledgment.attachState == "attached"
         binding = acknowledgment.harness.flatMap {
             Self.binding(harness: $0, harnessSessionID: acknowledgment.harnessSessionId)
@@ -44,6 +46,7 @@ public struct ComposerAttachment: Sendable, Equatable {
 
     /// The conversation a message goes to, or nil while the session takes none on this connection.
     var sendBinding: ComposerBinding? { attached && listed && support?.input == true ? binding : nil }
+    var isAttached: Bool { attached && listed }
     var takesImages: Bool { attached && listed && support?.attachments == true }
 
     mutating func update(from row: DiscoverableSession?) {

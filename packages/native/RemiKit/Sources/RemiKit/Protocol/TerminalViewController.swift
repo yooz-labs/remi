@@ -13,14 +13,18 @@ import Foundation
 ///   of the screen on view. `unchanged` keeps the screen, a newer `snapshot` replaces it, and an
 ///   older one is dropped. The next read goes out `readInterval` seconds after a response;
 /// - a view is a lease. When its `expiresAt` passes (the injected clock) or the host refuses a
-///   read as `expired`, the controller reopens once; a second expiry, or the first one when the
-///   reopen itself is refused, gives up as `.expired`. The person's own `open` starts afresh;
+///   read as `expired`, the controller reopens once. An answered read earns the next reopen, so a view
+///   that works goes on for as long as someone looks; a lease that ends without one, or a reopen that
+///   is itself refused, gives up as `.expired`. The person's own `open` starts afresh;
 /// - leaving closes the view. A view whose `opened` arrives after the person left is closed at once;
 /// - a live view is also closed, best effort, when the response timeout ends it, when the client
 ///   clock ends its lease before a reopen, and on `interrupt()`. A dropped connection sends no
 ///   close: the frame cannot go out, and the host retires a view with its connection (ADR 0047);
 ///   the same holds when the store has no route to send on. A host `expired` refusal sends none
 ///   either, because the host has already ended that view;
+/// - `busy` is not an outcome at first: the same request goes out again after 0.3, 0.6 and 1.2 seconds
+///   (a view that has just been closed is one reason for it), and only then is the view refused. An
+///   answer starts the count over;
 /// - there is no operation for input or resize: a terminal view only reads (ADR 0046).
 ///
 /// The client's clock grants no authority: the host's `expired` refusal is the truth, and the
@@ -28,6 +32,8 @@ import Foundation
 public struct TerminalViewController: Sendable, Equatable {
     /// Seconds between a response and the next read.
     public static let readInterval: TimeInterval = 1
+    /// Seconds to wait before asking a busy host again; after the last one it is refused.
+    public static let busyDelays: [TimeInterval] = [0.3, 0.6, 1.2]
     /// Seconds to wait for a response before the view counts as interrupted.
     public static let responseTimeout: TimeInterval = 15
 
@@ -37,7 +43,7 @@ public struct TerminalViewController: Sendable, Equatable {
         /// `revision` is nil until the first snapshot arrives.
         case open(viewId: String, revision: Int?)
         case refused(TerminalViewRefusalCode)
-        /// The lease ended and the one reopen was used.
+        /// The lease ended, and so did the one after it, without a picture.
         case expired
         /// The connection dropped or the host stopped answering.
         case interrupted
@@ -50,6 +56,8 @@ public struct TerminalViewController: Sendable, Equatable {
         case leave
         /// Time passed with nothing received.
         case tick
+        /// The same, while another view has the one read that its connection may have.
+        case wait
         case disconnected
         case message(TerminalViewMessage)
     }
@@ -78,6 +86,8 @@ public struct TerminalViewController: Sendable, Equatable {
     private var expiresAt: Date?
     private var nextReadAt: TimeInterval = 0
     private var reopensLeft = 1
+    private var busyTries = 0
+    private var openAgainAt: TimeInterval?
     /// An open the person left before it was answered; its view must be closed on arrival.
     private var abandonedOpenId: String?
 
@@ -95,8 +105,14 @@ public struct TerminalViewController: Sendable, Equatable {
         left.sessionId == right.sessionId && left.state == right.state && left.screen == right.screen
             && left.pending == right.pending && left.expiresAt == right.expiresAt
             && left.nextReadAt == right.nextReadAt && left.reopensLeft == right.reopensLeft
-            && left.abandonedOpenId == right.abandonedOpenId
+            && left.abandonedOpenId == right.abandonedOpenId && left.busyTries == right.busyTries
+            && left.openAgainAt == right.openAgainAt
     }
+
+    /// A read is on its way, so nothing else may ask on the same connection.
+    var isReading: Bool { pending?.operation == .read }
+    /// Nothing more can come for this view: it is over, and no open is left to be closed on arrival.
+    var isSettled: Bool { !isActive && abandonedOpenId == nil }
 
     public var isActive: Bool {
         switch state {
@@ -112,6 +128,7 @@ public struct TerminalViewController: Sendable, Equatable {
             guard !isActive else { return [] }
             screen = nil
             reopensLeft = 1
+            busyTries = 0
             return beginOpen(now: now)
         case .leave:
             return leave()
@@ -119,10 +136,13 @@ public struct TerminalViewController: Sendable, Equatable {
             // The connection is gone, so no close can be sent; the host retires the view with it.
             pending = nil
             abandonedOpenId = nil
+            openAgainAt = nil
             if isActive { state = .interrupted }
             return []
         case .tick:
             return advance(now: now, date: date)
+        case .wait:
+            return advanceIfDue(now: now, date: date) ?? []
         case .message(let message):
             if let actions = advanceIfDue(now: now, date: date) { return actions }
             return receive(message, now: now, date: date)
@@ -141,6 +161,7 @@ public struct TerminalViewController: Sendable, Equatable {
         let close = liveViewClose()
         pending = nil
         abandonedOpenId = nil
+        openAgainAt = nil
         if isActive { state = .interrupted }
         return close
     }
@@ -167,6 +188,7 @@ public struct TerminalViewController: Sendable, Equatable {
             return close
         }
         if case .open = state, let expiresAt, date >= expiresAt { return leaseEnded(now: now, closeFirst: true) }
+        if let openAgainAt, now >= openAgainAt { return beginOpen(now: now) }
         return nil
     }
 
@@ -190,6 +212,7 @@ public struct TerminalViewController: Sendable, Equatable {
         let id = makeRequestId()
         pending = Pending(id: id, operation: .open, sentAt: now)
         expiresAt = nil
+        openAgainAt = nil
         state = .opening
         return [.open(requestId: id)]
     }
@@ -204,6 +227,7 @@ public struct TerminalViewController: Sendable, Equatable {
         defer {
             pending = nil
             expiresAt = nil
+            openAgainAt = nil
             screen = nil  // nothing from the terminal lingers once the person has left
         }
         switch state {
@@ -232,6 +256,7 @@ public struct TerminalViewController: Sendable, Equatable {
             }
             guard state == .opening, answers(opened.requestId, .open) else { return [] }
             pending = nil
+            busyTries = 0
             expiresAt = WireTimestamp.date(from: opened.expiresAt)
             state = .open(viewId: opened.viewId, revision: nil)
             return [sendRead(viewId: opened.viewId, after: nil, now: now)]
@@ -241,8 +266,7 @@ public struct TerminalViewController: Sendable, Equatable {
                 case .open(let viewId, let revision) = state, WireGuards.same(snapshot.viewId, viewId),
                 answers(snapshot.requestId, .read)
             else { return [] }
-            pending = nil
-            nextReadAt = now + Self.readInterval
+            answered(now: now)
             if revision.map({ snapshot.revision > $0 }) ?? true {
                 screen = snapshot
                 state = .open(viewId: viewId, revision: snapshot.revision)
@@ -254,8 +278,7 @@ public struct TerminalViewController: Sendable, Equatable {
                 case .open(let viewId, _) = state, WireGuards.same(unchanged.viewId, viewId),
                 answers(unchanged.requestId, .read)
             else { return [] }
-            pending = nil
-            nextReadAt = now + Self.readInterval
+            answered(now: now)
             return []
 
         case .refused(let refused):
@@ -276,6 +299,14 @@ public struct TerminalViewController: Sendable, Equatable {
         guard let pending, WireGuards.same(refused.requestId, pending.id), refused.operation == pending.operation
         else { return [] }
         self.pending = nil
+        if refused.code == .busy, busyTries < Self.busyDelays.count {
+            let delay = Self.busyDelays[busyTries]
+            busyTries += 1
+            if refused.operation == .open { openAgainAt = now + delay } else { nextReadAt = now + delay }
+            return []
+        }
+        // The host still holds a view whose read it was too busy for.
+        let close = refused.code == .busy ? liveViewClose() : []
         expiresAt = nil
         switch (refused.operation, refused.code) {
         case (.read, .expired):
@@ -287,44 +318,20 @@ public struct TerminalViewController: Sendable, Equatable {
         default:
             screen = nil
             state = .refused(refused.code)
-            return []
+            return close
         }
+    }
+
+    /// A picture came, so this lease works: the next one may be asked for when it ends.
+    private mutating func answered(now: TimeInterval) {
+        pending = nil
+        busyTries = 0
+        reopensLeft = 1
+        nextReadAt = now + Self.readInterval
     }
 
     private func answers(_ requestId: String, _ operation: TerminalViewOperation) -> Bool {
         guard let pending else { return false }
         return pending.operation == operation && WireGuards.same(pending.id, requestId)
-    }
-
-    // MARK: Text for the person
-
-    /// Plain copy for a refusal. None says who is at fault beyond what the code states.
-    public static func refusalText(_ code: TerminalViewRefusalCode) -> String {
-        switch code {
-        case .malformed:
-            "This app asked in a way the machine could not read. Update this app and the remi on that machine."
-        case .unavailable:
-            "The terminal of this session cannot be shown right now. It may not have been captured from the start."
-        case .busy:
-            "The machine is already showing as many terminals as it allows. Try again in a moment."
-        case .expired:
-            "The terminal view timed out. Open it again."
-        case .bindingChanged:
-            "This session now belongs to a different conversation. Leave the terminal and open it again."
-        case .unsupportedScreen:
-            "The screen uses features this read-only view cannot show safely, so it is not shown."
-        }
-    }
-
-    /// One line for the state, or nil while open with a screen on view.
-    public var statusText: String? {
-        switch state {
-        case .closed: nil
-        case .opening: "Opening the terminal"
-        case .open(_, let revision): revision == nil ? "Reading the screen" : nil
-        case .refused(let code): Self.refusalText(code)
-        case .expired: "The terminal view timed out and could not be reopened."
-        case .interrupted: "The terminal view lost its connection."
-        }
     }
 }
