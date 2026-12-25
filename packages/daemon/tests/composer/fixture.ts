@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { type ProtocolMessage, type UUID, createIdentity, generateId } from '@remi/shared';
+import type { ComposerModelSelection } from '@remi/shared';
 import { SubagentViewRegistry } from '../../src/api/subagent-view-registry.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { createInputHandlers } from '../../src/cli/handlers/input-events.ts';
@@ -109,6 +110,7 @@ export interface Launched {
   readonly driver: HarnessInputDriver;
   readonly registry: SessionRegistry;
   readonly bindings: SessionBindingStore;
+  readonly store: SessionStore;
   readonly composer: SessionComposer;
   readonly directory: string;
   readonly server: FakeAppServer | null;
@@ -139,7 +141,12 @@ export interface Launched {
   send(
     text: string,
     admission?: InputAdmission,
-    more?: { id?: string; refuseKnownId?: boolean; conversationId?: string },
+    more?: {
+      id?: string;
+      refuseKnownId?: boolean;
+      conversationId?: string;
+      modelSelection?: ComposerModelSelection;
+    },
   ): ReturnType<SessionComposer['send']>;
   /** A composer of its own over the same driver, for an option that no shipped session has. */
   composerWith(options: SessionComposerOptions): SessionComposer;
@@ -157,6 +164,8 @@ export interface Launched {
 }
 
 interface LaunchOptions {
+  readonly agyCatalog?: boolean | undefined;
+  readonly extraArgs?: string[];
   readonly localTerminal?: boolean;
   /** Claude only: a program with a real shell mode. */
   readonly shellBox?: boolean;
@@ -262,6 +271,18 @@ export class Fixtures {
       );
       program = INERT.replace('cat <&3 >> "$d/input" &', `"$d/bun" "$d/box.ts" "$d" ${name} <&3 &`);
     }
+    if (name === 'agy' && options.agyCatalog) {
+      program = program.replace(
+        '#!/bin/sh',
+        [
+          '#!/bin/sh',
+          'if [ "$1" = models ]; then',
+          "  printf 'Fetching available models...\\ngpt-probe-a\\tProbe A\\ngpt-probe-b\\tProbe B\\n'",
+          '  exit 0',
+          'fi',
+        ].join('\n'),
+      );
+    }
     fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
     const pipe = path.join(inert, 'print');
     Bun.spawnSync(['/usr/bin/mkfifo', pipe]);
@@ -295,7 +316,7 @@ export class Fixtures {
     const context: HarnessLaunchContext = {
       sessionId,
       workingDirectory: work,
-      extraArgs: [],
+      extraArgs: options.extraArgs ?? [],
       passThrough: options.localTerminal ?? false,
       reservedRows: 0,
       messageApi,
@@ -404,6 +425,7 @@ export class Fixtures {
       registered: launch,
       registry,
       bindings,
+      store,
       composer,
       directory: work,
       bytes,
@@ -434,6 +456,7 @@ export class Fixtures {
           conversationId:
             more.conversationId ?? bindings.getIdentity(sessionId)?.harnessSessionId ?? '',
           admission,
+          ...(more.modelSelection && { modelSelection: more.modelSelection }),
           ...(more.refuseKnownId !== undefined && { refuseKnownId: more.refuseKnownId }),
         }),
       composerWith: (more) => new SessionComposer(driver, more),

@@ -20,6 +20,7 @@ import {
   type ComposerSubmitResult,
   type HarnessId,
   type ProtocolMessage,
+  SESSION_CONTROLS_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
   type UUID,
   createSessionListResponse,
@@ -58,11 +59,14 @@ import { createConnectionWiring } from '../../src/cli/session-endpoints.ts';
 import type { RemiStatus } from '../../src/cli/status-writer.ts';
 import { composerOf } from '../../src/composer/index.ts';
 import type { QueuedSend, SessionComposer } from '../../src/composer/index.ts';
+import { validateAgyRemoteArgs } from '../../src/harness/agy/agy-args.ts';
+import { listAgyModelChoices } from '../../src/harness/agy/agy-model-choices.ts';
 import { ClaudeHarness } from '../../src/harness/index.ts';
 import { HarnessRegistry } from '../../src/harness/registry.ts';
 import type { InputOutcome, RegisteredHarnessSession } from '../../src/harness/types.ts';
 import { ChatMediaService } from '../../src/media/service.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
+import { composerCatalogOwner, createSessionChoices } from '../../src/profiles/session-choices.ts';
 import { HubRelay } from '../../src/remote/hub-relay.ts';
 import { NotificationDeviceStore } from '../../src/remote/notification-device-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
@@ -117,6 +121,8 @@ export interface ComposerFixtureOptions {
   /** Test seam: let another harness's composer queue as well. */
   readonly queues?: (harness: ComposerHarness) => boolean;
   readonly beforeClear?: () => Promise<void>;
+  readonly modelChoices?: boolean;
+  readonly beforeModelCatalog?: () => Promise<void>;
 }
 
 export type ComposerChild = Awaited<ReturnType<typeof startChild>>;
@@ -154,10 +160,12 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
             for (const id of attached()) adapter.sendRaw(id, message);
           },
           onMedia: (...news) => media?.live(...news),
+          agyCatalog: options.modelChoices,
         }
-      : {},
+      : { agyCatalog: options.modelChoices },
   );
   await launched.start();
+  if (options.modelChoices && harness === 'agy') await launched.hook('SessionStart');
   const { sessionId, registry } = launched;
   attached = () => [...(registry.getSession(sessionId)?.attachedConnections ?? [])];
   const session: RegisteredHarnessSession = options.driverless
@@ -224,8 +232,30 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
   /** The final outcome of every send that waited, also of one that nobody hears about. */
   const settled: InputOutcome[] = [];
   const waiting: { next: (() => unknown) | undefined } = { next: undefined };
+  const catalog = { profiles: noProfiles, sidecar: emptySidecar, sessions: launched.store };
+  const choices = createSessionChoices({
+    ...catalog,
+    live,
+    harnesses: new HarnessRegistry({
+      agy: {
+        command: join(launched.directory, '..', 'bin', 'agy'),
+        validateRemoteArgs: validateAgyRemoteArgs,
+        listSessionChoices: async (input) => {
+          await options.beforeModelCatalog?.();
+          return listAgyModelChoices(input);
+        },
+      },
+    }),
+  });
   const service = new SessionComposerService({
     ...shared,
+    ...(options.modelChoices && {
+      modelCatalog: {
+        owner: (id, harness, conversation) =>
+          composerCatalogOwner(catalog, id, harness, conversation),
+        choices,
+      },
+    }),
     // Where the daemon puts a delegated worker's inbox. It passes a send on, and sees it wait.
     humanChat: async (effect) => {
       const sent = await effect();
@@ -270,6 +300,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
         acceptsTypedChat: () => sessionHasChatWriter(session),
         chatMode: () => sessionChatMode(session),
         composer: (connectionId, sid) => service.supportFor(connectionId, sid),
+        composerModelSelection: (connectionId, sid) => service.modelSelectionFor(connectionId, sid),
       },
       id,
       sessionId,
@@ -641,6 +672,9 @@ export async function startComposerFixture(options: ComposerFixtureOptions) {
               capabilities: options.hub?.capabilities ?? [
                 ...DAEMON_CAPABILITIES,
                 ...(options.chatMedia ? HUB_CAPABILITIES : []),
+                ...(options.modelChoices && !options.chatMedia
+                  ? [SESSION_CONTROLS_CAPABILITY]
+                  : []),
                 ...(mode === 'relay' && !options.chatMedia ? [COMPOSER_CLEAR_CAPABILITY] : []),
               ],
               remiVersion: 'fixture',

@@ -382,6 +382,8 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
+                              composerModelSelection: (connId, sid) =>
+                                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
                               terminalUnavailable: (sid) =>
                                 deps.terminalViewService.current?.whyUnavailable(sid),
                               subagentBoard: deps.subagentBoardFor,

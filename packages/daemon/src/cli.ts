@@ -1451,6 +1451,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   cliSignalingUrl,
   daemonTls,
   harnessId,
+  harnessRegistry,
   harnessSessions,
   get hubRelay() {
     return networkIdentity.hubRelay;
@@ -1469,6 +1470,8 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   relayWanted,
   REMI_DIR,
   remiConfig,
+  remotePolicy,
+  sessionStore,
   securePushContexts,
   securePushRuntimes,
   serveMode,

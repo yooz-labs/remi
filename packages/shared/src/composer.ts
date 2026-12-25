@@ -17,6 +17,7 @@ import {
 import { type HubSupportAck, hubSupport } from './protocol-version.ts';
 import { fromUtf8, utf8 } from './relay/bytes.ts';
 import { parseStrictJson } from './relay/strict-json.ts';
+import { choiceRecord, isSessionChoiceEffort, isSessionChoiceText } from './session-controls.ts';
 import { STRUCTURED_CHAT_LIMITS } from './structured-chat.ts';
 
 export const UNIFIED_COMPOSER_CAPABILITY = 'unified_composer';
@@ -72,12 +73,31 @@ interface Envelope<T extends string> {
   /** Starts at one per connection and Remi session. */
   readonly seq: number;
 }
+export type ComposerModelSelectionMode = 'relay' | 'thread' | 'message';
+
+export interface ComposerModelSelection {
+  readonly model: string;
+  readonly effort?: string;
+}
+
+const modelSelection: Guard = (value) => {
+  const fields = choiceRecord(value);
+  return (
+    fields !== undefined &&
+    exact(fields, {
+      model: isSessionChoiceText,
+      ...(Object.hasOwn(fields, 'effort') && { effort: isSessionChoiceEffort }),
+    })
+  );
+};
+
 export interface ComposerSubmitRequest extends Envelope<'composer_submit_request'> {
   readonly binding: ComposerBinding;
   /** May be blank only with attachments. */
   readonly content: string;
   /** Artifact ids from `image_upload_result`, 1 to 4, all different. */
   readonly attachments?: readonly string[];
+  readonly modelSelection?: ComposerModelSelection;
 }
 export type ComposerSubmitOutcome =
   | {
@@ -85,6 +105,7 @@ export type ComposerSubmitOutcome =
       /** `queued` is provisional: one later result with the same `requestId` and `seq` settles it. */
       readonly delivery: ComposerDelivery;
       readonly turnId?: string;
+      readonly observedModelSelection?: ComposerModelSelection;
     }
   | { readonly outcome: 'refused'; readonly code: ComposerRefusalCode }
   | { readonly outcome: 'uncertain'; readonly code: ComposerUncertainCode };
@@ -170,6 +191,7 @@ function validated(value: unknown): ComposerMessage | null {
       ...envelope,
       binding,
       ...(withAttachments && { attachments }),
+      ...(has('modelSelection') && { modelSelection }),
       content: (v) => validComposerText(v, withAttachments),
     })
       ? (object as unknown as ComposerSubmitRequest)
@@ -182,7 +204,14 @@ function validated(value: unknown): ComposerMessage | null {
     requestId: uuid4,
     outcome: oneOf(['accepted', 'refused', 'uncertain']),
     ...(outcome === 'accepted'
-      ? { delivery: oneOf(COMPOSER_DELIVERIES), ...(has('turnId') && { turnId: opaqueId }) }
+      ? {
+          delivery: oneOf(COMPOSER_DELIVERIES),
+          ...(has('turnId') && { turnId: opaqueId }),
+          ...(object['delivery'] === 'started' &&
+            has('observedModelSelection') && {
+              observedModelSelection: modelSelection,
+            }),
+        }
       : { code: oneOf(outcome === 'refused' ? COMPOSER_REFUSAL_CODES : COMPOSER_UNCERTAIN_CODES) }),
   };
   return exact(object, fields) ? (object as unknown as ComposerSubmitResult) : null;

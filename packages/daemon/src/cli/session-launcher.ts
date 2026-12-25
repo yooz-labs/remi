@@ -584,6 +584,8 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
               chatMode: sessionChatModeFor,
               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
               composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+              composerModelSelection: (connId, sid) =>
+                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
               terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
               subagentBoard: subagentBoardFor,
             },

@@ -22,6 +22,7 @@ import type {
   CompactResultCode,
   CompactResultOutcome,
   ComposerClearOutcome,
+  ComposerModelSelection,
   ProtocolMessage,
   QuestionOption,
   TranscriptContentMessage,
@@ -224,6 +225,7 @@ export type InputOutcome =
       readonly outcome: 'accepted';
       readonly delivery: 'started' | 'steered' | 'pty_submitted';
       readonly turnId?: string;
+      readonly observedModelSelection?: ComposerModelSelection;
     }
   | { readonly outcome: 'refused'; readonly code: InputRefusal }
   | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' | 'partial_input' };
@@ -248,6 +250,7 @@ export interface HarnessInputDriver {
   readonly steers: boolean;
   /** Whether a message to this harness can carry staged images (D6). */
   readonly takesImages: boolean;
+  readonly modelSelectionMode?: 'message' | 'thread' | undefined;
   /** Replaced on runtime, link or main-conversation change; null while unavailable. */
   context(): object | null;
   readiness(): InputReadiness;
@@ -270,6 +273,7 @@ export interface HarnessInputDriver {
       readonly idleOnly?: boolean;
       /** Only for a driver that `takesImages`. The text may then be blank. */
       readonly attachments?: InputAttachments;
+      readonly modelSelection?: ComposerModelSelection;
     },
     admission: InputAdmission,
   ): Promise<InputOutcome>;

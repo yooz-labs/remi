@@ -309,7 +309,17 @@ export class ComposerSequence extends RequestSequence<
         const decoded = decodeComposerFrame(encodeComposerFrame(request));
         if (decoded?.type !== 'composer_submit_request')
           throw new Error('Invalid composer request');
-        const { type, id, timestamp, sessionId, seq, binding, content, attachments } = decoded;
+        const {
+          type,
+          id,
+          timestamp,
+          sessionId,
+          seq,
+          binding,
+          content,
+          attachments,
+          modelSelection,
+        } = decoded;
         return Object.freeze({
           type,
           id,
@@ -322,6 +332,12 @@ export class ComposerSequence extends RequestSequence<
           }),
           content,
           ...(attachments !== undefined && { attachments: Object.freeze([...attachments]) }),
+          ...(modelSelection !== undefined && {
+            modelSelection: Object.freeze({
+              model: modelSelection.model,
+              ...(modelSelection.effort !== undefined && { effort: modelSelection.effort }),
+            }),
+          }),
         });
       },
       result: composerResult,

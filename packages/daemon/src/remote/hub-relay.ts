@@ -11,9 +11,11 @@ import {
   type NativeAnswerMessage,
   type ProtocolMessage,
   type RelayDeviceRevokeResponseMessage,
+  SESSION_CONTROLS_CAPABILITY,
   type SessionListRequestMessage,
   type SessionListResponseMessage,
   type TerminalReadRequest,
+  UNIFIED_COMPOSER_CAPABILITY,
   type UUID,
   type UnlockedIdentity,
   createAgentOutput,
@@ -95,6 +97,7 @@ interface StrictIngress {
   readonly sessionId: string;
   /** An image upload, which also needs the device's own hello to the machine. */
   readonly image: boolean;
+  readonly modelSelection?: boolean;
   /** What the device gets when the frame never left the hub. */
   readonly unavailable: () => ProtocolMessage;
 }
@@ -118,6 +121,7 @@ function strictIngress(bytes: Uint8Array): StrictIngress | 'invalid' | null {
       requestId: request.id,
       sessionId: request.sessionId,
       image: false,
+      modelSelection: request.modelSelection !== undefined,
       unavailable: () => composerResult(request, { outcome: 'refused', code: 'unavailable' }),
     };
   }
@@ -222,6 +226,7 @@ type Peer = {
   terminal?: RelayTerminalView;
   terminalAdvertised?: boolean;
   terminalRoutingAck?: ProtocolMessage & { type: 'hello_ack' };
+  modelSelectionAdvertised?: boolean;
   media?: RelayMediaLane;
   mediaAdvertised?: boolean;
   key?: string;
@@ -1300,10 +1305,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private async routeStrict(peer: Peer, frame: StrictIngress, original: string): Promise<void> {
     if (!this.live(peer) || peer.scope !== 'full') throw new Error('RELAY_REVOKED');
     try {
-      if (!peer.proxy) throw new Error('CHILD_UNAVAILABLE');
+      if (!peer.proxy || (frame.modelSelection && !peer.modelSelectionAdvertised))
+        throw new Error('CHILD_UNAVAILABLE');
       // That hello says whether this is a native caller, so no image goes ahead of it.
       if (frame.image && peer.connection?.isConnected !== true) throw new Error('RELAY_NO_HELLO');
-      await peer.proxy.sendOriginal(frame.sessionId, original, { image: frame.image });
+      await peer.proxy.sendOriginal(frame.sessionId, original, {
+        image: frame.image,
+        modelSelection: frame.modelSelection === true,
+      });
     } catch {
       // sendOriginal consumes ownership before ws.send. A send throw retires that owner
       // and synchronously cancels this peer via install's failed callback. Only a still-current
@@ -1949,8 +1958,16 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       (peer.historyOverflow || peer.historyFailed.has(message.sessionId))
     )
       return false;
+    // This hub's strict ingress decodes the extended composer request and forwards its original bytes.
+    const advertised =
+      message.type === 'hello_ack' &&
+      message.sessionId === null &&
+      peer.scope === 'full' &&
+      hubSupport(message, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY]).supported
+        ? { ...message, composerModelSelection: 'relay' as const }
+        : message;
     const visible = forSessionControlsClient(
-      message,
+      advertised,
       peer.connection?.connectionClientCapabilities ?? [],
     );
     if (!visible) return false;
@@ -1960,6 +1977,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS)
       return this.refuseSemantic(peer, message, 'SEND_QUEUE_FULL');
     if (message.type === 'hello_ack' && message.sessionId === null && peer.scope === 'full') {
+      peer.modelSelectionAdvertised =
+        visible.type === 'hello_ack' && visible.composerModelSelection === 'relay';
       peer.terminalAdvertised = hubSupport(message, ['terminal_view_relay']).supported;
       peer.terminalRoutingAck = message;
       peer.mediaAdvertised = hubSupport(message, [CHAT_MEDIA_CAPABILITY]).supported;

@@ -9,7 +9,7 @@
  * composer send, and the driver counts its Enter as a turn that has begun.
  */
 
-import type { ComposerClearOutcome } from '@remi/shared';
+import type { ComposerClearOutcome, ComposerModelSelection } from '@remi/shared';
 import type {
   HarnessInputDriver,
   HarnessSession,
@@ -37,6 +37,7 @@ export interface ComposerSend {
   readonly admission: InputAdmission;
   /** Staged images, reserved for this send. The caller releases them after a refusal. */
   readonly attachments?: InputAttachments;
+  readonly modelSelection?: ComposerModelSelection;
   /** Refuse an id that is waiting or among the last finished ones, as a replay. */
   readonly refuseKnownId?: boolean;
 }
@@ -79,6 +80,10 @@ export class SessionComposer {
     return this.driver?.context() ?? null;
   }
 
+  get modelSelectionMode() {
+    return this.driver?.modelSelectionMode;
+  }
+
   get canClear(): boolean {
     return this.driver?.clear !== undefined;
   }
@@ -99,7 +104,10 @@ export class SessionComposer {
 
   async send(request: ComposerSend): Promise<InputOutcome | QueuedSend> {
     // Captured before any wait, so a later change of the caller's object changes nothing.
-    const send = { ...request };
+    const send = {
+      ...request,
+      ...(request.modelSelection && { modelSelection: { ...request.modelSelection } }),
+    };
     if (
       send.refuseKnownId === true &&
       (this.openIds.has(send.id) || this.settledIds.includes(send.id))
@@ -121,6 +129,10 @@ export class SessionComposer {
     const { driver } = this;
     if (driver === undefined) return refused('unavailable');
     if (send.attachments !== undefined && !driver.takesImages) return refused('unsupported');
+    const selected = send.modelSelection !== undefined;
+    if (selected && (!driver.modelSelectionMode || send.attachments)) return refused('unsupported');
+    if (selected && (this.running !== null || this.queue.size > 0 || driver.turn?.() !== 'idle'))
+      return refused('busy');
     // A steering driver takes no second send while one is on its way, and its clients know that answer.
     if (driver.steers && this.running !== null) return refused('busy');
     return this.exclusive(async () => {
@@ -128,10 +140,14 @@ export class SessionComposer {
       if (lost !== null) return refused(lost);
       const readiness = driver.readiness();
       if (readiness !== 'ready' && readiness !== 'busy') return refused(readiness);
-      if (this.mayQueue(driver) && (this.queue.size > 0 || driver.turn?.() === 'running')) {
+      if (
+        !selected &&
+        this.mayQueue(driver) &&
+        (this.queue.size > 0 || driver.turn?.() === 'running')
+      ) {
         return this.queue.add(send, Buffer.byteLength(send.text)) ?? refused('queue_full');
       }
-      return readiness === 'busy' ? refused('busy') : this.write(send, false, () => false);
+      return readiness === 'busy' ? refused('busy') : this.write(send, selected, () => false);
     });
   }
 
@@ -178,6 +194,7 @@ export class SessionComposer {
           text: send.text,
           ...(send.conversationId !== undefined && { conversationId: send.conversationId }),
           ...(idleOnly && { idleOnly }),
+          ...(send.modelSelection && { modelSelection: send.modelSelection }),
           ...(send.attachments !== undefined && { attachments: send.attachments }),
         },
         admission,

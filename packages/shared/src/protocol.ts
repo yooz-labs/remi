@@ -22,6 +22,7 @@ import {
 import {
   type ComposerClearRequest,
   type ComposerClearResult,
+  type ComposerModelSelectionMode,
   type ComposerSubmitRequest,
   type ComposerSubmitResult,
   type ComposerSupport,
@@ -669,6 +670,7 @@ export interface HelloAckMessage {
    * that names a session; absent on a session-less ack and from an older daemon.
    */
   readonly composer?: ComposerSupport | undefined;
+  readonly composerModelSelection?: ComposerModelSelectionMode | undefined;
   /**
    * Why the ack's session shows no terminal to anyone (T1b), so a person learns what to do about it
    * from an app. A closed list; a client reads a name that it does not know as absent. It says
@@ -2844,6 +2846,7 @@ export interface CreateHelloAckOptions {
   chatMode?: SessionChatMode | undefined;
   /** See {@link HelloAckMessage.composer}; ignored on a session-less ack. */
   composer?: ComposerSupport | undefined;
+  composerModelSelection?: ComposerModelSelectionMode | undefined;
   /** See {@link HelloAckMessage.terminalUnavailable}; ignored on a session-less ack. */
   terminalUnavailable?: TerminalUnavailable | undefined;
   /** The ack's session's visible delegating parent (M2); omitted when none or hidden. */
@@ -2901,6 +2904,9 @@ export function createHelloAck(
     ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
     ...(sessionId !== null && options.controls !== undefined && { controls: options.controls }),
     ...(sessionId !== null && options.composer !== undefined && { composer: options.composer }),
+    ...(options.composerModelSelection !== undefined && {
+      composerModelSelection: options.composerModelSelection,
+    }),
     ...(sessionId !== null &&
       options.terminalUnavailable !== undefined && {
         terminalUnavailable: options.terminalUnavailable,
@@ -4624,8 +4630,11 @@ export function forSessionControlsClient(
     const { code: _code, ...rest } = message;
     return rest;
   }
-  if (message.type === 'hello_ack' && message.controls !== undefined) {
-    const { controls: _controls, ...rest } = message;
+  if (
+    message.type === 'hello_ack' &&
+    (message.controls !== undefined || message.composerModelSelection !== undefined)
+  ) {
+    const { controls: _controls, composerModelSelection: _selection, ...rest } = message;
     return rest;
   }
   if (
