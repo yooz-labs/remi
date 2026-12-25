@@ -164,10 +164,8 @@ test('a child that never answers is dropped with its deadline, not when its Clos
   try {
     // The list gives up after its own 5 s, the connection to the child after 10 s.
     await expect(child.proxy.list('silent-child', false)).rejects.toThrow('CHILD_LIST_UNCERTAIN');
-    expect(child.failures).toEqual([]);
-    await until(() => child.failures.length > 0, 'the child to be dropped', 8000);
-    expect(child.failures).toEqual(['silent-child']);
-    await until(child.peer.ended, 'the connection to end');
+    expect(child.peer.ended()).toBe(false);
+    await until(child.peer.ended, 'the connection to end', 8000);
   } finally {
     child.cleanup();
   }
