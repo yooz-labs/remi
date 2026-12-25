@@ -23,7 +23,9 @@ import {
   Wrench,
 } from 'lucide-react';
 import { type ReactNode, useRef, useState } from 'react';
+import type { ChatMediaView } from '@/lib/chat-media-store';
 import { ChatMessage, InlineMarkdown } from './ChatMessage';
+import { ChatMediaStrip, HistoryImageLine } from './ChatMediaStrip';
 import {
   ImageViewer,
   MessageImageLine,
@@ -49,6 +51,11 @@ interface MessageBubbleProps {
   readonly takesImages?: boolean;
   /** The images that this page sent. Without them a message says how many it had. */
   readonly sentImages?: SentImagesProps | undefined;
+  /** The person's own history images matched strictly by entryUuid (ADR 0054). */
+  readonly historyImages?: readonly ChatMediaView[] | undefined;
+  readonly historyImagesView?: 'previews' | 'line' | undefined;
+  readonly onHistoryImageVisible?: ((ref: string, visible: boolean) => void) | undefined;
+  readonly onHistoryImageLoad?: ((ref: string) => void) | undefined;
   readonly viewMode?: ViewMode;
 }
 
@@ -291,6 +298,10 @@ export function MessageBubble({
   onPutBackMessage,
   takesImages = false,
   sentImages,
+  historyImages,
+  historyImagesView,
+  onHistoryImageVisible,
+  onHistoryImageLoad,
   viewMode = 'compact',
 }: MessageBubbleProps) {
   const isUser = message.sender === 'user';
@@ -342,8 +353,12 @@ export function MessageBubble({
   const imageCount = isUser ? (message.imageCount ?? 0) : 0;
   const images = (imageCount > 0 && sentImages?.all.get(message.id)) || [];
   const kept = images.filter(({ phase }) => phase !== 'lost').length;
+  const useHistory = isUser && kept === 0 && (historyImages?.length ?? 0) > 0;
+  const effectiveHistoryView = historyImagesView ?? sentImages?.view ?? 'previews';
   const asLine = kept > 0 && sentImages?.view === 'line';
   const asPreviews = kept > 0 && !asLine;
+  const historyAsLine = useHistory && effectiveHistoryView === 'line';
+  const historyAsPreviews = useHistory && !historyAsLine;
   const imageProps = {
     images,
     total: imageCount,
@@ -352,15 +367,20 @@ export function MessageBubble({
   };
   const imageNote = asLine ? (
     <MessageImageLine {...imageProps} />
-  ) : (
-    imageCount > (asPreviews ? kept : 0) && (
-      <p className="mt-1 text-xs opacity-80">{imageCountText(imageCount)}</p>
-    )
-  );
+  ) : historyAsLine && historyImages && onHistoryImageLoad ? (
+    <HistoryImageLine
+      items={historyImages}
+      labelPrefix="Your image"
+      inBubble
+      onLoad={onHistoryImageLoad}
+    />
+  ) : !useHistory && imageCount > (asPreviews ? kept : 0) ? (
+    <p className="mt-1 text-xs opacity-80">{imageCountText(imageCount)}</p>
+  ) : null;
 
   // Only images: the time and the status stand under them, and there is no empty bubble.
   const bare =
-    asPreviews &&
+    (asPreviews || historyAsPreviews) &&
     !imageNote &&
     !message.content &&
     !hasBullets &&
@@ -372,13 +392,24 @@ export function MessageBubble({
       ref={rowRef}
       data-message-row
       // Where the focus goes when the button that opened an image is gone.
-      tabIndex={imageCount > 0 ? -1 : undefined}
+      tabIndex={imageCount > 0 || useHistory ? -1 : undefined}
       className={clsx(
         'flex w-full animate-[slide-up] flex-col gap-1.5 rounded-lg',
         isUser ? 'items-end' : 'items-start',
       )}
     >
       {asPreviews && <MessageImages {...imageProps} />}
+      {historyAsPreviews && historyImages && onHistoryImageVisible && onHistoryImageLoad && (
+        <ChatMediaStrip
+          items={historyImages}
+          mode="previews"
+          align="end"
+          labelPrefix="Your image"
+          groupLabel={historyImages.length === 1 ? 'Image in your message' : 'Images in your message'}
+          onVisible={onHistoryImageVisible}
+          onLoad={onHistoryImageLoad}
+        />
+      )}
       {opened && (
         <ImageViewer
           images={images}

@@ -116,6 +116,10 @@ function App() {
     composerImages,
     sentImages,
     loadSentImages,
+    chatMedia,
+    setChatMediaVisible,
+    loadChatMedia,
+    loadOlderChatMedia,
     canAddComposerImage,
     addComposerImage,
     removeComposerImage,
@@ -357,6 +361,15 @@ function App() {
       delegation={activeDelegation}
       showTimestamps={settings.showTimestamps}
       sentImages={{ view: settings.imagesInChat, all: sentImages, onLoad: loadSentImages }}
+      chatMedia={{
+        view: settings.imagesInChat,
+        session: chatMedia.get(activeSession.id),
+        onVisible: (ref, visible) => setChatMediaVisible(activeSession.id, ref, visible),
+        onLoad: (ref) => loadChatMedia(activeSession.id, ref),
+        onLoadOlder: () => {
+          loadOlderChatMedia(activeSession.id);
+        },
+      }}
       browserLinks={{
         state:
           activeConnection?.mode === 'relay'
