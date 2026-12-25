@@ -803,6 +803,7 @@ struct PhoneLiveRootView: View {
                     )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
+                    controls: store.sessionControls(machineID: machine.id, sessionID: session.sessionId),
                     usage: store.sessionUsageSignal(machineID: machine.id, session: session),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,

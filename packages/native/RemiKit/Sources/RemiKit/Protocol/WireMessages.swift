@@ -135,6 +135,9 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// The attached session's visible profile (#1749); absent for the default or a hidden one.
     /// It grants nothing: the capability comes from `capabilities` alone.
     public let profile: SessionProfileRef?
+    /// Configured model and effort reported by the attached session (ADR 0056). Nil when absent,
+    /// unreadable, or on a sessionless ack.
+    public let controls: SessionControls?
 
     /// The explicit wire chat mode when known, else the legacy fallback from harness and flag.
     public var effectiveChatMode: SessionChatMode {
@@ -146,7 +149,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode, composer
         case terminalUnavailable
         case parentSessionId, humanActive, transcriptPath, isResume, replayCount, nextBulletId
-        case attachState, daemonVersion, machine, profile
+        case attachState, daemonVersion, machine, profile, controls
     }
 
     public init(from decoder: Decoder) throws {
@@ -178,6 +181,8 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         daemonVersion = try values.decodeIfPresent(String.self, forKey: .daemonVersion)
         machine = try values.decodeIfPresent(MachineDescriptor.self, forKey: .machine)
         profile = try values.decodeIfPresent(SessionProfileRef.self, forKey: .profile)
+        let decodedControls = (try? values.decodeIfPresent(SessionControls.self, forKey: .controls)) ?? nil
+        controls = (sessionId?.isEmpty == false) ? decodedControls : nil
     }
 }
 
@@ -465,6 +470,9 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
     /// An explicit profile choice (#1749); sent only to a route that lists `session_profiles`.
     /// Absent on a legacy create, so an older daemon sees the frame it always did.
     public let profile: String?
+    /// Explicit model and effort choices (ADR 0056); sent only to a route that lists `session_controls`.
+    public let model: String?
+    public let effort: String?
 
     public init(
         id: String,
@@ -473,7 +481,9 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         harness: String? = nil,
         args: [String]? = nil,
         workspace: WorkspaceRequest? = nil,
-        profile: String? = nil
+        profile: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -482,6 +492,8 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         self.args = args
         self.workspace = workspace
         self.profile = profile
+        self.model = model
+        self.effort = effort
     }
 }
 
@@ -561,6 +573,8 @@ public struct CreateSessionResponseMessage: Decodable, Sendable, Equatable {
     public let sessionId: String?
     public let port: Int?
     public let error: String?
+    /// Wire refusal code (for example `CHOICE_UNAVAILABLE`, ADR 0056).
+    public let code: String?
     public let errorCode: String?
     public let notice: String?
     /// The created session's visible profile (#1749).
@@ -576,6 +590,8 @@ public struct ResumeSessionResponseMessage: Decodable, Sendable, Equatable {
     public let sessionId: String?
     public let port: Int?
     public let error: String?
+    /// Wire refusal code (for example `CHOICE_UNAVAILABLE`, ADR 0056).
+    public let code: String?
     public let errorCode: String?
 }
 

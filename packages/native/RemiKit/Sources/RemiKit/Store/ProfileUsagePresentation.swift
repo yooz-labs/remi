@@ -195,6 +195,43 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
 
 }
 
+/// Compact one-line usage brief for the new-session form's Profile row and Profile picker.
+public struct ProfileUsageBrief: Sendable, Equatable {
+    public let summary: String
+    public let pickerDetail: String
+    public let checkedAge: String
+    public let fraction: Double?
+    public let isAtWarningThreshold: Bool
+
+    public init?(row: ProfileUsageRow, harness: String, now: Date, timeZone: TimeZone = .current) {
+        guard row.billing.known != .apiKey else { return nil }
+        guard let window = row.windows.first(where: { candidate in
+            candidate.source.name.map { WireGuards.same($0, harness) } == true
+                && candidate.usedPercent != nil
+                && (candidate.resetDate.map { $0 > now } ?? true)
+        }), let used = window.usedPercent, (0...100).contains(used) else {
+            return nil
+        }
+        let rounded = Int(used)
+        let percentText = rounded == 0 && used > 0 ? "Under 1%" : "\(rounded)%"
+        switch window.lengthMinutes {
+        case 300: summary = "\(percentText) of the 5-hour limit used"
+        case 10_080: summary = "\(percentText) of the weekly limit used"
+        case let minutes? where minutes > 0: summary = "\(percentText) of the \(minutes)-minute limit used"
+        default: summary = "\(percentText) used"
+        }
+        if let resetDate = window.resetDate {
+            let reset = ProfileUsageCopy.resetTime(resetDate, now: now, timeZone: timeZone)
+            pickerDetail = "\(summary) · resets \(reset.text)"
+        } else {
+            pickerDetail = summary
+        }
+        checkedAge = "Checked \(ProfileUsageCopy.ago(now.timeIntervalSince(window.observationDate)))"
+        fraction = used / 100
+        isAtWarningThreshold = rounded >= row.thresholds.warn
+    }
+}
+
 enum ProfileUsageCopy {
     static let sources: [String: (full: String, short: String, refresh: String, noSession: String, blocks: Bool)] = [
         "claude": ("Reported by Claude Code's status line", "Claude Code status line",

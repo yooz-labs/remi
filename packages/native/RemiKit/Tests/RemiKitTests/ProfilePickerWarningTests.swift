@@ -307,11 +307,8 @@ struct ProfilePickerWarningTests {
 
         for look in ProfilePictures.Look.allCases {
             let surface = ProfileRenderSurface(
-                VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
-                    RemiNewSessionProfileRows(draft: draft)
-                }
-                .padding(RemiTheme.Spacing.m),
-                width: ProfilePictures.Width.phone.points,
+                RemiNewSessionSheet(draft: draft, onCreate: { _, _, _, _, _ in }, onDismiss: {}),
+                width: ProfilePictures.Width.mac.points,
                 colorScheme: look.colorScheme
             )
             defer { surface.close() }

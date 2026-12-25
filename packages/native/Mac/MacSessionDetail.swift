@@ -913,6 +913,8 @@ private struct MacSessionToolbarHeader: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            RemiSessionModelHeader(controls: session.controls)
+                .foregroundStyle(.secondary)
         }
         .layoutPriority(1)
     }

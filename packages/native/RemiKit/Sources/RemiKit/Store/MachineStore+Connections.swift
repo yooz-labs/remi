@@ -250,6 +250,7 @@ extension MachineStore {
         routeBySession = routeBySession.filter { !retiredSet.contains($0.value) }
         transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
         for route in retired {
+            profileAdmissions[route] = nil
             loseChatMediaTransport(route)
             helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
@@ -391,6 +392,7 @@ extension MachineStore {
         for task in resolvedQuestionRemovalTasks.values { task.cancel() }
         resolvedQuestionRemovalTasks.removeAll()
         recentlyResolvedQuestions.removeAll()
+        firstSessionHelloControlsBySession.removeAll()
         profileAdmissions.removeAll()
         failAccountProfileRequests { _ in true }
         return (activeConnections, pairingCancellation)
@@ -908,6 +910,7 @@ extension MachineStore {
         let routeSet = Set(routes)
         retireTerminalViews(on: routeSet)
         for route in routes {
+            profileAdmissions[route] = nil
             helloAcksByEndpoint[route] = nil
             machines[machineIndex].sessionActivity = machines[machineIndex].sessionActivity.filter { $0.value.origin != route }
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
@@ -929,6 +932,11 @@ extension MachineStore {
         let current = machines[machineIndex].endpoint
         let selected = connectedRoutes.contains(current) && current.connectionLayer == first.connectionLayer
             ? current : first
+        if selected.id != current.id {
+            // Switching active routes synchronously revokes any admission bound to the old route
+            // before any queued write on that old socket can seal or write.
+            profileAdmissions[current] = nil
+        }
         machines[machineIndex].activate(selected)
         if machines[machineIndex].routes.contains(where: { $0.id == selected.id }) {
             machines[machineIndex].lastHealthyRouteID = selected.id
@@ -937,6 +945,7 @@ extension MachineStore {
         // Once direct is authenticated, retire the relay generation before closing it;
         // late relay events therefore cannot duplicate state or operations.
         for relay in machines[machineIndex].routes where relay.relayPin != nil {
+            profileAdmissions[relay] = nil
             helloAcksByEndpoint[relay] = nil
             terminalConnectionLost(relay)
             connectedRoutes.remove(relay)

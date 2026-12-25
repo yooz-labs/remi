@@ -63,6 +63,7 @@ The web client and the Mac, iPhone and iPad apps offer it.
 `session_profiles_request` accepts an optional `directory`. The response has `requestId`, `profiles` (id, label and harnesses), optional `default` (id and source), and optional `refused` (`directory_invalid` or `profiles_invalid`). `create_session_request.profile` chooses a profile. A visible configured session can carry `{id, label, state?}` as `profile` on `hello_ack`, `create_session_response`, and session list entries; those additive fields are sent without a capability check. An absent profile denotes the built-in default or an older daemon; clients check the capability to distinguish them. The `removed` state remains reserved but this build does not emit it.
 
 The web advertises `session_controls` in its hello, requests choices for the selected profile and agent in the new-session form, and shows the latest reported controls in the session header.
+The iPhone, iPad and Mac apps advertise `session_controls` in their hello, offer the two-group new-session form with per-pair model and effort choices, and show reported controls (or "Model not reported") in session details only.
 
 ## The decision object (#1235, ADR 0038)
 
