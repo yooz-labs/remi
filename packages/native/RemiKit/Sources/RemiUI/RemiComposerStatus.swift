@@ -134,18 +134,33 @@ struct RemiComposerClearNotice: View {
             .accessibilityFocused($accessibilityFocus, equals: .keep)
     }
 
+    @ViewBuilder
     private func clearButton(_ title: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
-        Button(role: role, action: action) {
+        let button = Button(role: role, action: action) {
             Text(title)
                 .foregroundStyle(role == .destructive ? RemiTheme.Color.failure : .primary)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: minimumButtonHeight, minHeight: minimumButtonHeight)
         }
-        .buttonStyle(.bordered)
-        #if os(macOS)
-        .controlSize(minimumButtonHeight == nil ? .small : .regular)
-        #endif
-        .contentShape(.rect)
+        if let minimumButtonHeight {
+            button.buttonStyle(RemiSmallTouchButtonStyle(minimumSize: minimumButtonHeight))
+        } else {
+            button.buttonStyle(.bordered).controlSize(.small)
+        }
+    }
+}
+
+/// A small capsule to look at with a full touch target around it: `.bordered` would grow with the target.
+private struct RemiSmallTouchButtonStyle: ButtonStyle {
+    let minimumSize: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, RemiTheme.Spacing.s)
+            .padding(.vertical, RemiTheme.Spacing.xs)
+            .background(.quaternary, in: .capsule)
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .frame(minWidth: minimumSize, minHeight: minimumSize)
+            .contentShape(.rect)
     }
 }
 
