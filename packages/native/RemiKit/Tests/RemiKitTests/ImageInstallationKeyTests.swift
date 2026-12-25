@@ -37,9 +37,9 @@ private final class BlockingImageCopy: @unchecked Sendable {
     var didFail: Bool { lock.lock(); defer { lock.unlock() }; return failed }
 }
 
-/// Real OS Keychain on macOS (preserving Data Protection group/accessibility metadata across
-/// the unsigned legacy keychain redirect); exact-semantics isolated store on iOS Simulator where
-/// standalone SwiftPM `xctest` bundles run without host-app `keychain-access-groups` entitlements.
+/// A Keychain in memory with the semantics that the stores rely on. An unsigned test bundle has no
+/// access group, on iOS or on macOS, and on macOS its items would land in the login keychain of the
+/// person at the Mac. `MacKeychainMigrationTests` and `NativeIdentityMigrationTests` cover the real one.
 final class TestImageKeychainBackend: @unchecked Sendable {
     private struct StoredMeta {
         var accessGroup: String?
@@ -47,9 +47,7 @@ final class TestImageKeychainBackend: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var metadata: [String: StoredMeta] = [:]
-    #if os(iOS)
     private var storage: [String: Data] = [:]
-    #endif
 
     private func slot(_ query: CFDictionary) -> String {
         let dict = query as NSDictionary
@@ -63,7 +61,6 @@ final class TestImageKeychainBackend: @unchecked Sendable {
     }
 
     func redirectedOperations(onAdd: ((CFDictionary) -> Void)? = nil) -> NativeKeychainOperations {
-        #if os(iOS)
         NativeKeychainOperations(
             copyMatching: { [self] query, result in
                 lock.lock(); defer { lock.unlock() }
@@ -72,12 +69,14 @@ final class TestImageKeychainBackend: @unchecked Sendable {
                 guard let data = storage[key] else { return errSecItemNotFound }
                 let meta = metadata[key]
                 let wantsAttrs = (dict[kSecReturnAttributes as String] as? Bool) == true
+                // Like the system: only what the query asks for.
+                let wantsData = (dict[kSecReturnData as String] as? Bool) == true
                 if wantsAttrs {
-                    var out: [String: Any] = [kSecValueData as String: data]
+                    var out: [String: Any] = wantsData ? [kSecValueData as String: data] : [:]
                     if let g = meta?.accessGroup { out[kSecAttrAccessGroup as String] = g }
                     if let acc = meta?.accessible { out[kSecAttrAccessible as String] = acc }
                     result?.pointee = out as CFDictionary
-                } else {
+                } else if wantsData {
                     result?.pointee = data as CFData
                 }
                 return errSecSuccess
@@ -113,61 +112,6 @@ final class TestImageKeychainBackend: @unchecked Sendable {
                 return errSecSuccess
             }
         )
-        #else
-        let system = NativeKeychainOperations.system
-        func strip(_ input: CFDictionary) -> CFDictionary {
-            var values = input as! [String: Any]
-            values.removeValue(forKey: kSecAttrAccessGroup as String)
-            values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
-            return values as CFDictionary
-        }
-        return NativeKeychainOperations(
-            copyMatching: { [self] query, result in
-                let dict = query as NSDictionary
-                let key = slot(query)
-                let wantsAttrs = (dict[kSecReturnAttributes as String] as? Bool) == true
-                var raw: CFTypeRef?
-                let status = system.copyMatching(strip(query), &raw)
-                guard status == errSecSuccess else { return status }
-                if wantsAttrs, var out = raw as? [String: Any] {
-                    lock.lock()
-                    let meta = metadata[key]
-                    lock.unlock()
-                    if let g = meta?.accessGroup { out[kSecAttrAccessGroup as String] = g }
-                    if let acc = meta?.accessible { out[kSecAttrAccessible as String] = acc }
-                    result?.pointee = out as CFDictionary
-                } else {
-                    result?.pointee = raw
-                }
-                return errSecSuccess
-            },
-            add: { [self] query, out in
-                onAdd?(query)
-                let dict = query as NSDictionary
-                let key = slot(query)
-                let status = system.add(strip(query), out)
-                if status == errSecSuccess {
-                    lock.lock()
-                    metadata[key] = StoredMeta(
-                        accessGroup: dict[kSecAttrAccessGroup as String] as? String,
-                        accessible: dict[kSecAttrAccessible as String] as? String
-                    )
-                    lock.unlock()
-                }
-                return status
-            },
-            update: { [self] query, attributes in
-                let key = slot(query)
-                let status = system.update(strip(query), attributes)
-                if status == errSecSuccess, let acc = (attributes as NSDictionary)[kSecAttrAccessible as String] as? String {
-                    lock.lock()
-                    metadata[key]?.accessible = acc
-                    lock.unlock()
-                }
-                return status
-            }
-        )
-        #endif
     }
 
     @discardableResult
@@ -183,14 +127,9 @@ final class TestImageKeychainBackend: @unchecked Sendable {
     func delete(_ query: [String: Any]) -> OSStatus {
         lock.lock()
         metadata.removeValue(forKey: slot(query as CFDictionary))
-        #if os(iOS)
         let removed = storage.removeValue(forKey: slot(query as CFDictionary)) != nil
         lock.unlock()
         return removed ? errSecSuccess : errSecItemNotFound
-        #else
-        lock.unlock()
-        return SecItemDelete(query as CFDictionary)
-        #endif
     }
 }
 

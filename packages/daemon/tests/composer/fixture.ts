@@ -65,6 +65,8 @@ const PASTE_ON = '\x1b[?2004h';
 const INERT = [
   '#!/bin/sh',
   'd="$INERT_DIR"',
+  // As under the Swift tests: a closed terminal ends nothing, so the fixture has to.
+  "trap '' HUP",
   'exec 3<&0',
   'stty raw -echo <&3',
   `printf '%s' "$${AGY_INSTANCE_ID_ENV}" > "$d/instance"`,
@@ -171,10 +173,25 @@ export interface Transcript {
   readonly watchers: Map<UUID, TranscriptWatcher>;
 }
 
+/**
+ * End the `cat` of a program that ended by itself. It waits for a writer, so nothing else ends it:
+ * without this each session left one behind, thousands of them on one Mac.
+ */
+function letGo(pipe: string): void {
+  try {
+    fs.closeSync(fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+  } catch (error) {
+    // Nobody waits, or the launch failed before the FIFO was made.
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== 'ENXIO' && code !== 'ENOENT') throw error;
+  }
+}
+
 export class Fixtures {
   private readonly root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-composer-')));
   private readonly cleanups: Array<() => unknown> = [];
   private readonly sessions: HarnessSession[] = [];
+  private readonly pipes: string[] = [];
   private readonly env = { PATH: process.env['PATH'], INERT_DIR: process.env['INERT_DIR'] };
   private count = 0;
 
@@ -184,11 +201,14 @@ export class Fixtures {
 
   async close(): Promise<void> {
     for (const session of this.sessions) {
-      if (session.pty.isRunning) session.pty.signal('SIGKILL');
+      // The program leads a group of its own, with the `cat` that it may have started just now.
+      const pid = session.pty.childPid;
+      if (session.pty.isRunning && pid) process.kill(-pid, 'SIGKILL');
       session.dispose();
     }
     for (const cleanup of this.cleanups) await cleanup();
     await until(() => this.sessions.every((s) => !s.pty.isRunning), 'the programs to exit');
+    for (const pipe of this.pipes) letGo(pipe);
     for (const [key, value] of Object.entries(this.env)) {
       if (value === undefined) Reflect.deleteProperty(process.env, key);
       else process.env[key] = value;
@@ -243,7 +263,9 @@ export class Fixtures {
       program = INERT.replace('cat <&3 >> "$d/input" &', `"$d/bun" "$d/box.ts" "$d" ${name} <&3 &`);
     }
     fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
-    Bun.spawnSync(['/usr/bin/mkfifo', path.join(inert, 'print')]);
+    const pipe = path.join(inert, 'print');
+    Bun.spawnSync(['/usr/bin/mkfifo', pipe]);
+    this.pipes.push(pipe);
     process.env['PATH'] = `${bin}:/usr/bin:/bin`;
     process.env['INERT_DIR'] = inert;
 

@@ -17,24 +17,16 @@ private actor ImageBeginObservations {
 private struct PreparedTransferFixture: @unchecked Sendable {
     let parent: URL
     let selected: URL
-    let service: String
-    let account: String
     let installation: ImageInstallationOwner
     let id: UUID
     let copyByteCount: Int
     let copyDigest: Data
 }
 
-/// The peer and all files/Keychain items are isolated synthetic fixtures. This exercises the
+/// The peer and all files are isolated synthetic fixtures. This exercises the
 /// actual composed owner and connection, not a production WSS qualification or real daemon.
 @Suite(.serialized) struct ImageTransferOwnerTests {
     private enum Failure: Error { case missingKey }
-
-    private static func keychainQuery(service: String, account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
 
     private static func prepareFixture(bytes: Data, machineKey: Data, sessionID: String,
                                        binding: AttachedBinding) async throws -> PreparedTransferFixture {
@@ -44,7 +36,6 @@ private struct PreparedTransferFixture: @unchecked Sendable {
                 let root = parent.appendingPathComponent("images")
                 let service = "live.yooz.remi.tests.image-begin.\(UUID().uuidString)"
                 let account = UUID().uuidString
-                let query = keychainQuery(service: service, account: account)
                 do {
                     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -74,10 +65,9 @@ private struct PreparedTransferFixture: @unchecked Sendable {
                         sessionID: sessionID, binding: binding, imageDigest: copy.digest)
                     try installation.journal.finishCopy(id, fingerprint: fingerprint)
                     continuation.resume(returning: PreparedTransferFixture(
-                        parent: parent, selected: selected, service: service, account: account,
+                        parent: parent, selected: selected,
                         installation: installation, id: id, copyByteCount: copy.byteCount, copyDigest: copy.digest))
                 } catch {
-                    _ = SecItemDelete(query as CFDictionary)
                     try? FileManager.default.removeItem(at: parent)
                     continuation.resume(throwing: error)
                 }
@@ -85,7 +75,7 @@ private struct PreparedTransferFixture: @unchecked Sendable {
         }
     }
 
-    private static func cleanupFixture(_ fixture: PreparedTransferFixture, abandon: Bool) async -> (status: OSStatus, error: (any Error)?) {
+    private static func cleanupFixture(_ fixture: PreparedTransferFixture, abandon: Bool) async -> (any Error)? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 var abandonError: (any Error)?
@@ -93,10 +83,8 @@ private struct PreparedTransferFixture: @unchecked Sendable {
                     do { try fixture.installation.snapshots.abandon(id: fixture.id, confirmed: true) }
                     catch { abandonError = error }
                 }
-                let query = keychainQuery(service: fixture.service, account: fixture.account)
-                let status = SecItemDelete(query as CFDictionary)
                 try? FileManager.default.removeItem(at: fixture.parent)
-                continuation.resume(returning: (status, abandonError))
+                continuation.resume(returning: abandonError)
             }
         }
     }
@@ -156,16 +144,13 @@ private struct PreparedTransferFixture: @unchecked Sendable {
             await connection?.stop()
             #expect(await peer.stop())
             if let prepared {
-                let result = await Self.cleanupFixture(prepared, abandon: false)
-                #expect(result.status == errSecSuccess || result.status == errSecItemNotFound)
+                _ = await Self.cleanupFixture(prepared, abandon: false)
             }
             throw error
         }
         #expect(await peer.stop())
         if let prepared {
-            let result = await Self.cleanupFixture(prepared, abandon: true)
-            #expect(result.status == errSecSuccess || result.status == errSecItemNotFound)
-            if let abandonError = result.error { throw abandonError }
+            if let abandonError = await Self.cleanupFixture(prepared, abandon: true) { throw abandonError }
         }
     }
 }
