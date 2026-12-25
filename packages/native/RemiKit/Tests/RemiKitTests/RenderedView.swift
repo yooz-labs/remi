@@ -113,6 +113,7 @@ import Testing
     func focusList() {
         final class List: NSView { override var acceptsFirstResponder: Bool { true } }
         let list = List(frame: NSRect(x: 0, y: host.isFlipped ? 0 : host.bounds.maxY - 20, width: 80, height: 20))
+        list.clipsToBounds = true  // else it counts as visible all over the window
         host.addSubview(list)
         #expect(window.makeFirstResponder(list))
         #expect(window.firstResponder === list, "\(String(describing: window.firstResponder))")
