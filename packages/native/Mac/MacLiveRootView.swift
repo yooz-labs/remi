@@ -13,6 +13,7 @@ struct MacLiveRootView: View {
     @SceneStorage("remi.mac.column-layout") private var columnLayoutStorage = ""
     @SceneStorage("remi.mac.drafts") private var draftsStorage = ""
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openSettings) private var openSettings
     @State private var draftBox = MacDraftBox()
     @State private var draftFlush: Task<Void, Never>?
     @State private var showingInbox = false
@@ -70,6 +71,10 @@ struct MacLiveRootView: View {
                 )
                     .tag(RemiMacSidebarSelection.machine(machine.id))
                     .contextMenu {
+                        Button("Profiles and Usage…", systemImage: "person.crop.rectangle.stack") {
+                            openProfiles(for: machine.id)
+                        }
+                        Divider()
                         PairedNotificationControls(state: store.pairedNotificationState(for: machine.endpoint),
                             busy: relayNotifications.enabling, connected: machine.status == .connected,
                             enable: { relayNotifications.enable(on: machine.endpoint) },
@@ -317,6 +322,7 @@ struct MacLiveRootView: View {
             // Secure (WSS) profiles live in their own file, read before any of them is dialed
             // and never written through the legacy store (#1641).
             store.reconcileSecureProfiles(from: .shared)
+            store.restoreProfileStatus(from: .shared)
             restoreColumnLayout()
             reconcileNavigation()
             await notificationPermission.refresh()
@@ -449,6 +455,11 @@ struct MacLiveRootView: View {
             guard let id else { return }
             sidebarSelection.wrappedValue = .machine(id)
             localDiscovery.openMachineID = nil
+        }
+        .onChange(of: MacProfilesNavigation.shared.requestedSession, initial: true) { _, session in
+            guard let session else { return }
+            MacProfilesNavigation.shared.requestedSession = nil
+            openFromBoard(session)
         }
         .sheet(isPresented: $showingAddMachine) {
             MacAddMachineSheet(
@@ -997,7 +1008,8 @@ struct MacLiveRootView: View {
                 : machine.endpoint.relayPin != nil ? .relay
                 : isLoopback(machine.endpoint.host) ? .local : .direct,
             sessionCount: machine.activeSessions.count,
-            openQuestionCount: machine.questions.count
+            openQuestionCount: machine.questions.count,
+            hasCurrentSessionList: machine.hasCurrentSessionList
         )
     }
 
@@ -1035,7 +1047,8 @@ struct MacLiveRootView: View {
             needsYouSessionCount: allSessions.count { $0.status == .needsYou },
             sessionListCount: showingInbox ? 0 : visibleSessions.count,
             reconnect: RemiMacCommandAvailability.Reconnect.resolve(recovery: selectedRecovery),
-            showsInbox: showingInbox || showingBoard
+            showsInbox: showingInbox || showingBoard,
+            hasSelectedMachine: selectedMachine != nil && !showingInbox
         )
     }
 
@@ -1056,6 +1069,9 @@ struct MacLiveRootView: View {
             previousNeedsYou: { jumpToNeedsYou(offset: -1) },
             moveMachine: { moveMachineSelection(offset: $0) },
             reconnect: reconnectSelectedMachine,
+            showProfiles: {
+                if let machine = selectedMachine { openProfiles(for: machine.id) }
+            },
             canCreateSession: !sessionCreationMachines.isEmpty,
             newSession: { presentNewSession() },
             addMachine: { showingAddMachine = true },
@@ -1094,6 +1110,11 @@ struct MacLiveRootView: View {
         case .connection: store.retryConnection(for: machine.endpoint)
         case .approval: store.retryApproval(for: machine.endpoint)
         }
+    }
+
+    private func openProfiles(for machineID: String) {
+        MacProfilesNavigation.shared.openProfiles(machineID: machineID)
+        openSettings()
     }
 
     private func moveMachineSelection(offset: Int) {
@@ -1433,6 +1454,7 @@ private struct MacSessionsColumn: View {
                 } else {
                     MacSessionList(
                         machineID: machine.id,
+                        hasCurrentSessionList: machine.hasCurrentSessionList && machine.status == .connected,
                         sessions: sessions,
                         selection: $selection,
                         onResume: onResume,
@@ -1460,6 +1482,7 @@ private struct MacSessionsColumn: View {
 
 private struct MacSessionList: View {
     let machineID: String
+    var hasCurrentSessionList: Bool = true
     let sessions: [RemiSessionSummary]
     @Binding var selection: String?
     let onResume: (RemiSessionSummary) -> Void
@@ -1467,6 +1490,7 @@ private struct MacSessionList: View {
     let onTerminate: (RemiSessionSummary) -> Void
     @State private var searchText = ""
     @State private var scope = RemiSessionScope.all
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var expandedWorkspaces: Set<String> = []
     @State private var workspacesSeenNeedingYou: Set<String> = []
     @State private var pendingTermination: RemiSessionSummary?
@@ -1498,14 +1522,27 @@ private struct MacSessionList: View {
                 } description: {
                     Text(emptyDescription)
                 } actions: {
-                    if scope != .all || !searchText.isEmpty {
+                    if scope != .all || !searchText.isEmpty || profileFilter.selection != nil {
                         Button("Show all sessions", action: resetFilters)
                     }
                 }
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            MacSessionTriageBar(scope: $scope, sessions: sessions)
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                MacSessionTriageBar(scope: $scope, sessions: sessions)
+                let options = profileOptions
+                if !options.isEmpty || profileFilter.goneNotice != nil {
+                    RemiProfileFilterChip(
+                        options: options,
+                        selection: profileFilter.binding(options: options),
+                        goneNotice: profileFilter.goneNotice,
+                        onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
+                    )
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.bottom, RemiTheme.Spacing.xs)
+                }
+            }
         }
         .searchable(text: $searchText, prompt: "Search sessions")
         .focusedSceneValue(
@@ -1519,16 +1556,24 @@ private struct MacSessionList: View {
         .onChange(of: machineID) { _, _ in
             searchText = ""
             scope = .all
+            profileFilter.reset()
             expandedWorkspaces.removeAll()
             workspacesSeenNeedingYou.removeAll()
             expandSelectedWorkspace()
             expandWorkspacesNewlyNeedingYou()
+        }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            if hasCurrentSessionList { profileFilter.reconcile(options: profileOptions) }
+        }
+        .onChange(of: hasCurrentSessionList) { _, current in
+            if current { profileFilter.reconcile(options: profileOptions) }
         }
         .onChange(of: selection) { _, _ in expandSelectedWorkspace() }
         // Against every session, not the filtered ones: typing in the search field or choosing a
         // filter must not swap the conversation that is open. It changes only when the open
         // session is gone.
         .onChange(of: sessions.map(\.id)) { _, ids in
+            if hasCurrentSessionList { profileFilter.reconcile(options: profileOptions) }
             selection = RemiSessionTriage.reconciledSelection(
                 selection: selection,
                 visibleSessionIDs: ids
@@ -1556,8 +1601,17 @@ private struct MacSessionList: View {
         }
     }
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machineKey: machineID)
+    }
+
     private var filteredSessions: [RemiSessionSummary] {
-        RemiSessionTriage.filtered(sessions: sessions, scope: scope, query: searchText)
+        RemiSessionTriage.filtered(
+            sessions: sessions,
+            scope: scope,
+            query: searchText,
+            profileKey: profileFilter.selection
+        )
     }
 
     private var workspaces: [MacSessionWorkspace] {
@@ -1741,7 +1795,11 @@ private struct MacSessionList: View {
     }
 
     private var emptyTitle: String {
-        searchText.isEmpty ? "No sessions in this view" : "No matching sessions"
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }),
+           searchText.isEmpty {
+            return RemiProfileFilter.emptyMessage(for: option)
+        }
+        return searchText.isEmpty ? "No sessions in this view" : "No matching sessions"
     }
 
     private var emptyDescription: String {
@@ -1752,6 +1810,7 @@ private struct MacSessionList: View {
     private func resetFilters() {
         searchText = ""
         scope = .all
+        profileFilter.select(nil, options: profileOptions)
     }
 }
 

@@ -1088,6 +1088,7 @@ public final class MachineStore {
             if endpoint == parent && machines[index].endpoint.id == endpoint.id {
                 machines[index].capabilities = acknowledgment.capabilities ?? []
                 machines[index].helloAck = supportAck
+                machines[index].hasCurrentSessionList = false
                 profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: UUID())
                 // A new admission starts from no evidence; its census and lookups supply it again.
                 accountProfileSharing[machines[index].id] = nil
@@ -1181,6 +1182,7 @@ public final class MachineStore {
             }
             if endpoint == parent && activeOrigin {
                 machines[index].hasLoadedSessions = true
+                machines[index].hasCurrentSessionList = true
             }
             if endpoint == parent && activeOrigin && currentParentSocket, parent.relayPin == nil,
                let ports = response.daemonPorts {

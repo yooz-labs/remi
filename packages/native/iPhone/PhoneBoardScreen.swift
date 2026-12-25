@@ -72,6 +72,7 @@ struct PhoneBoardScreen: View {
     @State private var tileSendStates: [String: RemiBoardTileSendState] = [:]
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
     /// The sole resolved column state; starts narrow so the first frame keeps the one-column stack.
@@ -140,7 +141,19 @@ struct PhoneBoardScreen: View {
         }
         .onChange(of: columnLayout.columnCount) { _, _ in columnLayoutDidChange() }
         .onAppear(perform: loadBoard)
-        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) { pruneBoard() }
+        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+            pruneBoard()
+        }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasCurrentSessionList)" }) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machineFilter) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
         .onChange(of: loadedMachines, initial: true) { _, ids in
             let now = Date()
             loadedAt = Dictionary(uniqueKeysWithValues: ids.map { ($0, loadedAt[$0] ?? now) })
@@ -331,9 +344,17 @@ struct PhoneBoardScreen: View {
         }
     }
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machines: machines, machineKey: machineFilter)
+    }
+
     private var filtered: [RemiSessionSummary] {
         RemiBoardOrder.visible(
-            sessions, machineID: machineFilter, onlyNeedsYou: onlyNeedsYou, showFinished: showFinished
+            sessions,
+            machineID: machineFilter,
+            onlyNeedsYou: onlyNeedsYou,
+            showFinished: showFinished,
+            profileKey: profileFilter.selection
         )
     }
 
@@ -635,6 +656,13 @@ struct PhoneBoardScreen: View {
                 if finishedCount > 0 {
                     chip("Finished", count: finishedCount, selected: showFinished) { showFinished.toggle() }
                 }
+                let options = profileOptions
+                RemiProfileFilterChip(
+                    options: options,
+                    selection: profileFilter.binding(options: options),
+                    goneNotice: profileFilter.goneNotice,
+                    onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
+                )
             }
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -683,16 +711,27 @@ struct PhoneBoardScreen: View {
         }
     }
 
-    private var noSessionsState: some View {
-        ContentUnavailableView(
-            onlyNeedsYou ? "Nothing needs you" : "No active sessions",
-            systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
-            description: Text(
-                onlyNeedsYou ? "Every session is working or idle."
-                    : "Start a session with the plus button, and it appears here."
+    @ViewBuilder private var noSessionsState: some View {
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }) {
+            ContentUnavailableView {
+                Label(RemiProfileFilter.emptyMessage(for: option), systemImage: "person.crop.rectangle.stack")
+            } description: {
+                Text("Show all profiles to see sessions on other profiles.")
+            } actions: {
+                Button("Show all") { profileFilter.select(nil, options: profileOptions) }
+            }
+            .padding(.top, RemiTheme.Spacing.xl)
+        } else {
+            ContentUnavailableView(
+                onlyNeedsYou ? "Nothing needs you" : "No active sessions",
+                systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
+                description: Text(
+                    onlyNeedsYou ? "Every session is working or idle."
+                        : "Start a session with the plus button, and it appears here."
+                )
             )
-        )
-        .padding(.top, RemiTheme.Spacing.xl)
+            .padding(.top, RemiTheme.Spacing.xl)
+        }
     }
 
     // MARK: persistence

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import RemiKit
+@testable import RemiUI
 
 #if os(macOS)
 /// The app's own requests against a hub from source with a fake `claude` (#1789, ADR 0014): what the
@@ -104,8 +105,35 @@ struct ProfileStatusSourceTests {
                 #expect(steps.count == 1 && steps[0].copyText?.hasPrefix("remi profile ") == true, "\(request)")
             }
 
+            // End-to-end Add guide: request commands through RemiProfileGuideModel, run them in the
+            // fixture's own temporary REMI_HOME, press Check now, and verify the new profile is signed in.
+            let addGuide = RemiProfileGuideModel(store: running, machineID: machineID, kind: .add)
+            addGuide.label = "Lab"
+            addGuide.expects = .subscription
+            addGuide.submit()
+            try await wait {
+                if case .steps = addGuide.phase { return true }
+                return false
+            }
+            guard case .steps(let addSteps) = addGuide.phase else { throw CocoaError(.coderReadCorrupt) }
+            let commands = addSteps.compactMap(\.copyText)
+            #expect(commands.count == addSteps.count && !commands.isEmpty)
+            for command in commands {
+                try await process.writeLine("run-guide \(command)")
+                let reply = try await process.readJSONObject(timeout: .seconds(60))
+                #expect(reply["exitCode"] as? Int == 0, "\(command): \(reply["stderr"] ?? "")")
+            }
+            addGuide.checkNow()
+            try await wait {
+                if case .ready = addGuide.found { return true }
+                return false
+            }
+            let added = try #require(running.lastKnownProfileStatus(machineID: machineID)?.profiles.first { $0.id == "lab" })
+            #expect(added.selectable)
+            #expect(added.harnesses.map(\.signIn) == [.signedIn])
+
             running.stop()
-            #expect(running.lastKnownProfileStatus(machineID: machineID) == known)
+            #expect(running.lastKnownProfileStatus(machineID: machineID)?.profiles.contains { $0.id == "lab" } == true)
         } catch {
             store?.stop()
             _ = await stop()
@@ -118,7 +146,7 @@ struct ProfileStatusSourceTests {
         for type in ["profile_status_response", "profile_settings_response", "profile_guide_response"] {
             #expect(received.contains(type), "The recording must hold the answers")
         }
-        #expect(cache.load().first?.profiles.map(\.id) == ["default", "work"])
+        #expect(cache.load().first?.profiles.map(\.id) == ["default", "work", "lab"])
         let saved = String(decoding: try Data(contentsOf: cache.fileURL), as: UTF8.self)
         #expect(try FileManager.default.contentsOfDirectory(atPath: cache.directory.path) == [cache.fileURL.lastPathComponent])
         for (name, contents) in [("received", received), ("saved", saved)] {

@@ -43,6 +43,7 @@ struct MacCommandCenter: View {
     @State private var ownDrafts = SessionDrafts()
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
     @State private var gesturePreview: BoardGesturePreview?
@@ -67,7 +68,19 @@ struct MacCommandCenter: View {
             }
         }
         .onAppear(perform: loadBoard)
-        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) { pruneBoard() }
+        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+            pruneBoard()
+        }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasCurrentSessionList)" }) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machineFilter) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
         .onChange(of: settledMachines) { pruneBoard() }
         .onChange(of: filtered.map(RemiBoardOrder.key(for:))) { _, visible in
             if let preview = gesturePreview, !visible.contains(preview.key) { gesturePreview = nil }
@@ -92,8 +105,18 @@ struct MacCommandCenter: View {
 
     // MARK: filtering
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machines: machines, machineKey: machineFilter)
+    }
+
     private var filtered: [RemiSessionSummary] {
-        RemiBoardOrder.visible(sessions, machineID: machineFilter, onlyNeedsYou: onlyNeedsYou, showFinished: showFinished)
+        RemiBoardOrder.visible(
+            sessions,
+            machineID: machineFilter,
+            onlyNeedsYou: onlyNeedsYou,
+            showFinished: showFinished,
+            profileKey: profileFilter.selection
+        )
     }
 
     private var liveSessions: [RemiSessionSummary] { sessions.filter(\.isLive) }
@@ -134,6 +157,16 @@ struct MacCommandCenter: View {
                 Divider().frame(height: 16)
                 chip("Finished", count: finishedCount, selected: showFinished) { showFinished.toggle() }
             }
+            let options = profileOptions
+            if !options.isEmpty || profileFilter.goneNotice != nil {
+                Divider().frame(height: 16)
+                RemiProfileFilterChip(
+                    options: options,
+                    selection: profileFilter.binding(options: options),
+                    goneNotice: profileFilter.goneNotice,
+                    onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
+                )
+            }
             Button("Reset layout", systemImage: "arrow.uturn.backward") {
                 board.resetLayout()
                 gesturePreview = nil
@@ -167,16 +200,27 @@ struct MacCommandCenter: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var emptyState: some View {
-        ContentUnavailableView(
-            onlyNeedsYou ? "Nothing needs you" : "No sessions",
-            systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
-            description: Text(
-                onlyNeedsYou ? "Every session is working or idle."
-                    : "Start a session with New session, and it appears here."
+    @ViewBuilder private var emptyState: some View {
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }) {
+            ContentUnavailableView {
+                Label(RemiProfileFilter.emptyMessage(for: option), systemImage: "person.crop.rectangle.stack")
+            } description: {
+                Text("Show all profiles to see sessions on other profiles.")
+            } actions: {
+                Button("Show all") { profileFilter.select(nil, options: profileOptions) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView(
+                onlyNeedsYou ? "Nothing needs you" : "No sessions",
+                systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
+                description: Text(
+                    onlyNeedsYou ? "Every session is working or idle."
+                        : "Start a session with New session, and it appears here."
+                )
             )
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     // MARK: board

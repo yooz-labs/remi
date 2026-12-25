@@ -26,6 +26,16 @@ public struct ProfileStatusCache: Sendable {
     public let directory: URL
     var temporaryURL: URL { directory.appendingPathComponent("profile-status.json.tmp") }
     var fileURL: URL { directory.appendingPathComponent("profile-status.json") }
+    var applyFileProtection: @Sendable (URL) throws -> Void = { url in
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete],
+                                              ofItemAtPath: url.path)
+    }
+    var excludeFromBackup: @Sendable (URL) throws -> Void = { url in
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try mutable.setResourceValues(values)
+    }
 
     public init(directory: URL) {
         self.directory = directory
@@ -43,7 +53,16 @@ public struct ProfileStatusCache: Sendable {
         guard let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maximumBytes,
               let data = try? Data(contentsOf: fileURL), let file = try? JSONDecoder().decode(File.self, from: data),
               file.version == Self.version else { return [] }
-        return file.machines.filter { ProfileStatusEntry.areReadable($0.profiles) }
+        return file.machines
+            .filter { ProfileStatusEntry.areReadable($0.profiles) }
+            .map { record in
+                Record(
+                    machineID: record.machineID,
+                    machineKey: record.machineKey,
+                    observedAt: record.observedAt,
+                    profiles: record.profiles.map(\.sanitizedForStorage)
+                )
+            }
     }
 
     /// Replaces the file. When that fails the old file is deleted, so that a machine that was forgotten
@@ -55,12 +74,21 @@ public struct ProfileStatusCache: Sendable {
             try? manager.removeItem(at: fileURL)
             return
         }
+        let sanitized = records.map { record in
+            Record(
+                machineID: record.machineID,
+                machineKey: record.machineKey,
+                observedAt: record.observedAt,
+                profiles: record.profiles.map(\.sanitizedForStorage)
+            )
+        }
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
+            try excludeFromBackup(directory)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            try writeTemporaryFile(encoder.encode(File(version: Self.version, machines: records)))
+            try writeTemporaryFile(encoder.encode(File(version: Self.version, machines: sanitized)))
             guard rename(temporaryURL.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
             removeTemporaryFile()
@@ -78,14 +106,8 @@ public struct ProfileStatusCache: Sendable {
         let descriptor = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                                              ofItemAtPath: temporaryURL.path)
-        #endif
-        var url = temporaryURL
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
+        try applyFileProtection(temporaryURL)
+        try excludeFromBackup(temporaryURL)
         try handle.write(contentsOf: data)
         try handle.close()
     }
