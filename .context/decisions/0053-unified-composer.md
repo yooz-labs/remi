@@ -139,9 +139,13 @@ The web client offers it after `tui_busy` when the session ack lists `composer_c
 Over Relay the hub ack must list it too.
 
 The daemon writes one Ctrl-C at the serialized input boundary only when Claude reports that its main turn is at rest, the prompt signal is clear, and it has reason to believe one press will clear a draft.
+Clear accepts the last main-agent `idle` or `done` report when it is newer than the last message, Enter, and main-agent tool hook.
+At least one second must pass since the later of that report and the last main-agent Stop or StopFailure.
+A continuing turn is assumed to emit `working` or a main-agent tool hook.
 It refuses when a Ctrl-C has reached the terminal in the previous five seconds.
 An observed prompt, agent report or terminal key within 300 ms leaves the draft uncertain.
 Until Ctrl-C is verified with Claude’s completion lists and shell mode, a box that may begin with `!` or `/` or contain `@` returns `uncertain` and is still treated as nonempty.
+Remi's quoted image reference does not open a file list (E6).
 A clear can discard the terminal draft and let Stop type `/exit` again.
 The web draft stays available for the next deliberate Send.
 Antigravity has no clear driver, and Codex sends directly to its thread.

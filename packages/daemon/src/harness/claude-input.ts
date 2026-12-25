@@ -39,7 +39,6 @@ export interface ClaudeInput {
   /** The transcript shows a person's message that Claude took into the running turn. */
   noteQueuedMessage(): void;
   notePromptObserved(): void;
-  readonly clearSignals: { readonly atRest: () => boolean; readonly observed: () => object };
   dispose(): void;
 }
 
@@ -49,20 +48,14 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
   let observation = {};
   let lastWorkAt = Number.NEGATIVE_INFINITY;
   let lastStopAt = Number.NEGATIVE_INFINITY;
-  let completedAt = Number.NEGATIVE_INFINITY;
   const now = deps.now ?? (() => performance.now());
 
   const clearSignals = {
-    // The driver's idle state alone includes startup and Stop hooks that can continue.
-    atRest: () => {
-      const activity = Math.max(lastWorkAt, deps.pty.input.lastEnterAt);
-      // Normal Claude turns in the S0 capture ended with done and no following idle.
-      // Require a matching Stop as well; done by itself can also be a command's report.
-      return deps.pty.agentState.restingAfter(
-        Math.max(activity, lastStopAt),
-        completedAt === lastStopAt && completedAt > activity,
-      );
-    },
+    atRest: () =>
+      deps.pty.agentState.restingAfter(
+        Math.max(lastWorkAt, deps.pty.input.lastEnterAt),
+        lastStopAt,
+      ),
     observed: () => observation,
   };
 
@@ -86,7 +79,6 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
 
   return {
     driver,
-    clearSignals,
     noteHook: (input) => {
       observation = {};
       started = true;
@@ -98,11 +90,6 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
           driver.turnStarted(typeof input.prompt === 'string' ? input.prompt : undefined);
           return;
         case 'Stop':
-          // Each Stop ends the turn; a tool that runs after it shows that it went on. A clear asks for more.
-          lastStopAt = now();
-          if (input.stop_hook_active === false) completedAt = lastStopAt;
-          driver.turnEnded();
-          return;
         case 'StopFailure':
           lastStopAt = now();
           driver.turnEnded();
@@ -111,7 +98,7 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
         case 'PostToolUse':
         case 'PostToolUseFailure':
           lastWorkAt = now();
-          driver.turnContinued(true);
+          driver.turnContinued();
           return;
       }
     },

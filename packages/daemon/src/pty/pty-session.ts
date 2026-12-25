@@ -95,6 +95,7 @@ export interface PTYSessionConfig {
 export interface PTYSessionDependencies {
   readonly now?: () => number;
   readonly submitDelay?: () => Promise<void>;
+  readonly clearDelay?: (ms: number) => void | Promise<void>;
 }
 
 /** Synchronous caller validity at each queued submission effect (#1488). */
@@ -179,6 +180,7 @@ export class PTYSession {
   private readonly config: Required<Omit<PTYSessionConfig, 'promptUp' | 'atRest'>>;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
+  private readonly clearDelay: NonNullable<PTYSessionDependencies['clearDelay']>;
 
   private process: ReturnType<typeof Bun.spawn> | null = null;
   private exitCode: number | null = null;
@@ -222,6 +224,7 @@ export class PTYSession {
       now: dependencies.now,
     });
     this.events = events;
+    this.clearDelay = dependencies.clearDelay ?? Bun.sleep;
     this.submitDelay =
       dependencies.submitDelay ?? (() => new Promise((resolve) => setTimeout(resolve, 50)));
 
@@ -490,7 +493,11 @@ export class PTYSession {
           () => this.termWrite('\x03'),
         );
         if (typeof result !== 'function') return result;
-        await Bun.sleep(CLEAR_OBSERVATION_MS);
+        try {
+          await this.clearDelay(CLEAR_OBSERVATION_MS);
+        } catch {
+          return result(false);
+        }
         return result();
       });
     } finally {

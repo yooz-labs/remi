@@ -20,7 +20,7 @@ export function beginBoxClear(
   signals: ClearObservations,
   commit: (effect: () => void) => boolean,
   write: () => number,
-): ComposerClearOutcome | (() => ComposerClearOutcome) {
+): ComposerClearOutcome | ((observedThroughEnd?: boolean) => ComposerClearOutcome) {
   const uncertain = { outcome: 'uncertain' } as const;
   let outcome: ComposerClearOutcome = { outcome: 'refused', code: 'unavailable' };
   let witnessed: (() => boolean) | undefined;
@@ -35,7 +35,7 @@ export function beginBoxClear(
       }
       const prompt = signals.observed();
       const mayOpenList = input.clearMustBeUncertain;
-      input.markDraft();
+      input.markDraft(false);
       input.clearing = true;
       attempted = true;
       outcome = uncertain;
@@ -55,9 +55,11 @@ export function beginBoxClear(
   }
   if (!attempted) return outcome;
   // Even an attempted byte with an unknown result holds the write boundary for the window.
-  return () => {
+  return (observedThroughEnd = true) => {
     try {
-      return input.finishClear(witnessed?.() === true) ? { outcome: 'cleared' } : uncertain;
+      return input.finishClear(observedThroughEnd && witnessed?.() === true)
+        ? { outcome: 'cleared' }
+        : uncertain;
     } catch {
       input.finishClear(false);
       return uncertain;

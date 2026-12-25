@@ -373,7 +373,7 @@ export class SessionComposerService {
 
   // --- One request ------------------------------------------------------------------------------
 
-  private lookAtClear(authority: Authority): boolean {
+  private lookAtClear(authority: Authority, learned = false): boolean {
     try {
       const grant = authority.device
         ? readConnectionAuthorizationEpoch(
@@ -382,7 +382,7 @@ export class SessionComposerService {
             this.host.relayAuthority,
           )
         : null;
-      return this.current(authority, grant, { look: true });
+      return this.current(authority, grant, { look: true, learned });
     } catch {
       return false;
     }
@@ -403,7 +403,11 @@ export class SessionComposerService {
       const recorded = clear?.sequence.recorded(request);
       if (recorded) {
         try {
-          if (clear?.authority && this.hold(clear.authority, () => deliver(recorded))) return;
+          if (
+            clear?.authority &&
+            this.hold(clear.authority, () => deliver(recorded), { learned: true })
+          )
+            return;
         } catch {}
         deliver(
           composerClearResult(
@@ -468,7 +472,11 @@ export class SessionComposerService {
           : outcome;
       });
       if (authority) {
-        if (result.outcome === 'refused' && result.code === 'busy' && this.lookAtClear(authority)) {
+        if (
+          result.outcome === 'refused' &&
+          result.code === 'busy' &&
+          this.lookAtClear(authority, true)
+        ) {
           // Lock contention itself must still be reportable when the write took no effect.
           deliver(result);
           return;

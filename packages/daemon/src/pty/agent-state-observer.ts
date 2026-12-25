@@ -106,13 +106,13 @@ export class AgentStateObserver {
   }
 
   /** Claude's unqualified report is for the main agent. An id qualifies a subagent report. */
-  restingAfter(at: number, allowDone: boolean): boolean {
+  restingAfter(at: number, lastStopAt: number): boolean {
     const main = this.main;
     return (
       main !== null &&
       main.at > at &&
-      this.now() - main.at >= 1_000 &&
-      (main.report.state === 'idle' || (allowDone && main.report.state === 'done'))
+      this.now() - Math.max(main.at, lastStopAt) >= 1_000 &&
+      (main.report.state === 'idle' || main.report.state === 'done')
     );
   }
 

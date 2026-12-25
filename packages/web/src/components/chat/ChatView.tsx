@@ -423,6 +423,7 @@ export function ChatView({
             />
           )}
           <InputArea
+            key={JSON.stringify([session.connectionId, session.id])}
             onSend={onSend}
             clearComputerDraft={clearComputerDraft}
             onCloseClearNotice={onDismissSendRefusal}

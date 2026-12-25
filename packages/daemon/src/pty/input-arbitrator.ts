@@ -239,7 +239,13 @@ export class WrapperInputArbitrator {
     return (
       this.current.clearUncertain ||
       (this.current.text !== null && /^[!\/]|@/u.test(this.current.text)) ||
-      this.unsent.some(({ text, cleared }) => !cleared && /^[!\/]|@/u.test(text))
+      // The quoted image insertion does not open a file list (E6).
+      this.unsent.some(
+        ({ text, cleared, kind }) =>
+          !cleared &&
+          !(kind === 'insertion' && /^\s*@"[^"]+"\s*$/u.test(text)) &&
+          /^[!\/]|@/u.test(text),
+      )
     );
   }
 
@@ -251,7 +257,7 @@ export class WrapperInputArbitrator {
   /** With no intervening signal, the phone's key ended every draft, including Remi's. */
   finishClear(unchanged: boolean): boolean {
     if (!unchanged) {
-      this.markDraft();
+      this.markDraft(false);
       return false;
     }
     this.current = emptyBox();
@@ -719,7 +725,10 @@ export class WrapperInputArbitrator {
       box.choice = true;
       this.chosenAt = this.humanBytes;
     }
-    if (character === '@' || (!box.draft && (character === '!' || character === '/')))
+    if (
+      character === '@' ||
+      ((box.text === null || !box.draft) && (character === '!' || character === '/'))
+    )
       box.clearUncertain = true;
     box.draft = true;
     box.characters += 1;
