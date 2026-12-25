@@ -1907,6 +1907,8 @@ export function useProtocolMessageHandler({
       case 'config_write_response':
         break;
       case 'session_profiles_request':
+      case 'session_choices_request':
+      case 'session_choices_response':
       case 'profile_status_request':
       case 'profile_check_request':
       case 'profile_settings_request':

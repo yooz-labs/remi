@@ -33,6 +33,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+export class MissingCodexSocketError extends Error {}
+
 export class UntrustedSocketError extends Error {
   constructor(message: string) {
     super(message);
@@ -56,7 +58,7 @@ function trustedDirectory(dir: string, uid: number, label: 'link' | 'socket'): s
     stat = fs.statSync(real);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error('the Codex control socket does not exist (yet)');
+      throw new MissingCodexSocketError('the Codex control socket does not exist (yet)');
     }
     throw error;
   }
@@ -107,7 +109,7 @@ export function resolveCodexSocketPath(
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error('the Codex control socket does not exist (yet)');
+      throw new MissingCodexSocketError('the Codex control socket does not exist (yet)');
     }
     throw error;
   }

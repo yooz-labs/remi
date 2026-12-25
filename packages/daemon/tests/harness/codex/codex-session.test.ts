@@ -637,6 +637,35 @@ describe('CodexHarness', () => {
       expect(frame?.frame['params']).toStrictEqual({ threadId, excludeTurns: true });
     });
 
+    test('a resumed session reports controls through the launched harness', async () => {
+      const server = startServer();
+      const threadId = crypto.randomUUID();
+      server.createRollout(threadId);
+      server.onRequest('thread/read', () => ({
+        thread: { id: threadId, model: 'resumed-model', reasoningEffort: 'medium' },
+      }));
+      const reported: unknown[] = [];
+      const a = create(
+        buildDeps(server, { onControlsChanged: (_id, value) => reported.push(value) }),
+        ['resume', threadId],
+      );
+      await a.session.start();
+      await until(() => reported.length > 0, 'resumed controls report');
+      expect(reported.at(-1)).toEqual({ model: { id: 'resumed-model' }, effort: 'medium' });
+      server.emit(
+        {
+          method: 'thread/settings/updated',
+          params: {
+            threadId,
+            threadSettings: { model: 'terminal-model', effort: 'high' },
+          },
+        },
+        { broadcast: true },
+      );
+      await until(() => reported.length > 1, 'resumed terminal controls update');
+      expect(reported.at(-1)).toEqual({ model: { id: 'terminal-model' }, effort: 'high' });
+    });
+
     test('a session of nothing held answers nothing and never claims a prompt is up', () => {
       const { session } = create(buildDeps(null));
       expect(session.decisions.hasMainHold()).toBe(false);

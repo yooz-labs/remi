@@ -43,6 +43,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// The daemon clears unsent terminal text on explicit request (#2008). On Relay, both the hub and
     /// the session ack must list it.
     case composerClear = "composer_clear"
+    /// ADR 0054: announce and serve the images of the attached session's history.
+    case chatMedia = "chat_media"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -66,6 +68,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"
         case .composerClear: "clear unsent text at the computer"
+        case .chatMedia: "show the images of the attached session"
         }
     }
 

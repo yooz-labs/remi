@@ -43,6 +43,7 @@ import {
   decodeFileDownloadFrame,
   encodeFileDownloadFrame,
 } from './file-download.ts';
+import { isHarnessId } from './harness.ts';
 import type { HarnessId, ResolvedBy, SessionChatMode, SessionIdentity } from './harness.ts';
 import {
   type ImageInsertRequest,
@@ -99,6 +100,18 @@ import {
   type SecurePushUnregisterResponseMessage,
   isValidSecurePushResponse,
 } from './secure-push-messages.ts';
+import {
+  SESSION_CHOICE_MODELS_MAX,
+  SESSION_CONTROLS_CAPABILITY,
+  type SessionChoicesStatus,
+  type SessionControls,
+  type SessionModelChoice,
+  choiceRecord,
+  isSessionChoiceEffort,
+  isSessionChoiceText,
+  isSessionControls,
+  isSessionModelChoice,
+} from './session-controls.ts';
 import {
   type ChatSubmitRequest,
   type ChatSubmitResult,
@@ -262,6 +275,8 @@ export interface ProtocolMessageMap {
   recent_repositories_response: RecentRepositoriesResponseMessage;
   session_profiles_request: SessionProfilesRequestMessage;
   session_profiles_response: SessionProfilesResponseMessage;
+  session_choices_request: SessionChoicesRequestMessage;
+  session_choices_response: SessionChoicesResponseMessage;
   profile_status_request: ProfileStatusRequestMessage;
   profile_check_request: ProfileCheckRequestMessage;
   profile_status_response: ProfileStatusResponseMessage;
@@ -454,6 +469,8 @@ export const MESSAGE_DIRECTION = {
   recent_repositories_response: 'd2c',
   session_profiles_request: 'c2d',
   session_profiles_response: 'd2c',
+  session_choices_request: 'c2d',
+  session_choices_response: 'd2c',
   profile_status_request: 'c2d',
   profile_check_request: 'c2d',
   profile_status_response: 'd2c',
@@ -562,6 +579,7 @@ export type TerminalUnavailable = 'off' | 'not_captured' | 'no_terminal' | 'no_p
 
 /** Server hello ack - confirms connection */
 export interface HelloAckMessage {
+  readonly controls?: SessionControls | undefined;
   /** Visible configured profile of the attached session, if any. */
   readonly profile?: SessionProfileRef | undefined;
   readonly type: 'hello_ack';
@@ -1370,6 +1388,27 @@ export interface ProfileStatusEntry {
 
 export type ProfileStatusRefusal = 'unknown_profile' | 'profiles_invalid';
 
+/** List the reported model and effort choices for a profile (ADR 0056). */
+export interface SessionChoicesRequestMessage {
+  readonly type: 'session_choices_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly profileId: string;
+  readonly harness: HarnessId;
+}
+
+export interface SessionChoicesResponseMessage {
+  readonly type: 'session_choices_response';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly profileId: string;
+  readonly harness: HarnessId;
+  readonly status: SessionChoicesStatus;
+  readonly models: readonly SessionModelChoice[];
+  readonly observedAt: Timestamp;
+}
+
 /** Request sign-in status for every remotely visible profile (#1816 / #1749, capability `profile_status`). */
 export interface ProfileStatusRequestMessage {
   readonly type: 'profile_status_request';
@@ -1741,6 +1780,8 @@ export interface SessionWorkspace {
 
 /** Request to create a new session (Claude Code unless `harness` says otherwise) */
 export interface CreateSessionRequestMessage {
+  readonly model?: string | undefined;
+  readonly effort?: string | undefined;
   /** Explicit profile choice; requires the session_profiles capability. */
   readonly profile?: string | undefined;
   readonly type: 'create_session_request';
@@ -1772,6 +1813,7 @@ export interface CreateSessionRequestMessage {
 
 /** Response after creating a new session */
 export interface CreateSessionResponseMessage {
+  readonly code?: string | undefined;
   /** Visible configured profile of the created session, if any. */
   readonly profile?: SessionProfileRef | undefined;
   readonly type: 'create_session_response';
@@ -2245,8 +2287,30 @@ export function deserialize(data: string): ProtocolMessage | null {
         return decodeConfigRequest(data);
       return isValidConfigResponse(parsed) ? parsed : null;
     }
+    const record = choiceRecord(parsed);
+    if (
+      record?.['type'] === 'session_choices_request' ||
+      record?.['type'] === 'session_choices_response'
+    ) {
+      parseStrictJson(data, 1024 * 1024, 32768);
+    }
+    if (
+      record?.['type'] === 'create_session_request' &&
+      !hasUniqueRootKeys(data, ['model', 'effort'])
+    )
+      return null;
+    if (record?.['type'] === 'create_session_response' && !hasUniqueRootKeys(data, ['code']))
+      return null;
+    if (record?.['type'] === 'hello_ack' && !hasUniqueRootKeys(data, ['controls'])) return null;
     if (!isValidMessage(parsed)) {
       return null;
+    }
+    if (parsed.type === 'session_list_response' && Array.isArray(parsed.sessions)) {
+      for (const entry of parsed.sessions) {
+        const row = choiceRecord(entry);
+        if (row?.['controls'] !== undefined && !isSessionControls(row['controls']))
+          Reflect.deleteProperty(row, 'controls');
+      }
     }
     if (
       parsed.type === 'profile_usage_request' ||
@@ -2264,9 +2328,13 @@ export function deserialize(data: string): ProtocolMessage | null {
 /** Grammar was validated by JSON.parse; scan only root member names, iteratively.
  * Native size/depth limits must not restrict legacy transcripts (#1201). */
 export function hasUniqueRootType(data: string): boolean {
+  return hasUniqueRootKeys(data, ['type']);
+}
+
+function hasUniqueRootKeys(data: string, keys: readonly string[]): boolean {
   let depth = 0;
   let rootKey = false;
-  let typeSeen = false;
+  const seen = new Set<string>();
   for (let i = 0; i < data.length; i++) {
     const character = data[i];
     if (character === '"') {
@@ -2276,9 +2344,10 @@ export function hasUniqueRootType(data: string): boolean {
         else if (data[i] === '"') break;
       }
       if (depth === 1 && rootKey) {
-        if (JSON.parse(data.slice(start, i + 1)) === 'type') {
-          if (typeSeen) return false;
-          typeSeen = true;
+        const key = JSON.parse(data.slice(start, i + 1));
+        if (keys.includes(key)) {
+          if (seen.has(key)) return false;
+          seen.add(key);
         }
         rootKey = false;
       }
@@ -2506,6 +2575,49 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   if (typeof obj['id'] !== 'string') return false;
   if (typeof obj['timestamp'] !== 'string') return false;
 
+  if (obj['type'] === 'session_choices_request' || obj['type'] === 'session_choices_response') {
+    if (
+      !isSessionChoiceText(obj['id']) ||
+      typeof obj['profileId'] !== 'string' ||
+      !/^[a-z0-9][a-z0-9-]{0,31}$/.test(obj['profileId']) ||
+      !isHarnessId(obj['harness'])
+    )
+      return false;
+    if (obj['type'] === 'session_choices_request') return Object.keys(obj).length === 5;
+    const models: unknown = obj['models'];
+    return (
+      isSessionChoiceText(obj['requestId']) &&
+      typeof obj['observedAt'] === 'string' &&
+      Array.isArray(models) &&
+      models.length <= SESSION_CHOICE_MODELS_MAX &&
+      models.every(isSessionModelChoice) &&
+      new Set(models.map((model) => model.id)).size === models.length &&
+      (obj['status'] === 'listed' ||
+        (models.length === 0 &&
+          (obj['status'] === 'not_offered' ||
+            obj['status'] === 'unavailable' ||
+            obj['status'] === 'signed_out')))
+    );
+  }
+
+  if (
+    obj['type'] === 'create_session_request' &&
+    ((obj['model'] !== undefined && !isSessionChoiceText(obj['model'])) ||
+      (obj['effort'] !== undefined && !isSessionChoiceEffort(obj['effort'])))
+  )
+    return false;
+  if (
+    obj['type'] === 'create_session_response' &&
+    obj['code'] !== undefined &&
+    typeof obj['code'] !== 'string'
+  )
+    return false;
+  if (
+    obj['type'] === 'hello_ack' &&
+    obj['controls'] !== undefined &&
+    (!isWireId(obj['sessionId']) || !isSessionControls(obj['controls']))
+  )
+    return false;
   if (obj['type'].startsWith('session_terminal_')) {
     try {
       encodeTerminalViewFrame(obj as unknown as TerminalViewMessage);
@@ -2689,6 +2801,7 @@ export function createHello(
  *  new optionals never requires threading `undefined` through positional
  *  callsites (same rationale as {@link CreateHelloOptions}). */
 export interface CreateHelloAckOptions {
+  controls?: SessionControls | undefined;
   /** The connection's session's visible profile (#1749); omitted for the default or a hidden one. */
   profile?: SessionProfileRef | undefined;
   /** One snapshot also supplies daemonVersion, harnesses and capabilities (#1234). */
@@ -2773,6 +2886,7 @@ export function createHelloAck(
     ...(sessionId !== null &&
       options.acceptsTypedChat !== undefined && { acceptsTypedChat: options.acceptsTypedChat }),
     ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
+    ...(sessionId !== null && options.controls !== undefined && { controls: options.controls }),
     ...(sessionId !== null && options.composer !== undefined && { composer: options.composer }),
     ...(sessionId !== null &&
       options.terminalUnavailable !== undefined && {
@@ -3350,6 +3464,34 @@ export function createSessionProfilesResponse(
   };
 }
 
+export function createSessionChoicesRequest(
+  profileId: string,
+  harness: HarnessId,
+): SessionChoicesRequestMessage {
+  return {
+    type: 'session_choices_request',
+    id: generateId(),
+    timestamp: now(),
+    profileId,
+    harness,
+  };
+}
+
+export function createSessionChoicesResponse(
+  request: Pick<SessionChoicesRequestMessage, 'id' | 'profileId' | 'harness'>,
+  observation: Pick<SessionChoicesResponseMessage, 'status' | 'models' | 'observedAt'>,
+): SessionChoicesResponseMessage {
+  return {
+    type: 'session_choices_response',
+    id: generateId(),
+    timestamp: now(),
+    requestId: request.id,
+    profileId: request.profileId,
+    harness: request.harness,
+    ...observation,
+  };
+}
+
 export function createProfileStatusRequest(): ProfileStatusRequestMessage {
   return {
     type: 'profile_status_request',
@@ -3564,9 +3706,11 @@ export function createCreateSessionRequest(
     args?: readonly string[] | undefined;
     workspace?: WorkspaceRequest | undefined;
     profile?: string | undefined;
+    model?: string | undefined;
+    effort?: string | undefined;
   } = {},
 ): CreateSessionRequestMessage {
-  const { harness, args, workspace, profile } = options;
+  const { harness, args, workspace, profile, model, effort } = options;
   return {
     type: 'create_session_request',
     id: generateId(),
@@ -3576,6 +3720,8 @@ export function createCreateSessionRequest(
     ...(args !== undefined && { args }),
     ...(workspace !== undefined && { workspace }),
     ...(profile !== undefined && { profile }),
+    ...(model !== undefined && { model }),
+    ...(effort !== undefined && { effort }),
   };
 }
 
@@ -3591,9 +3737,11 @@ export function createCreateSessionResponse(
   notice?: string,
   workspace?: SessionWorkspace,
   profile?: SessionProfileRef,
+  code?: CreateSessionResponseMessage['code'],
 ): CreateSessionResponseMessage {
   return {
     type: 'create_session_response',
+    ...(code !== undefined && { code }),
     id: generateId(),
     timestamp: now(),
     success,
@@ -4450,4 +4598,31 @@ export function createConfigWriteResponse(
     requestId,
     ...result,
   };
+}
+
+/** Keep session controls off connections that did not opt into the contract. */
+export function forSessionControlsClient(
+  message: ProtocolMessage,
+  capabilities: readonly string[],
+): ProtocolMessage | undefined {
+  if (capabilities.includes(SESSION_CONTROLS_CAPABILITY)) return message;
+  if (message.type === 'session_choices_response') return undefined;
+  if (message.type === 'create_session_response' && message.code !== undefined) {
+    const { code: _code, ...rest } = message;
+    return rest;
+  }
+  if (message.type === 'hello_ack' && message.controls !== undefined) {
+    const { controls: _controls, ...rest } = message;
+    return rest;
+  }
+  if (
+    message.type === 'session_list_response' &&
+    message.sessions.some((row) => row.controls !== undefined)
+  ) {
+    return {
+      ...message,
+      sessions: message.sessions.map(({ controls: _controls, ...row }) => row),
+    };
+  }
+  return message;
 }

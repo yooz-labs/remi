@@ -6,7 +6,7 @@ const malformed = (): never => {
 };
 
 /** Scan decoded member names BEFORE JSON.parse can discard duplicates. Raw bytes stay unchanged. */
-export function parseStrictJson(value: string, max: number): unknown {
+export function parseStrictJson(value: string, max: number, maxNodes = 512): unknown {
   if (utf8(value).length > max) throw new RelayError('OVERSIZE');
   let at = 0;
   let nodes = 0;
@@ -32,7 +32,7 @@ export function parseStrictJson(value: string, max: number): unknown {
     return malformed();
   };
   const scan = (depth: number): void => {
-    if (depth > 8 || ++nodes > 512) malformed();
+    if (depth > 8 || ++nodes > maxNodes) malformed();
     whitespace();
     const c = value[at];
     if (c === '"') {

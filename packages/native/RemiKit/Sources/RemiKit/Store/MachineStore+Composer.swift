@@ -334,13 +334,16 @@ extension MachineStore {
         /// The draft as this message left it: still holding the text, or emptied once it was taken.
         var left = intent.revision
         var taken = false
-        return controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
-                                 binding: binding, timeout: composerTimeout) { request in
+        let priority = beginChatMediaPriority(on: connection)
+        let refusal = controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
+                                        binding: binding, timeout: composerTimeout) { request in
             requestID = request.header.id
             return trackOutgoing(key: key, id: requestID, content: content.isEmpty ? "[Image]" : content, origin: origin,
                                  scope: scope, relayAwaitsAcceptance: false, delivery: .composerPending, hasImage: image != nil)
         } send: { submission in
-            await connection.sendComposer(submission, socket: socket)
+            let result = await connection.sendComposer(submission, socket: socket)
+            priority?.endPriority()
+            return result
         } settled: { [weak self] settlement in
             guard let self else { return }
             defer { settled(settlement) }
@@ -364,6 +367,8 @@ extension MachineStore {
             // The list names the conversation of now, for the next explicit send.
             if refusal == .refused(.bindingChanged) { self.requestSessions(from: endpoint) }
         }
+        if refusal != nil { priority?.endPriority() }
+        return refusal
     }
 
     // MARK: Clear the computer draft (#2008)

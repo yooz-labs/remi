@@ -1,0 +1,11 @@
+{
+  "type": "session_choices_response",
+  "id": "99a18fb0-0581-4635-bbef-f256ddddceba",
+  "timestamp": "2026-12-25T06:51:06.537Z",
+  "requestId": "fixture-request-id",
+  "profileId": "work",
+  "harness": "codex",
+  "status": "signed_out",
+  "models": [],
+  "observedAt": "2026-01-01T00:00:00.000Z"
+}

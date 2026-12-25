@@ -22,7 +22,10 @@ import {
   createCodexSession,
 } from './codex-session.ts';
 
+import { listCodexChoices } from './model-choices.ts';
+
 export class CodexHarness implements Harness {
+  readonly listSessionChoices = listCodexChoices;
   readonly gracefulExitInput = null;
 
   /**

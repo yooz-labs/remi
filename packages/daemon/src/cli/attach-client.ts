@@ -508,6 +508,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       recent_repositories_response: 'ignore',
       session_profiles_request: 'ignore',
       session_profiles_response: 'ignore',
+      session_choices_request: 'ignore',
+      session_choices_response: 'ignore',
       profile_status_request: 'ignore',
       profile_check_request: 'ignore',
       profile_status_response: 'ignore',

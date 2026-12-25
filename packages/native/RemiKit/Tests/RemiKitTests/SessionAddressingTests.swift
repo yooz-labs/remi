@@ -476,6 +476,7 @@ struct SessionAddressingTests {
         var payload = try #require(try JSONSerialization.jsonObject(
             with: FixtureConformanceTests.fixture("transcript_load_complete")) as? [String: Any])
         payload["sessionId"] = sessionID
+        payload["requestId"] = try #require(store.transcriptLoadTimers[MachineSessionKey(machineID: a, sessionID: sessionID)]?.requestID)
         let sessionComplete = try JSONDecoder().decode(TranscriptLoadCompleteMessage.self,
             from: JSONSerialization.data(withJSONObject: payload))
         let generation = try #require(store.connectionGenerations[routes[0]])

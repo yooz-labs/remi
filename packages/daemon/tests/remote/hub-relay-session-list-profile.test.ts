@@ -10,12 +10,17 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type DiscoverableSession,
+  SESSION_CONTROLS_CAPABILITY,
   createPong,
   createProfileUsageRequest,
+  createSessionChoicesRequest,
   createSessionListRequest,
   createSessionListResponse,
+  now,
 } from '@remi/shared';
+import { createCreateSessionHandlers } from '../../src/cli/handlers/create-session-events.ts';
 import { createProfileUsageHandlers } from '../../src/cli/handlers/profile-usage-events.ts';
+import { HarnessRegistry } from '../../src/harness/registry.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
 import { RemotePolicyScope, readProfileSidecar } from '../../src/profiles/session-owner.ts';
 import { UsageRefreshMailbox } from '../../src/profiles/usage-refresh-mailbox.ts';
@@ -233,3 +238,121 @@ test('a full enrolled relay peer receives usage response, replacement and only v
     profiles: [{ id: 'default' }],
   });
 }, 20000);
+
+test('the relay counts a catalog application until its wait has finished', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const hub = await resumedHub(
+    {},
+    {
+      clientCapabilities: [SESSION_CONTROLS_CAPABILITY],
+      events: {
+        async onSessionChoicesRequest() {
+          entered.resolve();
+          await release.promise;
+        },
+      },
+    },
+  );
+  try {
+    // Read the real application's accounting while the owned handler is paused.
+    const relay = hub.relay as unknown as {
+      peers: ReadonlyMap<string, { pendingApplications: number }>;
+    };
+    const request = createSessionChoicesRequest('default', 'codex');
+    await hub.send(request);
+    await entered.promise;
+    expect(await hub.receive()).toMatchObject({ type: 'ack' });
+    expect([...relay.peers.values()].map((peer) => peer.pendingApplications)).toEqual([1]);
+    release.resolve();
+    const deadline = performance.now() + 2000;
+    while ([...relay.peers.values()].some((peer) => peer.pendingApplications !== 0)) {
+      if (performance.now() >= deadline) throw new Error('Relay did not release the application');
+      await Bun.sleep(5);
+    }
+  } finally {
+    release.resolve();
+    await hub.cleanup();
+  }
+}, 15000);
+
+for (const revoke of [false, true]) {
+  test(`a later Relay catalog check ${revoke ? 'observes revocation' : 'waits while grants are unreadable'}`, async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const hub = await resumedHub(
+      {},
+      {
+        clientCapabilities: [SESSION_CONTROLS_CAPABILITY],
+        events: {
+          async onSessionChoicesRequest(...args) {
+            try {
+              await onSessionChoicesRequest?.(...args);
+            } finally {
+              finished.resolve();
+            }
+          },
+        },
+      },
+    );
+    let sends = 0;
+    const { onSessionChoicesRequest } = createCreateSessionHandlers({
+      harnesses: new HarnessRegistry({}),
+      choices: Object.assign(
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return { status: 'listed' as const, models: [], observedAt: now() };
+        },
+        { noteProfileCheck() {} },
+      ),
+      liveSessionsRegistry: new SessionRegistryFile(path.join(hub.dir, 'owned-live')),
+      spawningPorts: new Set(),
+      basePort: 19820,
+      portRange: 10,
+      bindHost: '127.0.0.1',
+      inheritedArgs: () => [],
+      profiles: () => ({ entries: {}, notices: [] }),
+      sidecar: () => ({ ok: true, entries: {} }),
+      resumeOwner: () => null,
+      send: (cid, frame) => {
+        sends++;
+        return hub.relay.sendRaw(cid, frame);
+      },
+    });
+    try {
+      const request = createSessionChoicesRequest('default', 'codex');
+      await hub.send(request);
+      await entered.promise;
+      expect(await hub.receive()).toMatchObject({ type: 'ack', ack: { messageId: request.id } });
+      if (revoke) {
+        expect(hub.trust.removeAuthorizedKey(hub.device.fingerprint)).toBe(true);
+        release.resolve();
+        await finished.promise;
+        expect(sends).toBe(0);
+        await hub.closed;
+      } else {
+        const grants = path.join(hub.dir, 'authorized_keys.json');
+        const original = fs.readFileSync(grants);
+        fs.writeFileSync(grants, '{');
+        release.resolve();
+        const deadline = performance.now() + 1000;
+        while (!hub.logs.some((line) => line.includes('store unreadable; waiting'))) {
+          if (performance.now() >= deadline)
+            throw new Error('Later check did not see the unreadable grant store');
+          await Bun.sleep(5);
+        }
+        fs.writeFileSync(grants, original);
+        expect(await hub.receive()).toMatchObject({
+          type: 'session_choices_response',
+          requestId: request.id,
+          status: 'listed',
+        });
+      }
+    } finally {
+      release.resolve();
+      await hub.cleanup();
+    }
+  }, 15000);
+}

@@ -250,6 +250,7 @@ extension MachineStore {
         routeBySession = routeBySession.filter { !retiredSet.contains($0.value) }
         transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
         for route in retired {
+            loseChatMediaTransport(route)
             helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
@@ -343,6 +344,7 @@ extension MachineStore {
         for (endpoint, generation) in connectionGenerations {
             loseStructuredChatTransport(endpoint)
             loseComposerTransport(endpoint)
+            loseChatMediaTransport(endpoint)
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
             panesConnectionLost(endpoint)
             imageAttachmentsConnectionLost(endpoint)
@@ -627,7 +629,8 @@ extension MachineStore {
                 expectedMachineID: machineIndex(containing: parent)
                     .flatMap { machines[$0].durableMachineID },
                 relayPin: endpoint.relayPin,
-                secureTransport: endpoint.secure
+                secureTransport: endpoint.secure,
+                advertiseChatMedia: chatMediaEnabled
             ),
             identity: identity,
             relayPairingSecret: pairing?.0,
@@ -713,6 +716,7 @@ extension MachineStore {
         let machineID = machines[machineIndex].id
         retireTerminalViews(on: retired)
         for child in children {
+            loseChatMediaTransport(child)
             helloAcksByEndpoint[child] = nil
             if let request = resumeRequestByChild[child], deferredDirectChildren[parent]?[child]?.resumeRequestID != request {
                 finishResume(requestID: request, error: "The machine identity changed. Check the session before resuming again.")
@@ -1023,6 +1027,7 @@ extension MachineStore {
             helloAcksByEndpoint[root] = nil
         }
         for route in parentByConnection.filter({ roots.contains($0.value) }).map(\.key) {
+            loseChatMediaTransport(route)
             helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)

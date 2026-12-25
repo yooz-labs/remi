@@ -17,6 +17,43 @@ import {
   validateCodexRemoteArgs,
 } from '../../../src/harness/codex/codex-args.ts';
 
+import { parseArgs } from '../../../src/cli/arg-parser.ts';
+
+test('private choice arguments require daemon mode and an effort without a leading dash', () => {
+  const args = ['--internal-session-model', 'selected', '--internal-session-effort', 'high'];
+  expect(parseArgs(args).error).toContain('require --daemon');
+  expect(parseArgs([...args, '--daemon'])).toMatchObject({
+    error: undefined,
+    sessionModel: 'selected',
+    sessionEffort: 'high',
+  });
+  expect(parseArgs(['--daemon', '--internal-session-effort', '-high']).error).toBeDefined();
+});
+
+test('a validated picker selection replaces existing model flags without dropping other arguments', () => {
+  expect(
+    validateCodexArgs(
+      [
+        '-mold',
+        '-m',
+        'profile',
+        '--model=remote',
+        '--model',
+        'last',
+        '--sandbox',
+        'read-only',
+        '--',
+        '--model',
+      ],
+      'selected',
+    ),
+  ).toEqual({
+    ok: true,
+    args: ['--sandbox', 'read-only', '--', '--model'],
+    resumeThreadId: null,
+  });
+});
+
 const UUID = '019abcde-0000-7000-8000-00000000abcd';
 
 function accepted(result: ReturnType<typeof validateCodexArgs>) {
