@@ -252,7 +252,7 @@ function SingleErrorRow({
           <button
             type="button"
             onClick={() => onRetry(view.ref)}
-            className="ml-1 shrink-0 rounded px-2 py-1 text-xs font-medium text-[var(--color-accent-text)] hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-text)]"
+            className="ml-1 shrink-0 rounded px-1.5 py-1 text-xs font-medium text-[var(--color-text)] underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-text)]"
           >
             Try again
           </button>
@@ -438,7 +438,10 @@ export function ChatMediaStrip({
           <TileButton
             data-more-images
             aria-label={`Show ${more} more ${more === 1 ? 'image' : 'images'}`}
-            onClick={(event) => openRef(items[fit]!.ref, event.currentTarget)}
+            onClick={(event) => {
+              const next = items[fit];
+              if (next) openRef(next.ref, event.currentTarget);
+            }}
             className={clsx(
               TILE_CLASS,
               'text-sm font-medium tabular-nums text-[var(--color-text-secondary)]',

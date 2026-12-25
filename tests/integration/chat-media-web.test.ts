@@ -125,7 +125,7 @@ for (const mode of ['direct', 'relay'] as const) {
       );
 
       // Mark visible as the chat list does -> client fetches and verifies all 4
-      for (const view of sessionMedia()!.items) {
+      for (const view of sessionMedia()?.items ?? []) {
         app.now().manager.setChatMediaVisible(child.sessionId, view.ref, true);
       }
       await app.until(
@@ -134,7 +134,7 @@ for (const mode of ['direct', 'relay'] as const) {
         20_000,
       );
 
-      const views = sessionMedia()!.items;
+      const views = sessionMedia()?.items ?? [];
       expect(views.map((v) => [v.item.origin, v.mediaType])).toEqual([
         ['person', 'image/png'],
         ['tool', 'image/png'],
@@ -157,8 +157,12 @@ for (const mode of ['direct', 'relay'] as const) {
           .map((message) => ({ type: 'message' as const, message })),
         sessionMedia(),
       );
-      const firstUserImg = placed.byUserEntryUuid.get(userRows[0]!.entryUuid!)?.[0];
-      const secondUserImg = placed.byUserEntryUuid.get(userRows[1]!.entryUuid!)?.[0];
+      const firstUuid = userRows[0]?.entryUuid;
+      const secondUuid = userRows[1]?.entryUuid;
+      expect(firstUuid).toBeTruthy();
+      expect(secondUuid).toBeTruthy();
+      const firstUserImg = firstUuid ? placed.byUserEntryUuid.get(firstUuid)?.[0] : undefined;
+      const secondUserImg = secondUuid ? placed.byUserEntryUuid.get(secondUuid)?.[0] : undefined;
       expect(firstUserImg?.ref).not.toBe(secondUserImg?.ref);
       expect(digest(await bytesAt(firstUserImg?.url))).toBe(digest(ownA));
       expect(digest(await bytesAt(secondUserImg?.url))).toBe(digest(ownB));
@@ -168,21 +172,23 @@ for (const mode of ['direct', 'relay'] as const) {
       const live = new History();
       live.step([pngOf(livePng)]);
       live.says('live step');
-      appendFileSync(child.transcript!.file, live.text);
+      if (!child.transcript) throw new Error('No transcript');
+      appendFileSync(child.transcript.file, live.text);
 
       await app.until(
         () => (sessionMedia()?.items.length ?? 0) === 5,
         'live image announced',
         15_000,
       );
-      const liveRef = sessionMedia()!.items[4]!.ref;
+      const liveRef = sessionMedia()?.items[4]?.ref;
+      if (!liveRef) throw new Error('Expected live ref');
       app.now().manager.setChatMediaVisible(child.sessionId, liveRef, true);
       await app.until(
         () => sessionMedia()?.items.find((v) => v.ref === liveRef)?.phase === 'ready',
         'live image fetched',
         15_000,
       );
-      const liveView = sessionMedia()!.items.find((v) => v.ref === liveRef);
+      const liveView = sessionMedia()?.items.find((v) => v.ref === liveRef);
       expect(digest(await bytesAt(liveView?.url))).toBe(digest(livePng));
 
       // Removing session revokes all object URLs
@@ -197,7 +203,7 @@ for (const mode of ['direct', 'relay'] as const) {
         'reloaded client sees all 5 items',
         15_000,
       );
-      const personItems = reloadedMedia()!.items.filter((v) => v.item.origin === 'person');
+      const personItems = (reloadedMedia()?.items ?? []).filter((v) => v.item.origin === 'person');
       expect(personItems).toHaveLength(2);
       for (const view of personItems) {
         reloaded.app.now().manager.setChatMediaVisible(child.sessionId, view.ref, true);
@@ -210,7 +216,7 @@ for (const mode of ['direct', 'relay'] as const) {
         'reloaded person images ready',
         15_000,
       );
-      const readyPerson = reloadedMedia()!.items.filter((v) => v.item.origin === 'person');
+      const readyPerson = (reloadedMedia()?.items ?? []).filter((v) => v.item.origin === 'person');
       expect(digest(await bytesAt(readyPerson[0]?.url))).toBe(digest(ownA));
       expect(digest(await bytesAt(readyPerson[1]?.url))).toBe(digest(ownB));
       reloaded.app.now().manager.forgetChatMediaSession(child.sessionId);
@@ -239,7 +245,8 @@ test(
       '10 MiB image announced',
       15_000,
     );
-    const bigRef = sessionMedia()!.items[0]!.ref;
+    const bigRef = sessionMedia()?.items[0]?.ref;
+    if (!bigRef) throw new Error('Expected 10 MiB ref');
 
     // Hold a permission question before or while transferring
     await child.command('hold');
@@ -250,7 +257,8 @@ test(
     );
     const question = [...app.now().session.questions.values()].find(
       (q) => q.sessionId === child.sessionId,
-    )!;
+    );
+    if (!question) throw new Error('Expected permission question');
 
     // Start the 10 MiB transfer
     app.now().manager.setChatMediaVisible(child.sessionId, bigRef, true);
@@ -285,7 +293,7 @@ test(
       '10 MiB transfer finished',
       45_000,
     );
-    expect(digest(await bytesAt(sessionMedia()!.items[0]!.url))).toBe(digest(bigPng));
+    expect(digest(await bytesAt(sessionMedia()?.items[0]?.url))).toBe(digest(bigPng));
     if (!busy.includes(true)) expect(answerMs).toBeLessThan(1000);
   },
   TIMEOUT,
@@ -308,7 +316,8 @@ test(
       'initial 64 announced with hasMore',
       20_000,
     );
-    const oldestBefore = sessionMedia()!.items[0]!.ref;
+    const oldestBefore = sessionMedia()?.items[0]?.ref;
+    expect(oldestBefore).toBeTruthy();
     expect(app.now().manager.loadOlderChatMedia(child.sessionId)).toBe(true);
     // Duplicate click while in flight asks for nothing extra
     expect(app.now().manager.loadOlderChatMedia(child.sessionId)).toBe(false);
@@ -318,7 +327,7 @@ test(
       'older 6 prepended and hasMore cleared',
       20_000,
     );
-    expect(sessionMedia()!.items[6]!.ref).toBe(oldestBefore);
+    expect(sessionMedia()?.items[6]?.ref).toBe(oldestBefore);
   },
   TIMEOUT,
 );
@@ -370,7 +379,8 @@ test(
 
     const sessionMedia = () => app.now().manager.chatMedia.get(child.sessionId);
     await app.until(() => (sessionMedia()?.items.length ?? 0) === 1, 'old image announced', 15_000);
-    const oldRef = sessionMedia()!.items[0]!.ref;
+    const oldRef = sessionMedia()?.items[0]?.ref;
+    if (!oldRef) throw new Error('Expected old ref');
     app.now().manager.setChatMediaVisible(child.sessionId, oldRef, true);
     await app.until(
       () => sessionMedia()?.items[0]?.phase === 'loading',
