@@ -287,7 +287,10 @@ export function createSessionLauncher(deps: CreateSessionLauncherDeps) {
       deps.endpoints.fileDownloadSessionHost?.bindSession(sessionId, session);
       try {
         if (session.terminal !== undefined) {
-          await terminalCaptureHost.prepare(sessionId, session.terminal);
+          await terminalCaptureHost.prepare(sessionId, session.terminal, {
+            disabled: !terminalViewEnabled,
+            onUnavailable: () => deps.scheduleTerminalReadiness(sessionId),
+          });
         }
       } catch {
         terminalViewService.current?.forgetSession(sessionId);
@@ -499,9 +502,19 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           ? deps.endpoints.fileDownloadSessionHost
           : terminalCaptureHost;
     const context = owner?.contextFor(sessionId);
+    const terminalFailure =
+      feature === 'terminal_view' && !context
+        ? terminalViewService.current?.whyUnavailable(sessionId)
+        : undefined;
     const session = sessionRegistry.getSession(sessionId);
     const adapter = registry.getAdapter('websocket');
-    if (!owner || !context || !session || !(adapter instanceof WebSocketAdapter)) return;
+    if (
+      !owner ||
+      (!context && !terminalFailure) ||
+      !session ||
+      !(adapter instanceof WebSocketAdapter)
+    )
+      return;
     const targets = target ? [target.connectionId] : session.attachedConnections;
     for (const id of targets) {
       try {
@@ -547,17 +560,20 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             owner.contextFor(sessionId) !== context ||
             identity?.harness !== current.identity.harness ||
             identity.harnessSessionId !== current.identity.harnessSessionId ||
-            (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, epoch))
+            (feature === 'terminal_view' &&
+              (terminalFailure
+                ? terminalViewService.current?.whyUnavailable(sessionId) !== terminalFailure
+                : !terminalViewService.current?.isAvailable(id, epoch)))
           )
             return;
           const latest = currentOwnedSession();
           if (latest?.sessionId !== sessionId) return;
           const capabilities = capabilitiesForConnection(id, {
-            ...(feature === 'terminal_view' && { terminalView: true }),
+            ...(feature === 'terminal_view' && { terminalView: !terminalFailure }),
             fileDownload:
               deps.endpoints.fileDownloadSessionHost?.service?.isAvailable(id, epoch) ?? false,
           });
-          if (!capabilities.includes(feature)) return;
+          if (!terminalFailure && !capabilities.includes(feature)) return;
           const message = createConnectionHello(
             {
               machine: machineDescriptor,
@@ -601,7 +617,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
               await deps.relayTrust.withAuthorizationEpochAsync(key, sendReadiness);
           }
         };
-        if (feature === 'file_download') {
+        if (feature === 'file_download' && context) {
           const pending = pendingDownloadReadiness.get(attachment);
           if (pending?.context === context && pending.grant === original.grant) continue;
           const publication = { context, grant: original.grant };

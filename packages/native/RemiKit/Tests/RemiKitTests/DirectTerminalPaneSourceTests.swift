@@ -74,6 +74,7 @@ struct DirectTerminalPaneSourceTests {
         let childAck = try Self.decodeFrame(HelloAckMessage.self, [
             "type": "hello_ack", "serverVersion": "0.9.2", "protocolVersion": 1,
             "sessionId": sessionID, "capabilities": ["terminal_view"], "machine": descriptor,
+            "harness": "claude", "harnessSessionId": "claude-secret", "attachState": "attached",
         ])
         store.receive(.hello(childAck, authorityPublicKey: authority), from: child, generation: childGen)
         store.receive(.connected(sessionId: sessionID), from: child, generation: childGen)

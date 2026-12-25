@@ -31,6 +31,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// Listed by a session with `[daemon.panes].terminal_view` on and a usable capture, to a signed
     /// public WSS connection (#1641) or an enrolled relay device (ADR 0047).
     case terminalView = "terminal_view"
+    case terminalViewStyled = "terminal_view_styled"
+    case terminalViewHistory = "terminal_view_history"
     /// The hub routes terminal views over the relay (ADR 0047). The session's own ack still has to list
     /// `terminal_view`.
     case terminalViewRelay = "terminal_view_relay"
@@ -66,6 +68,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .profileStatus: "show or check the sign-in of its profiles"
         case .profileUsage: "show or refresh profile usage"
         case .terminalView: "show the terminal of the attached session"
+        case .terminalViewStyled: "read terminal colors and cell positions"
+        case .terminalViewHistory: "page terminal history"
         case .terminalViewRelay: "route terminal views through Relay"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"

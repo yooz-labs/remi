@@ -57,7 +57,7 @@ done
   fs.writeFileSync(path.join(bin, 'claude'), fake, { mode: 0o700 });
   fs.writeFileSync(
     path.join(remi, 'config.toml'),
-    '[profiles.work]\nlabel="Work"\n[profiles.work.claude]\nexpects="subscription"\n',
+    '[daemon.panes]\nterminal_view = true\n[profiles.work]\nlabel="Work"\n[profiles.work.claude]\nexpects="subscription"\n',
   );
   const env = { PATH: `${bin}:/usr/bin:/bin`, REMI_HOME: remi };
   const children: Array<Awaited<ReturnType<typeof spawnDaemon>> & { home: string; work: string }> =

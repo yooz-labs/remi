@@ -13,6 +13,7 @@ import {
   type RelayDeviceRevokeResponseMessage,
   type SessionListRequestMessage,
   type SessionListResponseMessage,
+  type TerminalReadRequest,
   type UUID,
   type UnlockedIdentity,
   createAgentOutput,
@@ -39,10 +40,12 @@ import {
   isComposerClearCandidate,
   isFileDownloadCandidate,
   isImageStagingCandidate,
+  isTerminalRead,
   isTerminalViewCandidate,
   now,
   relayV2,
   serialize,
+  terminalReadCapabilities,
 } from '@remi/shared';
 import type { AdapterEvents, ConnectionAdapter } from '../adapters/connection-adapter.ts';
 import {
@@ -218,6 +221,7 @@ type Peer = {
   proxy?: ChildProxy;
   terminal?: RelayTerminalView;
   terminalAdvertised?: boolean;
+  terminalRoutingAck?: ProtocolMessage & { type: 'hello_ack' };
   media?: RelayMediaLane;
   mediaAdvertised?: boolean;
   key?: string;
@@ -1325,8 +1329,17 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (request.type === 'session_terminal_close') terminal.closeView(request);
     const correlation = { id: request.id, sessionId: request.sessionId, operation: request.type };
     const refuse = (code: 'busy' | 'unavailable') => terminal.refuse(correlation, code);
-    if (terminal.controlFull || (request.type === 'session_terminal_read' && terminal.busy)) {
-      if (request.type === 'session_terminal_read') terminal.challengeAgain();
+    const read = isTerminalRead(request.type);
+    const needs = terminalReadCapabilities(request.type);
+    if (
+      needs.length &&
+      (!peer.terminalRoutingAck || !hubSupport(peer.terminalRoutingAck, needs).supported)
+    ) {
+      refuse('unavailable');
+      return;
+    }
+    if (terminal.controlFull || (read && terminal.busy)) {
+      if (read) terminal.challengeAgain();
       refuse('busy');
       return;
     }
@@ -1335,7 +1348,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
       const socket = peer.proxy.sendTerminal(request, original);
       if (!socket) refuse('unavailable');
-      else if (request.type === 'session_terminal_read') terminal.begin(request, socket);
+      else if (read) terminal.begin(request as TerminalReadRequest, socket);
       else terminal.trackControl(correlation, socket);
     } catch {
       refuse('unavailable');
@@ -1948,6 +1961,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return this.refuseSemantic(peer, message, 'SEND_QUEUE_FULL');
     if (message.type === 'hello_ack' && message.sessionId === null && peer.scope === 'full') {
       peer.terminalAdvertised = hubSupport(message, ['terminal_view_relay']).supported;
+      peer.terminalRoutingAck = message;
       peer.mediaAdvertised = hubSupport(message, [CHAT_MEDIA_CAPABILITY]).supported;
     }
     this.enqueue(peer, bytes);

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  type SessionTerminalRead,
   type TerminalViewBinding,
   type TerminalViewMessage,
   type TerminalViewRequest,
@@ -281,7 +282,7 @@ export async function terminalServiceFixture(
         type: 'session_terminal_open',
         binding: { ...binding },
       });
-      const read = (viewId: string, afterRevision: number | null = null): TerminalViewRequest => ({
+      const read = (viewId: string, afterRevision: number | null = null): SessionTerminalRead => ({
         ...common(),
         type: 'session_terminal_read',
         viewId,

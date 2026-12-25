@@ -575,7 +575,13 @@ export interface HelloMessage {
  * (its screen was not recorded in full), `no_terminal` (the agent runs without one), `no_place` (every
  * place for a recorded screen in this home was taken when it started).
  */
-export type TerminalUnavailable = 'off' | 'not_captured' | 'no_terminal' | 'no_place';
+export type TerminalUnavailable =
+  | 'off'
+  | 'not_captured'
+  | 'no_terminal'
+  | 'no_place'
+  | 'storage_unavailable'
+  | 'unsupported_screen';
 
 /** Server hello ack - confirms connection */
 export interface HelloAckMessage {
@@ -2255,7 +2261,13 @@ export function serialize(message: ProtocolMessage): string {
  * Returns null if parsing fails or message is invalid.
  */
 export function deserialize(data: string): ProtocolMessage | null {
-  if (isTerminalViewCandidate(data)) return decodeTerminalViewFrame(data);
+  if (isTerminalViewCandidate(data)) {
+    const terminal = decodeTerminalViewFrame(data);
+    // Extended terminal traffic is consumed on the dedicated secure pane path.
+    // The legacy protocol dispatch never receives a styled picture or a page.
+    if (terminal && terminal.type in MESSAGE_DIRECTION) return terminal as ProtocolMessage;
+    return null;
+  }
   if (isFileDownloadCandidate(data)) return decodeFileDownloadFrame(data);
   if (isBrowserLinkCandidate(data)) return decodeBrowserLinkFrame(data);
   if (isStructuredChatCandidate(data)) return decodeStructuredChatFrame(data);
@@ -2619,6 +2631,7 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   )
     return false;
   if (obj['type'].startsWith('session_terminal_')) {
+    if (!(obj['type'] in MESSAGE_DIRECTION)) return false;
     try {
       encodeTerminalViewFrame(obj as unknown as TerminalViewMessage);
       return true;

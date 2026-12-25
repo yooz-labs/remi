@@ -49,6 +49,7 @@ public final class MachineStore {
 
     var helloAcksByEndpoint: [MachineEndpoint: EndpointHelloRecord] = [:]
     /// What Terminal shows for each session that someone looks at (T1b).
+    var terminalHistories: [MachineSessionKey: TerminalHistoryDisplay] = [:]
     var terminalPanes: [MachineSessionKey: TerminalPane] = [:]
     @ObservationIgnored var terminalWatches: [MachineSessionKey: TerminalWatch] = [:]
     @ObservationIgnored var terminalViews: [MachineSessionKey: TerminalViewController] = [:]

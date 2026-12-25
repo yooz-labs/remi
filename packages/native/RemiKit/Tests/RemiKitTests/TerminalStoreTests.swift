@@ -380,9 +380,10 @@ struct TerminalStoreTests {
     }
 
     @Test(arguments: [(TerminalUnavailable.off, TerminalReason.viewingOff), (.notCaptured, .notCaptured),
-                      (.noTerminal, .noTerminal), (.noPlace, .allPlacesTaken)])
+                      (.noTerminal, .noTerminal), (.noPlace, .allPlacesTaken),
+                      (.storageUnavailable, .storageUnavailable), (.unsupportedScreen, .unsupportedScreen)])
     func whatTheSessionSaysIsHeardOnTheChatConnectionAlready(_ said: TerminalUnavailable, _ reason: TerminalReason) throws {
-        try with(home(child: ["terminalUnavailable": said.rawValue])) { home in
+        try with(home(child: ["capabilities": [], "terminalUnavailable": said.rawValue])) { home in
             #expect(home.open() == .blocked(reason) && home.reason == reason)
             #expect(home.link == nil, "No channel is opened for nothing")
         }
@@ -390,6 +391,79 @@ struct TerminalStoreTests {
             home.open()
             try home.admitLink(child: ["capabilities": [], "terminalUnavailable": said.rawValue])
             #expect(home.reason == reason)
+        }
+    }
+
+    @Test(arguments: ["no harness", "no conversation", "different conversation", "queued", "offers terminal", "old connection"])
+    func directChildEvidenceMustDescribeTheCurrentUnavailableAttachment(_ variant: String) throws {
+        try with(home()) { home in
+            let child = home.direct.sessionChild(port: 28051)
+            var fields: [String: Any] = ["terminalUnavailable": "off", "capabilities": [String]()]
+            switch variant {
+            case "no harness": fields["harness"] = NSNull()
+            case "no conversation":
+                fields["harnessSessionId"] = NSNull()
+                fields["claudeSessionId"] = NSNull()
+            case "different conversation": fields["harnessSessionId"] = "old"
+            case "queued": fields["attachState"] = "queued"
+            case "offers terminal": fields["capabilities"] = ["terminal_view"]
+            default: break
+            }
+            let event = RemiInboundEvent.hello(try Self.sessionAck(Self.session, fields), authorityPublicKey: Self.key)
+            if variant == "old connection" {
+                home.store.receive(event, from: child, generation: UUID())
+            } else {
+                try home.deliver(event, from: child)
+            }
+            #expect(home.open() == .waiting && home.reason == nil)
+            #expect(home.link != nil)
+            try home.admitLink()
+            #expect(home.requests.count == 1 && home.reason == nil)
+        }
+    }
+
+    @Test(arguments: ["no harness", "no conversation", "different conversation", "queued"])
+    func relayChildNeedsCurrentAttachmentBeforeGivingAReason(_ variant: String) throws {
+        try with(home()) { home in
+            home.open()
+            var fields: [String: Any] = ["terminalUnavailable": "off", "capabilities": [String]()]
+            switch variant {
+            case "no harness": fields["harness"] = NSNull()
+            case "no conversation":
+                fields["harnessSessionId"] = NSNull()
+                fields["claudeSessionId"] = NSNull()
+            case "different conversation": fields["harnessSessionId"] = "old"
+            default: fields["attachState"] = "queued"
+            }
+            try home.admitLink(child: fields)
+            #expect(home.reason != .viewingOff && home.requests.isEmpty)
+            try home.answer(child: ["terminalUnavailable": "off", "capabilities": [String]()])
+            #expect(home.reason == .viewingOff)
+        }
+    }
+
+    @Test(arguments: [
+        (["terminal_view_styled", "terminal_view_history"], [String](), false),
+        ([String](), ["terminal_view_styled", "terminal_view_history"], false),
+        (["terminal_view_history"], ["terminal_view_history"], false),
+        (["terminal_view_styled"], ["terminal_view_styled", "terminal_view_history"], true),
+    ])
+    func optionalCapabilitiesRequireBothRelayPeers(_ hub: [String], _ child: [String], _ styled: Bool) throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(hub: ["capabilities": ["terminal_view_relay"] + hub],
+                               child: ["capabilities": ["terminal_view"] + child])
+            try home.answerOpen()
+            if styled {
+                guard case .readStyled? = home.requests.last else { Issue.record("Expected styled read"); return }
+            } else {
+                guard case .read? = home.requests.last else { Issue.record("Expected monochrome read"); return }
+            }
+            guard case .ready(let route) = home.store.terminalRoute(home.key) else {
+                Issue.record("Expected terminal route")
+                return
+            }
+            #expect(route.id.styled == styled && !route.id.history)
         }
     }
 
@@ -467,7 +541,7 @@ struct TerminalStoreTests {
         }
     }
 
-    @Test func aMalformedRequestIsTriedOnceMoreAndThenBlamedOnTheApp() throws {
+    @Test func aRepeatedMalformedRequestLeavesTheViewUnavailable() throws {
         try with(home()) { home in
             home.open()
             try home.admitLink()
@@ -475,7 +549,7 @@ struct TerminalStoreTests {
             home.wait(0.1)
             #expect(home.requests.count == 2 && home.reason == nil)
             try home.refuse(.malformed)
-            #expect(home.reason == .appOutdated)
+            #expect(home.reason == .unavailable)
         }
     }
 
@@ -711,6 +785,61 @@ struct TerminalStoreTests {
             home.wait(5)
             #expect(home.requests.count == before)
         }
+    }
+
+    private func beginHistory(_ home: Home) throws -> SessionTerminalHistoryPage {
+        let extensions = ["terminal_view_styled", "terminal_view_history"]
+        home.open()
+        try home.admitLink(hub: ["capabilities": ["terminal_view_relay"] + extensions],
+                           child: ["capabilities": ["terminal_view"] + extensions])
+        try home.answerOpen()
+        guard case .readStyled(let read) = try #require(home.requests.last) else { throw CancellationError() }
+        let raw = try #require(try TerminalViewProtocolTests.vectors().positive.first { $0.name == "history-page" }).raw
+        guard case .historyPage(let sample) = try TerminalViewMessage.decode(raw) else { throw CancellationError() }
+        let row = try #require(sample.lines.first)
+        try #require(home.link).deliver(.terminalView(.styledSnapshot(SessionTerminalSnapshot(
+            header: Self.header(), requestId: read.header.id, viewId: read.viewId, revision: 1,
+            columns: sample.columns, rows: 1, lines: [row.text], cursor: nil, styledLines: [row], history: sample.position))))
+        home.store.terminalHistoryIntent(machineID: home.machineID, sessionID: Self.session, earlier: true)
+        home.wait(1.1)
+        guard case .readHistory(let request) = try #require(home.requests.last) else { throw CancellationError() }
+        return SessionTerminalHistoryPage(
+            header: Self.header(), requestId: request.header.id, viewId: request.viewId, position: request.position,
+            start: sample.start, columns: sample.columns, earlier: true, expired: false, lines: [row])
+    }
+
+    @Test func aHistoryAnswerKeepsThePaneLiveWithoutRedatingTheViewport() throws {
+        try with(home()) { home in
+            let page = try beginHistory(home)
+            let original = try #require(home.store.terminalWatches[home.key]?.picture)
+            home.wait(3.1)
+            try #require(home.link).deliver(.terminalView(.historyPage(page)))
+            #expect(!home.isStale && home.store.terminalHistories[home.key]?.rows.map(\.id) == [8])
+            #expect(home.store.terminalWatches[home.key]?.picture == original)
+            home.store.terminalHistoryIntent(machineID: home.machineID, sessionID: Self.session, earlier: true)
+            home.wait(1.1)
+            guard case .readStyled(let read)? = home.requests.last else { Issue.record("Expected a live read"); return }
+            #expect(read.afterRevision == 1)
+        }
+    }
+
+    @Test(arguments: ["close", "conceal", "revoke"])
+    func historyClearsWithTheView(_ ending: String) async throws {
+        let home = try home()
+        defer { home.store.stop() }
+        let page = try beginHistory(home)
+        let link = try #require(home.link)
+        link.deliver(.terminalView(.historyPage(page)))
+        #expect(home.store.terminalHistories[home.key]?.rows.map(\.id) == [8])
+        switch ending {
+        case "close": home.leave()
+        case "conceal": await home.store.suspendForegroundConnectionsAndDrain()
+        default: link.deliver(.awaitingRelayConfirmation(fingerprint: "revoked"))
+        }
+        #expect(home.store.terminalHistories[home.key] == nil)
+        #expect(home.store.terminalViews[home.key]?.history == nil)
+        link.deliver(.terminalView(.historyPage(page)))
+        #expect(home.store.terminalHistories[home.key] == nil)
     }
 
     @Test func theBackgroundEndsEverything() async throws {

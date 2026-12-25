@@ -40,6 +40,8 @@ export const HUB_CAPABILITIES: readonly string[] = [
   SESSION_CONTROLS_CAPABILITY,
   'profile_status',
   'terminal_view_relay',
+  'terminal_view_styled',
+  'terminal_view_history',
   COMPOSER_CLEAR_CAPABILITY,
   // The hub has no image. It carries the frames of a session behind it (ADR 0054).
   CHAT_MEDIA_CAPABILITY,

@@ -181,3 +181,47 @@ session without usable capture, including launch with all model slots occupied.
 An active view quota can return `busy`. An open immediately after a close or an
 ended view can also briefly return `busy` while the old reservation is released.
 The client retries the open after a brief delay. T2 owns any finer client explanation.
+
+## Amendment: optional styled reads and history (T2)
+
+Protocol version 1 retains the original eight shapes. The secure pane codec
+adds four shapes in its own strict direction registry. Legacy generic dispatch
+continues handling the original eight.
+
+| Type suffix | Direction | Additional fields |
+|---|---|---|
+| `read_styled` | Client to daemon | `viewId`, `afterRevision` |
+| `styled_snapshot` | Daemon to client | `viewId`, `revision`, `columns`, `rows`, `lines`, `cursor`, `history` |
+| `read_history` | Client to daemon | `viewId`, `position` |
+| `history_page` | Daemon to client | `viewId`, `position`, `start`, `columns`, `lines`, `earlier`, `expired` |
+
+The current attached child must list `terminal_view` and
+`terminal_view_styled` for styled reads. History also requires
+`terminal_view_history`. On Relay, the admitted hub supplies
+`terminal_view_relay` and the same optional capabilities as a routing
+advertisement. Signed Direct checks the current attached child on the signed
+WSS route. A styled read can still receive the original `unchanged` reply.
+Both new requests can receive a correlated `refused` naming their operation.
+
+Each styled line has `text` and three canonical, unpadded base64url buffers.
+`geometry` supplies two bytes per exceptional cell, the zero-based column and
+64 times the width minus one, plus the Unicode scalar count minus one.
+`palette` contains unsigned 32-bit little-endian words. Values 1 through 256
+represent ANSI indexes 0 through 255, and 257 through 16,777,472 represent RGB.
+In `runs`, each little-endian 32-bit word starts with an eight-bit column,
+followed by nine-bit foreground and background palette indexes, then the inverse
+bit. Palette index zero means the role's default color. Indexes start at one,
+the remaining high bits are zero, and run starts belong to cell origins.
+Omitted trailing blanks occupy one column each.
+
+History positions contain nonnegative safe integers `generation` and `before`.
+A page echoes the requested position and returns consecutive rows beginning
+at `start`, in increasing order. The retained oldest position can be marked
+`expired` when earlier rows were evicted. A stale generation or a position
+at or below an evicted boundary returns an empty expired page. The view
+checks issued positions, the original grant, attachment and binding, and
+the same lease that controls viewport reads.
+
+A current attached session hello can explain a proved reservation storage
+failure or a parser refusal with `storage_unavailable` or `unsupported_screen`.
+Older apps and unknown reason codes use the generic explanation.

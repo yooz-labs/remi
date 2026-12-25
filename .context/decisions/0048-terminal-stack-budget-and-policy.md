@@ -109,3 +109,13 @@ The 4 MiB model, 32 MiB home, eight model and 1/2/4/8 view caps are unchanged.
 
 The recorded six compiled Direct cells do not establish combined Relay
 resource qualification. Signed devices and deployment have separate gates.
+
+## Amendment: styled view and history pages (T2)
+
+The relay snapshot lane also carries styled pictures and history pages. A
+matching native receipt settles the child's borrow and a matching ordered
+device pong settles the relay lane. A pending page competes with a viewport
+read for the same slot, and the existing authority, deadline and read-spacing
+checks cover both. Ordinary chat and held decisions use their existing
+priority. The independent primitive limit includes history, and complete-stack
+qualification includes the existing native and TLS allowances.

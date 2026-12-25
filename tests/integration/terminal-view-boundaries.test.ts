@@ -1,18 +1,19 @@
 /** Terminal rides only the negotiated child route and stays out of generic Relay sends. */
 import { expect, test } from 'bun:test';
-import { type SessionTerminalSnapshot, type TerminalViewRequest, serialize } from '@remi/shared';
+import { deserialize, serialize } from '@remi/shared';
 import type { ChildProxy } from '../../packages/daemon/src/remote/child-proxy.ts';
 import type { SessionRegistryFile } from '../../packages/daemon/src/session/session-registry-file.ts';
 import vectors from '../../packages/shared/tests/fixtures/terminal-view/vectors.json';
 import { resumed } from './relay-r3-fixture.ts';
 
-for (const suffix of ['open', 'read', 'close']) {
+for (const suffix of ['open', 'read', 'close'] as const) {
   test(`unadvertised ${suffix} cannot allocate a relay child`, async () => {
     const running = await resumed();
     try {
-      const frame = vectors.positive.find((v) => v.expected.type === `session_terminal_${suffix}`)
-        ?.expected as TerminalViewRequest | undefined;
-      if (!frame) throw new Error('Missing owned terminal control');
+      const type = `session_terminal_${suffix}` as const;
+      const vector = vectors.positive.find((entry) => entry.expected.type === type);
+      const frame = vector && deserialize(vector.raw);
+      if (frame?.type !== type) throw new Error('Missing registered terminal control');
       const internals = running.relay as unknown as {
         cfg: { registry: SessionRegistryFile };
         peers: Map<string, { proxy: ChildProxy }>;
@@ -41,9 +42,12 @@ for (const suffix of ['open', 'read', 'close']) {
 test('actual relay send/broadcast refuses a registered screen snapshot before encryption', async () => {
   const running = await resumed();
   try {
-    const frame = vectors.positive.find((v) => v.expected.type === 'session_terminal_snapshot')
-      ?.expected as SessionTerminalSnapshot | undefined;
-    if (!frame) throw new Error('Missing owned screen control');
+    const vector = vectors.positive.find(
+      (entry) => entry.expected.type === 'session_terminal_snapshot',
+    );
+    const frame = vector && deserialize(vector.raw);
+    if (frame?.type !== 'session_terminal_snapshot')
+      throw new Error('Missing registered screen control');
     expect(running.relay.sendRaw(running.cid, frame)).toBe(false);
     running.relay.broadcast(frame);
     expect(await running.socket.quiet(80)).toBe(true);

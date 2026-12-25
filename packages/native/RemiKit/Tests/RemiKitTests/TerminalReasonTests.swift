@@ -23,6 +23,16 @@ struct TerminalReasonTests {
         #expect(TerminalReason.busy.title(machine: "Studio") == "Terminal is busy")
     }
 
+    @Test func hostActionsFollowTheReason() {
+        #expect(TerminalReason.allPlacesTaken.title(machine: "Studio") == "Too many terminals")
+        #expect(TerminalReason.allPlacesTaken.sentence(machine: "Studio").contains("start a new session"))
+        #expect(TerminalReason.storageUnavailable.title(machine: "Studio") == "Terminal storage is unavailable")
+        #expect(TerminalReason.storageUnavailable.sentence(machine: "Studio") == "Check the terminal status on Studio.")
+        #expect(TerminalReason.notCaptured.sentence(machine: "Studio").hasPrefix("Start a new session"))
+        #expect(TerminalReason.unsupportedScreen.sentence(machine: "Studio").hasPrefix("Open the terminal on Studio"))
+        #expect(TerminalReason.unsupportedScreen.action == .openChat)
+    }
+
     @Test func theSessionsOwnReasonsAreAClosedList() throws {
         func reason(_ value: String?) throws -> TerminalUnavailable? {
             var ack: [String: Any] = ["type": "hello_ack", "id": "i", "timestamp": "t", "serverVersion": "1"]
@@ -31,6 +41,8 @@ struct TerminalReasonTests {
         }
         #expect(try reason("off") == .off && reason("not_captured") == .notCaptured)
         #expect(try reason("no_terminal") == .noTerminal && reason("no_place") == .noPlace)
+        #expect(try reason("storage_unavailable") == .storageUnavailable)
+        #expect(try reason("unsupported_screen") == .unsupportedScreen)
         #expect(try reason(nil) == nil && reason("a_newer_reason") == nil && reason("Off") == nil)
         #expect(Set(TerminalUnavailable.allCases.map { TerminalReason($0) }).count == TerminalUnavailable.allCases.count)
     }

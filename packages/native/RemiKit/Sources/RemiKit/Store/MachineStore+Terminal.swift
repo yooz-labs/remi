@@ -24,6 +24,7 @@ struct TerminalWatch: Equatable {
     var mayOpenAt: TimeInterval = 0
     var askedAgainAfterMalformed = false
     var picture: TerminalPicture?
+    var lastHostAnswer: TimeInterval?
 }
 
 /// The last picture, with what it is a picture of. Only `MachineStore.shownPicture` shows it.
@@ -43,6 +44,8 @@ struct TerminalRoute {
         /// The admitted relay channel; a direct route has its admission for that.
         let socket: UUID?
         let binding: AttachedBinding
+        var styled = false
+        var history = false
     }
     let id: ID
     let connection: RemiConnection
@@ -127,6 +130,19 @@ extension MachineStore {
         return terminalViews[key]?.isActive == true ? .started : .waiting
     }
 
+    public func terminalHistory(machineID: String, sessionID: String) -> TerminalHistoryDisplay? {
+        terminalHistories[sessionKey(machineID: machineID, sessionID: sessionID)]
+    }
+
+    public func terminalHistoryIntent(machineID: String, sessionID: String, earlier: Bool) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard case .ready(let route) = terminalRoute(key), terminalWatches[key]?.route == route.id,
+              var controller = terminalViews[key] else { return }
+        _ = controller.handle(earlier ? .readEarlier : .backToLive, now: terminalClock(), date: Date())
+        setTerminalView(key, controller)
+        advanceTerminal(key)
+    }
+
     /// This viewer looks away. The last one closes the view at once.
     public func leaveTerminal(machineID: String, sessionID: String, viewer: UUID = soleTerminalViewer) {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
@@ -135,6 +151,7 @@ extension MachineStore {
         guard watch.viewers.isEmpty else { return }
         terminalWatches[key]?.picture = nil
         terminalPanes[key] = nil
+        terminalHistories[key] = nil
         if var controller = terminalViews[key] {
             let actions = controller.handle(.leave, now: terminalClock(), date: Date())
             terminalViews[key] = controller
@@ -212,7 +229,7 @@ extension MachineStore {
         terminalWatches.contains { other, watch in
             guard other != key, let its = watch.route, its.connection == route.connection, its.socket == route.socket else { return false }
             return terminalViews[other]?.isReading == true
-                || watch.picture.map { now - $0.answeredAt < Self.terminalReadGap } == true
+                || watch.lastHostAnswer.map { now - $0 < Self.terminalReadGap } == true
         }
     }
 
@@ -228,7 +245,7 @@ extension MachineStore {
     /// Whether a view was opened now.
     private func openTerminalView(_ key: MachineSessionKey, on route: TerminalRoute, now: TimeInterval) -> Bool {
         guard var watch = terminalWatches[key], !watch.viewers.isEmpty, watch.issue == nil, now >= watch.mayOpenAt else { return false }
-        var controller = TerminalViewController(sessionId: key.sessionID)
+        var controller = TerminalViewController(sessionId: key.sessionID, styled: route.id.styled, history: route.id.history)
         let actions = controller.handle(.open, now: now, date: Date())
         watch.route = route.id
         watch.admission = route.admission
@@ -245,11 +262,13 @@ extension MachineStore {
     }
 
     /// The one place that decides whether a picture may be shown, whatever its view is doing: it is of the
-    /// conversation that every side names which has named one, and its answer is not older than ten
-    /// seconds. One that may not is forgotten here, also in the view that is over.
+    /// conversation every side names, and its host has answered within ten seconds. After the
+    /// view ends, retention and the displayed age are measured from the last viewport answer.
     private func shownPicture(_ key: MachineSessionKey) -> (screen: SessionTerminalSnapshot, staleSince: Date?)? {
         guard let picture = terminalWatches[key]?.picture else { return nil }
-        let age = terminalClock() - picture.answeredAt
+        let live = isTerminalLive(key)
+        let lastAnswer = live ? terminalWatches[key]?.lastHostAnswer ?? picture.answeredAt : picture.answeredAt
+        let age = terminalClock() - lastAnswer
         guard age < Self.terminalPictureLife, namedConversations(key).allSatisfy({
             WireGuards.same($0.harness, picture.binding.harness.rawValue)
                 && $0.harnessSessionID.map { WireGuards.same($0, picture.binding.harnessSessionId) } ?? true
@@ -258,7 +277,7 @@ extension MachineStore {
             if terminalViews[key]?.isActive != true { terminalViews[key]?.forgetScreen() }
             return nil
         }
-        let isLive = isTerminalLive(key) && age < Self.terminalPictureIsStale
+        let isLive = live && age < Self.terminalPictureIsStale
         return (picture.screen, isLive ? nil : picture.date)
     }
 
@@ -299,6 +318,8 @@ extension MachineStore {
             }
         }
         if terminalPanes[key] != pane { terminalPanes[key] = pane }
+        let history = picture?.staleSince == nil && picture != nil ? terminalViews[key]?.history : nil
+        if terminalHistories[key] != history { terminalHistories[key] = history }
     }
 
     private func setTerminalView(_ key: MachineSessionKey, _ controller: TerminalViewController) {
@@ -317,7 +338,7 @@ extension MachineStore {
         case .refused(let code):
             watch.picture = nil
             switch code {
-            case .malformed: watch.issue = .appOutdated
+            case .malformed: watch.issue = .unavailable
             case .busy: watch.issue = .busy
             case .expired: watch.issue = .stopped
             case .unsupportedScreen: watch.issue = .unsupportedScreen
@@ -339,6 +360,7 @@ extension MachineStore {
             terminalViews[key]?.markDisconnected()
             watch.route = nil
             watch.admission = nil
+            watch.lastHostAnswer = nil
             watch.epoch = UUID()
             watch.issue = nil
             watch.askedAgainAfterMalformed = false
@@ -354,6 +376,7 @@ extension MachineStore {
     func retireTerminalViews(where predicate: (MachineSessionKey) -> Bool) {
         for key in Set(terminalViews.keys).union(terminalWatches.keys) where predicate(key) {
             terminalViews[key] = nil
+            terminalHistories[key] = nil
             paneSendTails.removeValue(forKey: key)?.cancel()
             guard var watch = terminalWatches[key] else { continue }
             guard !watch.viewers.isEmpty else {
@@ -408,6 +431,7 @@ extension MachineStore {
         terminalViews.removeAll()
         terminalWatches.removeAll()
         terminalPanes.removeAll()
+        terminalHistories.removeAll()
         return connections
     }
 
@@ -435,6 +459,13 @@ extension MachineStore {
         return result
     }
 
+    private static func currentTerminalEvidence(_ hello: EndpointHelloRecord, binding: AttachedBinding?) -> Bool {
+        guard let binding else { return hello.harnessSessionId == nil }
+        guard let harness = hello.harness, let session = hello.harnessSessionId else { return false }
+        return WireGuards.same(harness, binding.harness.rawValue)
+            && WireGuards.same(session, binding.harnessSessionId)
+    }
+
     private func secureTerminalRoute(_ key: MachineSessionKey, _ machine: MachineState) -> TerminalRouteResult {
         guard let endpoint = routeBySession[key], let connection = connections[endpoint],
               let generation = connectionGenerations[endpoint],
@@ -442,19 +473,19 @@ extension MachineStore {
         else { return .waiting(.sessionUnreachable) }
         guard paneTransportPolicy.reason(for: endpoint, needs: .terminalView) == nil else { return .blocked(.needsEncryption) }
         guard let named = hello.sessionId, WireGuards.same(named, key.sessionID) else { return .blocked(.identityChanged) }
+        let attached = attachedBinding(of: machine, sessionID: key.sessionID)
+        guard Self.currentTerminalEvidence(hello, binding: attached) else { return .waiting(.sessionUnreachable) }
         if let reason = Self.terminalReason(of: hello.ack, unavailable: hello.terminalUnavailable) { return .blocked(reason) }
-        guard let binding = attachedBinding(of: machine, sessionID: key.sessionID) else { return .waiting(.notStarted) }
+        guard let binding = attached else { return .waiting(.notStarted) }
         guard Self.offersTerminal(hello.ack) else { return .waiting(.unavailable) }
         let admission: SecureDirectAdmission
         switch secureDirectAdmission(machineID: machine.id, sessionID: key.sessionID) {
         case .success(let admitted): admission = admitted
         case .failure: return .blocked(.identityChanged)
         }
-        // The list and the session's own ack can be one message apart.
-        guard hello.harness.map({ WireGuards.same($0, binding.harness.rawValue) }) ?? true,
-              hello.harnessSessionId.map({ WireGuards.same($0, binding.harnessSessionId) }) ?? true
-        else { return .waiting(.sessionUnreachable) }
-        return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: nil, binding: binding),
+        let optional = Self.terminalExtensions(child: hello.ack)
+        return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: nil, binding: binding,
+                                              styled: optional.styled, history: optional.history),
                                     connection: connection, admission: admission))
     }
 
@@ -466,7 +497,11 @@ extension MachineStore {
         guard helloAcksByEndpoint[machine.endpoint]?.isSessionlessHub != false else { return .blocked(.unavailable) }
         if let reason = Self.outdated(hub, needs: .terminalViewRelay) { return .blocked(reason) }
         if !chatIsOnRelay, let child = routeBySession[key], let hello = helloAcksByEndpoint[child],
-           hello.generation == connectionGenerations[child], let reason = hello.terminalUnavailable {
+           let generation = connectionGenerations[child], hello.generation == generation,
+           let sessionId = hello.sessionId, WireGuards.same(sessionId, key.sessionID),
+           !hello.isSessionlessHub, hello.attachState == "attached", !Self.offersTerminal(hello.ack),
+           let reason = hello.terminalUnavailable,
+           Self.currentTerminalEvidence(hello, binding: attachedBinding(of: machine, sessionID: key.sessionID)) {
             return .blocked(TerminalReason(reason))
         }
         guard let relay = chatIsOnRelay ? machine.endpoint : pairedRelay(of: machine) else { return .blocked(.needsEncryption) }
@@ -475,10 +510,12 @@ extension MachineStore {
 
         let connection: RemiConnection, generation: UUID, socket: UUID
         let child: ComposerAttachment?, isUnreachable: Bool
+        let routingAck: HubSupportAck
         if chatIsOnRelay {
             guard let current = connections[relay], let route = currentComposerRoute(relay, machine: machine) else {
                 return .waiting(.offline)
             }
+            routingAck = hub
             (connection, generation, socket) = (current, route.connection, route.controller.socket)
             (child, isUnreachable) = (route.attachments[key.sessionID], route.unreachable.contains(key.sessionID))
         } else {
@@ -490,20 +527,34 @@ extension MachineStore {
             case .refused(let reason): return .blocked(reason)
             case .admitted(let admitted, let hub):
                 if let reason = Self.outdated(hub, needs: .terminalViewRelay) { return .blocked(reason) }
+                routingAck = hub
                 (connection, generation, socket) = (link.connection, link.id, admitted)
                 (child, isUnreachable) = (link.children[key.sessionID], link.unreachable.contains(key.sessionID))
             }
         }
         guard let child else { return isUnreachable ? .blocked(.sessionUnreachable) : .waiting(.sessionUnreachable) }
         guard child.isAttached else { return .blocked(.sessionUnreachable) }
+        let attached = attachedBinding(of: machine, sessionID: key.sessionID)
+        if let attached {
+            guard let own = child.binding, WireGuards.same(own.harness, attached.harness.rawValue),
+                  let session = own.harnessSessionID, WireGuards.same(session, attached.harnessSessionId)
+            else { return .waiting(.sessionUnreachable) }
+        }
         if let reason = Self.terminalReason(of: child.ack, unavailable: child.terminalUnavailable) { return .blocked(reason) }
-        guard let binding = attachedBinding(of: machine, sessionID: key.sessionID) else { return .waiting(.notStarted) }
+        guard let binding = attached else { return .waiting(.notStarted) }
         guard Self.offersTerminal(child.ack) else { return .waiting(.unavailable) }
-        guard let own = child.binding, WireGuards.same(own.harness, binding.harness.rawValue),
-              own.harnessSessionID.map({ WireGuards.same($0, binding.harnessSessionId) }) == true
-        else { return .waiting(.sessionUnreachable) }
-        return .ready(TerminalRoute(id: .init(endpoint: relay, connection: generation, socket: socket, binding: binding),
+        let optional = Self.terminalExtensions(child: child.ack, hub: routingAck)
+        return .ready(TerminalRoute(id: .init(endpoint: relay, connection: generation, socket: socket, binding: binding,
+                                              styled: optional.styled, history: optional.history),
                                     connection: connection, admission: nil))
+    }
+
+    static func terminalExtensions(child: HubSupportAck, hub: HubSupportAck? = nil) -> (styled: Bool, history: Bool) {
+        func supports(_ needs: [HubCapability]) -> Bool {
+            HubSupport.check(child, needs: [.terminalView] + needs).isSupported
+                && (hub.map { HubSupport.check($0, needs: [.terminalViewRelay] + needs).isSupported } ?? true)
+        }
+        return (supports([.terminalViewStyled]), supports([.terminalViewStyled, .terminalViewHistory]))
     }
 
     /// The enrolled relay route of a computer whose chat runs elsewhere, under the same machine key.
@@ -630,6 +681,12 @@ extension MachineStore {
             case .read(let id, let viewId, let after):
                 .read(SessionTerminalRead(header: WireHeader(id: id, timestamp: stamp, sessionId: key.sessionID),
                                           viewId: viewId, afterRevision: after))
+            case .readStyled(let id, let viewId, let after):
+                .readStyled(SessionTerminalRead(header: WireHeader(id: id, timestamp: stamp, sessionId: key.sessionID),
+                                                viewId: viewId, afterRevision: after))
+            case .readHistory(let id, let viewId, let position):
+                .readHistory(SessionTerminalReadHistory(header: WireHeader(id: id, timestamp: stamp, sessionId: key.sessionID),
+                                                        viewId: viewId, position: position))
             case .close(let id, let viewId):
                 .close(SessionTerminalClose(header: WireHeader(id: id, timestamp: stamp, sessionId: key.sessionID),
                                             viewId: viewId))
@@ -683,6 +740,9 @@ extension MachineStore {
         let now = terminalClock(), date = Date(), wasActive = controller.isActive
         let actions = controller.handle(.message(message), now: now, date: date)
         setTerminalView(key, controller)
+        if controller.tookReadAnswer || controller.tookPageAnswer {
+            terminalWatches[key]?.lastHostAnswer = now
+        }
         if controller.tookReadAnswer, let screen = controller.screen {
             terminalWatches[key]?.picture = TerminalPicture(
                 screen: screen, binding: opened.binding, answeredAt: now, date: date)

@@ -358,7 +358,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
       : []),
     ...(services.browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
     ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
-      ? ['terminal_view']
+      ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history']
       : []),
     ...(services.chatMediaService?.isAvailable(id) ? [CHAT_MEDIA_CAPABILITY] : []),
     ...(isNativeImageCaller(id)
