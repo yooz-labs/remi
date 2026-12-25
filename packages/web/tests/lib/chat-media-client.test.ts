@@ -1049,7 +1049,9 @@ describe('concurrency, ordering, priority, cancellation and lifecycle', () => {
             const policy = { isEnrolled: () => true, offers: [] };
             const step2 = await step1.onAuth(text, policy, Date.now());
             const done = await step2.ready(Date.now(), {
-              emit: (f: string | Uint8Array) => ws.send(f),
+              emit: (f: string | Uint8Array) => {
+                ws.send(f);
+              },
               close: () => ws.close(),
             });
             hostChannel = done.channel;
