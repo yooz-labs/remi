@@ -8,10 +8,13 @@ struct FixtureConformanceTests {
     @Test func sessionControlsFieldsKeepLegacyEnvelopeDecodable() throws {
         let ack = try JSONDecoder().decode(HelloAckMessage.self, from: Self.fixture("hello_ack_controls"))
         #expect(ack.sessionId == "fixture-session-id")
+        #expect(ack.controls == SessionControls(model: .init(id: "fixture-model", label: "Fixture model"), effort: "xhigh"))
         let list = try JSONDecoder().decode(SessionListResponse.self, from: Self.fixture("session_list_response_controls"))
         #expect(list.sessions.first?.sessionId == ack.sessionId)
+        #expect(list.sessions.first?.controls == SessionControls(model: .init(id: "fixture-model"), effort: nil))
         let refusal = try JSONDecoder().decode(CreateSessionResponseMessage.self, from: Self.fixture("create_session_response_choice_unavailable"))
         #expect(!refusal.success)
+        #expect(refusal.code == SessionChoicesCopy.choiceUnavailableCode)
     }
 
     /// packages/shared/tests/fixtures/protocol, reached from this file:

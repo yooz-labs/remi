@@ -261,6 +261,13 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case createSessionResponse(CreateSessionResponseMessage)
     /// The answer to a `session_profiles_request` (#1749, #1788).
     case sessionProfiles(SessionProfilesResponseMessage)
+    /// The answer to a `session_choices_request` (ADR 0056).
+    case sessionChoices(SessionChoicesResponseMessage)
+    /// A `session_choices_response` whose shape this app could not read; carries its requestId so the
+    /// waiting request settles as unavailable without closing the socket.
+    case sessionChoicesUnreadable(requestID: String)
+    /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
+    case sessionControls(sessionID: String, controls: SessionControls?)
     /// The answer to a profile status, check, settings or guide request (#1789).
     case profileStatus(ProfileStatusReply)
     case profileUsageResponse(ProfileUsageResponseMessage)
@@ -2125,6 +2132,7 @@ public actor RemiConnection {
                 publishStructuredAttachment(child.sessionID, child.attachment)
                 publishComposerAttachment(child.sessionID, ComposerAttachment(message))
                 publishChatMediaSession(child.sessionID, message)
+                eventHandler(.sessionControls(sessionID: child.sessionID, controls: message.controls))
                 return
             }
             guard acceptMachineIdentity(descriptor: message.machine) else { return }
@@ -2252,6 +2260,14 @@ public actor RemiConnection {
             eventHandler(.sessionProfiles(
                 try decoder.decode(SessionProfilesResponseMessage.self, from: data)
             ))
+        case "session_choices_response":
+            if let response = SessionChoicesResponseMessage.decode(from: data) {
+                eventHandler(.sessionChoices(response))
+            } else if let requestID = SessionChoicesResponseMessage.unreadableRequestID(from: data) {
+                eventHandler(.sessionChoicesUnreadable(requestID: requestID))
+            } else {
+                eventHandler(.unsupported(type: envelope.type))
+            }
         case "profile_status_response", "profile_settings_response", "profile_guide_response":
             if let reply = ProfileStatusReply.decode(type: envelope.type, from: data) {
                 eventHandler(.profileStatus(reply))
@@ -2423,7 +2439,11 @@ public actor RemiConnection {
         terminalOnly: Bool = false
     ) -> [String] {
         guard !terminalOnly else { return [] }
-        var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
+        var capabilities = [
+            HubCapability.chatAcceptance.rawValue,
+            SubagentBoard.capability,
+            HubCapability.sessionControls.rawValue,
+        ]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
         if advertiseChatMedia { capabilities.append(HubCapability.chatMedia.rawValue) }
         return capabilities

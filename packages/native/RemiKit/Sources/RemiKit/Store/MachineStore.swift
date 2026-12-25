@@ -1392,6 +1392,8 @@ public final class MachineStore {
         case .sessionProfiles(let response):
             receiveProfileLookupResponse(response, from: endpoint, generation: generation,
                                          machineIndex: index, currentParentSocket: currentParentSocket)
+        case .sessionChoices, .sessionChoicesUnreadable, .sessionControls:
+            break
         case .profileStatus(let reply):
             receiveProfileStatus(reply, from: endpoint, generation: generation,
                                  machineIndex: index, currentParentSocket: currentParentSocket)

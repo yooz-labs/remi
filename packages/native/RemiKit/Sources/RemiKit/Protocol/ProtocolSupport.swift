@@ -45,6 +45,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     case composerClear = "composer_clear"
     /// ADR 0054: announce and serve the images of the attached session's history.
     case chatMedia = "chat_media"
+    /// ADR 0056: list model/effort choices for a profile and report configured session controls.
+    case sessionControls = "session_controls"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -69,6 +71,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .unifiedComposer: "take a message through the shared message box"
         case .composerClear: "clear unsent text at the computer"
         case .chatMedia: "show the images of the attached session"
+        case .sessionControls: "list choices and report configured session controls"
         }
     }
 
