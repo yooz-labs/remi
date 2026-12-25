@@ -302,10 +302,9 @@ struct DirectTerminalPaneSourceTests {
 
             if harness == "codex" {
                 // Before thread assignment, Codex refuses terminal view without borrowing any wrong ID.
-                try #require(await waitUntil {
-                    !store.terminalIsReady(machineID: machineID, sessionID: sessionID)
+                try #require(await waitUntil(20) {
+                    store.terminalReason(machineID: machineID, sessionID: sessionID) == .notStarted
                 })
-                #expect(store.terminalReason(machineID: machineID, sessionID: sessionID) == .notStarted)
                 _ = try await fixture.command(["cmd": "commit_codex_thread"])
             }
 
@@ -736,8 +735,8 @@ struct DirectTerminalPaneSourceTests {
                 claudeSessionId: card.claudeSessionId)
             let result = try await fixture.command(["cmd": "wait_held_no"])
             let elapsed = started.duration(to: .now)
+            // Not cancelled: a command that is cancelled on its way stops the whole fixture.
             stopFlag.stopped = true
-            pumpTask.cancel()
 
             let wallMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
             let serverMs = result["ms"] as? Double ?? -1
