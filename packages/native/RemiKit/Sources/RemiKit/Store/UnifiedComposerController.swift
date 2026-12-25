@@ -25,10 +25,7 @@ struct ComposerPaths: Sendable, Equatable {
 
     func supportsClear(for sessionID: String, attachment: ComposerAttachment?) -> Bool {
         guard path(for: sessionID) == .unified, let attachment, attachment.sendBinding != nil else { return false }
-        if route == .relay {
-            guard let hub, HubSupport.check(hub, needs: [.composerClear]).isSupported else { return false }
-        }
-        return HubSupport.check(attachment.ack, needs: [.composerClear]).isSupported
+        return ComposerClearFrame.isSupported(route: route, hub: hub, session: attachment.ack)
     }
 }
 
