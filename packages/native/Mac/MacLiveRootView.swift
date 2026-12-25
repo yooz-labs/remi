@@ -803,7 +803,7 @@ struct MacLiveRootView: View {
     }
 
     private var inboxRow: some View {
-        let count = RemiInboxPresentation.waitingCount(questions: allQuestions)
+        let count = RemiInboxPresentation.waitingCount(in: store)
         return Label("Inbox", systemImage: "tray")
             .badge(count)
             .tag(RemiMacSidebarSelection.inbox)

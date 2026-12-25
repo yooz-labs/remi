@@ -534,7 +534,7 @@ struct PhoneLiveRootView: View {
             sessions: sessions,
             machines: machines,
             filter: shell.drawerFilter,
-            questionCount: store.machines.reduce(0) { $0 + $1.questions.count },
+            questionCount: RemiInboxPresentation.waitingCount(in: store),
             destination: shell.destination,
             canCreateSession: !availableSessionMachines.isEmpty,
             onClose: { shell.closeDrawer() },
