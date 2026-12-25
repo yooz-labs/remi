@@ -88,7 +88,7 @@ extension MachineStore {
         var openRef: String?
         var leaveTimers: [String: Task<Void, Never>] = [:]
         var diskLookups: Set<String> = []
-        var bytesWaiters: [String: [CheckedContinuation<Data?, Never>]] = [:]
+        var bytesWaiters: [String: [(whileOpen: Bool, continuation: CheckedContinuation<Data?, Never>)]] = [:]
 
         init(key: MachineSessionKey, machineKey: Data?, endpoint: MachineEndpoint, socket: UUID,
              binding: ChatMediaBinding, writeTicket: ChatMediaDiskCache.WriteTicket?) {
@@ -107,7 +107,7 @@ extension MachineStore {
             diskLookups.removeAll()
             let waiters = bytesWaiters
             bytesWaiters.removeAll()
-            for group in waiters.values { group.forEach { $0.resume(returning: nil) } }
+            for group in waiters.values { group.forEach { $0.continuation.resume(returning: nil) } }
         }
     }
 
@@ -189,7 +189,7 @@ extension MachineStore {
 
         guard !whileOpen || session.openRef == ref else { return nil }
         let result: Data? = await withCheckedContinuation { continuation in
-            session.bytesWaiters[ref, default: []].append(continuation)
+            session.bytesWaiters[ref, default: []].append((whileOpen, continuation))
             guard session.bytesWaiters[ref]?.count == 1 else { return }
             let cache = chatMediaCache
             Task {
@@ -199,7 +199,7 @@ extension MachineStore {
                                                   binding: session.binding, ref: ref)
                 } else { bytes = nil }
                 guard chatMediaSessions[key] === session, session.bytesWaiters[ref] != nil else { return }
-                guard currentEntry(session, ref)?.item == item, !whileOpen || session.openRef == ref else {
+                guard currentEntry(session, ref)?.item == item else {
                     finishBytes(session, ref, nil)
                     return
                 }
@@ -216,7 +216,7 @@ extension MachineStore {
     }
 
     private func finishBytes(_ session: ChatMediaSession, _ ref: String, _ bytes: Data?) {
-        session.bytesWaiters.removeValue(forKey: ref)?.forEach { $0.resume(returning: bytes) }
+        session.bytesWaiters.removeValue(forKey: ref)?.forEach { $0.continuation.resume(returning: bytes) }
     }
 
     private func currentEntry(_ session: ChatMediaSession, _ ref: String) -> ChatMediaSession.Entry? {
@@ -282,7 +282,9 @@ extension MachineStore {
         guard let session = chatMediaSessions[key], session.openRef != ref else { return }
         let previous = session.openRef
         session.openRef = ref
-        if let previous, !session.visible.contains(previous) {
+        // A full-byte read from outside the viewer still needs the transfer.
+        if let previous, !session.visible.contains(previous),
+           session.bytesWaiters[previous]?.contains(where: { !$0.whileOpen }) != true {
             finishBytes(session, previous, nil)
             chatMediaRoutes[session.endpoint]?.client.unrequestFetch(sessionId: key.sessionID, ref: previous)
         }
@@ -294,8 +296,12 @@ extension MachineStore {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let session = chatMediaSessions[key], let entry = session.entries[ref],
               !entry.phase.isFinalRefusal, entry.phase != .failed || retry else { return }
-        if entry.phase == .failed { session.entries[ref]?.phase = .idle }
-        ensurePreviewOrFetch(session: session, ref: ref, priority: true)
+        let retryingFailure = entry.phase == .failed
+        if retryingFailure {
+            session.entries[ref]?.phase = .idle
+            publishSnapshot(for: key)
+        }
+        ensurePreviewOrFetch(session: session, ref: ref, priority: true, retryingFailure: retryingFailure)
     }
 
     @discardableResult
@@ -389,6 +395,12 @@ extension MachineStore {
                 let key = MachineSessionKey(machineID: machineID, sessionID: sid)
                 guard let session = self?.chatMediaSessions[key], session.endpoint == endpoint, session.socket == socket else { return }
                 self?.scheduleVisibleChatMedia(for: session)
+            },
+            onDeferredReentry: { [weak self] sid in
+                let key = MachineSessionKey(machineID: machineID, sessionID: sid)
+                guard let self, self.routeBySession[key] == endpoint,
+                      self.chatMediaRoutes[endpoint]?.socket == socket else { return }
+                _ = self.loadTranscript(machineID: machineID, sessionId: sid)
             }
         )
         let gate = connections[endpoint]?.chatMediaGate
@@ -468,10 +480,9 @@ extension MachineStore {
 
     private func updateBinding(_ key: MachineSessionKey, endpoint: MachineEndpoint, route: ChatMediaRoute,
                                binding: ChatMediaBinding?) {
-        let old = chatMediaSessions[key]
         route.client.bind(sessionId: key.sessionID, binding: binding)
         guard let binding else { dropSession(key); return }
-        _ = replaceSession(key, route: route, endpoint: endpoint, binding: binding, old: old)
+        _ = replaceSession(key, route: route, endpoint: endpoint, binding: binding, old: chatMediaSessions[key])
     }
 
     func receiveChatMedia(_ message: ChatMediaMessage, on endpoint: MachineEndpoint, socket: UUID, machineID: String) {
@@ -762,14 +773,15 @@ extension MachineStore {
         chatMediaPreviewRevisions[key] = nil
     }
 
-    private func storePreview(_ preview: CGImage, key: MachineSessionKey, ref: String) {
+    func storePreview(_ preview: CGImage, key: MachineSessionKey, ref: String) {
         if chatMediaPreviewCache == nil { chatMediaPreviewCache = ChatMediaPreviewCache() }
         chatMediaPreviewCache?.store(preview, machineID: key.machineID, sessionID: key.sessionID, ref: ref)
         chatMediaPreviewRevisions[key, default: 0] &+= 1
     }
 
     private func ensurePreviewOrFetch(
-        session: ChatMediaSession, ref: String, priority: Bool, requiresOpen: Bool = false
+        session: ChatMediaSession, ref: String, priority: Bool, requiresOpen: Bool = false,
+        retryingFailure: Bool = false
     ) {
         let key = session.key
         guard let item = currentEntry(session, ref), item.phase == .idle,
@@ -797,10 +809,14 @@ extension MachineStore {
                 session.entries[ref] = entry
                 self.storePreview(loaded.preview, key: key, ref: ref)
                 self.publishSnapshot(for: key)
-            } else {
-                self.chatMediaRoutes[session.endpoint]?.client.requestFetch(
+            } else if let route = self.chatMediaRoutes[session.endpoint] {
+                route.client.requestFetch(
                     sessionId: key.sessionID, ref: ref, priority: priority || open, order: session.order.firstIndex(of: ref) ?? 0
                 )
+            } else if retryingFailure {
+                entry.phase = .failed
+                session.entries[ref] = entry
+                self.publishSnapshot(for: key)
             }
         }
     }

@@ -44,7 +44,7 @@ struct RemiChatMediaStrip: View {
         var used: CGFloat = 0
         for (index, width) in widths.dropLast().enumerated() {
             used += width + (index == 0 ? 0 : 8)
-            if used + 8 + 56 > room { return index }
+            if used + 8 + 56 > room { return max(1, index) }
         }
         return count - 1
     }
@@ -157,6 +157,9 @@ private struct RemiChatMediaTrigger<Label: View>: View {
         Button { action(id) } label: { label.contentShape(.rect) }
             .buttonStyle(.plain)
             .foregroundStyle(.primary)
+            #if os(macOS)
+            .focusable()
+            #endif
             .focused($focused)
             .accessibilityFocused($accessibilityFocused)
             .onChange(of: context.returnFocus) { _, returned in

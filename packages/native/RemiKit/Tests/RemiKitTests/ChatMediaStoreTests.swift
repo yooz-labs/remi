@@ -676,6 +676,81 @@ struct ChatMediaStoreTests {
         #expect(await cache.entryCount() == 0)
     }
 
+    @Test func closingViewerLeavesACoalescedReadRunning() async throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let machineKey = Data(repeating: 0x65, count: 32)
+        let cache = ChatMediaDiskCache(directory: dir)
+        let (store, ep, machineID, gen, socket) = try makeStore(machineKey: machineKey, cache: cache)
+        admitDirectSession(store: store, endpoint: ep, generation: gen, socket: socket,
+                           machineKey: machineKey, sessionId: sessionA, binding: conv1)
+        store.receive(.chatMedia(.items(.init(header: header(sessionA), requestId: nil,
+            items: [makeItem(ref: "r")], final: true, more: false)), socket: socket), from: ep, generation: gen)
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionA)
+        let session = try #require(store.chatMediaSessions[key])
+        // A retained preview lets the viewer open without starting a separate disk lookup for it.
+        let bytes = ChatMediaClientTests.makeValidPNG()
+        let image = try await Task.detached {
+            try ChatMediaVerifier.decodeAndPreview(bytes: bytes, mediaType: .png).preview
+        }.value
+        store.storePreview(image, key: key, ref: "r")
+        let ticket = try #require(session.writeTicket)
+        #expect(await cache.store(machineKey: machineKey, sessionId: sessionA, binding: conv1, ref: "r",
+                                  bytes: bytes, mediaType: .png, digest: ChatMediaVerifier.sha256Base64URL(bytes),
+                                  ticket: ticket))
+        store.setChatMediaDialogOpen(machineID: machineID, sessionID: sessionA, ref: "r")
+        let viewer = Task { await store.loadChatMediaBytes(machineID: machineID, sessionID: sessionA, ref: "r", whileOpen: true) }
+        let other = Task { await store.loadChatMediaBytes(machineID: machineID, sessionID: sessionA, ref: "r") }
+        await Task {
+            #expect(session.bytesWaiters["r"]?.count == 2)
+            store.setChatMediaDialogOpen(machineID: machineID, sessionID: sessionA, ref: nil)
+        }.value
+        #expect(await viewer.value == nil)
+        #expect(await other.value == bytes)
+    }
+
+    @Test(arguments: [true, false])
+    func reentryReloadsOnceWhenTheRouteBecomesReady(queued: Bool) async throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ChatMediaDiskCache(directory: dir)
+        let machineKey = Data(repeating: 0x65, count: 32)
+        let (store, ep, machineID, gen, socket) = try makeStore(machineKey: machineKey, cache: cache)
+        store.connections[ep] = RemiConnection(
+            configuration: .init(url: try #require(ep.webSocketURL), clientVersion: "test", clientId: "test"),
+            identity: ClientIdentity(), stateHandler: { _ in }, eventHandler: { _ in })
+        var loads: [TranscriptLoadRequestMessage] = []
+        store.ownedTranscriptSend = { loads.append($0) }
+        admitDirectSession(store: store, endpoint: ep, generation: gen, socket: socket,
+                           machineKey: machineKey, sessionId: sessionA, binding: conv1)
+        func hello(_ attach: String, binding: ChatMediaBinding?) {
+            store.receive(.chatMediaSession(sessionID: sessionA,
+                ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["chat_media"]),
+                binding: binding, attachState: attach, socket: socket), from: ep, generation: gen)
+        }
+        store.leaveChatMediaSession(machineID: machineID, sessionID: sessionA)
+        hello(queued ? "queued" : "attached", binding: queued ? conv1 : nil)
+        store.enterChatMediaSession(machineID: machineID, sessionID: sessionA)
+        #expect(!store.isLoadingTranscript(machineID: machineID, sessionID: sessionA))
+        if queued {
+            hello("attached", binding: conv1)
+        } else {
+            store.noteChatMediaSessionList([DiscoverableSession(
+                sessionId: sessionA, name: "s", projectPath: "/tmp", status: "active", lastActivity: nil,
+                source: "daemon", lastMessage: nil, harness: conv1.harness, canAttach: true, wsPort: ep.port,
+                claudeSessionId: nil, transcriptPath: nil, canResume: nil, machineId: nil, harnessSessionId: conv1.harnessSessionId
+            )], endpoint: ep, machineID: machineID)
+        }
+        #expect(store.isLoadingTranscript(machineID: machineID, sessionID: sessionA))
+        hello("attached", binding: conv1)
+        await until { !loads.isEmpty }
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionA)
+        let request = try #require(loads.first)
+        #expect(loads.map(\.sessionId) == [sessionA])
+        #expect(store.chatMediaSessions[key]?.load.requestId == request.id)
+        store.finishTranscriptLoad(key)
+    }
+
     @Test func goneDuringVerifiedPreviewReadKeepsRefRefusedAndDeletesOnlyItsFile() async throws {
         let dir = tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

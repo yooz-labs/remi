@@ -276,6 +276,7 @@ public struct ChatMediaClientEvents {
     public var onSessionReset: ((String, ChatMediaSessionResetReason) -> Void)?
     public var onDisconnected: (() -> Void)?
     public var onSessionReady: ((String) -> Void)?
+    public var onDeferredReentry: ((String) -> Void)?
 
     public init(
         onItems: ((String, ChatMediaBatchUpdate) -> Void)? = nil,
@@ -285,7 +286,8 @@ public struct ChatMediaClientEvents {
         onFetched: ((String, ChatMediaVerifiedImage) -> Void)? = nil,
         onSessionReset: ((String, ChatMediaSessionResetReason) -> Void)? = nil,
         onDisconnected: (() -> Void)? = nil,
-        onSessionReady: ((String) -> Void)? = nil
+        onSessionReady: ((String) -> Void)? = nil,
+        onDeferredReentry: ((String) -> Void)? = nil
     ) {
         self.onItems = onItems
         self.onLoadRefused = onLoadRefused
@@ -295,6 +297,7 @@ public struct ChatMediaClientEvents {
         self.onSessionReset = onSessionReset
         self.onDisconnected = onDisconnected
         self.onSessionReady = onSessionReady
+        self.onDeferredReentry = onDeferredReentry
     }
 }
 
@@ -321,6 +324,7 @@ public final class ChatMediaClient {
         var binding: ChatMediaBinding?
         var attachState: String?
         var left = false
+        var needsReentryReload = false
         var openLoadID: String?
         var activeList: PendingList?
         var finalRefusals: [Data: ChatMediaPhase] = [:]
@@ -500,7 +504,7 @@ public final class ChatMediaClient {
             hubAck = ack
             if !was && HubSupport.check(ack, needs: [.chatMedia]).isSupported {
                 for sid in Array(sessions.keys) where canRequest(sessionId: sid) {
-                    events.onSessionReady?(sid)
+                    notifySessionReady(sid)
                 }
                 pump()
             }
@@ -524,7 +528,7 @@ public final class ChatMediaClient {
             return
         }
         if !wasCapable && canRequest(sessionId: sessionId) {
-            events.onSessionReady?(sessionId)
+            notifySessionReady(sessionId)
         }
         pump()
     }
@@ -534,11 +538,20 @@ public final class ChatMediaClient {
         guard !disposed, let route = sessions[sessionId], route.left else { return false }
         route.left = false
         if canRequest(sessionId: sessionId) {
-            events.onSessionReady?(sessionId)
+            notifySessionReady(sessionId)
             pump()
             return true
         }
+        route.needsReentryReload = true
         return false
+    }
+
+    private func notifySessionReady(_ sessionId: String) {
+        let route = sessions[sessionId]
+        let reload = route?.needsReentryReload == true
+        route?.needsReentryReload = false
+        events.onSessionReady?(sessionId)
+        if reload { events.onDeferredReentry?(sessionId) }
     }
 
     public func bind(sessionId: String, binding: ChatMediaBinding?) {
@@ -547,7 +560,7 @@ public final class ChatMediaClient {
         route.binding = binding
         if had { resetConversation(sessionId: sessionId, route: route) }
         if canRequest(sessionId: sessionId) {
-            events.onSessionReady?(sessionId)
+            notifySessionReady(sessionId)
             pump()
         }
     }
@@ -619,7 +632,10 @@ public final class ChatMediaClient {
             abortTransfer(transfer, sendCancel: true, nextStatus: .idle)
         }
         if let route = sessions[sessionId] {
-            if markLeft { route.left = true }
+            if markLeft {
+                route.left = true
+                route.needsReentryReload = false
+            }
             route.openLoadID = nil
             if let list = route.activeList {
                 list.cancel()

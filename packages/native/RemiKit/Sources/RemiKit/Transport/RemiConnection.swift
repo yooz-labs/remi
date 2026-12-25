@@ -174,7 +174,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         directHelloTimeout: Duration = .seconds(5),
         directRetryPolicy: DirectRetryPolicy = .runtime,
         secureTransport: Bool = false,
-        advertiseChatMedia: Bool = ChatMediaFeature.enabled
+        advertiseChatMedia: Bool = false
     ) {
         self.init(url: url, clientVersion: clientVersion, clientId: clientId, deviceId: deviceId,
             expectedServerFingerprint: expectedServerFingerprint, expectedServerPublicKey: expectedServerPublicKey,

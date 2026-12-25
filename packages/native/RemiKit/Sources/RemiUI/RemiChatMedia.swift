@@ -77,6 +77,7 @@ struct RemiChatMediaScreen: ViewModifier {
     let session: MachineSessionKey?
     var allowsSideViewer = true
     var oneLineOverride: Bool? = nil
+    var constrainedUpdates: @MainActor () -> AsyncStream<Bool> = Self.networkConstraints
 
     @AppStorage("remi.chat-media.one-line") private var oneLine = false
     @Environment(\.scenePhase) private var scenePhase
@@ -133,24 +134,25 @@ struct RemiChatMediaScreen: ViewModifier {
                     returnFocus = nil
                 }
             }
-            .onChange(of: active) { _, active in
-                if !active { close(session, restoreFocus: false) }
-            }
             .onDisappear { leave(session) }
             .task(id: session) {
                 guard store != nil, session != nil else { return }
-                let monitor = NWPathMonitor()
-                let (paths, updates) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
-                monitor.pathUpdateHandler = { path in
-                    updates.yield(path.status != .satisfied || path.isConstrained)
-                }
-                monitor.start(queue: .main)
-                defer { monitor.cancel() }
-                for await next in paths {
+                for await next in constrainedUpdates() {
                     guard !Task.isCancelled else { break }
                     constrained = next
                 }
             }
+    }
+
+    static func networkConstraints() -> AsyncStream<Bool> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { updates in
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { path in
+                updates.yield(path.status != .satisfied || path.isConstrained)
+            }
+            updates.onTermination = { _ in monitor.cancel() }
+            monitor.start(queue: .main)
+        }
     }
 
     private var context: RemiChatMediaContext? {
