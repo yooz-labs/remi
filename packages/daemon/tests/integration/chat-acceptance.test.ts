@@ -84,8 +84,10 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
     pty = new PTYSession(
       {
         command: '/bin/sh',
-        args: ['-c', 'stty raw -echo; printf __ready__; exec /bin/cat'],
+        // Bracketed paste on: its message box is live.
+        args: ['-c', "stty raw -echo; printf '\\033[?2004h__ready__'; exec /bin/cat"],
         cwd: home,
+        promptUp: () => promptUp !== null,
       },
       {
         onData: (data) => {
@@ -543,6 +545,44 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
     await submitted('no id');
     await submitted('raw text');
     expect(results()).toEqual([]);
+  });
+
+  describe('the submitted draft (U1a)', () => {
+    const type = (text: string) => pty.write(text, undefined, 'local');
+
+    test('ends with the hook, and what was typed after Enter stays a draft', async () => {
+      await type('from the terminal');
+      await type('\r');
+      expect(pty.input.state).toBe('draft');
+      expect((await submitted('from the terminal')).status).toBe(200);
+      expect(pty.input.state).toBe('clean');
+
+      await type('one');
+      await type('\r');
+      await type('next');
+      await submitted('one');
+      expect(pty.input.state).toBe('draft');
+      await type('\x7f'.repeat(4));
+      expect(pty.input.state).toBe('clean');
+    });
+
+    test('one hook ends one of two submitted drafts', async () => {
+      await type('one\r');
+      await type('two\r');
+      await submitted('one');
+      expect(pty.input.state).toBe('draft');
+      await submitted('two');
+      expect(pty.input.state).toBe('clean');
+    });
+
+    test("does not end with a subagent's prompt or another session's", async () => {
+      await type('mine\r');
+      await submitted('mine', { agent_id: 'agent-1' });
+      await submitted('mine', {}, generateId());
+      expect(pty.input.state).toBe('draft');
+      await submitted('mine');
+      expect(pty.input.state).toBe('clean');
+    });
   });
 
   test('the text really reached the terminal before the confirmation could arrive', async () => {

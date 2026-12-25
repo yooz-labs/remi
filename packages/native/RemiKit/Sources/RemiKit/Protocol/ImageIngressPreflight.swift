@@ -1,11 +1,12 @@
 import Foundation
 
-/// Routes image and structured chat envelopes to their strict decoders before `JSONDecoder`.
-/// The scanner also refuses oversized image, pane, and structured chat frames at their own limits.
+/// Routes image, structured chat and composer envelopes to their strict decoders before `JSONDecoder`.
+/// The scanner also refuses oversized image, pane and chat frames at their own limits.
 enum ImageIngressPreflight {
     enum InboundClass: Equatable {
         case image(type: String)
         case structuredChat
+        case composer
         case other
     }
 
@@ -13,6 +14,7 @@ enum ImageIngressPreflight {
     static let paneTypePrefixes = ["session_terminal_", "file_fetch_"]
     private static let imageTypePrefixLimit = imageTypePrefixes.map { $0.utf8.count }.max() ?? 0
     private static let structuredChatPrefix = Array("chat_submit_".utf8)
+    private static let composerPrefix = Array("composer_submit_".utf8)
     private static let maxTypeCaptureBytes = 64
 
     static func isImageType(_ type: String) -> Bool {
@@ -20,6 +22,7 @@ enum ImageIngressPreflight {
     }
 
     static func isStructuredChatType(_ type: String) -> Bool { type.hasPrefix("chat_submit_") }
+    static func isComposerType(_ type: String) -> Bool { type.hasPrefix("composer_submit_") }
 
     static func isPaneType(_ type: String) -> Bool {
         paneTypePrefixes.contains { type.hasPrefix($0) }
@@ -59,6 +62,8 @@ enum ImageIngressPreflight {
             return try oversized ? scanner.scanOversized(count: count) : scanner.scanSmallInbound()
         } catch where scanner.sawStructuredChatType {
             throw WireFrameError.invalid("structured_chat")
+        } catch where scanner.sawComposerType {
+            throw WireFrameError.invalid("composer")
         } catch {
             // Preserve the general decoder's error mapping for small ordinary frames.
             if oversized || scanner.sawImageType { throw error }
@@ -94,6 +99,7 @@ enum ImageIngressPreflight {
         var index: Bytes.Index
         var sawImageType = false
         var sawStructuredChatType = false
+        var sawComposerType = false
 
         init(bytes: Bytes) {
             self.bytes = bytes
@@ -144,7 +150,8 @@ enum ImageIngressPreflight {
             let prefixLimit = max(
                 ImageIngressPreflight.imageTypePrefixLimit,
                 ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0,
-                ImageIngressPreflight.structuredChatPrefix.count
+                ImageIngressPreflight.structuredChatPrefix.count,
+                ImageIngressPreflight.composerPrefix.count
             )
             skipDocumentBOM()
             whitespace()
@@ -172,6 +179,10 @@ enum ImageIngressPreflight {
                                 throw WireFrameError.invalid("structured_chat")
                             }
                             matched = .structuredChat
+                        }
+                        if ImageIngressPreflight.isComposerType(text) {
+                            guard count <= ComposerFrame.frameBytes else { throw WireFrameError.invalid("composer") }
+                            matched = .composer
                         }
                         if ImageIngressPreflight.isPaneType(text) {
                             throw WireFrameError.invalid("pane_oversize")
@@ -220,6 +231,9 @@ enum ImageIngressPreflight {
                             } else if ImageIngressPreflight.isStructuredChatType(text) {
                                 sawStructuredChatType = true
                                 matched = .structuredChat
+                            } else if ImageIngressPreflight.isComposerType(text) {
+                                sawComposerType = true
+                                matched = .composer
                             }
                         }
                     } else {
@@ -366,6 +380,10 @@ enum ImageIngressPreflight {
                 if readingInboundType, result.length == ImageIngressPreflight.structuredChatPrefix.count,
                    result.prefix == ImageIngressPreflight.structuredChatPrefix {
                     sawStructuredChatType = true
+                }
+                if readingInboundType, result.length == ImageIngressPreflight.composerPrefix.count,
+                   result.prefix == ImageIngressPreflight.composerPrefix {
+                    sawComposerType = true
                 }
             }
             throw WireFrameError.malformedJSON

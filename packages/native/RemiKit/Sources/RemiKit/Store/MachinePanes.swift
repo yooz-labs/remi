@@ -107,6 +107,9 @@ extension MachineStore {
             guard let ackSessionID = hello.sessionId, WireGuards.same(ackSessionID, sessionID) else {
                 return .blocked("This session route does not match the selected session.")
             }
+            if let harness = hello.harness.flatMap(AttachedHarness.init), !AttachedHarness.terminalView.contains(harness) {
+                return .blocked("Terminal views are not available for this session.")
+            }
         }
         var verifiedAdmission: SecureDirectAdmission?
         if route.relayPin == nil {
@@ -146,7 +149,7 @@ extension MachineStore {
     /// The conversation a request names: the daemon's own session, with the harness's own id.
     func attachedBinding(of machine: MachineState, sessionID: String) -> AttachedBinding? {
         guard let session = machine.sessions.first(where: { $0.sessionId == sessionID && $0.source == "daemon" }),
-            let harness = AttachedHarness(rawValue: session.harness ?? "claude")
+            let harness = AttachedHarness(rawValue: session.harness ?? LegacyComposer.unnamedHarness)
         else { return nil }
         let id = session.harnessSessionId ?? (harness == .claude ? session.claudeSessionId : nil)
         guard let id, WireGuards.isHarnessSessionId(id) else { return nil }

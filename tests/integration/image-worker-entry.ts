@@ -10,13 +10,12 @@ import {
 
 if (process.argv[2] === '--internal-image-worker') {
   // This owned compiled profile exercises the real factory's self-exec command.
-  assert.equal(process.env['BUN_JSC_useJIT'], '0');
+  assert.equal(process.env['BUN_JSC_useJIT'], undefined);
   assert.equal(process.env['REMI_ENTRY_OWNED_SENTINEL'], undefined);
   assert.equal(process.env['REMI_ENTRY_OWNED_PRELOAD'], undefined);
-  assert(
-    Object.keys(process.env)
-      .filter((key) => key.startsWith('BUN_JSC_'))
-      .every((key) => key === 'BUN_JSC_useJIT'),
+  assert.deepEqual(
+    Object.keys(process.env).filter((key) => key.startsWith('BUN_JSC_')),
+    [],
   );
   await import('../../packages/daemon/src/entry');
 } else if (process.argv[2] === '--runtime-autoload-probe') {
@@ -64,7 +63,6 @@ if (process.argv[2] === '--internal-image-worker') {
     PATH: '/usr/bin:/bin',
     LANG: 'en_US.UTF-8',
     TMPDIR: os.tmpdir(),
-    BUN_JSC_useJIT: '0',
   };
   const cliEnv = {
     PATH: runtimeEnv.PATH,
@@ -207,8 +205,11 @@ if (process.argv[2] === '--internal-image-worker') {
     assert.deepEqual(JSON.parse(isolated.stdout.toString()), { dotenv: false, bunfig: false });
     checks.push('owned-private-cwd-config-isolation');
     const priorCwd = process.cwd();
+    const priorJit = process.env['BUN_JSC_useJIT'];
     try {
       process.chdir(configCwd);
+      // The worker asserts that no such variable of its parent reaches it.
+      process.env['BUN_JSC_useJIT'] = '0';
       const decoder = createImageDecoder(privateCwd);
       const fixedCommand = imageWorkerCommand();
       assert.deepEqual(
@@ -247,6 +248,8 @@ if (process.argv[2] === '--internal-image-worker') {
       }
     } finally {
       process.chdir(priorCwd);
+      if (priorJit === undefined) Reflect.deleteProperty(process.env, 'BUN_JSC_useJIT');
+      else process.env['BUN_JSC_useJIT'] = priorJit;
     }
     assert.deepEqual(fs.readdirSync(privateCwd), []);
     checks.push('private-worker-directory-stays-empty');

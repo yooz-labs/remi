@@ -35,7 +35,10 @@ public final class NewSessionDraft {
             resetProfile()
         }
     }
-    public var harness = "claude" {
+    /// What a machine offers that does not say: Claude alone, as before `hello_ack.harnesses`.
+    nonisolated public static let defaultHarnesses = ["claude"]
+
+    public var harness = NewSessionDraft.defaultHarnesses[0] {
         didSet {
             guard oldValue != harness else { return }
             reconcileProfileSelection()
@@ -98,8 +101,8 @@ public final class NewSessionDraft {
     }
 
     public var availableHarnesses: [String] {
-        let values = selectedMachine?.harnesses ?? ["claude"]
-        return values.isEmpty ? ["claude"] : values
+        let values = selectedMachine?.harnesses ?? Self.defaultHarnesses
+        return values.isEmpty ? Self.defaultHarnesses : values
     }
 
     public var canCreate: Bool {
@@ -138,12 +141,7 @@ public final class NewSessionDraft {
     }
 
     nonisolated public static func harnessName(_ harness: String) -> String {
-        switch harness.lowercased() {
-        case "claude": "Claude Code"
-        case "codex": "Codex"
-        case "agy": "Antigravity"
-        default: harness.capitalized
-        }
+        HarnessLabel.name(harness)
     }
 
     private static func harnessArticlePhrase(for harness: String) -> String {

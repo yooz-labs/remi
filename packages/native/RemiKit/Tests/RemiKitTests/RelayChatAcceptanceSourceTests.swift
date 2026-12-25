@@ -1,14 +1,15 @@
 import Foundation
-import RemiUI
+import SwiftUI
 import Testing
 @testable import RemiKit
+@testable import RemiUI
 
 #if os(macOS)
 @MainActor
 struct RelayChatAcceptanceSourceTests {
     private enum Failure: Error { case deadline(String) }
 
-    @Test func currentAndLegacyHubsSettleRealChatOnItsOriginalRelaySocket() async throws {
+    @Test func theCurrentHubTakesTheComposerAndALegacyHubSettlesRealChat() async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/chat-acceptance-relay-fixture.ts")
         let identity = ClientIdentity()
@@ -48,7 +49,6 @@ struct RelayChatAcceptanceSourceTests {
             clientVersion: "owned-relay-chat", clientId: UUID().uuidString)
         defer { store.stop() }
         store.outgoingUncertaintyDelay = .seconds(2)
-        store.outgoingAcceptanceDelay = .seconds(6)
         store.start()
 
         try await until("capable relay census") {
@@ -70,34 +70,25 @@ struct RelayChatAcceptanceSourceTests {
             try #require(reply["kind"] as? String == kind)
         }
 
-        let early = "owned prompt accepted after short wait"
-        try #require(await store.sendChat(machineID: machine, sessionId: session, content: early))
-        let earlyHandoff = ContinuousClock.now
-        let earlyRow = try #require(row(early))
-        #expect(earlyRow.awaitsAcceptance)
-        #expect(earlyRow.origin.socket == originalSocket)
-        #expect(RemiOutgoingState(message: earlyRow) == .awaitingAgent)
-        try await command("input", text: early)
-        try await Task.sleep(until: earlyHandoff.advanced(by: .milliseconds(2200)))
-        let stillWaiting = try #require(row(early))
-        #expect(RemiOutgoingState(message: stillWaiting).title == "Sending to agent")
-        try await command("accept", text: early)
-        try await until("accepted before the long wait") { row(early)?.delivery == .accepted }
-        #expect(earlyHandoff.duration(to: .now) < .seconds(6))
-
-        let late = "owned prompt withheld until after long wait"
-        try #require(await store.sendChat(machineID: machine, sessionId: session, content: late))
-        let lateHandoff = ContinuousClock.now
-        let lateRow = try #require(row(late))
-        #expect(lateRow.awaitsAcceptance)
-        try await command("input", text: late)
-        try await Task.sleep(until: lateHandoff.advanced(by: .milliseconds(2200)))
-        #expect(row(late)?.delivery == .handedOff)
-        try await until("uncertain after the long wait") { row(late)?.delivery == .uncertain }
-        #expect(lateHandoff.duration(to: .now) >= .seconds(6))
-        try await command("accept", text: late)
-        try await until("late accepted result on the original socket") { row(late)?.delivery == .accepted }
-        #expect(row(late)?.origin.socket == originalSocket)
+        // This hub and its session know the composer, so the message goes that way. The fixture's Claude
+        // never reports that it started, which the session answers before anything is typed;
+        // `UnifiedComposerSourceTests` covers accepted messages on this route.
+        // The Board tile asks for the session's own Hello on each relay channel, as on screen.
+        let tile = RenderedView(AskingTile(store: store, machineID: machine, sessionID: session), size: CGSize(width: 420, height: 440))
+        defer { tile.close() }
+        try await tile.settle()
+        func box() -> ComposerPresentation? {
+            store.machines.first?.sessions.first { $0.sessionId == session }.flatMap {
+                store.composerPresentation(machineID: machine, session: $0)
+            }
+        }
+        try await until("the message box") { box()?.state == .ready }
+        let current = "owned prompt sent through the current hub"
+        #expect(await !store.sendChat(machineID: machine, sessionId: session, content: current))
+        #expect(box()?.notice == .refused(.starting))
+        #expect(row(current) == nil, "The draft keeps the text")
+        #expect(store.drafts[key].text == current)
+        #expect(await connection.chatOrigin() == originalSocket)
 
         // Restart only the hub from develop before S4. The Worker, session daemon, stored
         // route and Swift connection survive while the encrypted machine socket is replaced.
@@ -112,6 +103,12 @@ struct RelayChatAcceptanceSourceTests {
         }
         #expect(store.connection(for: key) === connection)
         #expect(store.connectionGenerations[endpoint] == generation)
+        // Also behind this hub the session says first how it is reached (ADR 0053), and the tile asks again.
+        try await until("the older box") {
+            box() == nil && store.machines.first?.sessions.first { $0.sessionId == session }.map {
+                store.nativeChatAvailable(machineID: machine, session: $0)
+            } == true
+        }
         let legacy = "owned prompt sent through legacy hub"
         try #require(await store.sendChat(machineID: machine, sessionId: session, content: legacy))
         let legacyRow = try #require(row(legacy))
@@ -139,6 +136,28 @@ struct RelayChatAcceptanceSourceTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         throw Failure.deadline(what)
+    }
+}
+
+private struct AskingTile: View {
+    let store: MachineStore
+    let machineID: String
+    let sessionID: String
+    @FocusState private var focus: String?
+
+    var body: some View {
+        if let session = store.machines.first?.sessions.first(where: { $0.sessionId == sessionID }) {
+            let box = store.composerPresentation(machineID: machineID, session: session)
+            RemiBoardTile<EmptyView>(
+                session: RemiSessionSummary(
+                    id: sessionID, machineID: machineID, machineName: "Studio", name: "owned", harness: "claude", project: "example",
+                    status: .idle, isLive: true, composer: box,
+                    composerTransportID: store.composerTransportID(machineID: machineID, sessionID: sessionID)),
+                tileKey: sessionID, size: .regular, isPinned: false,
+                draft: store.drafts[store.sessionKey(machineID: machineID, sessionID: sessionID)], focus: $focus,
+                onOpen: {}, onSend: { _ in false }, onTogglePin: {},
+                extras: RemiBoardTileExtras(onPrepareComposer: { store.prepareComposer(machineID: machineID, sessionID: sessionID) }))
+        }
     }
 }
 #endif

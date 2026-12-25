@@ -13,6 +13,7 @@ import {
   generateId,
   now,
 } from '@remi/shared';
+import type { HarnessId } from '@remi/shared';
 import type { MachineDescriptor } from '@remi/shared';
 import type { ProtocolMessage } from '@remi/shared';
 import type { TranscriptContentMessage } from '@remi/shared';
@@ -21,6 +22,7 @@ import type { ConfigReadRequestMessage } from '@remi/shared';
 import type { ConfigWriteRequestMessage } from '@remi/shared';
 import type { FileDownloadIngressResult } from '@remi/shared';
 import type { ChatSubmitRequest } from '@remi/shared';
+import type { ComposerSubmitRequest, ComposerSubmitResult } from '@remi/shared';
 import type { ImageInsertionIngressResult } from '@remi/shared';
 import type { ImageStagingIngressResult } from '@remi/shared';
 import type { ImageStagingMessage } from '@remi/shared';
@@ -35,6 +37,7 @@ import type { RemiConfig } from '../config/config.ts';
 import { CONFIG_PATH } from '../config/index.ts';
 import { newRevisionKey } from '../config/settings-writer.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
+import { composerResult } from '../harness/submission-sequence.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
 import type { HookServer } from '../hooks/hook-server.ts';
@@ -76,6 +79,7 @@ import { makeCurrentSessionResolver } from './current-session.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
 import { ChatAcceptanceTracker } from './handlers/chat-acceptance.ts';
 import { createCompactEventHandlers } from './handlers/compact-events.ts';
+import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConfigEventHandlers } from './handlers/config-events.ts';
 import { type ConnectionHandlers, createConnectionHandlers } from './handlers/connection-events.ts';
 import {
@@ -121,7 +125,7 @@ interface CreateConnectionWiringDeps {
   ) => readonly string[];
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly forgetConnectionToken: (connectionId: string) => void;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessRegistry: HarnessRegistry;
   readonly hubClientTracker: HubClientTracker | null;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
@@ -172,6 +176,7 @@ interface CreateConnectionWiringDeps {
   readonly waitForBrowserStartup: (id: string) => Promise<boolean>;
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
+    readonly composerService: SessionComposerService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
@@ -216,6 +221,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     harnesses: () => harnessRegistry.available(),
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
     subagentBoard: subagentBoardFor,
     // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
     afterAttach: (id, sessionId) => subagentBoard.replayAgentRows(id, sessionId),
@@ -233,6 +239,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     onPeerDisconnect: hubClientTracker
       ? (connectionId) => hubClientTracker.onDisconnect(connectionId)
       : undefined,
+    onConnectionClosing: (id) => deps.endpoints.composerService?.forgetConnection(id),
     onConnectionClosed: (id) => {
       deps.profileUsageHandlers.forget(id);
       deps.endpoints.fileDownloadSessionHost?.invalidateConnection(id);
@@ -250,7 +257,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
 
 interface CreateSessionEndpointsDeps {
   readonly authEnabled: boolean;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly nativeImagesEnabled: boolean;
   readonly registry: AdapterRegistry;
   readonly REMI_DIR: string;
@@ -269,6 +276,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     imageStagingService: ImageStagingService | undefined;
     imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
     structuredChatService: StructuredChatService | undefined;
+    composerService: SessionComposerService | undefined;
     browserLinkService: BrowserLinkService | undefined;
     browserSessionHost: BrowserLinkSessionHost | undefined;
     fileDownloadSessionHost: FileDownloadSessionHost | undefined;
@@ -279,6 +287,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     imageStagingService: undefined,
     imageInsertionCoordinator: undefined,
     structuredChatService: undefined,
+    composerService: undefined,
     browserLinkService: undefined,
     browserSessionHost: undefined,
     fileDownloadSessionHost: undefined,
@@ -317,6 +326,17 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
       services.imageStagingService?.isAvailable(id) && services.imageInsertionCoordinator,
     );
   };
+  /**
+   * ADR 0053: an upload is refused only to a native caller, unless the owner turned
+   * `[daemon.panes].native_images` on and the caller is on a signed public TLS socket or a proved
+   * relay child. The capabilities above keep their v0.9.x conditions.
+   */
+  const mayUploadImages = (id: UUID): boolean =>
+    !isNativeImageCaller(id) ||
+    (nativeImagesEnabled &&
+      !serveMode &&
+      authEnabled &&
+      directConnectionFor(id)?.allowsNativeImageUpload === true);
   const capabilitiesForConnection = (
     id: UUID,
     options?: { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer },
@@ -332,7 +352,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
       ? canServeNativeImageIngress(id)
         ? [IMAGE_STAGING_CAPABILITY, IMAGE_INSERTION_CAPABILITY, NATIVE_IMAGE_INGRESS_CAPABILITY]
         : []
-      : services.imageStagingService?.isAvailable(id)
+      : harnessId === 'claude' && services.imageStagingService?.isAvailable(id)
         ? [
             IMAGE_STAGING_CAPABILITY,
             ...(services.imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
@@ -364,6 +384,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     configEventHandlers,
     isNativeImageCaller,
     canServeNativeImageIngress,
+    mayUploadImages,
   });
 }
 
@@ -462,7 +483,7 @@ interface CreateSessionManagementDeps {
     binding: string,
   ) => ProfileLimitWait | undefined;
   readonly harness: Harness;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessRegistry: HarnessRegistry;
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
@@ -488,6 +509,7 @@ interface CreateSessionManagementDeps {
   readonly updateRemiStatus: (patch: Partial<RemiStatus>) => void;
   readonly visibleLivePorts: () => number[];
   readonly network: { readonly PORT: number };
+  readonly endpoints: { readonly composerService: SessionComposerService | undefined };
   readonly registries: { resolveStopOnClose: ((sessionId: string) => void) | null };
 }
 
@@ -533,6 +555,7 @@ export function createSessionManagement(deps: CreateSessionManagementDeps) {
     limitWait: currentProfileLimitWait,
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    composer: (id) => deps.endpoints.composerService?.supportOf(id),
     subagentBoard: subagentBoardFor,
     visibleLivePorts,
     withholdTranscriptPaths: selectedProfile !== undefined,
@@ -630,7 +653,7 @@ interface CreateResumeHandlersDeps {
   readonly createSessionHandlers_: CreateSessionHandlers;
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly harness: Harness;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessRegistry: HarnessRegistry;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
   readonly profileMetadata: Pick<StoredSession, 'profile' | 'profileSnapshot'> | undefined;
@@ -644,6 +667,7 @@ interface CreateResumeHandlersDeps {
   ) => 'pty_guarded' | 'structured' | 'read_only' | undefined;
   readonly sessionRegistry: SessionRegistry;
   readonly sessionStore: SessionStore;
+  readonly endpoints: { readonly composerService: SessionComposerService | undefined };
   readonly transcriptDiscovery: TranscriptDiscovery;
 }
 
@@ -692,6 +716,7 @@ export function createResumeHandlers(deps: CreateResumeHandlersDeps) {
     capabilitiesForConnection,
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
     // `remi serve` is session-less and must never run Claude (#1124): a resume there starts a child
     // session daemon with `--resume` through the create-session path (#1129). Every other process
     // resumes in its own.
@@ -741,10 +766,11 @@ interface CreateSharedEventsDeps {
   ) => ProfileLimitWait | undefined;
   readonly getProfileUsageRefresh: () => UsageRefresh;
   readonly getProfileUsageStore: () => UsageStore;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly inputHandlers: InputHandlers;
   readonly isNativeImageCaller: (id: string) => boolean;
+  readonly mayUploadImages: (id: string) => boolean;
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly logUsageFailure: (error: unknown) => void;
   readonly profileMetadata: Pick<StoredSession, 'profile' | 'profileSnapshot'> | undefined;
@@ -772,6 +798,7 @@ interface CreateSharedEventsDeps {
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
+    readonly composerService: SessionComposerService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
@@ -799,6 +826,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     isNativeImageCaller,
     liveSessionsRegistry,
     logUsageFailure,
+    mayUploadImages,
     profileMetadata,
     promptUpWiring,
     recentRepositoryStore,
@@ -918,6 +946,15 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         code: 'unavailable',
       });
     },
+    onComposerSubmit: async (connectionId: UUID, request: ComposerSubmitRequest) => {
+      const deliver = (result: ComposerSubmitResult) => {
+        sendToConnection(connectionId, result);
+      };
+      // A hub hosts no session, so it has no service.
+      if (deps.endpoints.composerService)
+        await deps.endpoints.composerService.handle(connectionId, request, deliver);
+      else deliver(composerResult(request, { outcome: 'refused', code: 'unavailable' }));
+    },
     ...(() => {
       const base = createImageInsertionHandlers({
         service: () => deps.endpoints.imageStagingService,
@@ -956,10 +993,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
       const deliver = (message: ImageStagingMessage) => {
         sendToConnection(connectionId, message);
       };
-      if (
-        deps.endpoints.imageStagingService &&
-        (!isNativeImageCaller(connectionId) || canServeNativeImageIngress(connectionId))
-      ) {
+      if (deps.endpoints.imageStagingService && mayUploadImages(connectionId)) {
         if (ingress.kind === 'request')
           await deps.endpoints.imageStagingService.handle(connectionId, ingress.request, deliver);
         else

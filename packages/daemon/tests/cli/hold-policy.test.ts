@@ -75,7 +75,7 @@ describe('cli.ts and harness/claude-session.ts take every per-mode value from th
         'utf8',
       ),
     );
-    expect(manager).toContain('opts: { permissionRequestTimeout: number },');
+    expect(manager).toMatch(/opts: \{\s*permissionRequestTimeout: number;/);
     expect(manager).toContain('this.permissionRequestTimeout = opts.permissionRequestTimeout;');
   });
 

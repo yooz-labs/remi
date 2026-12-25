@@ -6,7 +6,8 @@ import UserNotifications
 @testable import RemiKit
 @testable import RemiPush
 
-private final class FixtureOperations {
+/// An app's Keychain in memory, behind the same calls.
+final class FixtureOperations {
     var values: [String: Data] = [:]
     var requests: [[String: Any]] = []
     func key(_ query: [String: Any]) -> String {

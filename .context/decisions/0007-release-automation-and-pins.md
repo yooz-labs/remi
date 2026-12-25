@@ -52,8 +52,8 @@ Fresh hosted results and owner hardware evidence belong to the migration PR.
 
 The hosted checks, the release, the relay soak identity, both Dockerfiles and the Bun types moved to 1.5.0 together.
 `native-app.yml` no longer sets up Bun at all (37500c3d), so it has no pin.
-Two opt-in native fixtures still refuse any runtime but 1.3.11: `local-discovery-fixture.ts` and `recovery-probe-peer.ts` stop with `pinned Bun required`.
-Their tests advertise Bonjour services on the real network, so nobody has run them on 1.5.0 yet; `pairing-source-fixture.ts` moved, because its hub starts, answers and stops on 1.5.0.
+The native fixtures `pairing-source-fixture.ts`, `local-discovery-fixture.ts` and `recovery-probe-peer.ts` read the pin from `ci.yml` (`pinned-bun.ts`), so the next move takes them along.
+The tests of the last two are opt-in and advertise Bonjour services on the real network; nobody has run them on 1.5.0 yet.
 `secure-push-fixture.ts` keeps 1.4.2 on purpose: it runs a historical source checkout (`1e96c688`) with the runtime of that time, 1.3.11 or 1.4.2 for its command line.
 
 What changed for remi, found by the hosted checks and the relay tests:
@@ -72,8 +72,8 @@ What changed for remi, found by the hosted checks and the relay tests:
   a compiled Remi starts its hook script through itself with `BUN_BE_BUN=1` (`agy-hook-bridge.ts`), and `--trim` removes the `bun` command line, so each hook ends with exit code 70.
   Everything else that was checked works trimmed on macOS arm64 and Linux arm64 and x64: the program check, also mixed with 1.4.2, the image worker, `bun:ffi` with its C compiler, and TLS; on macOS also the relay over TLS and signed push with a terminal session.
 
-The decoder worker keeps its JIT off (#1417).
-On macOS 27.3 the compiled worker started 250 of 250 times with the JIT on, with 1.5.0 and with 1.4.2, so the trap seen on macOS 27.0.1 did not come back; changing the setting is a separate decision (#1993).
+The decoder worker runs with its JIT on since the message box work (#1993); it was off because of a startup trap on macOS 27.0.1 (#1417).
+On macOS 27.3 the compiled worker started 250 of 250 times with the JIT on, with 1.5.0 and with 1.4.2.
 
 A mixed state is normal during an update, because session daemons outlive the hub: a 1.4.2 hub with 1.5.0 sessions and the reverse passed the same program check on macOS arm64 and in Linux arm64 and x64 containers.
 The deployed Worker and a physical phone were not part of this qualification.

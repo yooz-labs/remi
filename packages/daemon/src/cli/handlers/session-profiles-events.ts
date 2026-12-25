@@ -1,4 +1,5 @@
 import { type HarnessId, type UUID, createSessionProfilesResponse } from '@remi/shared';
+import { HARNESS_LAUNCH, type HarnessLaunchRow } from '../../harness/registry.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
 import { deviceDefault, isProfileSelectable } from '../../profiles/visibility.ts';
 import { resolveRequestedSessionDirectory } from '../path-resolver.ts';
@@ -9,7 +10,10 @@ export function createSessionProfilesHandlers(deps: {
   profiles: () => Profiles;
   remiProfileEnv?: string | undefined;
   send: SendToConnection;
+  launchTable?: readonly HarnessLaunchRow<HarnessId>[];
 }) {
+  // The default sign-in starts every harness this build has an adapter for.
+  const defaultHarnesses = (deps.launchTable ?? HARNESS_LAUNCH).map((row) => row.id);
   return {
     onSessionProfilesRequest: (
       connectionId: UUID,
@@ -37,7 +41,7 @@ export function createSessionProfilesHandlers(deps: {
         return;
       }
       const available: { id: string; label: string; harnesses: HarnessId[] }[] = [
-        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
+        { id: 'default', label: 'Default sign-in', harnesses: defaultHarnesses },
       ];
       if ('entries' in profiles) {
         for (const [id, profile] of Object.entries(profiles.entries)) {

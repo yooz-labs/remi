@@ -498,8 +498,8 @@ public enum RemiBoardOrder {
     /// Whether the person is writing, so the board should hold still: a composer has focus, or
     /// a tile that is on screen with a composer has text waiting. A draft of a tile that is
     /// gone or hidden does not count.
-    public static func isWriting(hasFocus: Bool, drafts: [String: String], composerKeys: Set<String>) -> Bool {
-        hasFocus || drafts.contains { composerKeys.contains($0.key) && !$0.value.isEmpty }
+    public static func isWriting(hasFocus: Bool, drafted: Set<String>, composerKeys: Set<String>) -> Bool {
+        hasFocus || !drafted.isDisjoint(with: composerKeys)
     }
 
     /// The slot each shown tile holds while the person writes; a repeated key keeps its first.

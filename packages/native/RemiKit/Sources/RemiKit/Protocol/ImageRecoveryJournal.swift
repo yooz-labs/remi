@@ -92,6 +92,7 @@ final class ImageRecoveryJournal {
     func markInsertionUncertain(_ id: UUID) throws { try transition { try $0.markInsertionUncertain(id) } }
     func confirmInsertion(_ id: UUID) throws { try transition { try $0.confirmInsertion(id) } }
     func recordInsertionRefusal(_ id: UUID) throws { try transition { try $0.recordInsertionRefusal(id) } }
+    func reofferStaged(_ id: UUID) throws { try transition { try $0.reofferStaged(id) } }
 
     func requestLocalAbandonment(_ id: UUID, confirmed: Bool) throws {
         try claim.synchronized {

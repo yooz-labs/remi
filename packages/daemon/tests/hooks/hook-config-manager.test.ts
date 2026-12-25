@@ -12,11 +12,13 @@ import { HOOK_EVENT_NAMES, REMI_REGISTERED_HOOK_EVENTS } from '../../src/hooks/h
 describe('HookConfigManager', () => {
   let tmpDir: string;
   let manager: HookConfigManager;
+  let hooksDir: string;
   const hookUrl = 'http://127.0.0.1:28766/hooks';
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-hook-config-'));
-    manager = new HookConfigManager(tmpDir, hookUrl, { permissionRequestTimeout: 1234 });
+    hooksDir = path.join(tmpDir, 'remi-hooks');
+    manager = new HookConfigManager(tmpDir, hookUrl, { permissionRequestTimeout: 1234, hooksDir });
   });
 
   afterEach(() => {
@@ -58,7 +60,6 @@ describe('HookConfigManager', () => {
     expect(events).not.toContain('WorktreeCreate');
     expect(events).not.toContain('WorktreeRemove');
     expect(events).not.toContain('PreCompact');
-    expect(events).not.toContain('SessionStart');
     expect(events).toContain('PostCompact');
     // UserPromptSubmit WAS in this skip list before #893; it is now registered
     // (the turn timer's anchor and a binder input; it was also the removed
@@ -68,7 +69,7 @@ describe('HookConfigManager', () => {
     expect(events).toContain('UserPromptSubmit');
   });
 
-  it('each registered event has an HTTP hook entry with the correct URL', async () => {
+  it('each registered event but SessionStart has an HTTP hook entry with the correct URL', async () => {
     await manager.install();
     const settings = readSettings() as {
       hooks: Record<
@@ -78,6 +79,8 @@ describe('HookConfigManager', () => {
     };
 
     for (const event of REMI_REGISTERED_HOOK_EVENTS) {
+      // A command: Claude Code never runs an HTTP hook for it (`session-start-bridge.test.ts`).
+      if (event === 'SessionStart') continue;
       const matchers = settings.hooks[event] as Array<{
         hooks: Array<{ type: string; url: string; timeout: number }>;
       }>;
@@ -120,6 +123,7 @@ describe('HookConfigManager', () => {
 
   it('#1126: a daemon or hub session registers PermissionRequest for 3600 s, above its hold', async () => {
     const daemon = new HookConfigManager(tmpDir, hookUrl, {
+      hooksDir,
       permissionRequestTimeout: DAEMON_PERMISSION_REQUEST_HOOK_TIMEOUT,
     });
     await daemon.install();

@@ -21,11 +21,17 @@ struct MacCommandCenter: View {
     let onSubmit: (_ machineID: String, _ sessionID: String, _ questionID: String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (_ machineID: String, _ sessionID: String, _ questionID: String) -> Void
     let onOpen: (RemiSessionSummary) -> Void
-    let onSend: (RemiSessionSummary, String) async -> Bool
+    let onSend: (RemiSessionSummary, SessionSendIntent) async -> Bool
     /// Requests structured chat metadata for the tile's session.
-    var onPrepareStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    var onPrepareComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Reconnects structured chat for the tile's session.
-    var onReconnectStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    var onReconnectComposer: ((RemiSessionSummary) -> Void)? = nil
+    /// The session's own draft, shared with its conversation screen.
+    var draft: ((RemiSessionSummary) -> SessionDraft)? = nil
+    /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
+    var onPutBackOutgoing: ((String) -> Void)? = nil
+    /// Takes the image off the draft.
+    var onRemoveImage: ((RemiSessionSummary) -> Void)? = nil
     /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -33,7 +39,8 @@ struct MacCommandCenter: View {
     @State private var board = RemiBoardState()
     @State private var boardLoaded = false
     @State private var interactions: [String: Date] = [:]
-    @State private var drafts: [String: String] = [:]
+    /// Only where no session store gives them, as in a preview.
+    @State private var ownDrafts = SessionDrafts()
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
     @State private var onlyNeedsYou = false
@@ -79,8 +86,7 @@ struct MacCommandCenter: View {
     private func pruneBoard() {
         let live = Set(sessions.map(RemiBoardOrder.key(for:)))
         if board.prune(live: live, connectedMachines: settledMachines) { saveBoard() }
-        // A draft or a recent interaction of a session that is gone would linger for good.
-        drafts = RemiBoardOrder.keeping(drafts, live: live, settledMachines: settledMachines)
+        // A recent interaction of a session that is gone would linger for good.
         interactions = RemiBoardOrder.keeping(interactions, live: live, settledMachines: settledMachines)
     }
 
@@ -175,12 +181,18 @@ struct MacCommandCenter: View {
 
     // MARK: board
 
+    private func sessionDraft(_ session: RemiSessionSummary) -> SessionDraft {
+        draft?(session) ?? ownDrafts[MachineSessionKey(machineID: session.machineID, sessionID: session.id)]
+    }
+
     private func boardOrder(now: Date) -> (all: [RemiSessionSummary], visible: [RemiSessionSummary], held: [String: Int]) {
         // Only tiles on screen with a composer count: a draft left on a hidden or finished
         // tile must not freeze the board.
         // Read-only live tiles (#1881 P2) have no text field, so focus never moves to one.
-        let composerKeys = Set(filtered.filter(\.hasComposer).map(RemiBoardOrder.key(for:)))
-        let writing = RemiBoardOrder.isWriting(hasFocus: focus.map { composerKeys.contains($0) } ?? false, drafts: drafts, composerKeys: composerKeys)
+        let composing = filtered.filter(\.hasComposer)
+        let composerKeys = Set(composing.map(RemiBoardOrder.key(for:)))
+        let drafted = Set(composing.filter { !sessionDraft($0).isEmpty }.map(RemiBoardOrder.key(for:)))
+        let writing = RemiBoardOrder.isWriting(hasFocus: focus.map { composerKeys.contains($0) } ?? false, drafted: drafted, composerKeys: composerKeys)
         let held = writing ? RemiBoardOrder.held(from: shownOrder) : [:]
         let all = RemiBoardOrder.arrange(sessions, state: board, interactions: interactions, held: held, now: now)
         let visibleKeys = Set(filtered.map(RemiBoardOrder.key(for:)))
@@ -372,11 +384,11 @@ struct MacCommandCenter: View {
                 ? RemiTileSize.boardDensity(forHeight: frame.height) : board.size(for: key),
             isPinned: board.isPinned(key),
             entries: transcript(session),
-            draft: Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 }),
+            draft: sessionDraft(session),
             focus: $focus,
             onOpen: { onOpen(session) },
-            onSend: { text in
-                let sent = await onSend(session, text)
+            onSend: { intent in
+                let sent = await onSend(session, intent)
                 if sent {
                     interactions[key] = Date()
                     // Straight on to the next tile, so a run of commands is type, Return, type.
@@ -415,8 +427,10 @@ struct MacCommandCenter: View {
             extras: RemiBoardTileExtras(
                 placement: placement,
                 onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
-                onPrepareStructuredChat: onPrepareStructuredChat.map { prepare in { prepare(session) } },
-                onReconnectStructuredChat: onReconnectStructuredChat.map { reconnect in { reconnect(session) } }
+                onPrepareComposer: onPrepareComposer.map { prepare in { prepare(session) } },
+                onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } },
+                onPutBackOutgoing: onPutBackOutgoing,
+                onRemoveImage: onRemoveImage.map { remove in { remove(session) } }
             )
         )
     }

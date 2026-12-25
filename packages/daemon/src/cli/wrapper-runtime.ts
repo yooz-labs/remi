@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { DEFAULT_HARNESS, type HarnessId } from '@remi/shared';
 import { errorToString } from '@remi/shared';
 import type { ProtocolMessage } from '@remi/shared';
 import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
@@ -10,7 +11,6 @@ import type { WebSocketAdapterConfig } from '../adapters/websocket-adapter.ts';
 import type { RemiConfig } from '../config/config.ts';
 import { applyEnvOverrides, loadConfigWithNotices } from '../config/index.ts';
 import { isRemiHomeOverridden } from '../config/remi-home.ts';
-import type { claudeLaunchRefusal } from '../harness/claude-args.ts';
 import type { HookConfigManager as HookConfigManagerType } from '../hooks/hook-config-manager.ts';
 import type { HookServer as HookServerType } from '../hooks/hook-server.ts';
 import type { StopHookInput } from '../hooks/hook-types.ts';
@@ -130,15 +130,10 @@ interface StartWrapperRuntimeDeps {
     readonly probeWrapperSessionPort: typeof probeWrapperSessionPort;
     readonly startSessionPort: typeof startSessionPort;
   };
-  readonly agyLaunchArgs: string[];
-  readonly agyLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly awakeHoldEntry: (sessionId: string) => { awakeHold?: AwakeHoldObservation };
   readonly bindHost: string;
   readonly claudeArgs: string[];
-  readonly claudeLaunchRefusal: typeof claudeLaunchRefusal;
   readonly cleanup: () => Promise<void>;
-  readonly codexLaunchArgs: string[];
-  readonly codexLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly collectLiveSessionsUpdate: () => LiveSessionsCollectResult | null;
   readonly createNewSession: (
     sessionId: string,
@@ -154,9 +149,11 @@ interface StartWrapperRuntimeDeps {
   readonly ensureRemiDir: () => void;
   readonly fatalTlsStartup: () => Promise<never>;
   readonly forceReleaseAllSessions: () => void;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly launchArgs: string[] | undefined;
+  readonly launchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
+  readonly harnessId: HarnessId;
   readonly hubBasePort: number;
-  readonly liveEntryHarness: () => { harness?: 'codex' | 'claude' | 'agy' | 'opencode' };
+  readonly liveEntryHarness: () => { harness?: HarnessId };
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly LOG_FILE: string;
   readonly onTurnStop: (input: StopHookInput) => void;
@@ -198,21 +195,18 @@ interface StartWrapperRuntimeDeps {
 
 export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
   const {
-    agyLaunchArgs,
-    agyLaunchRefusal,
     awakeHoldEntry,
     bindHost,
     claudeArgs,
-    claudeLaunchRefusal,
     cleanup,
-    codexLaunchArgs,
-    codexLaunchRefusal,
     collectLiveSessionsUpdate,
     createNewSession,
     daemonTls,
     ensureRemiDir,
     fatalTlsStartup,
     forceReleaseAllSessions,
+    launchArgs,
+    launchRefusal,
     harnessId,
     hubBasePort,
     liveEntryHarness,
@@ -474,7 +468,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
       sessionId,
       workingDirectory,
       ptyMessageFanout,
-      harnessId === 'codex' ? codexLaunchArgs : harnessId === 'agy' ? agyLaunchArgs : claudeArgs,
+      launchArgs ?? claudeArgs,
       true, // pass-through mode
       reservedRows,
     );
@@ -482,8 +476,8 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
     if (terminal === undefined) throw new Error('the session has no terminal');
     ptySession = terminal;
   } catch (err) {
-    const refusal = codexLaunchRefusal(err) ?? agyLaunchRefusal(err) ?? claudeLaunchRefusal(err);
-    if (harnessId === 'claude' && !refusal) throw err;
+    const refusal = launchRefusal(err);
+    if (harnessId === DEFAULT_HARNESS && !refusal) throw err;
     // A wrapper redirects console output to its log. Show launch failures on the real stderr.
     const message = refusal ? refusal.message : `Failed to create session: ${errorToString(err)}`;
     try {
@@ -546,7 +540,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
         // write() is queued (#795); the immediate synchronous state check
         // still throws here, but the actual byte write settles later, so
         // catch its rejection too.
-        void ptySession.write(text).catch((err) => {
+        void ptySession.write(text, undefined, 'local').catch((err) => {
           log(`[PTY] write failed: ${errorToString(err)}`);
         });
       } catch (err) {
@@ -725,7 +719,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
       try {
         // Send Ctrl+C (0x03) to the PTY. Queued (#795); catch the deferred
         // rejection too, not just the immediate synchronous state check.
-        void ptySession.write('\x03').catch(() => {
+        void ptySession.write('\x03', undefined, 'local').catch(() => {
           // PTY may have exited
         });
       } catch {

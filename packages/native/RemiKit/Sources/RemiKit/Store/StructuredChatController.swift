@@ -68,7 +68,7 @@ final class StructuredChatController {
     func submit(
         _ content: String, in context: Context?, timeout: Duration = .seconds(15),
         track: (StructuredChatRequest) -> Bool,
-        send: @escaping @Sendable (Submission) async -> Bool,
+        send: @escaping @Sendable (Submission) async -> RemiConnection.ChatSendResult,
         settled: @escaping @MainActor (StructuredChatOutcome) -> Void
     ) -> StructuredChatRefusal? {
         guard StructuredChatFrame.validText(content) else { return .malformed }
@@ -94,7 +94,11 @@ final class StructuredChatController {
         let submission = Submission(request: request, frame: frame, permit: permit)
         Task { [weak self] in
             guard self?.pending?.requestID == header.id else { return }
-            if await send(submission) == false { self?.deliveryLost(requestID: header.id) }
+            switch await send(submission) {
+            case .handedOff: break
+            case .deviceKeyUnproven: self?.neverSent(requestID: header.id)
+            case .notInvoked, .uncertain: self?.deliveryLost(requestID: header.id)
+            }
         }
         return nil
     }
@@ -117,6 +121,13 @@ final class StructuredChatController {
     func transportLost(blockIfUsed: Bool) {
         if let pending { deliveryLost(requestID: pending.requestID) }
         if blockIfUsed, hasConsumedSequence { blocked = true }
+    }
+
+    /// Nothing was written, so the sequence is free again and the socket stays usable.
+    private func neverSent(requestID: String) {
+        guard let pending, pending.requestID == requestID else { return }
+        watermarks[pending.context.sessionID] = pending.sequence > 1 ? pending.sequence - 1 : nil
+        settle(.refused(.unavailable))
     }
 
     private func deliveryLost(requestID: String) {

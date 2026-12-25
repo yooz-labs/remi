@@ -1,5 +1,6 @@
-// #1170 authenticated direct image staging and internal insertion lease preparation.
-// Staging writes no harness input; insertion reuses its original owner and retained artifact.
+// Image staging (#1170, ADR 0041) for a signed direct connection and a proved relay child (ADR 0053).
+// Staging writes no harness input. This service holds the only state of an artifact, which insertion
+// (ADR 0042) and the composer both take through `reserve`.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -21,13 +22,23 @@ import {
 } from '@remi/shared';
 import { WebSocketAdapter } from '../adapters/websocket-adapter';
 import type { IdentityStore } from '../auth/identity-store';
+import {
+  type ConnectionDeviceIdentity,
+  connectionDeviceIdentityInsideLock,
+  connectionDeviceKey,
+} from '../auth/relay-chat-authority';
 import type { SessionRuntime, TerminalHandle } from '../harness/types';
+import type { SecurePushStore } from '../notifications/secure-push-store';
 import type { Connection } from '../server/connection';
 import type { SessionBindingStore } from '../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry';
 import type { DirectoryRoot } from './admission';
 import { admitImage } from './image-admission';
-import { ImageInsertionError, type ImageInsertionLease } from './image-insertion-lease';
+import {
+  ImageInsertionError,
+  type ImageInsertionLease,
+  type ImageReservation,
+} from './image-insertion-lease';
 import { type ImageDecoder, createImageDecoder } from './image-worker-command';
 import type { JournalLease } from './journal-schema';
 import {
@@ -53,6 +64,10 @@ export interface ImageStagingServiceHost {
   readonly sessionRegistry: SessionRegistry;
   readonly bindingStore: SessionBindingStore;
   readonly directAdapter: () => WebSocketAdapter | undefined;
+  /** Whether a message to the session can carry images. Absent: every bound session's can. */
+  readonly takesImages?: (sessionId: UUID) => boolean;
+  /** Proves a relay child's enrollment. Without it only a signed direct connection may stage. */
+  readonly relayAuthority?: SecurePushStore;
   readonly idleLifetimeMs?: number;
   readonly maintainIntervalMs?: number;
 }
@@ -71,6 +86,7 @@ type Authority = {
   terminal: TerminalHandle;
   publicKey: string;
   fingerprint: string;
+  proxy: ConnectionDeviceIdentity['proxy'];
   storageOwner: string;
   epoch: string;
   binding: ImageStagingBinding;
@@ -85,7 +101,6 @@ type Transfer = {
   reader: JournalRead | undefined;
   writerClosed: boolean;
   retired: boolean;
-  insertionRetired?: boolean;
   state: 'receiving' | 'checking' | 'staged' | 'cancelled' | 'expired' | 'cleanup_failed';
   received: number;
   sequence: number;
@@ -93,7 +108,15 @@ type Transfer = {
   totalUntil: number;
   idleUntil: number;
   idleWallUntil: number;
-  artifact: { id: string; expiresAt: string; until: number } | undefined;
+  artifact:
+    | {
+        id: string;
+        expiresAt: string;
+        until: number;
+        /** Who holds it: nobody, one request, or one that has used it up for good. */
+        use: 'available' | 'retired' | { readonly request: object };
+      }
+    | undefined;
   abort: AbortController;
   work: Promise<void> | undefined;
 };
@@ -116,6 +139,17 @@ const boundedPositiveInt = (
 };
 const fault = (code: ImageStagingRefusalCode): never => {
   throw new StagingFault(code);
+};
+const sameBinding = (
+  a: ImageStagingBinding,
+  b: { readonly harness: string; readonly harnessSessionId: string | null },
+): boolean => a.harness === b.harness && a.harnessSessionId === b.harnessSessionId;
+const insertionError = (error: unknown): ImageInsertionError => {
+  if (error instanceof ImageInsertionError) return error;
+  const code = error instanceof Error && 'code' in error ? error.code : null;
+  return new ImageInsertionError(
+    code === 'binding_changed' || code === 'busy' ? code : 'unavailable',
+  );
 };
 const envelope = (request: ImageStagingRequest) => ({
   id: randomUUID(),
@@ -198,24 +232,23 @@ export class ImageStagingService {
     const adapter = this.host.directAdapter();
     const connection =
       adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : undefined;
-    if (
-      !connection?.isConnected ||
-      !connection.connectionClientPublicKey ||
-      !connection.connectionClientFingerprint
-    )
-      return fault('unavailable');
+    if (!connection?.isConnected || !connectionDeviceKey(connection)) return fault('unavailable');
     return connection;
   }
 
   private currentAuthority(id: UUID, sessionId: string): Authority {
     const connection = this.direct(id);
-    const publicKey = connection.connectionClientPublicKey;
-    const fingerprint = connection.connectionClientFingerprint;
-    if (!publicKey || !fingerprint) return fault('unavailable');
+    const publicKey = connectionDeviceKey(connection);
+    if (!publicKey) return fault('unavailable');
     return this.host.identityStore.withAuthorizationEpochNonblocking(
       publicKey,
       (epoch) => {
-        if (!epoch) return fault('unavailable');
+        const actor = connectionDeviceIdentityInsideLock(
+          connection,
+          epoch,
+          this.host.relayAuthority,
+        );
+        if (!epoch || !actor) return fault('unavailable');
         const session = this.host.sessionRegistry.getSessionForConnection(id);
         const binding = this.host.bindingStore.getIdentity(sessionId as UUID);
         const attachment = this.host.sessionRegistry.getAttachmentToken(id);
@@ -225,8 +258,8 @@ export class ImageStagingService {
           session.sessionId !== sessionId ||
           session.terminal === undefined ||
           !session.runtime.isRunning ||
-          binding?.harness !== 'claude' ||
-          !binding.harnessSessionId
+          this.host.takesImages?.(session.sessionId) === false ||
+          !binding?.harnessSessionId
         )
           return fault('unavailable');
         return {
@@ -234,11 +267,10 @@ export class ImageStagingService {
           session,
           sessionRuntime: session.runtime,
           terminal: session.terminal,
-          publicKey,
-          fingerprint,
+          ...actor,
           storageOwner: createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex'),
           epoch,
-          binding: { harness: 'claude', harnessSessionId: binding.harnessSessionId },
+          binding: { harness: binding.harness, harnessSessionId: binding.harnessSessionId },
           attachment,
         };
       },
@@ -248,15 +280,17 @@ export class ImageStagingService {
 
   private capture(id: UUID, request: ImageUploadBegin): Authority {
     const authority = this.currentAuthority(id, request.sessionId);
-    if (authority.binding.harnessSessionId !== request.binding.harnessSessionId)
-      return fault('unavailable');
+    if (!sameBinding(authority.binding, request.binding)) return fault('unavailable');
     return authority;
   }
 
-  /** Per-connection readiness; capability-only, relay and unbound peers never qualify. */
+  /**
+   * Whether `image_staging` holds for this connection, as v0.9.x clients read it: a signed direct one
+   * on a bound session. A relay child stages too, and learns that from the ack's `composer`.
+   */
   isAvailable(id: UUID): boolean {
     try {
-      if (this.closed) return false;
+      if (this.closed || !this.direct(id).connectionClientPublicKey) return false;
       const session = this.host.sessionRegistry.getSessionForConnection(id);
       if (!session) return false;
       const authority = this.currentAuthority(id, session.sessionId);
@@ -306,10 +340,9 @@ export class ImageStagingService {
             const binding = this.host.bindingStore.getIdentity(correlation.sessionId);
             code = !binding?.harnessSessionId
               ? 'unavailable'
-              : binding.harness !== 'claude' ||
-                  binding.harnessSessionId !== known.authority.binding.harnessSessionId
-                ? 'binding_changed'
-                : 'malformed';
+              : sameBinding(known.authority.binding, binding)
+                ? 'malformed'
+                : 'binding_changed';
             response();
           },
           false,
@@ -328,36 +361,37 @@ export class ImageStagingService {
   }
 
   private owner<T>(record: Pick<Transfer, 'authority'>, operation: () => T, binding = true): T {
-    const captured = record.authority;
     return this.host.identityStore.withAuthorizationEpochNonblocking(
-      captured.publicKey,
+      record.authority.publicKey,
       (epoch) => {
-        const current = this.direct(captured.connection.id);
-        const session = this.host.sessionRegistry.getSessionForConnection(current.id);
-        if (
-          epoch !== captured.epoch ||
-          current !== captured.connection ||
-          current.connectionClientPublicKey !== captured.publicKey ||
-          current.connectionClientFingerprint !== captured.fingerprint ||
-          session !== captured.session ||
-          session.runtime !== captured.sessionRuntime ||
-          session.terminal !== captured.terminal ||
-          this.host.sessionRegistry.getAttachmentToken(current.id) !== captured.attachment ||
-          !captured.sessionRuntime.isRunning
-        )
-          return fault('unavailable');
-        if (binding) {
-          const currentBinding = this.host.bindingStore.getIdentity(session.sessionId);
-          if (!currentBinding?.harnessSessionId) return fault('unavailable');
-          if (
-            currentBinding.harness !== 'claude' ||
-            currentBinding.harnessSessionId !== captured.binding.harnessSessionId
-          )
-            return fault('binding_changed');
-        }
+        this.assertOwner(record.authority, epoch, binding);
         return operation();
       },
     );
+  }
+
+  /** The caller holds the device's grant lock, and `epoch` is what it read there. */
+  private assertOwner(captured: Authority, epoch: string | null, binding = true): void {
+    const current = this.direct(captured.connection.id);
+    const actor = connectionDeviceIdentityInsideLock(current, epoch, this.host.relayAuthority);
+    const session = this.host.sessionRegistry.getSessionForConnection(current.id);
+    if (
+      epoch !== captured.epoch ||
+      current !== captured.connection ||
+      actor?.publicKey !== captured.publicKey ||
+      actor.fingerprint !== captured.fingerprint ||
+      actor.proxy !== captured.proxy ||
+      session !== captured.session ||
+      session.runtime !== captured.sessionRuntime ||
+      session.terminal !== captured.terminal ||
+      this.host.sessionRegistry.getAttachmentToken(current.id) !== captured.attachment ||
+      !captured.sessionRuntime.isRunning
+    )
+      fault('unavailable');
+    if (!binding) return;
+    const currentBinding = this.host.bindingStore.getIdentity(captured.session.sessionId);
+    if (!currentBinding?.harnessSessionId) fault('unavailable');
+    else if (!sameBinding(captured.binding, currentBinding)) fault('binding_changed');
   }
 
   /** A malformed envelope can locate its existing owner only; it never acquires an effect lease. */
@@ -384,10 +418,7 @@ export class ImageStagingService {
         () => {
           const current = this.host.bindingStore.getIdentity(correlation.sessionId);
           if (!current?.harnessSessionId) return 'unavailable';
-          return current.harness === 'claude' &&
-            current.harnessSessionId === record.authority.binding.harnessSessionId
-            ? 'malformed'
-            : 'binding_changed';
+          return sameBinding(record.authority.binding, current) ? 'malformed' : 'binding_changed';
         },
         false,
       );
@@ -398,20 +429,25 @@ export class ImageStagingService {
     }
   }
 
-  /** Internal host lease only. Preparing never writes input or changes the original storage lifetime. */
-  prepareInsertion(
+  /**
+   * Take all of the artifacts for one request, or none of them. Each must have come from this
+   * device, connection, session and binding. The caller holds the device's grant lock, and `epoch`
+   * is what it read there; so does the caller of `retire`.
+   */
+  reserveInsideLock(
+    epoch: string | null,
     id: UUID,
     sessionId: UUID,
     binding: ImageStagingBinding,
-    artifactId: string,
-  ): ImageInsertionLease {
-    const record = [...this.transfers.values()].find((item) => item.artifact?.id === artifactId);
+    artifactIds: readonly string[],
+  ): ImageReservation {
+    const holder = { request: {} };
     const requested = { ...binding };
-    let possibleWrite = false;
-    const refuse = (code: ImageInsertionError['code']): never => {
-      throw new ImageInsertionError(code);
-    };
-    const current = <T>(operation: (reader: JournalRead) => T, allowRetired = false): T => {
+    const records = artifactIds.map((artifactId) =>
+      [...this.transfers.values()].find((item) => item.artifact?.id === artifactId),
+    );
+    /** Everything but who holds it: owner, binding, expiry, the held file and its present path. */
+    const locate = (record: Transfer | undefined, now: string | null) => {
       try {
         if (
           this.closed ||
@@ -419,63 +455,109 @@ export class ImageStagingService {
           record.begin.sessionId !== sessionId ||
           this.direct(id) !== record.authority.connection
         )
-          return refuse('unavailable');
-        return this.owner(record, () => {
-          if (record.retired || record.state !== 'staged' || !record.reader || !record.artifact)
-            return refuse('unavailable');
-          if (this.expired(record)) return refuse('expired');
-          if (
-            requested.harness !== 'claude' ||
-            requested.harnessSessionId !== record.authority.binding.harnessSessionId
-          )
-            return refuse('binding_changed');
-          if (record.insertionRetired && !allowRetired) return refuse('conflict');
-          return operation(record.reader);
-        });
+          throw new ImageInsertionError('unavailable');
+        this.assertOwner(record.authority, now);
+        const { artifact, reader } = record;
+        if (record.retired || record.state !== 'staged' || !reader || !artifact)
+          throw new ImageInsertionError('unavailable');
+        if (this.expired(record)) throw new ImageInsertionError('expired');
+        if (!sameBinding(record.authority.binding, requested))
+          throw new ImageInsertionError('binding_changed');
+        const pathname = reader.referencePath();
+        const extension = record.begin.mediaType === 'image/png' ? '.png' : '.jpg';
+        if (!pathname.endsWith(extension) || /["\\\u0000-\u001f\u007f-\u009f]/u.test(pathname))
+          throw new ImageInsertionError('unavailable');
+        return { artifact, pathname, record };
       } catch (error) {
-        if (error instanceof ImageInsertionError) throw error;
-        if (error instanceof StagingFault && error.code === 'binding_changed')
-          return refuse('binding_changed');
-        if (error instanceof Error && 'code' in error && error.code === 'busy')
-          return refuse('busy');
-        return refuse('unavailable');
+        throw insertionError(error);
       }
     };
-    const reference = (reader: JournalRead) => {
-      const filename = reader.referencePath();
-      const extension = record?.begin.mediaType === 'image/png' ? '.png' : '.jpg';
-      if (!filename.endsWith(extension) || /["\\\u0000-\u001f\u007f-\u009f]/u.test(filename))
-        return refuse('unavailable');
-      return filename;
+    const found = records.map((record) => locate(record, epoch));
+    if (new Set(records).size !== records.length) throw new ImageInsertionError('conflict');
+    if (found.some(({ artifact }) => artifact.use === 'retired'))
+      throw new ImageInsertionError('conflict');
+    if (found.some(({ artifact }) => artifact.use !== 'available'))
+      throw new ImageInsertionError('busy');
+    for (const { artifact } of found) artifact.use = holder;
+    return {
+      paths: found.map(({ pathname }) => pathname),
+      assertCurrent: (now) => {
+        for (const record of records) locate(record, now);
+      },
+      retire: (now) => {
+        const current = records.map((record) => locate(record, now));
+        if (current.some(({ pathname }, index) => pathname !== found[index]?.pathname))
+          throw new ImageInsertionError('unavailable');
+        if (current.some(({ artifact }) => artifact.use === 'retired'))
+          throw new ImageInsertionError('conflict');
+        if (current.some(({ artifact }) => artifact.use !== holder))
+          throw new ImageInsertionError('unavailable');
+        // All of them BEFORE the write. A write that fails or is uncertain never gives one back.
+        for (const { artifact } of current) artifact.use = 'retired';
+      },
+      release: () => {
+        for (const { artifact } of found) if (artifact.use === holder) artifact.use = 'available';
+      },
     };
-    // Capture only after current authority and the held/named file pass. No new reader, copy or alias.
-    return current((reader) => {
-      reference(reader);
-      const captured = record;
-      if (!captured?.artifact) return refuse('unavailable');
-      return {
-        pty: captured.authority.terminal,
-        expiresAt: captured.artifact.expiresAt,
-        get possibleWrite() {
-          return possibleWrite;
-        },
-        assertCurrent() {
-          current(reference, true);
-        },
-        referencePath() {
-          return current(reference);
-        },
-        retire(expectedReference, promptUp) {
-          current((reader) => {
-            if (promptUp()) return refuse('prompt_up');
-            if (reference(reader) !== expectedReference) return refuse('unavailable');
-            // Retire BEFORE a sink may write. An uncertain/failed sink never restores authority.
-            captured.insertionRetired = true;
+  }
+
+  /** The reservation of one artifact for `image_insert_request`, which holds no lock of its own. */
+  prepareInsertion(
+    id: UUID,
+    sessionId: UUID,
+    binding: ImageStagingBinding,
+    artifactId: string,
+  ): ImageInsertionLease {
+    const record = [...this.transfers.values()].find((item) => item.artifact?.id === artifactId);
+    const locked = <T>(operation: (epoch: string | null) => T): T => {
+      try {
+        // v0.9.x inserts over a signed direct connection only, never over the relay.
+        if (this.closed || !record || record.authority.proxy !== null)
+          throw new ImageInsertionError('unavailable');
+        return this.host.identityStore.withAuthorizationEpochNonblocking(
+          record.authority.publicKey,
+          operation,
+        );
+      } catch (error) {
+        throw insertionError(error);
+      }
+    };
+    const reservation = locked((epoch) =>
+      this.reserveInsideLock(epoch, id, sessionId, binding, [artifactId]),
+    );
+    const [reference = ''] = reservation.paths;
+    if (!record?.artifact) throw new ImageInsertionError('unavailable');
+    let possibleWrite = false;
+    return {
+      pty: record.authority.terminal,
+      expiresAt: record.artifact.expiresAt,
+      get possibleWrite() {
+        return possibleWrite;
+      },
+      assertCurrent: () => locked(reservation.assertCurrent),
+      referencePath() {
+        locked((epoch) => {
+          reservation.assertCurrent(epoch);
+          if (record.artifact?.use === 'retired') throw new ImageInsertionError('conflict');
+        });
+        return reference;
+      },
+      retire(expectedReference, promptUp) {
+        try {
+          locked((epoch) => {
+            reservation.assertCurrent(epoch);
+            if (promptUp()) throw new ImageInsertionError('prompt_up');
+            if (reference !== expectedReference) throw new ImageInsertionError('unavailable');
+            reservation.retire(epoch);
             possibleWrite = true;
           });
-        },
-      };
-    });
+        } catch (error) {
+          reservation.release();
+          throw error;
+        }
+      },
+      release: reservation.release,
+    };
   }
 
   private partialLifetimeEnded(record: Transfer): boolean {
@@ -563,7 +645,7 @@ export class ImageStagingService {
             if (
               old.sessionId !== request.sessionId ||
               old.timestamp !== request.timestamp ||
-              old.binding.harnessSessionId !== request.binding.harnessSessionId ||
+              !sameBinding(old.binding, request.binding) ||
               old.mediaType !== request.mediaType ||
               old.byteLength !== request.byteLength ||
               old.digest !== request.digest
@@ -734,10 +816,9 @@ export class ImageStagingService {
               const binding = this.host.bindingStore.getIdentity(request.sessionId as UUID);
               const currentCode = !binding?.harnessSessionId
                 ? 'unavailable'
-                : binding.harness !== 'claude' ||
-                    binding.harnessSessionId !== record?.authority.binding.harnessSessionId
-                  ? 'binding_changed'
-                  : code;
+                : record && sameBinding(record.authority.binding, binding)
+                  ? code
+                  : 'binding_changed';
               deliver({ ...response, code: currentCode });
             },
             false,
@@ -802,6 +883,7 @@ export class ImageStagingService {
         id: this.token(),
         expiresAt: new Date(Date.now() + stagedLifetime).toISOString(),
         until: now + stagedLifetime,
+        use: 'available',
       };
       record.state = 'staged';
       // Keep the read view/intent flock for the artifact lifetime: another live daemon's boot cannot settle it.
@@ -838,7 +920,9 @@ export class ImageStagingService {
 
   async invalidateConnection(id: UUID): Promise<void> {
     for (const record of this.transfers.values()) {
-      if (record.authority.connection.id !== id || record.state === 'staged') continue;
+      if (record.authority.connection.id !== id) continue;
+      if (record.artifact && record.artifact.use !== 'retired') record.artifact.use = 'available';
+      if (record.state === 'staged') continue;
       try {
         await this.retire(record, 'expired');
       } catch {

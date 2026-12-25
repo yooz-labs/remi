@@ -50,6 +50,7 @@ const GOLDEN_KEYS = [
   'onFileDownload',
   'onBrowserLinkReceiver',
   'onStructuredChat',
+  'onComposerSubmit',
   'onConfigRequest', // #1805
   'onImageInsert',
   // Explicit R6 signed-proof event, added to the original 13 (#1201).
@@ -127,9 +128,9 @@ test('the file download semantic event crosses the actual generic pick/bind forw
 });
 
 describe('CLIENT_MESSAGE_EVENT_KEYS', () => {
-  test('has exactly 32 entries with no duplicates', () => {
-    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(32);
-    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(32);
+  test('has exactly 33 entries with no duplicates', () => {
+    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(33);
+    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(33);
   });
 
   test('is exactly the golden key set, no more, no fewer', () => {
@@ -390,7 +391,29 @@ describe('Connection native_image_ingress boundary (#1313)', () => {
     return { beginId, insertId, beginFrame, insertFrame };
   }
 
-  test('refuses opted-in native caller on plain WS, relay proxy, undefined or disabled flag before full decoding', async () => {
+  test('a proved relay child may upload with the opt-in, and never insert (ADR 0053)', async () => {
+    const ctx = await connectSigned({
+      listenerTransport: 'public-plain',
+      clientCapabilities: ['native_image_ingress'],
+      nativeImageIngressEnabled: true,
+      relayProxy: true,
+    });
+    try {
+      expect(ctx.conn.allowsNativeImageUpload).toBe(true);
+      expect(ctx.conn.allowsNativeImageIngressTransport).toBe(false);
+      const { insertId, beginFrame, insertFrame } = sampleFrames();
+      ctx.conn.handleMessage(beginFrame);
+      ctx.conn.handleMessage(insertFrame);
+      expect(ctx.counts()).toEqual({ uploadCalls: 1, insertCalls: 0 });
+      expect(ctx.sent).toContainEqual(
+        expect.objectContaining({ requestId: insertId, outcome: 'refused', code: 'unavailable' }),
+      );
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  test('refuses opted-in native caller on plain WS, undefined or disabled flag before full decoding', async () => {
     const cases: Array<{
       name: string;
       listenerTransport: ConnectionListenerTransport;
@@ -403,12 +426,8 @@ describe('Connection native_image_ingress boundary (#1313)', () => {
         listenerTransport: 'private-control',
         nativeImageIngressEnabled: true,
       },
-      {
-        name: 'relay-proxy',
-        listenerTransport: 'public-tls',
-        nativeImageIngressEnabled: true,
-        relayProxy: true,
-      },
+      // A relay child is no exception to the owner's setting.
+      { name: 'relay-proxy-disabled', listenerTransport: 'public-plain', relayProxy: true },
       { name: 'disabled-flag', listenerTransport: 'public-tls', nativeImageIngressEnabled: false },
       { name: 'undefined-flag', listenerTransport: 'public-tls' },
     ];

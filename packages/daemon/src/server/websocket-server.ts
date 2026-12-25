@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  isComposerCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -863,6 +864,10 @@ export class WebSocketServer {
       }
       if (typeof message !== 'string' && isStructuredChatCandidate(message)) {
         connection.handleStructuredChatFrame(message);
+        return;
+      }
+      if (typeof message !== 'string' && isComposerCandidate(message)) {
+        connection.handleComposerFrame(message);
         return;
       }
       if (typeof message !== 'string' && isImageInsertionCandidate(message)) {

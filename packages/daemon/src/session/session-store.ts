@@ -14,6 +14,7 @@ import { DEFAULT_HARNESS, errorToString, identityFromClaudeId, isHarnessId } fro
 import type { HarnessId, SessionIdentity, UUID } from '@remi/shared';
 import { normalizeProjectPath } from '../cli/path-resolver.ts';
 import { remiHome } from '../config/remi-home.ts';
+import { HARNESS_LAUNCH, type HarnessLaunchRow, launchRow } from '../harness/registry.ts';
 import {
   InterprocessFileLockError,
   withInterprocessFileLock,
@@ -287,20 +288,20 @@ function selectClaudeSessionMatch(
 
 /**
  * A resume query named a session that ran under another harness (#1176).
- * `message` is what the CLI prints before exiting 1. For a Codex record with a
- * thread id it names the command that resumes it, `remi codex resume <thread
- * id>` (#1177), with the whole id; every other record gets no pointer, because
- * no other command exists in this build.
+ * `message` is what the CLI prints before exiting 1. For a record that has a
+ * session id and a launch row (`HARNESS_LAUNCH`) it names the command that
+ * resumes it, such as `remi codex resume <thread id>` (#1177), with the whole
+ * id; every other record gets no pointer, because this build has no command for
+ * it.
  */
 export class SessionHarnessMismatchError extends Error {
-  constructor(session: StoredSession) {
+  constructor(session: StoredSession, table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH) {
     const harness = storedHarness(session);
+    const row = launchRow(harness, table);
     const resumeHint =
-      harness === 'codex' && session.harnessSessionId
-        ? `remi codex resume ${shellQuote(session.harnessSessionId)}`
-        : harness === 'agy' && session.harnessSessionId
-          ? `remi agy -r ${shellQuote(session.harnessSessionId)}`
-          : null;
+      row?.resume.argument && session.harnessSessionId
+        ? `remi ${row.subcommand} ${row.resume.argument} ${shellQuote(session.harnessSessionId)}`
+        : null;
     super(
       resumeHint
         ? `this session ran under ${harness}; resume it with \`${resumeHint}\``

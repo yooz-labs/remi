@@ -36,6 +36,10 @@ interface MessageBubbleProps {
   /** Tap-to-retry a message stuck in the 'failed' state (#663): no ack
    *  arrived within the timeout even after one automatic retry. */
   readonly onRetryMessage?: (message: UIMessage) => void;
+  /** Put a refused message back into the message box. Absent while the box holds a draft. */
+  readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
+  /** Whether the message box can send images on this connection. */
+  readonly takesImages?: boolean;
   readonly viewMode?: ViewMode;
 }
 
@@ -209,6 +213,11 @@ function MessageContent({
     );
   }
 
+  const images = message.imageCount ?? 0;
+  const imageNote = images > 0 && (
+    <p className="mt-1 text-xs opacity-80">{images === 1 ? '1 image' : `${images} images`}</p>
+  );
+
   if (hasBullets) {
     return (
       <div className="space-y-2">
@@ -220,6 +229,7 @@ function MessageContent({
             onExpand={onBulletExpand}
           />
         ))}
+        {imageNote}
       </div>
     );
   }
@@ -230,12 +240,15 @@ function MessageContent({
     ? message.contentBlocks!.filter((b) => b.type === 'tool_use' || b.type === 'tool_result')
     : [];
 
-  const content = message.content || (isUser && message.source === 'optimistic' ? 'Image draft' : '');
+  const content =
+    message.content ||
+    (isUser && message.source === 'optimistic' && !imageNote ? 'Image draft' : '');
 
   if (enhanced) {
     return (
       <>
         {content && <ChatMessage content={content} isUser={isUser} />}
+        {imageNote}
         {toolBlocks.length > 0 && (
           <div className="mt-1">
             {toolBlocks.map((block, i) => (
@@ -250,6 +263,7 @@ function MessageContent({
   return (
     <>
       {content && <InlineMarkdown content={content} isUser={isUser} />}
+      {imageNote}
       {toolBlocks.length > 0 && (
         <div className="mt-1">
           {toolBlocks.map((block, i) => (
@@ -267,6 +281,8 @@ export function MessageBubble({
   onBulletExpand,
   onReply,
   onRetryMessage,
+  onPutBackMessage,
+  takesImages = false,
   viewMode = 'compact',
 }: MessageBubbleProps) {
   const isUser = message.sender === 'user';
@@ -404,6 +420,7 @@ export function MessageBubble({
           {isUser && message.chatSubmission ? (
             <span role="status" className="text-[10px] font-medium">
               {message.chatSubmission.outcome === 'pending' ? 'Sending…' :
+                message.chatSubmission.outcome === 'queued' ? 'Queued' :
                 message.chatSubmission.outcome === 'accepted' ? message.chatSubmission.label :
                   message.chatSubmission.outcome === 'refused' ? 'Not sent' : 'Delivery unknown'}
             </span>
@@ -426,9 +443,27 @@ export function MessageBubble({
             isUser && <StatusIcon state={message.state} />
           )}
         </div>
-        {isUser && message.chatSubmission && ['refused', 'uncertain'].includes(message.chatSubmission.outcome) && (
-          <p role="alert" className="mt-2 max-w-full text-xs leading-4">{message.chatSubmission.label}</p>
+        {isUser && message.chatSubmission && ['queued', 'refused', 'uncertain'].includes(message.chatSubmission.outcome) && (
+          <p role={message.chatSubmission.outcome === 'queued' ? 'status' : 'alert'} className="mt-2 max-w-full text-xs leading-4">{message.chatSubmission.label}</p>
         )}
+        {isUser && message.unsent &&
+          (message.unsent.images.artifactIds.length > 0 && !takesImages ? (
+            <p className="mt-2 max-w-full text-xs leading-4 opacity-80">
+              This connection cannot send its images, so the message stays here.
+            </p>
+          ) : onPutBackMessage ? (
+            <button
+              type="button"
+              onClick={() => onPutBackMessage(message)}
+              className="mt-2 rounded-lg border border-current px-3 py-2 text-xs font-medium hover:opacity-80"
+            >
+              Put back in the message box
+            </button>
+          ) : (
+            <p className="mt-2 max-w-full text-xs leading-4 opacity-80">
+              Empty the message box to put this message back.
+            </p>
+          ))}
         {isUser && message.inputMayBePartial && (
           <p role="alert" className="mt-2 max-w-full text-xs leading-4 text-[var(--color-error)]">
             Some text may remain in the terminal. Check it before sending again.

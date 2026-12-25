@@ -2,11 +2,14 @@
 import * as fs from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+import { requirePinnedBun } from './pinned-bun.ts';
 
 const own = fs.realpathSync(process.cwd());
-if (!basename(own).startsWith('remi-swift-pairing-') || fs.readdirSync(own).length !== 0)
+// With HOME set to this folder, Bun itself writes Library/Caches/bun before any script runs.
+const found = fs.readdirSync(own).filter((name) => name !== 'Library');
+if (!basename(own).startsWith('remi-swift-pairing-') || found.length !== 0)
   throw new Error('owned empty launch directory required');
-if (Bun.version !== '1.5.0') throw new Error('pinned Bun required');
+requirePinnedBun();
 const lifecycle = createFixtureLifecycle();
 const state = join(own, 'state');
 process.env['REMI_HOME'] = state;

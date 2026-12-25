@@ -4,7 +4,9 @@
  * Chat input with expanding textarea, send button, and quick actions.
  */
 
+import { useStoredDraft } from '@/hooks/useStoredDraft';
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
+import { touchDraft } from '@/lib/composer-draft';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -13,6 +15,8 @@ import { CornerUpLeft, Send, StopCircle, X } from 'lucide-react';
 import {
   type ChangeEvent,
   type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useRef,
@@ -23,8 +27,16 @@ interface InputAreaProps {
   /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
-  /** Enables a separate explicit Send for a confirmed image already in the terminal draft. */
+  /** Whether the box holds any text, also only a space. */
+  readonly onEmptyChange?: (empty: boolean) => void;
+  /** Enables Send without text: an image is in the terminal's draft, or waits with this one. */
   readonly hasImageDraft?: boolean;
+  /** Typing stays on and Send does nothing: a message or an image is on its way. */
+  readonly sendBlocked?: boolean;
+  /** Beside the text, for the image picker. */
+  readonly leading?: ReactNode;
+  /** Filled with this box's own Send, for a button elsewhere that repeats it. */
+  readonly submitRef?: RefObject<(() => void) | null>;
   /** Answer the active question (#401). Quick-response chips route here so
    *  tapping Yes/No on a 2-option permission sends `sendAnswer` not the
    *  literal "y"/"n" via `sendInput`. Required when `question` is set
@@ -83,7 +95,11 @@ function QuickResponse({
 export function InputArea({
   onSend,
   onDraftChange,
+  onEmptyChange,
   hasImageDraft = false,
+  sendBlocked = false,
+  leading,
+  submitRef,
   onAnswer,
   onCancel,
   disabled = false,
@@ -95,17 +111,7 @@ export function InputArea({
   onClearReply,
   draftKey,
 }: InputAreaProps) {
-  // Hydrate draft from localStorage when a draftKey is provided. The lazy
-  // initializer runs only on mount; subsequent draftKey changes (session
-  // switches) re-hydrate via the effect below.
-  const [value, setValue] = useState<string>(() => {
-    if (!draftKey) return '';
-    try {
-      return localStorage.getItem(draftKey) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const { value, change, handOff } = useStoredDraft(draftKey);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const sendingRef = useRef(false);
@@ -116,31 +122,8 @@ export function InputArea({
   const longPressedRef = useRef(false);
   const [stopDialogOpen, setStopDialogOpen] = useState(false);
 
-  // Re-hydrate when the active session (and therefore draftKey) changes.
-  useEffect(() => {
-    if (!draftKey) return;
-    try {
-      setValue(localStorage.getItem(draftKey) ?? '');
-    } catch {
-      setValue('');
-    }
-  }, [draftKey]);
-
-  // Persist on every keystroke. Empty drafts remove the key so localStorage
-  // doesn't grow unboundedly with one entry per session that was once
-  // visited.
-  useEffect(() => {
-    if (!draftKey) return;
-    try {
-      if (value) {
-        localStorage.setItem(draftKey, value);
-      } else {
-        localStorage.removeItem(draftKey);
-      }
-    } catch {
-      // Storage may be full or disabled (private mode); drop silently.
-    }
-  }, [value, draftKey]);
+  const empty = value === '';
+  useEffect(() => onEmptyChange?.(empty), [empty, onEmptyChange]);
 
   // Scroll input into view when focused on iOS (keyboard pushes content up)
   const handleFocus = useCallback(() => {
@@ -169,7 +152,8 @@ export function InputArea({
       return;
     }
     onDraftChange?.();
-    setValue(e.target.value);
+    if (draftKey) touchDraft(draftKey);
+    change(e.target.value);
   };
 
   // Handle key press - send on Enter, allow Shift+Enter for newlines
@@ -179,7 +163,7 @@ export function InputArea({
       e.stopPropagation();
 
       const trimmed = value.trim();
-      if ((!trimmed && !hasImageDraft) || disabled) {
+      if ((!trimmed && !hasImageDraft) || disabled || sendBlocked) {
         return;
       }
 
@@ -192,7 +176,7 @@ export function InputArea({
       }
 
       hapticImpact('light');
-      setValue(next.draft);
+      handOff();
 
       // Reset textarea height
       if (textareaRef.current) {
@@ -214,7 +198,7 @@ export function InputArea({
       return;
     }
     const trimmed = value.trim();
-    if ((!trimmed && !hasImageDraft) || disabled) {
+    if ((!trimmed && !hasImageDraft) || disabled || sendBlocked) {
       return;
     }
 
@@ -224,13 +208,17 @@ export function InputArea({
     }
 
     hapticImpact('light');
-    setValue(next.draft);
+    handOff();
 
     // Reset height
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
   };
+
+  useEffect(() => {
+    if (submitRef) submitRef.current = handleSend;
+  });
 
   // #624 review: the escape — send Esc to the session (interrupt running work /
   // cancel an on-screen prompt). Confirmed via the Stop dialog so it can never
@@ -346,6 +334,7 @@ export function InputArea({
 
       {/* Input row */}
       <div className="flex items-end gap-2 p-3">
+        {leading}
         {/* Text input */}
         <div className="relative flex-1">
           <textarea
@@ -379,9 +368,10 @@ export function InputArea({
           onPointerLeave={cancelLongPress}
           onPointerCancel={cancelLongPress}
           disabled={disabled}
+          aria-disabled={sendBlocked || undefined}
           className={clsx(
             'flex size-10 shrink-0 select-none items-center justify-center rounded-full transition-all',
-            value.trim() || hasImageDraft
+            (value.trim() || hasImageDraft) && !sendBlocked
               ? 'bg-[var(--color-primary)] text-[var(--color-accent-ink)] hover:bg-[var(--color-primary-dark)] active:scale-95'
               : 'bg-[var(--color-surface-light)] text-[var(--color-text-muted)]',
             disabled && 'cursor-not-allowed opacity-50',
