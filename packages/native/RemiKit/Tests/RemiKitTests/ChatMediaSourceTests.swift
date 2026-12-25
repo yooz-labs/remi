@@ -8,9 +8,8 @@ import Testing
 /// - Default-off normal start: zero options passed, unsolicited `chat_media_items` ignored without disconnecting.
 /// - Direct WSS: history + live images arrive, verify SHA-256 & ImageIO, persist to protected disk cache,
 ///   second start serves from disk with zero wire fetches, and whole-run logs leak nothing sensitive.
-/// - Relay (real Worker + HubRelay, gated on `REMI_DELIVERY_RELAY_TESTS=1`): chunks delayed where they
-///   really leave (`Connection.sendChatMediaFrame`), every pacing ping answered, and `"No"` is the very
-///   next frame after the chunk read that was on the wire.
+/// - Relay (real Worker + HubRelay, gated on `REMI_DELIVERY_RELAY_TESTS=1`): read 1 is held
+///   in the client's queue. "No" is the next application frame and pacing pings are answered.
 /// - Older hub (relay) and older session (direct WSS): zero `chat_media_*` frames sent, channel stays open.
 @MainActor @Suite(.serialized)
 struct ChatMediaSourceTests {
@@ -103,6 +102,32 @@ struct ChatMediaSourceTests {
         let liveImgBytes: Int
     }
 
+    private actor RelayPause {
+        private(set) var entered = false
+        private var released = false
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        func hold() async {
+            guard !entered, !released else { return }
+            entered = true
+            await withCheckedContinuation { waiter = $0 }
+        }
+
+        func release() {
+            released = true
+            waiter?.resume()
+            waiter = nil
+        }
+    }
+
+    private func untilActor(_ label: String, _ ready: () async -> Bool) async throws {
+        for _ in 0..<250 {
+            if await ready() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw Failure.deadline(label)
+    }
+
     private func parseReady(_ json: [String: Any]) throws -> ReadyInfo {
         ReadyInfo(
             publicKey: try #require(json["publicKey"] as? String),
@@ -127,10 +152,12 @@ struct ChatMediaSourceTests {
         if mode == "relay" {
             let pin = try RelayMachinePin(relayURL: try #require(ready.relayUrl), machinePublicKey: ready.machinePublicKey)
             let url = try #require(pin.clientURL)
-            return MachineEndpoint(host: try #require(url.host), port: try #require(url.port), relayPin: pin)
+            let port = try #require(url.port)
+            try #require(!(18765...18785).contains(port))
+            return MachineEndpoint(host: try #require(url.host), port: port, relayPin: pin)
         }
         let port = try #require(ready.hubPort)
-        try #require(port != 18765)
+        try #require(!(18765...18785).contains(port))
         return .secureDirect(host: "127.0.0.1", port: port, expectedPublicKey: ready.publicKey)
     }
 
@@ -159,6 +186,7 @@ struct ChatMediaSourceTests {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/chat-media-source-fixture.ts")
         let own = try OwnedRecoveryFixture.prepareDirectory()
+        defer { try? FileManager.default.removeItem(at: own) }
         let log = own.appendingPathComponent("chat-media-\(mode).log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
@@ -166,15 +194,16 @@ struct ChatMediaSourceTests {
         let process = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: [mode, identity.publicKeyBase64] + flags,
-            environment: ["TMPDIR": "/private/tmp"],
+            environment: ["TMPDIR": ProcessInfo.processInfo.environment["TMPDIR"] ?? "/private/tmp"],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
             directory: own,
-            standardError: errors
+            standardError: errors,
+            removeDirectoryOnStop: false
         )
         let stop = Data("stop\n".utf8)
         do {
             let ready = try parseReady(try await process.readJSONObject())
-            #expect(ready.sessionPort != 18765)
+            try #require(!(18765...18785).contains(ready.sessionPort))
             try await body(process, ready, identity, log)
             _ = await process.stop(gracefulData: stop, graceTimeout: .seconds(12))
         } catch {
@@ -196,16 +225,15 @@ struct ChatMediaSourceTests {
         sessionId: String,
         cachePath: String,
         imageMarker: String
-    ) {
-        let fullProcessOutput = (try? String(contentsOf: processLogFile, encoding: .utf8)) ?? ""
+    ) throws {
+        let fullProcessOutput = try String(contentsOf: processLogFile, encoding: .utf8)
         let allOutput = ([fullProcessOutput] + clientLogs + daemonLogs + hubLogs).joined(separator: "\n")
         for ref in refs { #expect(!allOutput.contains(ref), "Whole-run output leaked media ref") }
         for digest in digests { #expect(!allOutput.contains(digest), "Whole-run output leaked digest") }
         #expect(!allOutput.contains(cachePath), "Whole-run output leaked cache path")
         #expect(!allOutput.contains(imageMarker), "Whole-run output leaked embedded image marker")
-        let clientOnly = clientLogs.joined(separator: "\n")
-        #expect(!clientOnly.contains(sessionId), "Client log leaked session ID")
-        #expect(!clientOnly.contains("iVBORw0KGgo"), "Client log leaked PNG bytes")
+        #expect(!allOutput.contains(sessionId), "Whole-run output leaked session ID")
+        #expect(!allOutput.contains("iVBORw0KGgo"), "Whole-run output leaked PNG bytes")
     }
 
     // MARK: - 0. Default-off normal start (Finding 1)
@@ -233,9 +261,22 @@ struct ChatMediaSourceTests {
                         && (store.transcriptsBySession[key]?.entries.isEmpty == false)
                 }
 
-                // Daemon pushes an unsolicited chat_media_items frame -> ignored, connection stays open!
+                let key = store.sessionKey(machineID: machineID, sessionID: ready.sessionId)
+                let child = try #require(store.routeBySession[key])
+                let connection = try #require(store.connections[child])
+                let originalSocket = try #require(await connection.ownedBoardSocketID)
+                #expect(connection.chatMediaGate == nil)
                 _ = try await runCommand(process, "send-unsolicited")
+                _ = try await runCommand(process, "send-malformed-rotation")
                 try await Task.sleep(for: .milliseconds(120))
+                #expect(await connection.ownedBoardSocketID == originalSocket)
+                #expect(store.connections[child] === connection)
+                // A fresh request on that same child proves it can still do work.
+                _ = try #require(store.loadTranscript(machineID: machineID, sessionId: ready.sessionId))
+                try await until("original child answered after unsupported frames") {
+                    !store.isLoadingTranscript(machineID: machineID, sessionID: ready.sessionId)
+                }
+                #expect(await connection.ownedBoardSocketID == originalSocket)
 
                 #expect(store.machines.first?.status == .connected)
                 #expect(store.chatMediaRoutes.isEmpty)
@@ -252,6 +293,136 @@ struct ChatMediaSourceTests {
                 await client.close()
                 throw error
             }
+        }
+    }
+
+    @Test(.enabled(if: relayRuns))
+    func defaultOffPongAt64UsesBaseRelayQueue() async throws {
+        try await withFixture(mode: "relay") { process, ready, identity, _ in
+            let client = try Client(identity: identity, caPath: ready.caPath, enableChatMedia: false)
+            let pause = RelayPause()
+            var sends: [Task<Void, Never>] = []
+            do {
+                let store = client.store
+                let endpoint = try endpoint(for: "relay", ready: ready)
+                store.start()
+                store.addMachine(endpoint)
+                try await until("default-off relay admitted") { store.machines.first?.status == .connected }
+                let connection = try #require(store.connections[endpoint])
+                let originalSocket = try #require(await connection.ownedBoardSocketID)
+                #expect(connection.chatMediaGate == nil)
+                await connection.ownedSetBeforeRelayWrite { _ in await pause.hold() }
+                for _ in 0..<64 {
+                    sends.append(Task {
+                        let pong = PongMessage(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                                               pingId: UUID().uuidString.lowercased())
+                        try? await connection.send(pong)
+                    })
+                }
+                try await untilActor("ordinary queue reached 64") { await connection.ownedRelayQueue.ordinary == 64 }
+                try await untilActor("first ordinary job held") { await pause.entered }
+                _ = try await runCommand(process, "relay-ping")
+                // The base dispatch rejects its pong at the ordinary limit and closes that socket.
+                try await untilActor("base relay closes when its pong cannot enter the full queue") {
+                    await connection.ownedBoardSocketID != originalSocket
+                }
+                #expect(await connection.ownedRelayQueue.pongs == 0)
+                await pause.release()
+                for send in sends { await send.value }
+                await client.close()
+            } catch {
+                await pause.release()
+                for send in sends { await send.value }
+                await client.close()
+                throw error
+            }
+        }
+    }
+
+    @Test(.enabled(if: relayRuns))
+    func relayMediaBehindEightFramesWaitsAndLeavesAllOrdinarySlots() async throws {
+        try await withFixture(mode: "relay") { process, ready, identity, _ in
+            let client = try Client(identity: identity, caPath: ready.caPath)
+            let pause = RelayPause()
+            var ordinary: [Task<Bool, Never>] = []
+            var media: Task<ChatMediaSendOutcome, Never>?
+            do {
+                let store = client.store
+                let endpoint = try endpoint(for: "relay", ready: ready)
+                store.start()
+                store.addMachine(endpoint)
+                try await until("session listed") {
+                    store.machines.first?.sessions.contains { $0.sessionId == ready.sessionId } == true
+                }
+                let machineID = try #require(store.machines.first?.id)
+                store.prepareChatMedia(machineID: machineID, sessionID: ready.sessionId)
+                try await until("relay child attached") {
+                    store.chatMediaRoutes[endpoint]?.client.canRequest(sessionId: ready.sessionId) == true
+                }
+                let connection = try #require(store.connections[endpoint])
+                let socket = try #require(await connection.ownedBoardSocketID)
+                await connection.ownedSetBeforeRelayWrite { _ in await pause.hold() }
+                func queueOrdinary(_ count: Int) {
+                    for _ in 0..<count {
+                        ordinary.append(Task {
+                            let pong = PongMessage(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                                                   pingId: UUID().uuidString.lowercased())
+                            do { try await connection.send(pong); return true }
+                            catch { return false }
+                        })
+                    }
+                }
+                func cancelFrame() -> ChatMediaMessage {
+                    .fetchCancel(ChatMediaFetchCancel(
+                        header: WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                                           sessionId: ready.sessionId),
+                        beginId: UUID().uuidString.lowercased()
+                    ))
+                }
+                queueOrdinary(8)
+                try await untilActor("eight ordinary frames queued") { await connection.ownedRelayQueue.ordinary == 8 }
+                let allowed = cancelFrame()
+                media = Task { await connection.sendChatMedia(allowed, socket: socket, shouldSend: { true }) }
+                try await untilActor("media admitted at eight") { await connection.ownedRelayQueue.media == 1 }
+                let later = cancelFrame(), dropped = cancelFrame()
+                let waiting = Task { await connection.sendChatMedia(later, socket: socket, shouldSend: { true }) }
+                let unwanted = Task { await connection.sendChatMedia(dropped, socket: socket, shouldSend: { false }) }
+                queueOrdinary(56)
+                try await untilActor("all 64 ordinary slots remain usable") {
+                    await connection.ownedRelayQueue.ordinary == 64
+                }
+                #expect(await connection.ownedRelayQueue.media == 1)
+                await pause.release()
+                #expect(await media?.value == .sent)
+                #expect(await waiting.value == .sent)
+                #expect(await unwanted.value == .cancelled)
+                for send in ordinary { #expect(await send.value) }
+                _ = try await runCommand(process, "wait-media-cancel")
+                var arrived = 0
+                for _ in 0..<100 where arrived < 2 {
+                    let stats = try await runCommand(process, "stats")
+                    let frames = try #require(stats["hubFrames"] as? [[String: Any]])
+                    arrived = frames.filter { ($0["type"] as? String) == "chat_media_fetch_cancel" }.count
+                    if arrived < 2 { try await Task.sleep(for: .milliseconds(50)) }
+                }
+                #expect(arrived == 2)
+                await client.close()
+            } catch {
+                await pause.release()
+                _ = await media?.value
+                for send in ordinary { _ = await send.value }
+                await client.close()
+                throw error
+            }
+        }
+    }
+
+    @Test func unreadableProcessLogFailsThePrivacyCheck() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        #expect(throws: CocoaError.self) {
+            try assertWholeRunCleanLogs(processLogFile: missing, clientLogs: [], daemonLogs: [], hubLogs: [],
+                                        refs: [], digests: [], sessionId: "session", cachePath: "/cache",
+                                        imageMarker: "private marker")
         }
     }
 
@@ -365,18 +536,19 @@ struct ChatMediaSourceTests {
                         .filter { ($0["type"] as? String) == "chat_media_fetch_begin" }.count
                     #expect(secondFetchBegins == firstFetchBegins)
 
-                    assertWholeRunCleanLogs(
+                    await client2.close()
+                    _ = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(12))
+                    try assertWholeRunCleanLogs(
                         processLogFile: logFile,
                         clientLogs: client1.logBuffer.withLock { $0 } + client2.logBuffer.withLock { $0 },
-                        daemonLogs: (statsAfterSecond["mediaLog"] as? [String]) ?? [],
-                        hubLogs: (statsAfterSecond["hubLog"] as? [String]) ?? [],
+                        daemonLogs: try #require(statsAfterSecond["mediaLog"] as? [String]),
+                        hubLogs: try #require(statsAfterSecond["hubLog"] as? [String]),
                         refs: allItems.map(\.ref),
                         digests: [ready.historyImg1Sha, ready.historyImg2Sha, ready.liveImgSha],
                         sessionId: ready.sessionId,
                         cachePath: sharedCacheDir.path,
                         imageMarker: ready.imageMarker
                     )
-                    await client2.close()
                 } catch {
                     await client2.close(); throw error
                 }
@@ -392,6 +564,7 @@ struct ChatMediaSourceTests {
     func relayHistoryLivePacingPongsAndNoIsVeryNextFrameAfterWireRead() async throws {
         try await withFixture(mode: "relay") { process, ready, identity, logFile in
             let client = try Client(identity: identity, caPath: ready.caPath)
+            let pause = RelayPause()
             do {
                 let store = client.store
                 store.start()
@@ -418,17 +591,26 @@ struct ChatMediaSourceTests {
                 let question = try #require(store.machines.first?.questions.first { $0.sessionId == ready.sessionId })
                 let noValue = question.question.options.first(where: \.isNo)?.value ?? "n"
 
-                // Delay chunks right where Connection.sendChatMediaFrame writes them so read(seq: 0)
-                // is on the wire while chunk 0 is in flight.
-                _ = try await runCommand(process, "chunk-delay 200")
+                let key = store.sessionKey(machineID: machineID, sessionID: ready.sessionId)
+                let route = try #require(store.routeBySession[key])
+                let connection = try #require(store.connections[route])
+                await connection.ownedSetBeforeRelayWrite { data in
+                    guard let frame = try? ChatMediaMessage.decode(data),
+                          case .fetchRead(let read) = frame, read.seq == 1 else { return }
+                    await pause.hold()
+                }
                 store.setChatMediaVisible(machineID: machineID, sessionID: ready.sessionId, ref: bigItem.ref, visible: true)
-                _ = try await runCommand(process, "wait-hub-read 0")
-
-                // Send "No" while chunk 0 is delayed -> "No" must be the VERY NEXT non-pong frame!
+                try await untilActor("chunk 0 delivered and read 1 in the client relay queue") {
+                    await pause.entered
+                }
+                #expect(await connection.ownedRelayQueue.media == 1)
                 store.answer(machineID: machineID, sessionId: ready.sessionId, questionId: question.question.id, answer: noValue)
+                try await untilActor("answer queued behind the held read") {
+                    await connection.ownedRelayQueue.ordinary > 0 && connection.chatMediaGate?.isPriorityActive == true
+                }
+                await pause.release()
 
                 try await until("No answer delivered") { store.latestOperationNotice == "Answer delivered." }
-                _ = try await runCommand(process, "chunk-delay 0")
                 try await until("big image finished after No") {
                     store.chatMediaPreview(machineID: machineID, sessionID: ready.sessionId, ref: bigItem.ref) != nil
                 }
@@ -473,19 +655,21 @@ struct ChatMediaSourceTests {
                 let receivedPongs = Set(hubFrames.compactMap { ($0["type"] as? String) == "pong" ? ($0["pingId"] as? String) : nil })
                 for pingId in sentPings { #expect(receivedPongs.contains(pingId)) }
 
-                assertWholeRunCleanLogs(
+                await client.close()
+                _ = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(12))
+                try assertWholeRunCleanLogs(
                     processLogFile: logFile,
                     clientLogs: client.logBuffer.withLock { $0 },
-                    daemonLogs: (stats["mediaLog"] as? [String]) ?? [],
-                    hubLogs: (stats["hubLog"] as? [String]) ?? [],
+                    daemonLogs: try #require(stats["mediaLog"] as? [String]),
+                    hubLogs: try #require(stats["hubLog"] as? [String]),
                     refs: allItems.map(\.ref),
                     digests: [ready.historyImg1Sha, ready.historyImg2Sha, ready.liveImgSha],
                     sessionId: ready.sessionId,
                     cachePath: try #require(client.cacheDirectory?.path),
                     imageMarker: ready.imageMarker
                 )
-                await client.close()
             } catch {
+                await pause.release()
                 await client.close(); throw error
             }
         }

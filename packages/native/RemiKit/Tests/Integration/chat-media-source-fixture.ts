@@ -14,15 +14,14 @@ import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import {
   CHAT_MEDIA_CAPABILITY,
-  type ChatMediaMessage,
   type HelloAckMessage,
   type ProtocolMessage,
   type UUID,
+  createPing,
   relayV2,
 } from '@remi/shared';
 import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from '../../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../../daemon/src/remote/hub-relay.ts';
-import { Connection } from '../../../../daemon/src/server/connection.ts';
 import { History, imageBlock, pngOf } from '../../../../daemon/tests/helpers/chat-media-history.ts';
 import {
   type ComposerMode,
@@ -87,27 +86,6 @@ const withoutChatMedia = (names: readonly string[] | undefined) =>
 
 const oldHub = flags.includes('old-hub');
 const oldSession = flags.includes('old-session');
-
-// Delay chat_media_fetch_chunk right where chunks really leave (`Connection.sendChatMediaFrame`).
-let chunkDelayMs = 0;
-const originalSendChatMediaFrame = Connection.prototype.sendChatMediaFrame;
-Connection.prototype.sendChatMediaFrame = function (message: ChatMediaMessage): boolean {
-  if (message.type === 'chat_media_fetch_chunk' && chunkDelayMs > 0) {
-    const delay = chunkDelayMs;
-    setTimeout(() => {
-      try {
-        originalSendChatMediaFrame.call(this, message);
-      } catch {
-        // connection already closed
-      }
-    }, delay);
-    return true;
-  }
-  return originalSendChatMediaFrame.call(this, message);
-};
-lifecycle.addCleanup(() => {
-  Connection.prototype.sendChatMediaFrame = originalSendChatMediaFrame;
-});
 
 const fixture = await startComposerFixture({
   mode: mode as ComposerMode,
@@ -276,7 +254,7 @@ for await (const rawLine of lifecycle.lines) {
   const line = rawLine.trim();
   if (!line) continue;
   if (line === 'stop') break;
-  const [command, arg] = line.split(' ');
+  const command = line;
   try {
     let value: unknown;
     switch (command) {
@@ -299,11 +277,6 @@ for await (const rawLine of lifecycle.lines) {
         value = { entryUuid: liveEntryUuid };
         break;
       }
-      case 'chunk-delay': {
-        chunkDelayMs = Math.max(0, Number(arg ?? 0));
-        value = { chunkDelayMs };
-        break;
-      }
       case 'hold-question': {
         await child.command('hold');
         value = { held: true };
@@ -324,16 +297,29 @@ for await (const rawLine of lifecycle.lines) {
         value = { sent: true };
         break;
       }
-      case 'wait-hub-read': {
-        const targetSeq = Number(arg ?? 0);
-        const waitUntil = Date.now() + 10_000;
-        while (!hubFrames.some((f) => f.type === 'chat_media_fetch_read' && f.seq === targetSeq)) {
-          if (Date.now() > waitUntil) {
-            throw new Error(`Timed out waiting for hub read seq ${targetSeq}`);
-          }
-          await Bun.sleep(5);
+      case 'send-malformed-rotation': {
+        server.broadcast({
+          type: 'session_rotated',
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+        } as ProtocolMessage);
+        value = { sent: true };
+        break;
+      }
+      case 'relay-ping': {
+        if (!fixture.relay) throw new Error('Expected relay fixture');
+        fixture.relay.broadcast(createPing());
+        value = { sent: true };
+        break;
+      }
+      case 'wait-media-cancel': {
+        const deadline = Date.now() + 5000;
+        while (!hubFrames.some((frame) => frame.type === 'chat_media_fetch_cancel')) {
+          if (Date.now() > deadline)
+            throw new Error('Relay did not receive the admitted media cancel');
+          await Bun.sleep(10);
         }
-        value = { seenSeq: targetSeq };
+        value = { received: true };
         break;
       }
       case 'stats': {

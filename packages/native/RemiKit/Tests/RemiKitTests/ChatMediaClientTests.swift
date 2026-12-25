@@ -447,7 +447,7 @@ struct ChatMediaClientTests {
         await until { prio.sent.count == 3 }
         #expect(prio.sent.count == 3)
 
-        // (c) Cancelled transfer's queued read sees shouldSend() == false at the write boundary!
+        // (c) A withdrawn fetch begin fails its check at the write boundary.
         let cancelRig = Rig(mode: .relay)
         cancelRig.connect()
         var capturedShouldSend: (@Sendable () -> Bool)?
@@ -485,4 +485,22 @@ struct ChatMediaClientTests {
         try? await Task.sleep(for: .milliseconds(20))
         #expect(rot.fetched.isEmpty)
     }
+    @Test func cancelQueuedOnOldBindingFailsItsWriteCheckAfterRotation() async throws {
+        let rig = Rig()
+        rig.connect()
+        rig.client.requestFetch(sessionId: Self.sessionID, ref: "cancel-after-rotation")
+        await until { rig.sent.count == 1 }
+        var check: (@Sendable () -> Bool)?
+        rig.sendOverride = { frame, shouldSend in
+            if case .fetchCancel = frame { check = shouldSend }
+            return .cancelled
+        }
+        rig.client.cancelSession(Self.sessionID, markLeft: false)
+        await until { check != nil }
+        let shouldSend = try #require(check)
+        #expect(shouldSend())
+        rig.client.bind(sessionId: Self.sessionID, binding: Self.binding2)
+        #expect(!shouldSend())
+    }
+
 }
