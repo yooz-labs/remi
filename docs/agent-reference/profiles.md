@@ -59,7 +59,8 @@ The iPhone, iPad and Mac apps say something about usage outside the Profiles scr
   The app compares the window's `source` with the session's `harness`, and knows no names; a session without a harness has no marker.
   The wire does not mark a session that runs in a profile hidden from devices, so its row reads like the default sign-in and can show the marker of the default sign-in.
   A window without a reset time and the "Other limits reported by Codex" never count.
-  On a narrow tile the marker is left out first; VoiceOver still reads it.
+  On a tile the marker stands after the subtitle when both fit whole, and otherwise on its own line below it.
+  It is left out only when the tile is narrower than the marker; VoiceOver still reads it.
 - **Waiting.** While the machine lists a session with `limitWait`, its row, tile and header say "Waiting for the usage reset; Claude Code continues at 7:00 PM" in place of the marker.
   Only a session list carries `limitWait`, and the host sends no list when a wait begins or ends.
   The apps ask for the list again when a waiting session changes its status; a wait that begins while the app stays connected shows with the next list.

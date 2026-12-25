@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import Foundation
 import SwiftUI
 import Testing
@@ -304,7 +307,7 @@ struct SessionUsageTests {
         @FocusState private var focus: String?
 
         var body: some View {
-            RemiBoardTile<EmptyView>(session: session, tileKey: "tile", size: .compact, isPinned: false,
+            RemiBoardTile<EmptyView>(session: session, tileKey: "tile", size: .row, isPinned: false,
                 entries: [.agent(id: "a", text: "Reading the list view")], draft: draft, focus: $focus, onOpen: {},
                 onSend: { _ in true }, onTogglePin: {}, extras: RemiBoardTileExtras())
         }
@@ -328,6 +331,27 @@ struct SessionUsageTests {
             #expect(speaking.count == 1 && speaking.first?.text.hasPrefix("Fix empty list, Studio, atlas-web") == true,
                     "\(speaking.map(\.text))")
         }
+    }
+
+    /// Beside the subtitle when both fit whole, below it otherwise, and gone when the marker itself does not fit.
+    @Test func usageMarkerOnATileTakesALineOnlyWhenItNeedsOne() throws {
+        let machines = try SessionUsageMachines()
+        defer { machines.close() }
+        try machines.list(["work"])
+        func heights() throws -> [CGFloat] {
+            let summary = try machines.summary()
+            return stride(from: 420, through: 60, by: -10).map { width in
+                let host = NSHostingView(rootView: Tile(session: summary).frame(width: width).fixedSize(horizontal: false, vertical: true))
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+        }
+        let calm = try heights()
+        try machines.report(["work": [.init(used: 91, resetsIn: 900)]])
+        let added = zip(try heights(), calm).map { $0 - $1 }
+        let steps = added.reduce(into: [Bool]()) { steps, height in if steps.last != (height > 0) { steps.append(height > 0) } }
+        #expect(steps == [false, true, false], "From wide to narrow: \(added)")
+        #expect(added.allSatisfy { $0 == 0 || (8...20).contains($0) }, "One line at most: \(added)")
     }
 
     private struct SessionList: View {

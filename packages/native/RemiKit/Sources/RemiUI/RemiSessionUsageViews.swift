@@ -107,6 +107,9 @@ struct RemiProfileUsageBadge<Label: View>: View {
             RemiMachineUsageView(store: usage.store, machineID: usage.machineID, profileID: usage.profileID,
                                  inPopover: inPopover)
                 .presentationDetents([.medium, .large])
+                // The header's small gray type is not for what it opens.
+                .font(.body)
+                .foregroundStyle(Color.primary)
         }
     }
 }

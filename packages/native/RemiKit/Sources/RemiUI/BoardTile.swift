@@ -159,6 +159,8 @@ public struct RemiBoardTile<Question: View>: View {
     @ScaledMetric(relativeTo: .body) private var heightScale: CGFloat = 1
     /// The question's natural height, so its area is as tall as it needs up to a cap.
     @State private var questionHeight: CGFloat = 0
+    @State private var pinWidth: CGFloat = 0
+    @State private var activityWidth: CGFloat = 0
     @State private var moveHovered = false
     @State private var hoveredResize: PlacementControl?
     @GestureState private var placementDragging = false
@@ -319,13 +321,15 @@ public struct RemiBoardTile<Question: View>: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Pinned")
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { pinWidth = $0 }
             }
-            if let activity = RemiBoardOrder.activityDate(session.lastActivity) {
+            if let activity {
                 Text(activity, style: .relative)
                     .font(RemiTheme.Typography.metadata)
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { activityWidth = $0 }
             }
             if extras.placement != nil { movementGrip }
         }
@@ -333,14 +337,34 @@ public struct RemiBoardTile<Question: View>: View {
         .padding(.trailing, cornerResizeTrailingInset)
     }
 
+    private var activity: Date? { RemiBoardOrder.activityDate(session.lastActivity) }
+
+    /// The pin and the time stand beside the title only, so the lines below it also use their width.
+    private var widthBelowActivity: CGFloat {
+        (isPinned ? pinWidth + RemiTheme.Spacing.xs : 0) + (activity == nil ? 0 : activityWidth + RemiTheme.Spacing.xs)
+    }
+
     private var headerTitleContent: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(session.name).font(.headline).lineLimit(1)
+            headerDetails.padding(.trailing, -widthBelowActivity)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
+    }
+
+    private var headerDetails: some View {
+        VStack(alignment: .leading, spacing: 1) {
             if let usage = session.usage, !usage.isWait {
-                // The marker is the first thing to go when the tile is narrow.
+                // Beside the subtitle when both fit whole, else below it; gone only when the tile is
+                // narrower than the marker.
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: RemiTheme.Spacing.xs) {
                         subtitleLine
+                        usageLabel(usage)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        subtitleLine.frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
                         usageLabel(usage)
                     }
                     subtitleLine
@@ -353,7 +377,6 @@ public struct RemiBoardTile<Question: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(.rect)
     }
 
     /// Hidden, because the tile's own label says it, also when the tile is too narrow to show it.
