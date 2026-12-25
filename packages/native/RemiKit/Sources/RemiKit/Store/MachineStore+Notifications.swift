@@ -570,17 +570,25 @@ extension MachineStore {
     }
     /// Navigation uses a reverified capsule and an existing paired machine; it grants no operation.
     public var notificationSessionDestination: MachineSessionKey? {
-        guard let opened = verifiedRelayNotification, let pushStore,
-              (try? pushStore.recheck(opened)) != nil, let session = opened.sessionID,
-              let machine = machines.first(where: { state in
-                  if let encoded = state.durableMachinePublicKey,
-                     (try? RelayCrypto.unb64(encoded)) == opened.machine.machinePublicKey { return true }
-                  return state.routingRoutes.contains { route in
-                      if let key = route.expectedPublicKey, Data(base64Encoded: key) == opened.machine.machinePublicKey { return true }
-                      return route.relayPin?.machinePublicKey == RelayCrypto.b64(opened.machine.machinePublicKey)
-                  }
-              }) else { return nil }
+        guard let session = verifiedRelayNotification?.sessionID, let machine = notificationMachine else { return nil }
         return sessionKey(machineID: machine.id, sessionID: session)
+    }
+    /// The machine of an opened usage warning.
+    public var notificationUsageMachineID: String? {
+        guard verifiedRelayNotification?.isUsageWarning == true else { return nil }
+        return notificationMachine?.id
+    }
+    private var notificationMachine: MachineState? {
+        guard let opened = verifiedRelayNotification, let pushStore,
+              (try? pushStore.recheck(opened)) != nil else { return nil }
+        return machines.first { state in
+            if let encoded = state.durableMachinePublicKey,
+               (try? RelayCrypto.unb64(encoded)) == opened.machine.machinePublicKey { return true }
+            return state.routingRoutes.contains { route in
+                if let key = route.expectedPublicKey, Data(base64Encoded: key) == opened.machine.machinePublicKey { return true }
+                return route.relayPin?.machinePublicKey == RelayCrypto.b64(opened.machine.machinePublicKey)
+            }
+        }
     }
     /// A question focus comes from the same current capsule as the destination.
     public func notificationQuestionID(for destination: MachineSessionKey) -> String? {

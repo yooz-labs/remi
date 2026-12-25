@@ -62,6 +62,8 @@ public final class NativeRelayNotifications {
     public private(set) var enabling = false
     public private(set) var notificationPresentationID: UUID?
     public private(set) var notificationSessionNavigation: MachineSessionKey?
+    /// The machine whose usage a tapped usage warning opens. The warning does not name its profile.
+    public private(set) var notificationUsageNavigation: String?
     public private(set) var lastBackgroundActionOutcome: RelayNotificationAnswerOutcome?
     public var presentsRelayNotification = false
     public var isForeground: Bool { foreground }
@@ -955,12 +957,18 @@ public final class NativeRelayNotifications {
     public func consumeNotificationSessionNavigation(_ destination: MachineSessionKey) {
         if notificationSessionNavigation == destination { notificationSessionNavigation = nil }
     }
+    public func consumeNotificationUsageNavigation() { notificationUsageNavigation = nil }
     private func presentOriginalCarrier(_ original: Data, in store: MachineStore) {
         store.openRelayNotification(carrier: original)
         if let destination = store.notificationSessionDestination {
             notificationSessionNavigation = destination
             notificationPresentationID = nil
             presentsRelayNotification = false
+            return
+        }
+        if let machineID = store.notificationUsageMachineID {
+            notificationUsageNavigation = machineID
+            closeNotification()
             return
         }
         notificationPresentationID = UUID()
@@ -1096,7 +1104,7 @@ public final class NativeRelayNotifications {
         defer { push.prepareForSuspension() }
         let preferences = NativeNotificationPreferences.read(from: .standard)
         return push.allowsPresentation(content, policy: .selected(questions: preferences.questions,
-            turnComplete: preferences.turnComplete))
+            turnComplete: preferences.turnComplete, usageWarning: preferences.usageWarning))
     }
 
     public nonisolated static func receiveDismiss(carrier: Data?, completion: @escaping @Sendable (Bool?) -> Void) {

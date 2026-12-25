@@ -3,18 +3,18 @@ import UserNotifications
 /// Foreground presentation policy is applied only after the original capsule is verified.
 public enum NativePushAlertPolicy: Sendable {
     case all
-    case selected(questions: Bool, turnComplete: Bool)
+    case selected(questions: Bool, turnComplete: Bool, usageWarning: Bool)
 
     func permits(kind: Int) -> Bool {
         switch self {
         case .all: return true
-        case .selected(let questions, let turnComplete):
-            guard questions || turnComplete else { return false }
+        case .selected(let questions, let turnComplete, let usageWarning):
             switch kind {
             case NativePushCodec.Kind.question.byte: return questions
             case NativePushCodec.Kind.turnComplete.byte: return turnComplete
             // Host-configured subagent alerts remain an explicit separate policy.
-            case NativePushCodec.Kind.subagentAlert.byte: return true
+            case NativePushCodec.Kind.subagentAlert.byte: return questions || turnComplete
+            case NativePushCodec.Kind.usageWarning.byte: return usageWarning
             default: return false
             }
         }
