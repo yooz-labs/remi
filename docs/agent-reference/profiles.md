@@ -93,7 +93,7 @@ Failed refreshes preserve the prior values and their ages.
 At a main turn end, a warning can alert once per profile, window and reset period.
 Without a reset time, a new below-threshold observation rearms the warning.
 Older registrations receive their existing kinds. The warning requires explicit `pushPrefs.usageWarning: true`.
-The web client sends this preference on plaintext legacy registrations to daemons advertising `profile_usage`; its sealed registration omits it.
+The web client sends this preference on plaintext legacy registrations to daemons advertising `profile_usage`; its sealed registration omits it, because only the native receiver (A3) opens the sealed warning.
 The native apps send it on their sealed registration, the only push registration they have.
 Continuation actions ship in a separate slice.
 
