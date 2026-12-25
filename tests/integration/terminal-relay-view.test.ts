@@ -721,7 +721,7 @@ test('A stopped device holds only its lane and a late pong reopens it', async ()
       f.resumeDevice();
       const snapshot = await f.reply(read);
       const ping = await f.pingAfter(f.messages.indexOf(snapshot));
-      expect(ping.id).toBe(Reflect.get(f.relayPeer().terminal ?? {}, 'prefix')?.challenge);
+      expect(ping.id).toBe(Reflect.get(f.relayPeer().terminal ?? {}, 'prefix')?.ping.id);
       await f.send(createPong(randomUUID()));
       await until(() => f.logs.includes('expired'), 'hub deadline elapsed', 17_500);
       const blocked = f.read(view);
@@ -743,6 +743,43 @@ test('A stopped device holds only its lane and a late pong reopens it', async ()
     },
     { separateDevice: true },
   );
+}, 35_000);
+
+test('A lost pong is asked for once more, and only when somebody reads', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const first = f.read(view);
+    await f.send(first);
+    const lost = await f.pingAfter(f.messages.indexOf(await f.reply(first)));
+    // Nobody reads: the hub sends nothing by itself.
+    await Bun.sleep(2000);
+    const pings = () => f.messages.filter((m) => m.type === 'ping');
+    expect(pings().at(-1)).toBe(lost);
+
+    const blocked = f.read(view);
+    await f.send(blocked);
+    expect(await f.reply(blocked)).toMatchObject({ code: 'busy' });
+    const again = await f.pingAfter(f.messages.indexOf(lost));
+    expect(again.id).not.toBe(lost.id);
+    // No proof, no lane: another read and a foreign pong change nothing, and ask no third time yet.
+    await f.send(createPong(randomUUID()));
+    const early = f.read(view);
+    await f.send(early);
+    expect(await f.reply(early)).toMatchObject({ code: 'busy' });
+    expect(pings().at(-1)).toBe(again);
+
+    await f.send(createPong(again.id));
+    await until(
+      () => !Reflect.get(f.relayPeer().terminal ?? {}, 'prefix'),
+      'the second pong releases the lane',
+    );
+    const next = f.read(view);
+    await f.send(next);
+    expect(await f.reply(next)).toMatchObject({
+      type: expect.stringMatching(/^session_terminal_(snapshot|unchanged)$/),
+    });
+    expect(f.isDisconnected()).toBe(false);
+  });
 }, 35_000);
 
 test('Hub deadline expires an unsent read and leaves the capture usable', async () => {

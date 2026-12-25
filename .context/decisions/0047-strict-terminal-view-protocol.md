@@ -173,6 +173,8 @@ or channel closure. Close and detach end an unanswered read immediately, while a
 assigned prefix stays in the lane. Chat and approvals retain priority.
 The hub spaces successful reads by at least one second on the same session attachment.
 A reconnect requires a fresh open.
+After 1.5 seconds without it, a read that needs the lane has the hub send one more challenge behind the same snapshot.
+The pong of any of these challenges is the same proof, and no time alone ever releases the lane.
 
 The existing refusal codes still apply. `unavailable` covers a disabled setting or a
 session without usable capture, including launch with all model slots occupied.

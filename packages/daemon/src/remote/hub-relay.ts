@@ -1297,6 +1297,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     const correlation = { id: request.id, sessionId: request.sessionId, operation: request.type };
     const refuse = (code: 'busy' | 'unavailable') => terminal.refuse(correlation, code);
     if (terminal.controlFull || (request.type === 'session_terminal_read' && terminal.busy)) {
+      if (request.type === 'session_terminal_read') terminal.challengeAgain();
       refuse('busy');
       return;
     }

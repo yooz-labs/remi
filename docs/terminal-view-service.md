@@ -21,6 +21,9 @@ On Relay, the hub owns one snapshot lane, validates both directions, and queues
 up to eight control replies or reservations. Busy grant locks are retried before
 counter assignment. A missing device pong blocks new reads on that channel while
 chat and approvals continue. A matching late pong restores the lane.
+A read that finds the lane taken for 1.5 seconds has the hub ask once more with a new
+challenge behind the same snapshot, so a lost pong costs no channel; any matching pong is
+the same proof. Without a read nothing is sent.
 
 The home ledger reserves 4 MiB per complete stack, at most eight models and
 32 MiB per home under [ADR0048](../.context/decisions/0048-terminal-stack-budget-and-policy.md).
