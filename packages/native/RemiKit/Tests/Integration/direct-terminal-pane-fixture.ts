@@ -7,7 +7,9 @@
  *   bun direct-terminal-pane-fixture.ts <mode> <clientPublicKeyBase64> [jsonOptions]
  *
  * Modes:
- *   hub-direct    Shipping `entry.ts serve` hub + optional shipping `--daemon` child (`claude` or `codex`)
+ *   hub-direct    Shipping `entry.ts serve` hub + optional shipping `--daemon` child (`claude` or `codex`),
+ *                 with `relay` also over the real signaling Worker (`tls: false` is then plain direct
+ *                 beside the relay)
  *   decode-probe  Controlled signed WSS root/child/other + plain WS + unsigned TLS + real relay
  *   old-hub       Signed WSS hub omitting `terminal_view` and/or `protocolVersion`
  *   short-ttl     Signed WSS `TerminalViewService` with clock stepping past 300s TTL for expiry tests
@@ -62,6 +64,8 @@ const opts = (rawOptions ? JSON.parse(rawOptions) : {}) as {
   bind?: '127.0.0.1' | '::1';
   fixedSessionId?: string;
   consumerMarker?: string;
+  /** `hub-direct`: the hub also reaches the device over a source Worker, where it is enrolled. */
+  relay?: boolean;
 };
 
 // Redirect child module stdout debug prints to stderr so stdout carries only JSON IPC lines.
@@ -73,7 +77,7 @@ function reserveHighPort(host = '127.0.0.1'): number {
     const server = Bun.serve({ hostname: host, port: 0, fetch: () => new Response('') });
     const port = server.port as number;
     server.stop(true);
-    if (port > 18790 && !(port >= 18765 && port <= 18784) && port + 25 <= 65535) return port;
+    if (port >= 19290 && port + 25 <= 65535) return port;
   }
   throw new Error('Could not reserve high port outside hub range');
 }
@@ -151,6 +155,112 @@ function createOwnedTls(certsDir: string) {
   };
 }
 
+/** The real Worker and its Durable Object in a local workerd. */
+const startRelayWorker = async (): Promise<{
+  wsUrl: string;
+  stop(): Promise<void>;
+}> => {
+  const { startWorker } = await import('../../../../signaling/tests/e2e/harness');
+  try {
+    return await startWorker();
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code !== 'ERR_VALIDATION') throw error;
+    const signalingRoot = resolve(import.meta.dir, '../../../../signaling');
+    const cfg = Bun.TOML.parse(await Bun.file(join(signalingRoot, 'wrangler.toml')).text()) as {
+      compatibility_date: string;
+      vars?: Record<string, string>;
+      durable_objects: { bindings: { name: string; class_name: string }[] };
+      migrations: { new_sqlite_classes?: string[] }[];
+    };
+    const sqlite = new Set(cfg.migrations.flatMap((m) => m.new_sqlite_classes ?? []));
+    const built = await Bun.build({
+      entrypoints: [join(signalingRoot, 'tests/e2e/test-entry.ts')],
+      target: 'browser',
+      format: 'esm',
+    });
+    const output = built.outputs[0];
+    if (!built.success || !output) throw new Error(built.logs.join('\n'));
+    const script = await output.text();
+    const durableObjects = Object.fromEntries(
+      cfg.durable_objects.bindings.map((b) => [
+        b.name,
+        { className: b.class_name, useSQLite: sqlite.has(b.class_name) },
+      ]),
+    );
+    let mfSpecifier = 'miniflare';
+    try {
+      mfSpecifier = Bun.resolveSync('miniflare', signalingRoot);
+    } catch {
+      // Fall back to bare specifier when Bun auto-installs miniflare outside signaling/node_modules.
+    }
+    const mfMod = (await import(mfSpecifier)) as unknown as {
+      Miniflare: new (
+        opts: Record<string, unknown>,
+      ) => {
+        ready: Promise<URL>;
+        dispose(): Promise<void>;
+      };
+      convertV4MiniflareOptions?: (opts: Record<string, unknown>) => Record<string, unknown>;
+    };
+    const mfOptions =
+      typeof mfMod.convertV4MiniflareOptions === 'function'
+        ? mfMod.convertV4MiniflareOptions({
+            modules: true,
+            script,
+            compatibilityDate: cfg.compatibility_date,
+            bindings: { ...cfg.vars },
+            durableObjects,
+            port: 0,
+          })
+        : {
+            port: 0,
+            workers: [
+              {
+                config: {
+                  name: '',
+                  compatibilityDate: cfg.compatibility_date,
+                  manifest: {
+                    mainModule: 'index.mjs',
+                    modulesRoot: signalingRoot,
+                    modules: { 'index.mjs': { type: 'esm', contents: script } },
+                  },
+                  env: {
+                    ...Object.fromEntries(
+                      Object.entries(cfg.vars ?? {}).map(([k, v]) => [
+                        k,
+                        { type: 'text', value: v },
+                      ]),
+                    ),
+                    ...Object.fromEntries(
+                      cfg.durable_objects.bindings.map((b) => [
+                        b.name,
+                        { type: 'durable-object', worker: '', exportName: b.class_name },
+                      ]),
+                    ),
+                  },
+                  exports: Object.fromEntries(
+                    cfg.durable_objects.bindings.map((b) => [
+                      b.class_name,
+                      {
+                        type: 'durable-object',
+                        storage: sqlite.has(b.class_name) ? 'sqlite' : 'kv',
+                      },
+                    ]),
+                  ),
+                },
+              },
+            ],
+          };
+    const mf = new mfMod.Miniflare(mfOptions);
+    const url = String(await mf.ready).replace(/\/$/, '');
+    return {
+      wsUrl: url.replace(/^http/, 'ws'),
+      stop: () => mf.dispose(),
+    };
+  }
+};
+
 const protocolFixture = (name: string) =>
   JSON.parse(
     fs.readFileSync(
@@ -187,8 +297,14 @@ async function run() {
 
       const trust = new IdentityStore(home);
       await trust.generate();
-      await trust.addAuthorizedKey(clientKey, 'owned-pane-client');
+      const grant = await trust.addAuthorizedKey(clientKey, 'owned-pane-client');
       const unlocked = await trust.unlock();
+      let worker: Awaited<ReturnType<typeof startRelayWorker>> | undefined;
+      if (opts.relay) {
+        await new RelayDeviceStore(home, trust).add(clientKey, 'owned-pane-client');
+        worker = await startRelayWorker();
+        lifecycle.addCleanup(() => Promise.race([worker?.stop(), Bun.sleep(10000)]).then(() => {}));
+      }
 
       if (harness === 'claude' || harness === 'codex') {
         fs.mkdirSync(join(userHome, harness === 'claude' ? '.claude' : '.codex'), { mode: 0o700 });
@@ -283,18 +399,23 @@ process.exit(0);
       // Tiny preload strictly observes remote resize frames / fixes optional test sessionId / invokes real Pty.resize.
       const preloadPath = join(directory, 'child-preload.ts');
       const resizeWitnessPath = join(directory, 'resize-witness.json');
-      fs.writeFileSync(resizeWitnessPath, JSON.stringify({ remoteResizes: 0, localResizes: 0 }), {
-        mode: 0o600,
-      });
+      fs.writeFileSync(
+        resizeWitnessPath,
+        JSON.stringify({ remoteResizes: 0, localResizes: 0, plainTerminals: 0 }),
+        {
+          mode: 0o600,
+        },
+      );
       fs.writeFileSync(
         preloadPath,
         `import * as fs from 'node:fs';
 import { PTYSession } from ${JSON.stringify(resolve(import.meta.dir, '../../../../daemon/src/pty/pty-session.ts'))};
 import { Connection } from ${JSON.stringify(resolve(import.meta.dir, '../../../../daemon/src/server/connection.ts'))};
 import { SessionRegistry } from ${JSON.stringify(resolve(import.meta.dir, '../../../../daemon/src/session/session-registry.ts'))};
+interface Witness { remoteResizes: number; localResizes: number; plainTerminals: number }
 const witnessPath = ${JSON.stringify(resizeWitnessPath)};
-const readWitness = () => JSON.parse(fs.readFileSync(witnessPath, 'utf8')) as { remoteResizes: number; localResizes: number };
-const writeWitness = (v: { remoteResizes: number; localResizes: number }) => fs.writeFileSync(witnessPath, JSON.stringify(v), { mode: 0o600 });
+const readWitness = () => JSON.parse(fs.readFileSync(witnessPath, 'utf8')) as Witness;
+const writeWitness = (v: Witness) => fs.writeFileSync(witnessPath, JSON.stringify(v), { mode: 0o600 });
 ${
   opts.fixedSessionId
     ? `const fixedId = ${JSON.stringify(opts.fixedSessionId)};
@@ -312,6 +433,16 @@ PTYSession.prototype.start = function(...args) {
   startedPtys.push(this);
   return Reflect.apply(origStart, this, args);
 };
+// Whatever a plain connection brings of this family is counted, before the daemon refuses it.
+const countPlain = (connection: Connection) => {
+  if (connection.terminalRelayChild || connection.connectionListenerTransport === 'public-tls') return;
+  const w = readWitness(); w.plainTerminals++; writeWitness(w);
+};
+const origHandleTerminal = Connection.prototype.handleTerminalViewFrame;
+Connection.prototype.handleTerminalViewFrame = function(...args) {
+  countPlain(this);
+  return Reflect.apply(origHandleTerminal, this, args);
+};
 const origHandleMessage = Connection.prototype.handleMessage;
 Connection.prototype.handleMessage = function(raw: string) {
   try {
@@ -319,6 +450,7 @@ Connection.prototype.handleMessage = function(raw: string) {
     if (parsed?.type === 'terminal_resize') {
       const w = readWitness(); w.remoteResizes++; writeWitness(w);
     }
+    if (parsed?.type?.startsWith?.('session_terminal_')) countPlain(this);
   } catch {}
   return Reflect.apply(origHandleMessage, this, [raw]);
 };
@@ -349,7 +481,7 @@ Bun.serve({
           : '';
         fs.writeFileSync(
           join(home, 'config.toml'),
-          `[daemon]\nbind=${JSON.stringify(bind)}\nbase_port=${rootPort}\n${tlsBlock}[daemon.panes]\nterminal_view=${terminalView}\n[network]\nmdns=false\nrelay=false\n[telegram]\nenabled=false\n`,
+          `[daemon]\nbind=${JSON.stringify(bind)}\nbase_port=${rootPort}\n${tlsBlock}[daemon.panes]\nterminal_view=${terminalView}\n[network]\nmdns=false\nrelay=${!!worker}\n${worker ? `signaling_url=${JSON.stringify(worker.wsUrl)}\n` : ''}[telegram]\nenabled=false\n`,
         );
       };
       writeConfig(initialFlag);
@@ -375,13 +507,14 @@ Bun.serve({
       let hubProc: Bun.Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
       let childProc: Bun.Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
       const startHub = async () => {
+        hubLogs.text = '';
         const hubArgs = [
           process.execPath,
           '--no-env-file',
           entryPath,
           'serve',
           '--no-mdns',
-          '--no-relay',
+          ...(worker ? [] : ['--no-relay']),
           '--no-telegram',
           ...(useAuth ? [] : ['--no-auth']),
         ];
@@ -407,6 +540,13 @@ Bun.serve({
             return false;
           }
         }, 'hub status ready');
+        if (worker) {
+          await until(
+            () => hubLogs.text.includes('Relay control admitted'),
+            'hub admitted by the Worker',
+            30000,
+          );
+        }
       };
 
       let codexThreadSeq = 1;
@@ -560,6 +700,16 @@ Bun.serve({
         return leaks;
       };
 
+      /** Where the session's own settings send this hook of Claude. */
+      const claudeHook = (event: string): string => {
+        const settings = JSON.parse(
+          fs.readFileSync(join(work, '.claude', 'settings.local.json'), 'utf8'),
+        ) as { hooks?: Record<string, { hooks?: { url?: string }[] }[]> };
+        const url = settings.hooks?.[event]?.[0]?.hooks?.find((hook) => hook.url)?.url;
+        if (!url) throw new Error(`Claude ${event} hook URL missing`);
+        return url;
+      };
+
       let heldNoResult: { decision: string; ms: number } | null = null;
       let pendingHeld: Promise<void> | null = null;
 
@@ -573,6 +723,12 @@ Bun.serve({
         caPath: tlsBundle.caPath,
         marker,
         home,
+        ...(worker && {
+          relayURL: worker.wsUrl,
+          machinePublicKey: relayV2.b64u(
+            new Uint8Array(Buffer.from(unlocked.publicKeyRaw, 'base64')),
+          ),
+        }),
       });
 
       for await (const rawLine of lifecycle.lines) {
@@ -605,13 +761,7 @@ Bun.serve({
         } else if (cmd === 'hold_question') {
           heldNoResult = null;
           if (harness === 'claude') {
-            const settings = JSON.parse(
-              fs.readFileSync(join(work, '.claude', 'settings.local.json'), 'utf8'),
-            ) as {
-              hooks?: { PermissionRequest?: { hooks?: { url?: string }[] }[] };
-            };
-            const url = settings.hooks?.PermissionRequest?.[0]?.hooks?.find((h) => h.url)?.url;
-            if (!url) throw new Error('Claude PermissionRequest hook URL missing');
+            const url = claudeHook('PermissionRequest');
             const startedAt = performance.now();
             pendingHeld = fetch(url, {
               method: 'POST',
@@ -680,6 +830,39 @@ Bun.serve({
           await startHub();
           await startChild();
           out({ kind: 'rotated_host_key', publicKey: nextUnlocked.publicKeyRaw, childPort });
+        } else if (cmd === 'restart_hub') {
+          // The session's daemon lives on, as after an update of the hub.
+          await lifecycle.stopSubprocess(hubProc);
+          if (req['pauseMs']) await Bun.sleep(Number(req['pauseMs']));
+          await startHub();
+          out({ kind: 'restarted_hub' });
+        } else if (cmd === 'stop_hub') {
+          await lifecycle.stopSubprocess(hubProc);
+          out({ kind: 'stopped_hub' });
+        } else if (cmd === 'revoke') {
+          trust.removeAuthorizedKey(grant.fingerprint);
+          out({ kind: 'revoked' });
+        } else if (cmd === 'idle') {
+          // What Claude does when it waits for a message: its box takes a paste, and its turn ended.
+          await fetch('http://localhost/emit', {
+            unix: consumerSock,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: '\x1b[?2004h' }),
+          } as never);
+          const res = await fetch(claudeHook('Stop'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              hook_event_name: 'Stop',
+              session_id: activeHarnessSessionId,
+              cwd: fs.realpathSync(work),
+              transcript_path: '',
+            }),
+          });
+          out({ kind: 'idle', ok: res.ok });
+        } else if (cmd === 'typed') {
+          out({ kind: 'typed', text: fs.readFileSync(rawInputFile, 'utf8') });
         } else if (cmd === 'restart_with_flag') {
           const nextFlag = Boolean(req['terminalView']);
           await lifecycle.stopSubprocess(childProc);
@@ -700,6 +883,7 @@ Bun.serve({
           const w = JSON.parse(fs.readFileSync(resizeWitnessPath, 'utf8')) as {
             remoteResizes: number;
             localResizes: number;
+            plainTerminals: number;
           };
           const stdinBytes = fs.existsSync(rawInputFile) ? fs.statSync(rawInputFile).size : -1;
           out({
@@ -707,6 +891,7 @@ Bun.serve({
             stdinBytes,
             remoteResizes: w.remoteResizes,
             localResizes: w.localResizes,
+            plainTerminals: w.plainTerminals,
             reservedViews: reservedCount(),
             leaks: scanPersistedForMarkers(markers),
           });
@@ -1152,112 +1337,6 @@ Bun.serve({
       }
     } else if (mode === 'relay') {
       // Real Cloudflare Worker harness + shipping HubRelay + live session with terminal_view = true configured.
-      const startRelayWorker = async (): Promise<{
-        wsUrl: string;
-        stop(): Promise<void>;
-      }> => {
-        const { startWorker } = await import('../../../../signaling/tests/e2e/harness');
-        try {
-          return await startWorker();
-        } catch (error) {
-          const code = (error as { code?: unknown } | null)?.code;
-          if (code !== 'ERR_VALIDATION') throw error;
-          const signalingRoot = resolve(import.meta.dir, '../../../../signaling');
-          const cfg = Bun.TOML.parse(
-            await Bun.file(join(signalingRoot, 'wrangler.toml')).text(),
-          ) as {
-            compatibility_date: string;
-            vars?: Record<string, string>;
-            durable_objects: { bindings: { name: string; class_name: string }[] };
-            migrations: { new_sqlite_classes?: string[] }[];
-          };
-          const sqlite = new Set(cfg.migrations.flatMap((m) => m.new_sqlite_classes ?? []));
-          const built = await Bun.build({
-            entrypoints: [join(signalingRoot, 'tests/e2e/test-entry.ts')],
-            target: 'browser',
-            format: 'esm',
-          });
-          const output = built.outputs[0];
-          if (!built.success || !output) throw new Error(built.logs.join('\n'));
-          const script = await output.text();
-          const durableObjects = Object.fromEntries(
-            cfg.durable_objects.bindings.map((b) => [
-              b.name,
-              { className: b.class_name, useSQLite: sqlite.has(b.class_name) },
-            ]),
-          );
-          let mfSpecifier = 'miniflare';
-          try {
-            mfSpecifier = Bun.resolveSync('miniflare', signalingRoot);
-          } catch {
-            // Fall back to bare specifier when Bun auto-installs miniflare outside signaling/node_modules.
-          }
-          const mfMod = (await import(mfSpecifier)) as unknown as {
-            Miniflare: new (
-              opts: Record<string, unknown>,
-            ) => {
-              ready: Promise<URL>;
-              dispose(): Promise<void>;
-            };
-            convertV4MiniflareOptions?: (opts: Record<string, unknown>) => Record<string, unknown>;
-          };
-          const mfOptions =
-            typeof mfMod.convertV4MiniflareOptions === 'function'
-              ? mfMod.convertV4MiniflareOptions({
-                  modules: true,
-                  script,
-                  compatibilityDate: cfg.compatibility_date,
-                  bindings: { ...cfg.vars },
-                  durableObjects,
-                  port: 0,
-                })
-              : {
-                  port: 0,
-                  workers: [
-                    {
-                      config: {
-                        name: '',
-                        compatibilityDate: cfg.compatibility_date,
-                        manifest: {
-                          mainModule: 'index.mjs',
-                          modulesRoot: signalingRoot,
-                          modules: { 'index.mjs': { type: 'esm', contents: script } },
-                        },
-                        env: {
-                          ...Object.fromEntries(
-                            Object.entries(cfg.vars ?? {}).map(([k, v]) => [
-                              k,
-                              { type: 'text', value: v },
-                            ]),
-                          ),
-                          ...Object.fromEntries(
-                            cfg.durable_objects.bindings.map((b) => [
-                              b.name,
-                              { type: 'durable-object', worker: '', exportName: b.class_name },
-                            ]),
-                          ),
-                        },
-                        exports: Object.fromEntries(
-                          cfg.durable_objects.bindings.map((b) => [
-                            b.class_name,
-                            {
-                              type: 'durable-object',
-                              storage: sqlite.has(b.class_name) ? 'sqlite' : 'kv',
-                            },
-                          ]),
-                        ),
-                      },
-                    },
-                  ],
-                };
-          const mf = new mfMod.Miniflare(mfOptions);
-          const url = String(await mf.ready).replace(/\/$/, '');
-          return {
-            wsUrl: url.replace(/^http/, 'ws'),
-            stop: () => mf.dispose(),
-          };
-        }
-      };
       const worker = await startRelayWorker();
       lifecycle.addCleanup(() => Promise.race([worker.stop(), Bun.sleep(10000)]));
       const trust = new IdentityStore(home);
