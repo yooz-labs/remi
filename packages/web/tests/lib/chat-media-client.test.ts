@@ -350,18 +350,20 @@ describe('capability and transport safeguards', () => {
     servers.push(server);
 
     const media: ChatMediaResponse[] = [];
+    const clientOpen = Promise.withResolvers<void>();
     const closed = Promise.withResolvers<void>();
     const client = new WebSocketClient(
       { url: `ws://127.0.0.1:${server.port}/ws`, autoReconnect: false, heartbeatInterval: 0 },
       {
         onChatMedia: (msg) => media.push(msg),
         onStatusChange: (status) => {
+          if (status === 'connected' || status === 'authenticating') clientOpen.resolve();
           if (status === 'disconnected') closed.resolve();
         },
       },
     );
     client.connect();
-    const serverSocket = await serverSocketReady.promise;
+    const [serverSocket] = await Promise.all([serverSocketReady.promise, clientOpen.promise]);
     client.setConnected();
 
     // Send a request via sendChatMedia

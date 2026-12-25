@@ -120,7 +120,7 @@ describe('ChatMediaStrip rendering and accessibility', () => {
       url: null,
       width: 1280,
       height: 720,
-      loadingSince: performance.now(),
+      loadingSince: performance.now() + 60_000,
     });
     const htmlQuiet = renderToStaticMarkup(
       <ChatMediaStrip
