@@ -96,14 +96,14 @@ struct ProfileStatusState {
         /// `before` holds the check time of each harness that was known at the press.
         case check(profileID: String, before: [String: String], @MainActor (ProfileCheckOutcome) -> Void)
         case settings(profileID: String, @MainActor (ProfileSettingsOutcome) -> Void)
-        case guide(@MainActor (ProfileGuideOutcome) -> Void)
+        case guide(profileID: String?, @MainActor (ProfileGuideOutcome) -> Void)
 
         @MainActor func fail(_ failure: ProfileRequestFailure) {
             switch self {
             case .list(let onResult): onResult(.failed(failure))
             case .check(_, _, let onResult): onResult(.failed(failure))
             case .settings(_, let onResult): onResult(.failed(failure))
-            case .guide(let onResult): onResult(.failed(failure))
+            case .guide(_, let onResult): onResult(.failed(failure))
             }
         }
 
@@ -146,9 +146,12 @@ struct ProfileStatusState {
     var pending: [String: Pending] = [:]
     var lateCount = 0
     var known: [String: KnownProfileStatus] = [:]
-    /// Profiles whose status was answered on the current route without a later failure for that request.
-    /// Keyed by `MachineState.id` -> `profileID` -> route that produced the result. Never persisted.
-    var currentRoutes: [String: [String: AccountProfileRoute]] = [:]
+    /// Profiles whose status came from a live, successful list or check on the current route with
+    /// no later failure. Controls plain row wording vs "when last checked". Never persisted.
+    var liveRoutes: [String: [String: AccountProfileRoute]] = [:]
+    /// Profiles confirmed by a Check (`profile_check_request`) sent on the current route that the
+    /// hub did not mark as an earlier result. Controls Create blocking and guide "Ready". Never persisted.
+    var freshCheckRoutes: [String: [String: AccountProfileRoute]] = [:]
     /// Held in memory only.
     var settings: [String: [String: KnownProfileSettings]] = [:]
 }
@@ -180,14 +183,22 @@ extension MachineStore {
         return known
     }
 
-    /// Whether `profileID`'s sign-in status was checked on the machine's current connection and
-    /// the last request about it did not fail. Offline, restored-from-disk, reconnected, or failed
-    /// entries return false.
+    /// Whether `profileID`'s sign-in status came from a live, successful list or check on the
+    /// machine's current connection with no later failure. Offline, cached, reconnected, or failed
+    /// entries return false so rows say "when last checked".
     public func isProfileStatusCurrent(machineID: String, profileID: String) -> Bool {
         guard let machine = machine(withIdentifier: machineID),
               let activeRoute = profileStatusSupport(machineID: machine.id).route,
               lastKnownProfileStatus(machineID: machine.id) != nil else { return false }
-        return profileStatus.currentRoutes[machine.id]?[profileID] == activeRoute
+        return profileStatus.liveRoutes[machine.id]?[profileID] == activeRoute
+    }
+
+    /// Whether `profileID` was confirmed by a Check (`profile_check_request`) sent on the machine's
+    /// current connection that the hub did not return as an earlier result. A list never sets this.
+    public func isProfileCheckFresh(machineID: String, profileID: String) -> Bool {
+        guard let machine = machine(withIdentifier: machineID),
+              let activeRoute = profileStatusSupport(machineID: machine.id).route else { return false }
+        return profileStatus.freshCheckRoutes[machine.id]?[profileID] == activeRoute
     }
 
     /// Whether a check of this profile runs on the machine's current connection.
@@ -250,7 +261,8 @@ extension MachineStore {
     public func requestProfileGuide(
         machineID: String, guide: ProfileGuide, onResult: @escaping @MainActor (ProfileGuideOutcome) -> Void
     ) -> ProfileRequestTicket? {
-        sendProfileStatus(.guide(guide), .guide(onResult), machineID: machineID, timeout: profileSettingsTimeout)
+        sendProfileStatus(.guide(guide), .guide(profileID: guide.targetProfileID, onResult),
+                          machineID: machineID, timeout: profileSettingsTimeout)
     }
 
     private func sendProfileStatus(_ request: ProfileStatusRequest, _ work: ProfileStatusState.Work,
@@ -322,9 +334,11 @@ extension MachineStore {
     private func markProfileStatusNotCurrent(for work: ProfileStatusState.Work, machineID: String) {
         switch work {
         case .list:
-            profileStatus.currentRoutes[machineID] = nil
+            profileStatus.liveRoutes[machineID] = nil
+            profileStatus.freshCheckRoutes[machineID] = nil
         case .check(let profileID, _, _):
-            profileStatus.currentRoutes[machineID]?[profileID] = nil
+            profileStatus.liveRoutes[machineID]?[profileID] = nil
+            profileStatus.freshCheckRoutes[machineID]?[profileID] = nil
         case .settings, .guide:
             break
         }
@@ -374,30 +388,39 @@ extension MachineStore {
         switch (pending.work, reply) {
         case (.list(let onResult), .status(let response)):
             if let refused = response.refused {
-                profileStatus.currentRoutes[machineID] = nil
+                profileStatus.liveRoutes[machineID] = nil
+                profileStatus.freshCheckRoutes[machineID] = nil
                 return reportProfile { onResult(.refused(refused)) }
             }
-            let rows = response.profiles.map { $0.keepingNewerCheck(of: pending.arrived[$0.id]) }
+            // Arrival order: a list asked before a Check answered does not replace that Check's row.
+            let rows = response.profiles.map { pending.arrived[$0.id] ?? $0 }
             let known = KnownProfileStatus(profiles: rows, observedAt: Date(), machineKey: key)
             profileStatus.known[machineID] = known
             let listed = Set(rows.map(\.id))
-            profileStatus.currentRoutes[machineID] = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, pending.route) })
+            profileStatus.liveRoutes[machineID] = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, pending.route) })
+            // A list never creates fresh Check confirmation; keep only rows preserved from a Check
+            // that arrived while this list was in flight.
+            let preservedFresh = profileStatus.freshCheckRoutes[machineID]?.filter { id, route in
+                listed.contains(id) && pending.arrived[id] != nil && route == pending.route
+            }
+            profileStatus.freshCheckRoutes[machineID] = preservedFresh?.isEmpty == false ? preservedFresh : nil
             profileStatus.settings[machineID] = profileStatus.settings[machineID]?.filter { listed.contains($0.key) }
-            // A list without a profile makes every open check or settings request for that profile void.
+            // A list without a profile makes every open check, settings or guide request for it void.
             voidProfileRequests(notIn: listed, machineID: machineID)
-            noteArrivedProfiles(rows, fromCheck: false, on: pending.route)
             saveProfileStatus()
             reportProfile { onResult(.answered(known)) }
 
         case (.check(let profileID, let before, let onResult), .status(let response)):
             if let refused = response.refused {
-                profileStatus.currentRoutes[machineID]?[profileID] = nil
+                profileStatus.liveRoutes[machineID]?[profileID] = nil
+                profileStatus.freshCheckRoutes[machineID]?[profileID] = nil
                 if refused.known == .unknownProfile { forgetProfile(profileID, machineID: machineID) }
                 return reportProfile { onResult(.refused(refused)) }
             }
             guard let row = response.profiles.first(where: { $0.id == profileID }) else { return fail(.unreadable) }
-            let entry = row.keepingNewerCheck(of: pending.arrived[profileID])
-            noteArrivedProfiles([entry], fromCheck: true, on: pending.route)
+            // Arrival order: the answer to a Check always replaces what is there regardless of hub clock.
+            let entry = row
+            noteCheckArrived(entry, on: pending.route)
             // Without a list the row stays with the caller: one profile is not the machine's list.
             if var known = lastKnownProfileStatus(machineID: machineID) {
                 if let index = known.profiles.firstIndex(where: { $0.id == profileID }) {
@@ -408,8 +431,14 @@ extension MachineStore {
                 profileStatus.known[machineID] = known
                 saveProfileStatus()
             }
-            profileStatus.currentRoutes[machineID, default: [:]][profileID] = pending.route
-            let result = ProfileCheckResult(entry: entry, isEarlierResult: !before.isEmpty && entry.checkTimes == before)
+            let isEarlierResult = !before.isEmpty && entry.checkTimes == before
+            profileStatus.liveRoutes[machineID, default: [:]][profileID] = pending.route
+            if isEarlierResult {
+                profileStatus.freshCheckRoutes[machineID]?[profileID] = nil
+            } else {
+                profileStatus.freshCheckRoutes[machineID, default: [:]][profileID] = pending.route
+            }
+            let result = ProfileCheckResult(entry: entry, isEarlierResult: isEarlierResult)
             reportProfile { onResult(.answered(result)) }
 
         case (.settings(let profileID, let onResult), .settings(let response)):
@@ -422,7 +451,7 @@ extension MachineStore {
             profileStatus.settings[machineID, default: [:]][profileID] = known
             reportProfile { onResult(.answered(known)) }
 
-        case (.guide(let onResult), .guide(let response)):
+        case (.guide(_, let onResult), .guide(let response)):
             reportProfile { onResult(response.refused.map { .refused($0) } ?? .answered(response.steps ?? [])) }
 
         default:
@@ -430,44 +459,46 @@ extension MachineStore {
         }
     }
 
-    /// Tells the requests still under way which rows came before their own answer.
-    private func noteArrivedProfiles(_ rows: [ProfileStatusEntry], fromCheck: Bool, on route: AccountProfileRoute) {
+    /// Records a Check answer on every pending list request of the same route so a list asked before
+    /// this Check answered cannot overwrite it when the list later arrives.
+    private func noteCheckArrived(_ row: ProfileStatusEntry, on route: AccountProfileRoute) {
         for (id, pending) in profileStatus.pending where pending.route == route {
-            switch pending.work {
-            case .list where fromCheck:
-                for row in rows { profileStatus.pending[id]?.arrived[row.id] = row }
-            case .check(let profileID, _, _):
-                if let row = rows.first(where: { $0.id == profileID }) { profileStatus.pending[id]?.arrived[profileID] = row }
-            default: break
+            if case .list = pending.work {
+                profileStatus.pending[id]?.arrived[row.id] = row
             }
         }
     }
 
-    /// Voids every open check or settings request (including late silent ones) for profiles absent
-    /// from the latest confirmed list, so a stale reply cannot put a removed profile back.
+    /// Voids every open check, settings, or profile-scoped guide request (including late silent ones)
+    /// for profiles absent from the latest confirmed list, so a stale reply cannot put a removed
+    /// profile back or deliver commands for it.
     private func voidProfileRequests(notIn listed: Set<String>, machineID: String) {
         let toVoid: [String] = profileStatus.pending.compactMap { id, pending in
             guard pending.route.machineID == machineID else { return nil }
             switch pending.work {
             case .check(let profileID, _, _) where !listed.contains(profileID): return id
             case .settings(let profileID, _) where !listed.contains(profileID): return id
+            case .guide(let profileID?, _) where !listed.contains(profileID): return id
             default: return nil
             }
         }
-        let unknown = OpenWireName<ProfileStatusRefusal>(.unknownProfile)
+        let unknownStatus = OpenWireName<ProfileStatusRefusal>(.unknownProfile)
+        let unknownGuide = OpenWireName<ProfileGuideRefusal>(.unknownProfile)
         for id in toVoid {
             guard let removed = takeProfileStatusRequest(id) else { continue }
             switch removed.work {
-            case .check(_, _, let onResult): reportProfile { onResult(.refused(unknown)) }
-            case .settings(_, let onResult): reportProfile { onResult(.refused(unknown)) }
-            case .list, .guide: break
+            case .check(_, _, let onResult): reportProfile { onResult(.refused(unknownStatus)) }
+            case .settings(_, let onResult): reportProfile { onResult(.refused(unknownStatus)) }
+            case .guide(_, let onResult): reportProfile { onResult(.refused(unknownGuide)) }
+            case .list: break
             }
         }
     }
 
     /// The machine says that it has no such profile for this device: it was removed or hidden.
     private func forgetProfile(_ profileID: String, machineID: String) {
-        profileStatus.currentRoutes[machineID]?[profileID] = nil
+        profileStatus.liveRoutes[machineID]?[profileID] = nil
+        profileStatus.freshCheckRoutes[machineID]?[profileID] = nil
         profileStatus.settings[machineID]?[profileID] = nil
         let remaining = Set((profileStatus.known[machineID]?.profiles ?? []).map(\.id)).subtracting([profileID])
         voidProfileRequests(notIn: remaining, machineID: machineID)
@@ -485,7 +516,8 @@ extension MachineStore {
             .filter { $0.value.machineKey == machine.durableMachinePublicKey }
         guard let known = profileStatus.known[machine.id], known.machineKey != machine.durableMachinePublicKey else { return }
         profileStatus.known[machine.id] = nil
-        profileStatus.currentRoutes[machine.id] = nil
+        profileStatus.liveRoutes[machine.id] = nil
+        profileStatus.freshCheckRoutes[machine.id] = nil
         saveProfileStatus()
     }
 
@@ -493,7 +525,8 @@ extension MachineStore {
     func forgetProfileStatus(machineIDs: Set<String>) {
         failProfileStatusRequests { machineIDs.contains($0.machineID) }
         profileStatus.known = profileStatus.known.filter { !machineIDs.contains($0.key) }
-        profileStatus.currentRoutes = profileStatus.currentRoutes.filter { !machineIDs.contains($0.key) }
+        profileStatus.liveRoutes = profileStatus.liveRoutes.filter { !machineIDs.contains($0.key) }
+        profileStatus.freshCheckRoutes = profileStatus.freshCheckRoutes.filter { !machineIDs.contains($0.key) }
         profileStatus.settings = profileStatus.settings.filter { !machineIDs.contains($0.key) }
         saveProfileStatus()
     }
@@ -503,7 +536,10 @@ extension MachineStore {
         failProfileStatusRequests { machineIDs.contains($0.machineID) }
         let lists = machineIDs.compactMap { profileStatus.known.removeValue(forKey: $0) }
         let settings = machineIDs.compactMap { profileStatus.settings.removeValue(forKey: $0) }
-        for id in machineIDs { profileStatus.currentRoutes[id] = nil }
+        for id in machineIDs {
+            profileStatus.liveRoutes[id] = nil
+            profileStatus.freshCheckRoutes[id] = nil
+        }
         profileStatus.known[machine.id] = lists.filter { $0.machineKey == machine.durableMachinePublicKey }
             .max { $0.observedAt < $1.observedAt }
         profileStatus.settings[machine.id] = settings.reduce(into: [:]) { merged, next in
@@ -549,25 +585,5 @@ extension ProfileStatusEntry {
     var checkTimes: [String: String] {
         let times = harnesses.compactMap { harness in harness.checkedAt.map { (harness.harness, $0) } }
         return times.count == harnesses.count ? Dictionary(times) { first, _ in first } : [:]
-    }
-
-    /// This row, which arrived later, with the checks of `earlier` when those are newer.
-    ///
-    /// The machine reads its configuration when it sends an answer, so the later row is right about
-    /// everything else. Its checks can be older: the machine may have made them before it waited for
-    /// another profile. The wire has no revision of a profile, but a new revision is always checked again,
-    /// so other harnesses or expectations, or a check time that is missing, unreadable, equal or only
-    /// partly newer, leave the later row as it is.
-    func keepingNewerCheck(of earlier: ProfileStatusEntry?) -> ProfileStatusEntry {
-        guard let earlier, !harnesses.isEmpty, earlier.harnesses.count == harnesses.count else { return self }
-        var isNewer = false
-        for (mine, theirs) in zip(harnesses, earlier.harnesses) {
-            guard WireGuards.same(mine.harness, theirs.harness), mine.expects == theirs.expects,
-                  let time = mine.checkedDate, let earlierTime = theirs.checkedDate, earlierTime >= time else { return self }
-            if earlierTime > time { isNewer = true }
-        }
-        guard isNewer else { return self }
-        return ProfileStatusEntry(id: id, label: label, isDefault: isDefault, selectable: selectable,
-                                  harnesses: earlier.harnesses)
     }
 }

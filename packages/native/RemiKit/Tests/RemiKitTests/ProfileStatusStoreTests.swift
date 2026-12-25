@@ -228,29 +228,28 @@ struct ProfileStatusStoreTests {
     }
 
     @Test func aCheckAnsweredWhileAListIsMadeIsTheNewerOne() throws {
+        // Decision 2: order results by arrival, not by the hub's clock.
         let bench = bench()
         defer { bench.store.stop() }
         try admit(bench)
-        // Also while the first list is made, when no earlier one is known.
+        // A list asked before a Check answered does not replace that Check's answer.
         let list = try bench.list()
         guard case .sent(let check) = bench.check() else { Issue.record("Not sent"); return }
         try answer(bench, check.requestID, [row("work", at: "2026-01-01T00:01:00.000Z")])
-        try answer(bench, list, [row("work", "signed_out"), row("lab")])
+        try answer(bench, list, [row("work", "signed_out", at: "2026-01-01T00:03:00.000Z"), row("lab")])
         #expect(signIns(bench) == ["work": .signedIn, "lab": .signedIn])
-        // The machine looked at the profile again, after the check: the list's row is the newer one.
-        let slow = try bench.list()
-        guard case .sent(let before) = bench.check() else { Issue.record("Not sent"); return }
-        try answer(bench, before.requestID, [row("work", at: "2026-01-01T00:02:00.000Z")])
-        try answer(bench, slow, [row("work", "signed_out", at: "2026-01-01T00:03:00.000Z"), row("lab")])
-        #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
-        // The same for a check whose answer comes after a newer list.
+        #expect(bench.store.isProfileCheckFresh(machineID: bench.machineID, profileID: "work"))
+        // A Check answer always replaces what is there, even if the hub clock moved backward.
         guard case .sent(let late) = bench.check() else { Issue.record("Not sent"); return }
-        try answer(bench, try bench.list(), [row("work", at: "2026-01-01T00:05:00.000Z"), row("lab")])
-        try answer(bench, late.requestID, [row("work", "signed_out", at: "2026-01-01T00:04:00.000Z")])
+        try answer(bench, try bench.list(), [row("work", "signed_out", at: "2026-01-01T00:05:00.000Z"), row("lab")])
+        #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
+        try answer(bench, late.requestID, [row("work", at: "2026-01-01T00:02:00.000Z")])
         #expect(signIns(bench) == ["work": .signedIn, "lab": .signedIn])
-        // The next list counts again.
+        #expect(bench.store.isProfileCheckFresh(machineID: bench.machineID, profileID: "work"))
+        // The next list asked after that Check counts again and clears fresh Check confirmation.
         try answer(bench, try bench.list(), [row("work", "signed_out")])
         #expect(signIns(bench) == ["work": .signedOut])
+        #expect(!bench.store.isProfileCheckFresh(machineID: bench.machineID, profileID: "work"))
     }
 
     // MARK: One result
@@ -390,7 +389,8 @@ struct ProfileStatusStoreTests {
 
         for number in 0..<5 { try answer(bench, try bench.list(), [row("work"), row("p\(number)")]) }
         #expect(arrived(list) == [])
-        #expect(arrived(work.requestID) == ["work"])
+        // A Check replaces what is there on arrival, so it collects no rows from concurrent lists.
+        #expect(arrived(work.requestID) == [])
         // A list that omits `lab` voids `lab`'s open check (review point 3).
         #expect(arrived(lab.requestID) == nil)
         try answer(bench, work.requestID, [row("work")])
@@ -725,8 +725,15 @@ struct ProfileStatusStoreTests {
         #expect(!isLeft())
         #expect(cache.load().count == 1)
         func isProtected(_ url: URL) throws -> Bool {
-            try manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o600
-                && url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+            let attrs = try manager.attributesOfItem(atPath: url.path)
+            let posixOK = attrs[.posixPermissions] as? Int == 0o600
+            let backupOK = try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+            #if os(iOS)
+            let classOK = attrs[.protectionKey] as? FileProtectionType == .complete
+            #else
+            let classOK = (attrs[.protectionKey] as? FileProtectionType).map { $0 == .complete } ?? true
+            #endif
+            return posixOK && backupOK && classOK
         }
         #expect(try isProtected(cache.fileURL))
         // When the last machine is forgotten.
@@ -755,8 +762,41 @@ struct ProfileStatusStoreTests {
         #expect(cache.load().count == 1)
     }
 
-    @Test func aListWithoutAProfileVoidsOpenCheckAndSettingsRequests() throws {
-        // Review point 3: a list omitting `work` voids open Check and Settings requests for `work`.
+    @Test func protectionOrBackupExclusionFailureDeletesCacheFile() throws {
+        // Decision 4: failing to protect or exclude from backups deletes the cache file.
+        let cacheDir = temporaryCache().directory
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: cacheDir) }
+        let sample = [ProfileStatusCache.Record(
+            machineID: "studio",
+            machineKey: RelayCrypto.b64(Self.key),
+            observedAt: 1_767_225_600_000,
+            profiles: [ProfileStatusEntry(id: "work", label: "Work", isDefault: false, selectable: true, harnesses: [])]
+        )]
+
+        let normal = ProfileStatusCache(directory: cacheDir)
+        normal.save(sample)
+        #expect(manager.fileExists(atPath: normal.fileURL.path))
+
+        var failingBackup = ProfileStatusCache(directory: cacheDir)
+        failingBackup.excludeFromBackup = { _ in throw CocoaError(.fileWriteNoPermission) }
+        failingBackup.save(sample)
+        #expect(!manager.fileExists(atPath: normal.fileURL.path))
+        #expect(!manager.fileExists(atPath: normal.temporaryURL.path))
+
+        normal.save(sample)
+        #expect(manager.fileExists(atPath: normal.fileURL.path))
+
+        var failingProtection = ProfileStatusCache(directory: cacheDir)
+        failingProtection.applyFileProtection = { _ in throw CocoaError(.fileWriteNoPermission) }
+        failingProtection.save(sample)
+        #expect(!manager.fileExists(atPath: normal.fileURL.path))
+        #expect(!manager.fileExists(atPath: normal.temporaryURL.path))
+    }
+
+    @Test func aListWithoutAProfileVoidsOpenCheckSettingsAndGuideRequests() throws {
+        // Review round 1 point 3 & round 2 point 3: a list omitting `work` voids open Check,
+        // Settings, and profile-scoped Guide requests for `work` while keeping `.list` guides live.
         let cache = temporaryCache()
         defer { try? FileManager.default.removeItem(at: cache.directory) }
         let bench = bench()
@@ -770,49 +810,90 @@ struct ProfileStatusStoreTests {
         let settingsTicket = try #require(bench.store.requestProfileSettings(machineID: bench.machineID, profileID: "work") {
             settingsOutcomes.append($0)
         })
+        var loginGuideOutcomes: [ProfileGuideOutcome] = []
+        let loginGuideTicket = try #require(bench.store.requestProfileGuide(machineID: bench.machineID, guide: .login(id: "work")) {
+            loginGuideOutcomes.append($0)
+        })
+        var listGuideOutcomes: [ProfileGuideOutcome] = []
+        let listGuideTicket = try #require(bench.store.requestProfileGuide(machineID: bench.machineID, guide: .list) {
+            listGuideOutcomes.append($0)
+        })
 
         // Confirmed list without `work` arrives first.
         try answer(bench, try bench.list(), [row("lab")])
         #expect(bench.checks == [.refused(.init(.unknownProfile))])
         #expect(settingsOutcomes == [.refused(.init(.unknownProfile))])
+        #expect(loginGuideOutcomes == [.refused(.init(.unknownProfile))])
+        #expect(listGuideOutcomes.isEmpty, "Unscoped .list guide stays pending")
 
-        // Late Check and Settings replies for `work` arrive afterward on the same socket and are ignored.
+        // Late Check, Settings and Guide replies for `work` arrive afterward on the same socket and are ignored.
         try answer(bench, checkTicket.requestID, [row("work")])
         try answer(bench, settingsTicket.requestID, fixture: "profile_settings_response_rules")
+        try answer(bench, loginGuideTicket.requestID, fixture: "profile_guide_response")
+        #expect(loginGuideOutcomes.count == 1)
         #expect(known(bench)?.profiles.map(\.id) == ["lab"])
         #expect(cache.load().first?.profiles.map(\.id) == ["lab"])
         #expect(bench.store.lastKnownProfileSettings(machineID: bench.machineID, profileID: "work") == nil)
+
+        // The unscoped `.list` guide still receives its answer.
+        try answer(bench, listGuideTicket.requestID, fixture: "profile_guide_response")
+        #expect(listGuideOutcomes.count == 1)
+        if case .answered(let steps)? = listGuideOutcomes.first { #expect(!steps.isEmpty) } else { Issue.record("Expected list guide answer") }
     }
 
-    @Test func currentFreshnessTracksThisConnectionAndLastRequestOutcome() throws {
-        // Review point 1: current only when checked on this connection and last request did not fail.
+    @Test func currentFreshnessSeparatesLiveListFromFreshNonEarlierCheck() throws {
+        // Round 2 decision 1:
+        // (a) A live list makes `isProfileStatusCurrent` true (plain display) but NEVER makes `isProfileCheckFresh` true.
+        // (b) Only a Check sent on this connection with `!isEarlierResult` makes `isProfileCheckFresh` true.
         let cache = temporaryCache()
         defer { try? FileManager.default.removeItem(at: cache.directory) }
         let first = bench()
         first.store.restoreProfileStatus(from: cache)
         let generation = try admit(first)
-        try answer(first, try first.list(), [row("work"), row("lab")])
+        try answer(first, try first.list(), [row("work", "signed_out", at: "2026-01-01T00:00:00.000Z"), row("lab")])
         #expect(first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "work"))
+        #expect(!first.store.isProfileCheckFresh(machineID: first.machineID, profileID: "work"), "A list never grants fresh Check confirmation")
 
-        // A failed Check makes `work` not current while `lab` stays current.
-        guard case .sent(let checkTicket) = first.check("work") else { Issue.record("Not sent"); return }
-        first.store.receive(.error(ErrorMessage(type: "error", id: "e1", timestamp: "2026-01-01T00:00:00.000Z", code: "INTERNAL", message: "boom", details: ["requestId": .string(checkTicket.requestID)])),
+        // A Check during the hub's pause returns the same timestamp (`isEarlierResult == true`):
+        // row stays live, but `isProfileCheckFresh` stays false.
+        guard case .sent(let pausedCheck) = first.check("work") else { Issue.record("Not sent"); return }
+        try answer(first, pausedCheck.requestID, [row("work", "signed_out", at: "2026-01-01T00:00:00.000Z")])
+        #expect(first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "work"))
+        #expect(!first.store.isProfileCheckFresh(machineID: first.machineID, profileID: "work"))
+
+        // A genuinely new Check (`isEarlierResult == false`) makes `isProfileCheckFresh` true.
+        guard case .sent(let freshCheck) = first.check("work") else { Issue.record("Not sent"); return }
+        try answer(first, freshCheck.requestID, [row("work", "signed_out", at: "2026-01-01T00:01:00.000Z")])
+        #expect(first.store.isProfileCheckFresh(machineID: first.machineID, profileID: "work"))
+
+        // A failed Check clears both live and fresh for `work` while `lab` stays live.
+        guard case .sent(let failedCheck) = first.check("work") else { Issue.record("Not sent"); return }
+        first.store.receive(.error(ErrorMessage(type: "error", id: "e1", timestamp: "2026-01-01T00:00:00.000Z", code: "INTERNAL", message: "boom", details: ["requestId": .string(failedCheck.requestID)])),
                             from: Self.studio, generation: generation)
         #expect(!first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "work"))
+        #expect(!first.store.isProfileCheckFresh(machineID: first.machineID, profileID: "work"))
         #expect(first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "lab"))
 
-        // Going offline makes nothing current.
+        // Going offline clears both.
         first.store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
         #expect(!first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "lab"))
+        #expect(!first.store.isProfileCheckFresh(machineID: first.machineID, profileID: "lab"))
 
-        // Restoring from disk is not current until checked on the new connection.
+        // Second connection admitted and receiving a cached list reply: live is true, fresh Check is false.
         let saved = first.store.persistableProfiles
         first.store.stop()
         let second = Bench(MachineStore(profiles: saved, identity: ClientIdentity(), clientVersion: "test", clientId: "test"))
         defer { second.store.stop() }
+        second.store.ownedSuppressConnectionStart = true
+        second.store.start()
         second.store.restoreProfileStatus(from: cache)
-        #expect(known(second)?.profiles.map(\.id) == ["work", "lab"])
         #expect(!second.store.isProfileStatusCurrent(machineID: second.machineID, profileID: "work"))
+        #expect(!second.store.isProfileCheckFresh(machineID: second.machineID, profileID: "work"))
+        let secondEndpoint = second.store.machines[0].endpoint
+        try admit(second, secondEndpoint)
+        try answer(second, try second.list(), [row("work", "signed_out", at: "2026-01-01T00:01:00.000Z")], from: secondEndpoint)
+        #expect(second.store.isProfileStatusCurrent(machineID: second.machineID, profileID: "work"))
+        #expect(!second.store.isProfileCheckFresh(machineID: second.machineID, profileID: "work"))
     }
 
     @Test func emailShapedLabelsAreReplacedByIDBeforeStorageAndDisplay() throws {

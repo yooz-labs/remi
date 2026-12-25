@@ -51,17 +51,40 @@ public final class RemiProfileFilterState {
         }
     }
 
-    /// Reconciles `selection` against the current eligible `options`. If the active profile is no
-    /// longer offered, clears the selection and records the gone notice once.
+    /// Reconciles `selection` against the current eligible `options`.
+    /// When `machines` is provided, only ends the filter with a gone notice once the selected
+    /// machine's present connection is connected and has delivered its complete session list
+    /// (`hasLoadedSessions == true`), never at a greeting before the replacement census arrives.
     @discardableResult
-    public func reconcile(options: [RemiProfileFilterOption]) -> Bool {
+    public func reconcile(
+        options: [RemiProfileFilterOption],
+        machines: [RemiMachineSummary]? = nil,
+        machineKey: String? = nil
+    ) -> Bool {
+        guard let selection else { return false }
+        if let machineKey, selection.machineID != machineKey {
+            self.selection = nil
+            rememberedOption = nil
+            return true
+        }
+        if options.contains(where: { $0.key == selection }) { return false }
+        if let machines {
+            guard let machine = machines.first(where: { $0.id == selection.machineID }) else {
+                self.selection = nil
+                rememberedOption = nil
+                return true
+            }
+            guard machine.reachability == .connected && machine.hasLoadedSessions else {
+                return false
+            }
+        }
         let result = RemiProfileFilter.reconcile(
             selection: selection,
             remembered: rememberedOption,
             options: options
         )
         guard result.selection != selection else { return false }
-        selection = result.selection
+        self.selection = result.selection
         rememberedOption = nil
         if let notice = result.goneNotice { goneNotice = notice }
         return true
@@ -88,6 +111,7 @@ public struct RemiProfileFilterChip: View {
     private let onDismissGoneNotice: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.remiProfileTouchTargetFloor) private var isPhoneOrPad
     #if os(macOS)
     @State private var showingPopover = false
     #endif
@@ -107,14 +131,6 @@ public struct RemiProfileFilterChip: View {
     private var selectedOption: RemiProfileFilterOption? {
         guard let selection else { return nil }
         return options.first { $0.key == selection }
-    }
-
-    private var isPhoneOrPad: Bool {
-        #if os(iOS)
-        return true
-        #else
-        return false
-        #endif
     }
 
     public var body: some View {

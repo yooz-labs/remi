@@ -6,6 +6,18 @@ import SwiftUI
 // Presentation models and live request state for the profile manager (#1789, ADR 0051 A2 to A4, A14).
 // The app shows and checks; it writes no configuration, runs no command and never signs in.
 
+extension EnvironmentValues {
+    /// True on iOS (44x44 pt hit targets) and toggleable in macOS render tests to verify actual
+    /// drawn phone control frames without running a simulator.
+    @Entry var remiProfileTouchTargetFloor: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+}
+
 // MARK: - Sign-in presentation
 
 /// One sign-in state as the person sees it: a symbol of its own shape and plain words. Never color alone.
@@ -471,6 +483,8 @@ public final class RemiProfileManagerModel {
     @ObservationIgnored private var listGuideRequestID: String?
     @ObservationIgnored private var settingsRequests: [String: String] = [:]
     @ObservationIgnored private var loginGuideRequests: [String: String] = [:]
+    @ObservationIgnored private var loginGuideHarnessesByProfile: [String: [String]] = [:]
+    @ObservationIgnored private var loginGuideRequestHarnesses: [String: [String]] = [:]
     @ObservationIgnored private var observedRoute: AccountProfileRoute?
 
     public init(store: MachineStore, machineID: String) {
@@ -549,6 +563,7 @@ public final class RemiProfileManagerModel {
             settingsRequests.removeAll()
             loadingSettings.removeAll()
             loginGuideRequests.removeAll()
+            loginGuideRequestHarnesses.removeAll()
         }
         let validIDs = Set(entries.map(\.id))
         if !validIDs.isEmpty || knownStatus == nil {
@@ -571,6 +586,8 @@ public final class RemiProfileManagerModel {
         listGuideRequestID = nil
         settingsRequests.removeAll()
         loginGuideRequests.removeAll()
+        loginGuideHarnessesByProfile.removeAll()
+        loginGuideRequestHarnesses.removeAll()
         observedRoute = nil
     }
 
@@ -581,6 +598,8 @@ public final class RemiProfileManagerModel {
         loadingSettings = loadingSettings.filter { validIDs.contains($0) }
         settingsRequests = settingsRequests.filter { validIDs.contains($0.key) }
         loginGuideRequests = loginGuideRequests.filter { validIDs.contains($0.key) }
+        loginGuideHarnessesByProfile = loginGuideHarnessesByProfile.filter { validIDs.contains($0.key) }
+        loginGuideRequestHarnesses = loginGuideRequestHarnesses.filter { validIDs.contains($0.key) }
         if let selected = selectedProfileID, !validIDs.contains(selected) {
             selectedProfileID = nil
         }
@@ -686,22 +705,38 @@ public final class RemiProfileManagerModel {
 
     private func loadLoginGuideIfNeeded(for entry: ProfileStatusEntry) {
         guard capability == .supported, entry.id != AccountProfileID.builtInDefault else { return }
-        let needingAction = entry.harnesses.filter { RemiProfileSignInKind($0.signIn).needsAction }
-        guard !needingAction.isEmpty else {
+        let neededHarnesses = entry.harnesses
+            .filter { RemiProfileSignInKind($0.signIn).needsAction }
+            .map(\.harness)
+        guard !neededHarnesses.isEmpty else {
             loginGuidesByProfile[entry.id] = nil
+            loginGuideHarnessesByProfile[entry.id] = nil
+            loginGuideRequests[entry.id] = nil
+            loginGuideRequestHarnesses[entry.id] = nil
             return
         }
-        guard loginGuidesByProfile[entry.id] == nil, loginGuideRequests[entry.id] == nil else { return }
+        // Reuse cached or in-flight commands only while the exact agents needing action match.
+        if loginGuideHarnessesByProfile[entry.id] == neededHarnesses, loginGuidesByProfile[entry.id] != nil {
+            return
+        }
+        if loginGuideRequestHarnesses[entry.id] == neededHarnesses, loginGuideRequests[entry.id] != nil {
+            return
+        }
+        loginGuidesByProfile[entry.id] = nil
+        loginGuideHarnessesByProfile[entry.id] = nil
         let gate = AccountProfileReplyGate<ProfileGuideOutcome>()
         guard let ticket = store.requestProfileGuide(machineID: machineID, guide: .login(id: entry.id), onResult: gate.deliver) else { return }
         loginGuideRequests[entry.id] = ticket.requestID
-        let neededHarnesses = needingAction.map(\.harness)
-        gate.install { [weak self, id = ticket.requestID, profileID = entry.id] in
-            guard let self, self.loginGuideRequests[profileID] == id else { return }
+        loginGuideRequestHarnesses[entry.id] = neededHarnesses
+        gate.install { [weak self, id = ticket.requestID, profileID = entry.id, expectedHarnesses = neededHarnesses] in
+            guard let self, self.loginGuideRequests[profileID] == id,
+                  self.loginGuideRequestHarnesses[profileID] == expectedHarnesses else { return }
             self.loginGuideRequests[profileID] = nil
+            self.loginGuideRequestHarnesses[profileID] = nil
             if case .answered(let steps) = $0 {
-                let filtered = neededHarnesses.flatMap { ProfileGuideStep.steps(forHarness: $0, in: steps) }
+                let filtered = expectedHarnesses.flatMap { ProfileGuideStep.steps(forHarness: $0, in: steps) }
                 self.loginGuidesByProfile[profileID] = filtered.isEmpty ? steps : filtered
+                self.loginGuideHarnessesByProfile[profileID] = expectedHarnesses
             }
         }
     }

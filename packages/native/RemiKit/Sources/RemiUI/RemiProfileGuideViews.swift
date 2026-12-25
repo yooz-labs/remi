@@ -49,6 +49,7 @@ public struct RemiProfileCommandStep: View {
     private let step: ProfileGuideStep
     @Environment(\.remiCommandPasteboard) private var pasteboard
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.remiProfileTouchTargetFloor) private var enforceTouchTarget
     @State private var copied = false
 
     public init(_ step: ProfileGuideStep, number: Int? = nil) {
@@ -75,19 +76,24 @@ public struct RemiProfileCommandStep: View {
 
     private func commandBox(command: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.compact, style: .continuous)
-        return HStack(alignment: .center, spacing: RemiTheme.Spacing.xs) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(verbatim: command)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .fixedSize()
-                    .padding(.vertical, RemiTheme.Spacing.xs)
-                    .padding(.leading, RemiTheme.Spacing.xs)
-                    .padding(.trailing, step.copyText == nil ? RemiTheme.Spacing.xs : 0)
+        let canCopy = step.copyText != nil
+        let baseText = Text(verbatim: command)
+            .font(.system(.callout, design: .monospaced))
+            .foregroundStyle(.primary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, RemiTheme.Spacing.xs)
+            .padding(.leading, RemiTheme.Spacing.xs)
+            .padding(.trailing, canCopy ? 0 : RemiTheme.Spacing.xs)
+
+        return HStack(alignment: .top, spacing: RemiTheme.Spacing.xs) {
+            Group {
+                if canCopy {
+                    baseText.textSelection(.enabled)
+                } else {
+                    baseText.textSelection(.disabled)
+                }
             }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(verbatim: "Command, \(command)"))
 
             if let text = step.copyText {
@@ -112,11 +118,10 @@ public struct RemiProfileCommandStep: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(copied ? RemiTheme.Color.accentText : .primary)
                     .padding(.horizontal, RemiTheme.Spacing.xs)
-                    #if os(iOS)
-                    .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
-                    #else
-                    .frame(minHeight: 30)
-                    #endif
+                    .frame(
+                        minWidth: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : nil,
+                        minHeight: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : 30
+                    )
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -340,14 +345,13 @@ public final class RemiProfileGuideModel {
     public var offersCheckNow: Bool { profileID != nil }
 
     /// Lists or re-checks the profile on the machine and says whether the steps are done.
+    /// Sign-in and Add always send a Check so only a fresh Check (never a list) can say "Ready".
     public func checkNow() {
         guard let profileID, found != .checking else { return }
         found = .checking
-        let alreadyListed = store.lastKnownProfileStatus(machineID: machineID)?.profiles.contains { $0.id == profileID } == true
         let shouldProbe: Bool
         switch kind {
-        case .signIn: shouldProbe = true
-        case .add: shouldProbe = alreadyListed
+        case .signIn, .add: shouldProbe = true
         case .rename, .remove, .list: shouldProbe = false
         }
         if shouldProbe {
@@ -392,7 +396,7 @@ public final class RemiProfileGuideModel {
                 kind: kind,
                 newLabel: newLabel,
                 machineName: machineName,
-                isCurrent: store.isProfileStatusCurrent(machineID: machineID, profileID: result.entry.id),
+                fromFreshCheck: !result.isEarlierResult && store.isProfileCheckFresh(machineID: machineID, profileID: result.entry.id),
                 isEarlierResult: result.isEarlierResult,
                 now: Date()
             )
@@ -412,21 +416,21 @@ public final class RemiProfileGuideModel {
                 kind: kind,
                 newLabel: newLabel,
                 machineName: machineName,
-                isCurrent: entry.map { store.isProfileStatusCurrent(machineID: machineID, profileID: $0.id) } ?? false,
+                fromFreshCheck: false,
                 isEarlierResult: false,
                 now: Date()
             )
         }
     }
 
-    /// Evaluates whether a profile is ready: requires a non-empty, current, signed-in result for every
-    /// agent the profile configures, and preserves earlier-result age rather than reporting a fresh ready check.
+    /// Evaluates whether a profile is ready: requires a non-empty, signed-in result for every agent
+    /// confirmed by a fresh Check on this connection (never an earlier result and never a list).
     static func found(
         _ entry: ProfileStatusEntry?,
         kind: Kind,
         newLabel: String,
         machineName: String,
-        isCurrent: Bool = true,
+        fromFreshCheck: Bool = true,
         isEarlierResult: Bool = false,
         now: Date = Date()
     ) -> Found {
@@ -453,7 +457,7 @@ public final class RemiProfileGuideModel {
                     ?? "Checked recently. Wait a moment, then check again."
                 return .partly(detail)
             }
-            guard isCurrent else {
+            guard fromFreshCheck else {
                 return .partly("Could not confirm sign-in on this connection. Check again.")
             }
             guard entry.harnesses.allSatisfy({ $0.signIn == .signedIn }) else {

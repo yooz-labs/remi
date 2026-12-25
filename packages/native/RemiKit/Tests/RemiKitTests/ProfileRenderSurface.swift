@@ -125,6 +125,25 @@ import Testing
         elements.first { $0.text == text && $0.role == role.rawValue }
     }
 
+    /// True when AppKit installed a selectable text view (responding to `copy:` or holding an
+    /// `NSTextInteraction`) overlapping `element`'s frame. Fails if `.textSelection(.disabled)` is missing.
+    func isTextSelectable(_ element: Element) -> Bool {
+        let target = localFrame(of: element)
+        func walk(_ view: NSView) -> Bool {
+            if view !== host {
+                let frameInWindow = view.convert(view.bounds, to: nil)
+                if frameInWindow.intersects(target) {
+                    if view.responds(to: #selector(NSText.copy(_:))) { return true }
+                    for child in Mirror(reflecting: view).children where child.label == "textInteraction" {
+                        if case Optional<Any>.some = child.value { return true }
+                    }
+                }
+            }
+            return view.subviews.contains(where: walk)
+        }
+        return walk(host)
+    }
+
     func press(_ label: String) async throws {
         try await settle()
         let button = try #require(element(label), "No \(label) in \(elements.map(\.text).filter { !$0.isEmpty })")

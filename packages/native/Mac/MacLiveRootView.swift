@@ -1033,7 +1033,8 @@ struct MacLiveRootView: View {
                 : machine.endpoint.relayPin != nil ? .relay
                 : isLoopback(machine.endpoint.host) ? .local : .direct,
             sessionCount: machine.activeSessions.count,
-            openQuestionCount: machine.questions.count
+            openQuestionCount: machine.questions.count,
+            hasLoadedSessions: machine.hasLoadedSessions
         )
     }
 
@@ -1478,6 +1479,7 @@ private struct MacSessionsColumn: View {
                 } else {
                     MacSessionList(
                         machineID: machine.id,
+                        hasLoadedSessions: machine.hasLoadedSessions && machine.status == .connected,
                         sessions: sessions,
                         selection: $selection,
                         onResume: onResume,
@@ -1505,6 +1507,7 @@ private struct MacSessionsColumn: View {
 
 private struct MacSessionList: View {
     let machineID: String
+    var hasLoadedSessions: Bool = true
     let sessions: [RemiSessionSummary]
     @Binding var selection: String?
     let onResume: (RemiSessionSummary) -> Void
@@ -1585,14 +1588,17 @@ private struct MacSessionList: View {
             expandWorkspacesNewlyNeedingYou()
         }
         .onChange(of: profileOptions.map(\.key)) { _, _ in
-            profileFilter.reconcile(options: profileOptions)
+            if hasLoadedSessions { profileFilter.reconcile(options: profileOptions) }
+        }
+        .onChange(of: hasLoadedSessions) { _, loaded in
+            if loaded { profileFilter.reconcile(options: profileOptions) }
         }
         .onChange(of: selection) { _, _ in expandSelectedWorkspace() }
         // Against every session, not the filtered ones: typing in the search field or choosing a
         // filter must not swap the conversation that is open. It changes only when the open
         // session is gone.
         .onChange(of: sessions.map(\.id)) { _, ids in
-            profileFilter.reconcile(options: profileOptions)
+            if hasLoadedSessions { profileFilter.reconcile(options: profileOptions) }
             selection = RemiSessionTriage.reconciledSelection(
                 selection: selection,
                 visibleSessionIDs: ids

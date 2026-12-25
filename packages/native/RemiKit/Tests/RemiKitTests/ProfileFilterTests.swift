@@ -118,8 +118,107 @@ struct ProfileFilterTests {
         #expect(state.goneNotice == nil)
     }
 
+    @Test @MainActor func reAdmissionGreetingDoesNotClearFilterUntilCompleteListArrives() throws {
+        // Round 2 decision 6: re-admission hello clears profile records until the replacement
+        // session census arrives; the filter must stay intact at hello and only clear once the
+        // complete session list of the present connection lacks its profile.
+        let studio = MachineEndpoint(host: "192.0.2.40", port: 28100)
+        let key = Data(repeating: 7, count: 32)
+        let store = MachineStore(endpoints: [studio], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+        let generation = try #require(store.connectionGenerations[studio])
+        store.ownedObserveParentHello(studio, key: key)
+        let machineIdentity = try MachineIdentityVerifier.machineID(forPublicKey: key)
+        let helloData = try FixtureConformanceTests.edited("hello_ack_profile", [
+            "profile": nil, "sessionId": nil,
+            "capabilities": ["session_profiles", "profile_status"],
+            "harnesses": ["claude"],
+            "machine": ["id": machineIdentity, "name": "Studio", "platform": "darwin",
+                        "remiVersion": "0.9.8", "harnesses": ["claude"], "capabilities": []],
+        ])
+        let hello = try JSONDecoder().decode(HelloAckMessage.self, from: helloData)
+        store.receive(.hello(hello, authorityPublicKey: key), from: studio, generation: generation)
+
+        func census(includeWork: Bool) throws {
+            let sessionsPayload: [[String: Any]] = includeWork
+                ? [[
+                    "sessionId": "s1", "name": "Session 1", "projectPath": "/tmp/repo",
+                    "status": "idle", "source": "daemon", "harness": "claude",
+                    "profile": ["id": "work", "label": "Work"],
+                ]]
+                : [[
+                    "sessionId": "s1", "name": "Session 1", "projectPath": "/tmp/repo",
+                    "status": "idle", "source": "daemon", "harness": "claude",
+                ]]
+            let payload: [String: Any] = [
+                "type": "session_list_response", "id": UUID().uuidString, "timestamp": "2026-01-01T00:00:00.000Z",
+                "requestId": UUID().uuidString, "sessions": sessionsPayload,
+            ]
+            let msg = try JSONDecoder().decode(SessionListResponse.self, from: JSONSerialization.data(withJSONObject: payload))
+            store.receive(.sessions(msg), from: studio, generation: generation)
+        }
+
+        func summaries() -> ([RemiMachineSummary], [RemiSessionSummary]) {
+            let m = store.machines[0]
+            let machines = [RemiMachineSummary(
+                id: m.id, name: m.displayName, address: m.endpoint.displayAddress,
+                reachability: m.status == .connected ? .connected : .connecting,
+                transport: .direct, sessionCount: m.activeSessions.count,
+                hasLoadedSessions: m.hasLoadedSessions
+            )]
+            let sessions = m.sessions.map { s in
+                RemiSessionSummary(
+                    id: s.sessionId, machineID: m.id, machineName: m.displayName,
+                    name: s.name ?? "s", harness: "claude", project: "repo", status: .idle,
+                    profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(machineID: m.id, sessionID: s.sessionId))
+                )
+            }
+            return (machines, sessions)
+        }
+
+        try census(includeWork: true)
+        let (m1, s1) = summaries()
+        #expect(m1[0].hasLoadedSessions)
+        let initialOptions = RemiProfileFilter.options(in: s1, machines: m1)
+        let workKey = RemiProfileFilterKey(machineID: m1[0].id, profileID: "work")
+        let state = RemiProfileFilterState()
+        state.select(workKey, options: initialOptions)
+        #expect(state.selection == workKey)
+
+        // Re-admission hello arrives before replacement census: hasLoadedSessions resets to false,
+        // options drop temporarily, yet the filter must NOT clear or announce removal.
+        store.receive(.hello(hello, authorityPublicKey: key), from: studio, generation: generation)
+        let (mHello, sHello) = summaries()
+        #expect(!mHello[0].hasLoadedSessions)
+        let helloOptions = RemiProfileFilter.options(in: sHello, machines: mHello)
+        #expect(helloOptions.isEmpty)
+        #expect(!state.reconcile(options: helloOptions, machines: mHello))
+        #expect(state.selection == workKey)
+        #expect(state.goneNotice == nil)
+
+        // Replacement census WITH `work` restores the chip and keeps the filter.
+        try census(includeWork: true)
+        let (mRestored, sRestored) = summaries()
+        #expect(mRestored[0].hasLoadedSessions)
+        let restoredOptions = RemiProfileFilter.options(in: sRestored, machines: mRestored)
+        #expect(!state.reconcile(options: restoredOptions, machines: mRestored))
+        #expect(state.selection == workKey)
+        #expect(state.goneNotice == nil)
+
+        // A complete list WITHOUT `work` now ends the filter and announces it once.
+        try census(includeWork: false)
+        let (mGone, sGone) = summaries()
+        let goneOptions = RemiProfileFilter.options(in: sGone, machines: mGone)
+        #expect(state.reconcile(options: goneOptions, machines: mGone))
+        #expect(state.selection == nil)
+        #expect(state.goneNotice == "Work is no longer shared by Studio")
+    }
+
     #if os(macOS)
-    @Test @MainActor func filterChipRendersWithSeparateClearButton() async throws {
+    @Test @MainActor func filterChipRendersWithSeparateClearButtonAndMeasuresDrawnPhoneTargetFrames() async throws {
+        // Round 2 decision 8: measure actual drawn control frames at iPhone touch target floor.
         let workKey = RemiProfileFilterKey(machineID: "m1", profileID: "work")
         let options = [
             RemiProfileFilterOption(key: workKey, label: "Work", machineName: "Studio", disambiguatedTitle: "Work · Studio"),
@@ -131,15 +230,20 @@ struct ProfileFilterTests {
                     RemiProfileFilterChip(options: options, selection: .constant(workKey))
                     RemiProfileFilterChip(options: options, selection: .constant(nil), goneNotice: "Lab is no longer shared by Studio")
                 }
-                .padding(RemiTheme.Spacing.m),
+                .padding(RemiTheme.Spacing.m)
+                .environment(\.remiProfileTouchTargetFloor, true),
                 width: ProfilePictures.Width.phone.points,
                 colorScheme: look.colorScheme
             )
             defer { surface.close() }
             try await surface.settle()
             try ProfilePictures.write(surface, name: "filter-phone-\(look.rawValue)")
-            #expect(surface.shows("Profile filter, Work on Studio"), "\(look)")
-            #expect(surface.element("Clear profile filter") != nil, "\(look)")
+            let menu = try #require(surface.element("Profile filter, Work on Studio"), "\(look)")
+            let clear = try #require(surface.element("Clear profile filter"), "\(look)")
+            let menuFrame = surface.localFrame(of: menu)
+            let clearFrame = surface.localFrame(of: clear)
+            #expect(menuFrame.height >= 44, "Drawn menu chip height \(menuFrame.height) < 44 in \(look)")
+            #expect(clearFrame.width >= 44 && clearFrame.height >= 44, "Drawn clear button \(clearFrame.size) < 44x44 in \(look)")
             #expect(surface.shows("Profile filter, all profiles"), "\(look)")
             #expect(surface.shows("Lab is no longer shared by Studio"), "\(look)")
         }

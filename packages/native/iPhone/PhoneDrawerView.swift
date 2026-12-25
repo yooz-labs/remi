@@ -105,17 +105,24 @@ struct PhoneDrawerView: View {
             }
         }
         .onChange(of: sessions) { _, _ in
-            profileFilter.reconcile(options: profileOptions)
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey)
             refresh()
         }
         .onChange(of: profileOptions.map(\.key)) { _, _ in
-            if profileFilter.reconcile(options: profileOptions) { refresh(reordering: true) }
+            if profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey) {
+                refresh(reordering: true)
+            }
+        }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasLoadedSessions)" }) { _, _ in
+            if profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey) {
+                refresh(reordering: true)
+            }
         }
         .onChange(of: orderFrozen) { _, _ in refresh() }
         // A new filter or query is not a reorder of what is on screen: show the result
         // at once instead of holding the old order.
         .onChange(of: filter) { _, _ in
-            profileFilter.reconcile(options: profileOptions)
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey)
             refresh(reordering: true)
         }
         .onChange(of: query) { _, _ in refresh(reordering: true) }

@@ -69,13 +69,18 @@ struct MacCommandCenter: View {
         }
         .onAppear(perform: loadBoard)
         .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
-            profileFilter.reconcile(options: profileOptions)
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
             pruneBoard()
         }
         .onChange(of: profileOptions.map(\.key)) { _, _ in
-            profileFilter.reconcile(options: profileOptions)
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
         }
-        .onChange(of: machineFilter) { _, _ in profileFilter.reconcile(options: profileOptions) }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasLoadedSessions)" }) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machineFilter) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
         .onChange(of: settledMachines) { pruneBoard() }
         .onChange(of: filtered.map(RemiBoardOrder.key(for:))) { _, visible in
             if let preview = gesturePreview, !visible.contains(preview.key) { gesturePreview = nil }

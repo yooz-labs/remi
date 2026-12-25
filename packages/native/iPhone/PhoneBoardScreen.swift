@@ -142,13 +142,18 @@ struct PhoneBoardScreen: View {
         .onChange(of: columnLayout.columnCount) { _, _ in columnLayoutDidChange() }
         .onAppear(perform: loadBoard)
         .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
-            profileFilter.reconcile(options: profileOptions)
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
             pruneBoard()
         }
         .onChange(of: profileOptions.map(\.key)) { _, _ in
-            profileFilter.reconcile(options: profileOptions)
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
         }
-        .onChange(of: machineFilter) { _, _ in profileFilter.reconcile(options: profileOptions) }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasLoadedSessions)" }) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machineFilter) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
         .onChange(of: loadedMachines, initial: true) { _, ids in
             let now = Date()
             loadedAt = Dictionary(uniqueKeysWithValues: ids.map { ($0, loadedAt[$0] ?? now) })

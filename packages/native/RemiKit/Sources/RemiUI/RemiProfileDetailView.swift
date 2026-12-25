@@ -186,6 +186,7 @@ struct RemiProfileDetailHost: View {
 /// read-only settings and rules, and Manage actions (#1789).
 public struct RemiProfileDetailView: View {
     @Bindable private var model: RemiProfileManagerModel
+    @Environment(\.remiProfileTouchTargetFloor) private var enforceTouchTarget
     private let entry: ProfileStatusEntry
     private let sessions: [RemiSessionSummary]
     private let onOpenSession: ((RemiSessionSummary) -> Void)?
@@ -359,11 +360,11 @@ public struct RemiProfileDetailView: View {
             }
             .buttonStyle(.bordered)
             .disabled(!model.canCheck(entry.id))
-            #if os(iOS)
-            .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
-            #else
-            .controlSize(.small)
-            #endif
+            .frame(
+                minWidth: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : nil,
+                minHeight: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : nil
+            )
+            .controlSize(enforceTouchTarget ? .regular : .small)
             .contentShape(.rect)
         }
     }
@@ -441,11 +442,7 @@ public struct RemiProfileDetailView: View {
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
                 }
-                #if os(iOS)
-                .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
-                #else
-                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                #endif
+                .frame(maxWidth: .infinity, minHeight: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : 28, alignment: .leading)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -516,11 +513,11 @@ public struct RemiProfileDetailView: View {
         Button(role: destructive ? .destructive : nil, action: action) {
             Text(title)
                 .foregroundStyle(destructive ? RemiTheme.Color.failure : RemiTheme.Color.accentText)
-                #if os(iOS)
-                .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
-                #else
-                .padding(.vertical, RemiTheme.Spacing.xxs)
-                #endif
+                .frame(
+                    minWidth: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : nil,
+                    minHeight: enforceTouchTarget ? RemiTheme.Size.minimumTapTarget : nil
+                )
+                .padding(.vertical, enforceTouchTarget ? 0 : RemiTheme.Spacing.xxs)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)

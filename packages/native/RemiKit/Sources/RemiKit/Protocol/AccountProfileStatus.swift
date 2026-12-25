@@ -242,6 +242,14 @@ public enum ProfileGuide: Sendable, Equatable {
     case rename(id: String, label: String)
     case remove(id: String)
     case list
+
+    /// The profile ID this guide acts on, when scoped to an existing profile.
+    var targetProfileID: String? {
+        switch self {
+        case .login(let id), .rename(let id, _), .remove(let id): id
+        case .add, .list: nil
+        }
+    }
 }
 
 public struct ProfileGuideStep: Codable, Sendable, Equatable {

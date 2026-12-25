@@ -135,10 +135,9 @@ struct ProfileManagerRenderTests {
         )
         defer { view.close() }
         try await view.settle()
-        try ProfilePictures.write(view, name: "list-\(scene.width.rawValue)-\(scene.look.rawValue)")
         #expect(view.shows("Add a profile"), "\(scene)")
         #expect(view.shows("How a new session picks a profile"), "\(scene)")
-        #expect(view.shows("Command, remi profile ls"), "\(scene)")
+        #expect(view.shows("remi profile ls"), "\(scene)")
     }
 
     @Test(arguments: scenes) func profileDetailWithRulesAndSessionsDrawsCleanly(_ scene: Scene) async throws {
@@ -155,13 +154,19 @@ struct ProfileManagerRenderTests {
                 sessions: sessions,
                 onOpenSession: { opened.append($0.id) },
                 now: now
-            ),
+            )
+            .environment(\.remiProfileTouchTargetFloor, scene.width == .phone),
             width: scene.width.points,
             colorScheme: scene.look.colorScheme
         )
         defer { view.close() }
         try await view.settle()
-        try ProfilePictures.write(view, name: "detail-\(scene.width.rawValue)-\(scene.look.rawValue)")
+        if scene.width == .phone {
+            try ProfilePictures.write(view, name: "detail-\(scene.width.rawValue)-\(scene.look.rawValue)")
+            let checkButton = try #require(view.element("Check"), "\(scene)")
+            let checkFrame = view.localFrame(of: checkButton)
+            #expect(checkFrame.width >= 44 && checkFrame.height >= 44, "Drawn Check button \(checkFrame.size) < 44x44 in \(scene)")
+        }
         #expect(view.shows("Claude Code, Signed in, checked 12 minutes ago"), "\(scene)")
         #expect(view.shows("Codex, Not signed in, checked 12 minutes ago"), "\(scene)")
         #expect(view.element("Check") != nil, "\(scene)")
@@ -173,9 +178,18 @@ struct ProfileManagerRenderTests {
         }
     }
 
-    @Test func offlineRowsMaintainReadableContrastInLightAndDark() async throws {
-        // Point 1 & 9: offline rows say "Offline" + "when last checked", and keep >= 4.5:1 contrast.
+    @Test func offlineAgeTextByItselfMaintainsReadableContrastInLightAndDark() async throws {
+        // Round 2 decision 8: measure contrast of the offline age text ("12 min") by itself,
+        // isolated from primary text, in both light and dark modes.
         let now = Date()
+        let time = WireTimestamp.string(from: now.addingTimeInterval(-12 * 60))
+        let harness = try JSONDecoder().decode(
+            ProfileStatusHarness.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "harness": "claude", "expects": "subscription", "login": "signed_in", "checkedAt": time,
+            ])
+        )
+        let agent = RemiProfileAgentPresentation(harness: harness, machineName: "Studio", now: now, isCurrent: false)
         for look in ProfilePictures.Look.allCases {
             let (offlineStore, offlineModel) = try Self.makeSeededModel(now: now, offline: true)
             defer { offlineStore.stop() }
@@ -192,22 +206,39 @@ struct ProfileManagerRenderTests {
             )
             defer { offlineView.close() }
             try await offlineView.settle()
-            try ProfilePictures.write(offlineView, name: "list-phone-offline-\(look.rawValue)")
             #expect(offlineView.shows("Offline"), "\(look)")
             #expect(offlineView.shows("Claude Code, Signed in when last checked, 12 minutes ago"), "\(look)")
             #expect(!offlineView.shows("Add a profile"), "\(look)")
 
-            let bitmap = try offlineView.bitmap()
-            let rowElement = try #require(offlineView.elements.first {
-                $0.text.contains("Claude Code, Signed in when last checked, 12 minutes ago")
+            // Isolate the trailing "12 min" age text in the top-right corner of the standalone agent line.
+            let lineView = ProfileRenderSurface(
+                RemiProfileAgentLine(agent)
+                    .padding(RemiTheme.Spacing.m),
+                width: ProfilePictures.Width.phone.points,
+                colorScheme: look.colorScheme
+            )
+            defer { lineView.close() }
+            try await lineView.settle()
+            let bitmap = try lineView.bitmap()
+            let lineElement = try #require(lineView.elements.first {
+                $0.text == "Claude Code, Signed in when last checked, 12 minutes ago"
             })
-            let ratio = try offlineView.contrast(bitmap, in: rowElement.frame, inset: 1)
-            #expect(ratio >= 4.5, "Offline row contrast \(ratio) below 4.5:1 in \(look)")
+            // In stacked layout, "12 min" sits alone at the top-right (AppKit screen coords: high maxY, high maxX).
+            let ageScreenRect = CGRect(
+                x: lineElement.frame.maxX - 54,
+                y: lineElement.frame.maxY - 20,
+                width: 54,
+                height: 20
+            )
+            #expect(lineView.foregroundSamples(bitmap, in: ageScreenRect) > 0, "No age pixels found in trailing box (\(look))")
+            let ratio = try lineView.contrast(bitmap, in: ageScreenRect, inset: 0)
+            #expect(ratio >= 4.5, "Offline age-text contrast \(ratio) below 4.5:1 in \(look)")
         }
     }
 
-    @Test func rulesErrorAndRealCopyButtonAndInvisibleCharGuardWork() async throws {
-        // Points c & 11: plain settings-file errors, real Copy button press, and U+034F Copy suppression.
+    @Test func rulesErrorWrappedCommandTopRightCopyAndNonSelectablePoisonedCommand() async throws {
+        // Round 2 decisions 5, 8 & 9: long command wraps on phone width with Copy at top right (>= 44x44),
+        // real Copy press works, and poisoned U+034F command has neither Copy nor text selection.
         let now = Date()
         let (errStore, errModel) = try Self.makeSeededModel(now: now, settingsFixture: "profile_settings_response_rules_error")
         defer { errStore.stop() }
@@ -219,15 +250,15 @@ struct ProfileManagerRenderTests {
         )
         defer { errView.close() }
         try await errView.settle()
-        try ProfilePictures.write(errView, name: "detail-phone-rules-error-dark")
         #expect(errView.shows("The settings file has an error"))
         #expect(errView.shows("There is no settings file"))
 
-        // Real Copy button press on a clean command, and suppressed Copy on U+034F.
         var copied: [String] = []
         let pasteboard = RemiCommandPasteboard { copied.append($0) }
-        let cleanStep = ProfileGuideStep(text: "Add profile.", command: "remi profile add 'lab' --label 'Lab' --claude")
-        let poisonedStep = ProfileGuideStep(text: "Poisoned command.", command: "remi profile add 'lab' --label 'L\u{034F}ab'")
+        let longCleanCommand = "remi profile add 'work-account' --label 'Work account' --claude --codex --expects subscription"
+        let cleanStep = ProfileGuideStep(text: "Add profile.", command: longCleanCommand)
+        let poisonedCommand = "remi profile add 'lab' --label 'L\u{034F}ab'"
+        let poisonedStep = ProfileGuideStep(text: "Poisoned command.", command: poisonedCommand)
 
         for look in ProfilePictures.Look.allCases {
             let guideView = ProfileRenderSurface(
@@ -236,19 +267,41 @@ struct ProfileManagerRenderTests {
                     RemiProfileCommandStep(poisonedStep, number: 2)
                 }
                 .padding(RemiTheme.Spacing.m)
-                .environment(\.remiCommandPasteboard, pasteboard),
+                .environment(\.remiCommandPasteboard, pasteboard)
+                .environment(\.remiProfileTouchTargetFloor, true),
                 width: ProfilePictures.Width.phone.points,
                 colorScheme: look.colorScheme
             )
             defer { guideView.close() }
             try await guideView.settle()
             try ProfilePictures.write(guideView, name: "guide-phone-\(look.rawValue)")
+
             let copyButtons = guideView.elements.filter { $0.text == "Copy command" && $0.role == NSAccessibility.Role.button.rawValue }
             #expect(copyButtons.count == 1, "Only the clean command offers Copy in \(look)")
+            let copyButton = try #require(copyButtons.first)
+            let copyFrame = guideView.localFrame(of: copyButton)
+            #expect(copyFrame.width >= 44 && copyFrame.height >= 44, "Drawn Copy button \(copyFrame.size) < 44x44 in \(look)")
+
+            let debugElements = guideView.elements.map { "\($0.role)|\($0.text)|sel=\(guideView.isTextSelectable($0))" }
+            let cleanText = try #require(
+                guideView.elements.first { $0.text == "Command, \(longCleanCommand)" || $0.text == longCleanCommand },
+                "clean missing: \(debugElements)"
+            )
+            let cleanFrame = guideView.localFrame(of: cleanText)
+            #expect(cleanFrame.height > 40, "Long command should wrap onto multiple lines on phone width (height \(cleanFrame.height))")
+            #expect(abs(copyFrame.maxY - cleanFrame.maxY) < 16, "Copy should stay aligned near top right of wrapped box")
+            #expect(guideView.isTextSelectable(cleanText), "Safe command should allow text selection: \(debugElements)")
+
+            let poisonedText = try #require(
+                guideView.elements.first { $0.text == "Command, \(poisonedCommand)" || $0.text == poisonedCommand },
+                "poisoned missing: \(debugElements)"
+            )
+            #expect(!guideView.isTextSelectable(poisonedText), "Poisoned command must not allow text selection: \(debugElements)")
             #expect(guideView.shows("hidden characters"), "\(look)")
+
             if look == .light {
                 try await guideView.press("Copy command")
-                #expect(copied == ["remi profile add 'lab' --label 'Lab' --claude"])
+                #expect(copied == [longCleanCommand])
             }
         }
     }

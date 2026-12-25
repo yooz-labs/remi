@@ -75,11 +75,11 @@ struct ProfilePickerWarningTests {
         #expect(draft.profileSignInIssue == nil)
         #expect(draft.canCreate)
 
-        // Current signed_out for codex disables Create and filters dual-agent guide to codex only (point 5).
+        // Opening the sheet with a list NEVER disables Create: shows the note and offers Check (round 2 point 1).
         draft.harness = "codex"
         #expect(draft.profileSignInIssue?.kind == .signedOut)
-        #expect(draft.profileSignInIssue?.isCurrent == true)
-        #expect(!draft.canCreate)
+        #expect(draft.profileSignInIssue?.blocksCreate == false)
+        #expect(draft.canCreate, "A list never disables Create")
 
         // First guide request fails -> clears key so retry works (point 5).
         let failedGuideID = try #require(frames().last { $0["type"] as? String == "profile_guide_request" }?["id"] as? String)
@@ -103,12 +103,48 @@ struct ProfilePickerWarningTests {
         #expect(draft.profileSignInGuideSteps.count == 1)
         #expect(draft.profileSignInGuideSteps.first?.copyText == "remi profile login 'work' --harness 'codex'")
 
-        // If Check fails at the transport level, status is no longer current -> note stays, Create turns back ON (point 2).
+        // A Check during the hub's pause (same check time -> isEarlierResult) also keeps Create ON.
+        draft.checkSelectedProfile()
+        let pausedCheckID = try #require(frames().last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
+        let pausedReply = try FixtureConformanceTests.edited("profile_status_response", [
+            "requestId": pausedCheckID,
+            "profiles": [[
+                "id": "work", "label": "Work", "isDefault": true, "selectable": true,
+                "harnesses": [
+                    ["harness": "claude", "expects": "subscription", "login": "signed_in", "checkedAt": "2026-01-01T00:00:00.000Z"],
+                    ["harness": "codex", "expects": "subscription", "login": "signed_out", "checkedAt": "2026-01-01T00:00:00.000Z"],
+                ],
+            ]],
+        ])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: pausedReply))),
+                      from: Self.studio, generation: generation)
+        #expect(draft.profileSignInIssue?.blocksCreate == false)
+        #expect(draft.canCreate, "A paused earlier result must not disable Create")
+
+        // A fresh Check (`!isEarlierResult`) confirming signed_out DOES disable Create.
+        draft.checkSelectedProfile()
+        let freshOutID = try #require(frames().last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
+        let freshOutReply = try FixtureConformanceTests.edited("profile_status_response", [
+            "requestId": freshOutID,
+            "profiles": [[
+                "id": "work", "label": "Work", "isDefault": true, "selectable": true,
+                "harnesses": [
+                    ["harness": "claude", "expects": "subscription", "login": "signed_in", "checkedAt": "2026-01-01T00:02:00.000Z"],
+                    ["harness": "codex", "expects": "subscription", "login": "signed_out", "checkedAt": "2026-01-01T00:02:00.000Z"],
+                ],
+            ]],
+        ])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: freshOutReply))),
+                      from: Self.studio, generation: generation)
+        #expect(draft.profileSignInIssue?.blocksCreate == true)
+        #expect(!draft.canCreate)
+
+        // If a later Check fails at the transport level, status is no longer fresh -> note stays, Create turns back ON.
         draft.checkSelectedProfile()
         let failedCheckID = try #require(frames().last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
         store.receive(.error(ErrorMessage(type: "error", id: "e2", timestamp: "2026-01-01T00:00:00.000Z", code: "INTERNAL", message: "dropped", details: ["requestId": .string(failedCheckID)])),
                       from: Self.studio, generation: generation)
-        #expect(draft.profileSignInIssue?.isCurrent == false)
+        #expect(draft.profileSignInIssue?.blocksCreate == false)
         #expect(draft.canCreate, "A failed check must not keep Create disabled")
 
         // A passing Check clears the issue cleanly.
@@ -129,11 +165,25 @@ struct ProfilePickerWarningTests {
         #expect(draft.profileSignInIssue == nil)
         #expect(draft.canCreate)
 
-        // Current not_own_login uses plain words and disables Create.
+        // List-only not_own_login shows plain words and keeps Create ON until a fresh Check confirms it.
         draft.harness = "claude"
         draft.selectProfile("helper")
         #expect(draft.profileSignInIssue?.kind == .notOwnLogin(.apiKeyHelper))
         #expect(draft.profileSignInIssue?.reasonText.contains("Uses an API key from Claude's settings, not this account") == true)
+        #expect(draft.canCreate)
+        draft.checkSelectedProfile()
+        let helperCheckID = try #require(frames().last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
+        let helperReply = try FixtureConformanceTests.edited("profile_status_response", [
+            "requestId": helperCheckID,
+            "profiles": [[
+                "id": "helper", "label": "Helper", "isDefault": false, "selectable": true,
+                "harnesses": [
+                    ["harness": "claude", "expects": "subscription", "login": "not_own_login", "source": "apiKeyHelper", "checkedAt": "2026-01-01T00:06:00.000Z"],
+                ],
+            ]],
+        ])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: helperReply))),
+                      from: Self.studio, generation: generation)
         #expect(!draft.canCreate)
 
         // Unknown and built-in default keep Create enabled.
@@ -267,8 +317,8 @@ struct ProfilePickerWarningTests {
             defer { surface.close() }
             try await surface.settle()
             try ProfilePictures.write(surface, name: "picker-warning-phone-\(look.rawValue)")
-            #expect(surface.shows("Not signed in. Sign in on the machine, then check again."))
-            #expect(surface.shows("Command, remi profile login 'work' --harness 'codex'"))
+            #expect(surface.shows("Not signed in when last checked. Check again or try creating."))
+            #expect(surface.shows("remi profile login 'work' --harness 'codex'"))
             #expect(surface.element("Check") != nil)
         }
     }

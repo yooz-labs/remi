@@ -26,6 +26,16 @@ public struct ProfileStatusCache: Sendable {
     public let directory: URL
     var temporaryURL: URL { directory.appendingPathComponent("profile-status.json.tmp") }
     var fileURL: URL { directory.appendingPathComponent("profile-status.json") }
+    var applyFileProtection: @Sendable (URL) throws -> Void = { url in
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete],
+                                              ofItemAtPath: url.path)
+    }
+    var excludeFromBackup: @Sendable (URL) throws -> Void = { url in
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try mutable.setResourceValues(values)
+    }
 
     public init(directory: URL) {
         self.directory = directory
@@ -75,10 +85,7 @@ public struct ProfileStatusCache: Sendable {
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
-            var dir = directory
-            var dirValues = URLResourceValues()
-            dirValues.isExcludedFromBackup = true
-            try? dir.setResourceValues(dirValues)
+            try excludeFromBackup(directory)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             try writeTemporaryFile(encoder.encode(File(version: Self.version, machines: sanitized)))
@@ -99,14 +106,8 @@ public struct ProfileStatusCache: Sendable {
         let descriptor = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete],
-                                              ofItemAtPath: temporaryURL.path)
-        #endif
-        var url = temporaryURL
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
+        try applyFileProtection(temporaryURL)
+        try excludeFromBackup(temporaryURL)
         try handle.write(contentsOf: data)
         try handle.close()
     }

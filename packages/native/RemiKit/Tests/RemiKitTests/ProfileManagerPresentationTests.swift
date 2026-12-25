@@ -238,7 +238,7 @@ struct ProfileManagerPresentationTests {
 
         let earlier = RemiProfileGuideModel.found(
             valid, kind: .signIn(id: "work", label: "Work"), newLabel: "", machineName: "Studio",
-            isCurrent: true, isEarlierResult: true, now: Self.now
+            fromFreshCheck: true, isEarlierResult: true, now: Self.now
         )
         if case .partly(let text) = earlier {
             #expect(text.contains("2 minutes ago"))
@@ -246,17 +246,91 @@ struct ProfileManagerPresentationTests {
             Issue.record("Earlier result must report age instead of fresh ready")
         }
 
-        let stale = RemiProfileGuideModel.found(
-            valid, kind: .signIn(id: "work", label: "Work"), newLabel: "", machineName: "Studio",
-            isCurrent: false, isEarlierResult: false, now: Self.now
+        let fromList = RemiProfileGuideModel.found(
+            valid, kind: .add, newLabel: "", machineName: "Studio",
+            fromFreshCheck: false, isEarlierResult: false, now: Self.now
         )
-        if case .ready = stale { Issue.record("Non-current result must not be ready") }
+        if case .ready = fromList { Issue.record("A list must never report ready") }
 
         let fresh = RemiProfileGuideModel.found(
             valid, kind: .signIn(id: "work", label: "Work"), newLabel: "", machineName: "Studio",
-            isCurrent: true, isEarlierResult: false, now: Self.now
+            fromFreshCheck: true, isEarlierResult: false, now: Self.now
         )
         #expect(fresh == .ready("Work is ready on Studio."))
+    }
+
+    @Test @MainActor func signInCommandRefreshesWhenAgentNeedingActionChanges() throws {
+        // Round 2 decision 7: sign-in commands belong to the agent that needs action right now.
+        let studio = MachineEndpoint(host: "192.0.2.40", port: 28100)
+        let store = MachineStore(endpoints: [studio], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        var sentFrames: [[String: Any]] = []
+        store.profileFrameSender = { data in
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { sentFrames.append(object) }
+            return .handedOff
+        }
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+        let generation = try #require(store.connectionGenerations[studio])
+        let key = Data(repeating: 7, count: 32)
+        store.ownedObserveParentHello(studio, key: key)
+        let helloData = try FixtureConformanceTests.edited("hello_ack_profile", [
+            "profile": nil, "sessionId": nil,
+            "capabilities": ["session_profiles", "profile_status"],
+            "harnesses": ["claude", "codex"],
+            "machine": ["id": try MachineIdentityVerifier.machineID(forPublicKey: key), "name": "Studio",
+                        "platform": "darwin", "remiVersion": "0.9.8", "harnesses": ["claude", "codex"], "capabilities": []],
+        ])
+        store.receive(.hello(try JSONDecoder().decode(HelloAckMessage.self, from: helloData), authorityPublicKey: key),
+                      from: studio, generation: generation)
+        let machineID = store.machines[0].id
+        let manager = RemiProfileManagerModel(store: store, machineID: machineID)
+        manager.load()
+
+        let listReq = try #require(sentFrames.first { $0["type"] as? String == "profile_status_request" }?["id"] as? String)
+        let initialRow: [[String: Any]] = [[
+            "id": "work", "label": "Work", "isDefault": false, "selectable": true,
+            "harnesses": [
+                ["harness": "claude", "expects": "subscription", "login": "signed_out", "checkedAt": "2026-01-01T00:00:00.000Z"],
+                ["harness": "codex", "expects": "subscription", "login": "signed_in", "checkedAt": "2026-01-01T00:00:00.000Z"],
+            ],
+        ]]
+        let initialList = try FixtureConformanceTests.edited("profile_status_response", ["requestId": listReq, "profiles": initialRow])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: initialList))),
+                      from: studio, generation: generation)
+
+        manager.openDetail(for: "work")
+        let firstLoginReq = try #require(sentFrames.last { $0["type"] as? String == "profile_guide_request" && $0["action"] as? String == "login" }?["id"] as? String)
+        let dualSteps: [[String: Any]] = [
+            ["text": "Sign in to Claude Code.", "command": "remi profile login 'work' --harness 'claude'"],
+            ["text": "Sign in to Codex.", "command": "remi profile login 'work' --harness 'codex'"],
+        ]
+        let firstLoginReply = try FixtureConformanceTests.edited("profile_guide_response", ["requestId": firstLoginReq, "steps": dualSteps])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_guide_response", from: firstLoginReply))),
+                      from: studio, generation: generation)
+        #expect(manager.loginGuidesByProfile["work"]?.compactMap(\.copyText) == ["remi profile login 'work' --harness 'claude'"])
+
+        // Now Claude signs in and Codex signs out; Check must replace Claude's command with Codex's.
+        manager.check(profileID: "work")
+        let checkID = try #require(sentFrames.last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
+        let swappedRow: [[String: Any]] = [[
+            "id": "work", "label": "Work", "isDefault": false, "selectable": true,
+            "harnesses": [
+                ["harness": "claude", "expects": "subscription", "login": "signed_in", "checkedAt": "2026-01-01T00:02:00.000Z"],
+                ["harness": "codex", "expects": "subscription", "login": "signed_out", "checkedAt": "2026-01-01T00:02:00.000Z"],
+            ],
+        ]]
+        let swappedReply = try FixtureConformanceTests.edited("profile_status_response", ["requestId": checkID, "profiles": swappedRow])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: swappedReply))),
+                      from: studio, generation: generation)
+        #expect(manager.loginGuidesByProfile["work"] == nil, "Stale Claude command clears at once")
+
+        let secondLoginReq = try #require(sentFrames.last { $0["type"] as? String == "profile_guide_request" && $0["action"] as? String == "login" }?["id"] as? String)
+        #expect(secondLoginReq != firstLoginReq)
+        let secondLoginReply = try FixtureConformanceTests.edited("profile_guide_response", ["requestId": secondLoginReq, "steps": dualSteps])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_guide_response", from: secondLoginReply))),
+                      from: studio, generation: generation)
+        #expect(manager.loginGuidesByProfile["work"]?.compactMap(\.copyText) == ["remi profile login 'work' --harness 'codex'"])
     }
 
     @Test func invisibleFormatAndControlScalarsSuppressCopy() {

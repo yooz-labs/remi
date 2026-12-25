@@ -312,18 +312,19 @@ extension NewSessionDraft {
     }
 
     /// A `signed_out` or `not_own_login` on the selected profile and harness, when the machine
-    /// supports `profile_status`. Only a current result (`blocksCreate == true`) disables Create;
-    /// old, failed, or unknown results leave Create enabled so the hub decides (ADR 0051 A5, #1789).
+    /// supports `profile_status`. Only a fresh Check sent on this connection (`isProfileCheckFresh`,
+    /// not an earlier result and never a list) disables Create; opening the sheet shows the note and
+    /// offers Check while keeping Create enabled so the hub decides (ADR 0051 A5, #1789).
     public var profileSignInIssue: NewSessionProfileSignInIssue? {
         guard let store, store.profileStatusSupport(machineID: machineID).route != nil,
               let profile = selectedProfile, profile.id != AccountProfileID.builtInDefault,
               let entry = store.lastKnownProfileStatus(machineID: machineID)?.profiles.first(where: { $0.id == profile.id }),
               let target = entry.harnesses.first(where: { WireGuards.same($0.harness, harness) })
         else { return nil }
-        let isCurrent = store.isProfileStatusCurrent(machineID: machineID, profileID: profile.id)
+        let isFreshCheck = store.isProfileCheckFresh(machineID: machineID, profileID: profile.id)
         switch target.signIn {
-        case .signedOut: return NewSessionProfileSignInIssue(kind: .signedOut, isCurrent: isCurrent, checkedDate: target.checkedDate)
-        case .notOwnLogin(let source): return NewSessionProfileSignInIssue(kind: .notOwnLogin(source), isCurrent: isCurrent, checkedDate: target.checkedDate)
+        case .signedOut: return NewSessionProfileSignInIssue(kind: .signedOut, isCurrent: isFreshCheck, checkedDate: target.checkedDate)
+        case .notOwnLogin(let source): return NewSessionProfileSignInIssue(kind: .notOwnLogin(source), isCurrent: isFreshCheck, checkedDate: target.checkedDate)
         case .signedIn, .unknown: return nil
         }
     }
