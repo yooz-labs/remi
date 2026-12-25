@@ -186,7 +186,7 @@ export function placeChatMedia(
       continue;
     }
 
-    // 6. After a complete load without that entry: fall back under the latest entry before it in
+    // 7. After a complete load without that entry: fall back under the latest entry before it in
     // time ONLY when that entry belongs to the same conversation; otherwise do not show.
     if (!currentConversationId || grouped.length === 0) {
       continue;

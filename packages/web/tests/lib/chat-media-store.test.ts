@@ -142,6 +142,62 @@ function makeRig(
 }
 
 describe('ChatMediaStore', () => {
+  test('a closed gap leaves the images older than the first one reachable', () => {
+    const { store, client, sent } = makeRig();
+    const loadId = generateId();
+    client.noteTranscriptLoad(SESSION, loadId);
+    const apply = (kind: 'load' | 'live' | 'list', refs: string[], more: boolean) =>
+      client.receive({
+        type: 'chat_media_items',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId: SESSION,
+        requestId: kind === 'live' ? null : kind === 'load' ? loadId : (sent.at(-1)?.id ?? ''),
+        items: refs.map((ref) => item(ref)),
+        final: true,
+        more,
+      });
+    apply('load', ['r10', 'r11'], true);
+    apply('live', ['r20', 'r21'], true);
+    expect(store.loadOlder(SESSION)).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ type: 'chat_media_list_request', before: 'r20' });
+    apply('list', ['r12', 'r13'], true);
+    expect(store.loadOlder(SESSION)).toBe(true);
+    // Nothing new: the gap is closed, and the beginning is still open.
+    apply('list', ['r10', 'r11'], true);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(true);
+    expect(store.loadOlder(SESSION)).toBe(true);
+    expect(store.snapshot.get(SESSION)?.items.map(({ ref }) => ref)).toEqual([
+      'r10', 'r11', 'r12', 'r13', 'r20', 'r21',
+    ]);
+    apply('list', ['r8', 'r9'], false);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(false);
+    expect(store.snapshot.get(SESSION)?.items[0]?.ref).toBe('r8');
+  });
+
+  test('a tile that stays mounted while its session changes the connection still loads', () => {
+    const { store } = makeRig();
+    const load = (connection: ConnectionId) =>
+      store.applyItems(connection, SESSION, {
+        kind: 'load', requestId: generateId(), items: [item('a')], final: true, more: false,
+      });
+    load(CONN);
+    let told = 0;
+    store.subscribeItem(SESSION, 'a', () => told++);
+    store.setVisible(SESSION, 'a', true);
+    const other = 'other-connection' as ConnectionId;
+    const asked: string[] = [];
+    store.attachClient(other, {
+      requestFetch: (_session: string, ref: string) => asked.push(ref) > 0,
+      cancelSession: () => {},
+    } as unknown as ChatMediaClient);
+    load(other);
+    expect(asked).toEqual(['a']);
+    told = 0;
+    store.applyFetchStatus(other, SESSION, 'a', 'loading');
+    expect(told).toBe(1);
+  });
+
   test('pages a mid-history gap across three multi-frame pages with more to the end, and stops when a page adds nothing new', () => {
     const { store, client, sent } = makeRig();
     const sendListFrames = (

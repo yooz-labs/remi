@@ -111,6 +111,7 @@ interface SessionState {
   /** Refs in history order (oldest first, newest last). */
   order: string[];
   readonly entries: Map<string, Entry>;
+  /** There are older images than the first one in `order`. A gap in the middle is `olderBefore`. */
   hasMore: boolean;
   loadingMore: boolean;
   moreError: boolean;
@@ -277,11 +278,12 @@ export class ChatMediaStore {
         const entry = session.entries.get(ref);
         if (entry) items.push(entry.view);
       }
-      if (items.length > 0 || session.hasMore || session.loadingMore) {
+      const hasMore = session.hasMore || session.olderBefore !== null;
+      if (items.length > 0 || hasMore || session.loadingMore) {
         map.set(session.sessionId, {
           sessionId: session.sessionId,
           items,
-          hasMore: session.hasMore,
+          hasMore,
           loadingMore: session.loadingMore,
           moreError: session.moreError,
           ...(session.requireVisibleEntry ? { requireVisibleEntry: true } : {}),
@@ -331,9 +333,10 @@ export class ChatMediaStore {
 
       if (update.final) {
         if (update.more) {
-          session.hasMore = true;
           if (session.liveBatch.baseLength > 0 && session.liveBatch.refs[0]) {
             session.olderBefore = session.liveBatch.refs[0];
+          } else {
+            session.hasMore = true;
           }
         }
         session.liveBatch = null;
@@ -351,15 +354,10 @@ export class ChatMediaStore {
         session.activeList = null;
         session.loadingMore = false;
         session.moreError = false;
-        if (!update.more || (list !== null && list.added === 0)) {
-          session.olderBefore = null;
-          session.hasMore = false;
-        } else {
-          session.hasMore = true;
-          if (list?.isGap && list.oldestAdded) {
-            session.olderBefore = list.oldestAdded;
-          }
-        }
+        // A page that brings nothing new reached what is already here, or the beginning.
+        const goesOn = update.more && list?.added !== 0;
+        if (list?.isGap) session.olderBefore = goesOn ? list.oldestAdded : null;
+        else session.hasMore = goesOn;
         if (session.loadSettled) {
           this.settleAllEntries(session);
         }
@@ -424,11 +422,11 @@ export class ChatMediaStore {
     if (!session || session.connectionId !== connectionId) return;
     session.loadingMore = state.loading;
     session.moreError = state.error === true;
-    if (!state.loading) session.activeList = null;
     if (state.gone) {
-      session.hasMore = false;
+      if (session.olderBefore === null) session.hasMore = false;
       session.olderBefore = null;
     }
+    if (!state.loading) session.activeList = null;
     this.changed();
   }
 
@@ -586,7 +584,8 @@ export class ChatMediaStore {
   /** Ask for one page of older images before the oldest currently announced item (or retry refused load). */
   loadOlder(sessionId: string): boolean {
     const session = this.sessions.get(sessionId);
-    if (!session || !session.hasMore || session.loadingMore) return false;
+    if (!session || session.loadingMore) return false;
+    if (!session.hasMore && session.olderBefore === null) return false;
     const before = session.olderBefore ?? session.order[0];
     if (!before) {
       if (this.onRetryLoad) {
@@ -746,7 +745,12 @@ export class ChatMediaStore {
 
   private ensureSession(connectionId: ConnectionId, sessionId: string): SessionState {
     let session = this.sessions.get(sessionId);
+    // Tiles that stay mounted while the session moves to another connection report themselves once.
+    let visible: ReadonlySet<string> = new Set();
+    let openRef: string | null = null;
     if (session && session.connectionId !== connectionId) {
+      visible = new Set(session.visible);
+      openRef = session.openRef;
       this.dropSession(session);
       session = undefined;
     }
@@ -766,8 +770,8 @@ export class ChatMediaStore {
         transcriptDoneLoadId: null,
         mediaFinalLoadId: null,
         requireVisibleEntry: false,
-        visible: new Set(),
-        openRef: null,
+        visible: new Set(visible),
+        openRef,
         connectionEpoch: 1,
         openAutoFetchedEpoch: 0,
         leaveTimers: new Map(),
@@ -797,7 +801,6 @@ export class ChatMediaStore {
     for (const [ref, entry] of session.entries) {
       entry.decodeToken++;
       this.revokeEntry(session.sessionId, ref, entry);
-      this.itemListeners.delete(entryKey(session.sessionId, ref));
     }
     session.entries.clear();
     session.order = [];
