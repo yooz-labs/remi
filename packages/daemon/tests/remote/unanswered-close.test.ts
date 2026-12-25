@@ -70,8 +70,8 @@ async function open(url: string): Promise<WebSocket> {
   return ws;
 }
 
-async function until(done: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + 5000;
+async function until(done: () => boolean, what: string, ms = 5000): Promise<void> {
+  const deadline = Date.now() + ms;
   while (!done()) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await Bun.sleep(5);
@@ -162,8 +162,10 @@ async function silentChild() {
 test('a child that never answers is dropped with its deadline, not when its Close times out', async () => {
   const child = await silentChild();
   try {
-    await expect(child.proxy.list('silent-child', false)).rejects.toThrow('CHILD_UNVERIFIED');
-    await until(() => child.failures.length > 0, 'the child to be dropped');
+    // The list gives up after its own 5 s, the connection to the child after 10 s.
+    await expect(child.proxy.list('silent-child', false)).rejects.toThrow('CHILD_LIST_UNCERTAIN');
+    expect(child.failures).toEqual([]);
+    await until(() => child.failures.length > 0, 'the child to be dropped', 8000);
     expect(child.failures).toEqual(['silent-child']);
     await until(child.peer.ended, 'the connection to end');
   } finally {
