@@ -1,13 +1,25 @@
 /**
  * End-to-end web chat history images (ADR 0054) against the production daemon, HubRelay, and
  * source Cloudflare Worker. Uses the real web hooks (`startAppClient`), real WebSocketClient,
- * real RelayMachineChannel, real ChatMediaClient, and real ChatMediaStore.
+ * real RelayMachineChannel, real ChatMediaClient, real ChatMediaStore, and real QuestionCard.
+ *
+ * Note on pixel decoding (Decision 10): happy-dom/Bun has no native `createImageBitmap`, so this
+ * suite installs the `installImagePlatform` stand-in; the exact same `ChatMediaClient` +
+ * `ChatMediaStore` valid PNG/JPEG, corrupt-pixel rejection, and 10 MiB async decode/hash paths are
+ * verified with Chromium's native `createImageBitmap` and `crypto.subtle.digest` in
+ * `packages/web/tests/browser/chat-media-browser.test.ts`.
  */
 import { afterEach, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
-import { availableParallelism, loadavg } from 'node:os';
-import { type UUID, createSessionRotated, relayV2 } from '@remi/shared';
+import {
+  type UUID,
+  createSessionRotated,
+  encodeChatMediaFrame,
+  generateId,
+  now,
+  relayV2,
+} from '@remi/shared';
 import { DAEMON_CAPABILITIES } from '../../packages/daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../packages/daemon/src/remote/hub-relay.ts';
 import {
@@ -18,7 +30,7 @@ import {
   png,
   pngOf,
 } from '../../packages/daemon/tests/helpers/chat-media-history.ts';
-import { newDevice } from '../../packages/daemon/tests/helpers/composer-client.ts';
+import { connectRelay, newDevice } from '../../packages/daemon/tests/helpers/composer-client.ts';
 import {
   type ComposerChild,
   type ComposerFixture,
@@ -26,7 +38,7 @@ import {
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
 import { placeChatMedia } from '../../packages/web/src/components/chat/chat-media-placement';
-import { startAppClient } from '../../packages/web/tests/helpers/app-client';
+import { mountQuestionNoButton, startAppClient } from '../../packages/web/tests/helpers/app-client';
 import {
   bytesAt,
   installImagePlatform,
@@ -40,7 +52,6 @@ afterEach(async () => {
 }, TIMEOUT);
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('base64url');
-const isLoaded = () => (loadavg()[0] ?? 0) > availableParallelism();
 
 const pinOf = (fixture: ComposerFixture) => ({
   relayUrl: fixture.worker?.wsUrl ?? '',
@@ -48,6 +59,19 @@ const pinOf = (fixture: ComposerFixture) => ({
     new Uint8Array(Buffer.from(fixture.identity.publicKeyRaw, 'base64')),
   ),
 });
+
+/**
+ * Reproduces a real pre-I2a hub (ADR 0054 compatibility table): does not advertise `chat_media`,
+ * and any unknown `chat_media_*` frame throws `RELAY_INVALID_MESSAGE`, closing the relay channel.
+ */
+class OlderHubRelay extends HubRelay {
+  constructor(...args: ConstructorParameters<typeof HubRelay>) {
+    super(...args);
+    Reflect.set(this, 'routeMedia', () => {
+      throw new Error('RELAY_INVALID_MESSAGE');
+    });
+  }
+}
 
 async function writeHistory(child: ComposerChild, history: History) {
   if (!child.transcript) throw new Error('No transcript');
@@ -76,12 +100,12 @@ async function startStack(
   });
   cleanups.push(fixture.stop);
   const child = fixture.child('claude');
-  await writeHistory(child, history);
+  if (history.entries.length > 0) await writeHistory(child, history);
 
   const openApp = async () => {
     const app = await startAppClient(device, false);
     cleanups.push(app.stop);
-    const platform = installImagePlatform(document);
+    const platform = installImagePlatform({});
     cleanups.push(() => {
       expect(platform.bitmaps.closed).toBe(platform.bitmaps.opened);
       platform.restore();
@@ -116,25 +140,28 @@ for (const mode of ['direct', 'relay'] as const) {
       const { child, openApp } = await startStack(mode, history);
       const { app, platform } = await openApp();
 
-      // Wait for all 4 announced images
       const sessionMedia = () => app.now().manager.chatMedia.get(child.sessionId);
+      const itemOf = (ref: string) => app.now().manager.getChatMediaItem(child.sessionId, ref);
       await app.until(
         () => (sessionMedia()?.items.length ?? 0) === 4,
         '4 announced images',
         15_000,
       );
 
-      // Mark visible as the chat list does -> client fetches and verifies all 4
       for (const view of sessionMedia()?.items ?? []) {
         app.now().manager.setChatMediaVisible(child.sessionId, view.ref, true);
       }
       await app.until(
-        () => sessionMedia()?.items.every((v) => v.phase === 'ready' && v.url !== null),
+        () =>
+          (sessionMedia()?.items ?? []).every((v) => {
+            const live = itemOf(v.ref);
+            return live?.phase === 'ready' && live.url !== null;
+          }),
         'all 4 images ready',
         20_000,
       );
 
-      const views = sessionMedia()?.items ?? [];
+      const views = (sessionMedia()?.items ?? []).map((v) => itemOf(v.ref) ?? v);
       expect(views.map((v) => [v.item.origin, v.mediaType])).toEqual([
         ['person', 'image/png'],
         ['tool', 'image/png'],
@@ -155,7 +182,14 @@ for (const mode of ['direct', 'relay'] as const) {
           .now()
           .session.messages.filter((m) => m.sessionId === child.sessionId)
           .map((message) => ({ type: 'message' as const, message })),
-        sessionMedia(),
+        {
+          sessionId: child.sessionId,
+          items: views,
+          hasMore: false,
+          loadingMore: false,
+          moreError: false,
+        },
+        child.binding().harnessSessionId,
       );
       const firstUuid = userRows[0]?.entryUuid;
       const secondUuid = userRows[1]?.entryUuid;
@@ -183,13 +217,8 @@ for (const mode of ['direct', 'relay'] as const) {
       const liveRef = sessionMedia()?.items[4]?.ref;
       if (!liveRef) throw new Error('Expected live ref');
       app.now().manager.setChatMediaVisible(child.sessionId, liveRef, true);
-      await app.until(
-        () => sessionMedia()?.items.find((v) => v.ref === liveRef)?.phase === 'ready',
-        'live image fetched',
-        15_000,
-      );
-      const liveView = sessionMedia()?.items.find((v) => v.ref === liveRef);
-      expect(digest(await bytesAt(liveView?.url))).toBe(digest(livePng));
+      await app.until(() => itemOf(liveRef)?.phase === 'ready', 'live image fetched', 15_000);
+      expect(digest(await bytesAt(itemOf(liveRef)?.url))).toBe(digest(livePng));
 
       // Removing session revokes all object URLs
       app.now().manager.forgetChatMediaSession(child.sessionId);
@@ -198,6 +227,8 @@ for (const mode of ['direct', 'relay'] as const) {
       // Fresh client (reload): person's own images appear again without local SentImages
       const reloaded = await openApp();
       const reloadedMedia = () => reloaded.app.now().manager.chatMedia.get(child.sessionId);
+      const reloadedItem = (ref: string) =>
+        reloaded.app.now().manager.getChatMediaItem(child.sessionId, ref);
       await reloaded.app.until(
         () => (reloadedMedia()?.items.length ?? 0) === 5,
         'reloaded client sees all 5 items',
@@ -209,16 +240,16 @@ for (const mode of ['direct', 'relay'] as const) {
         reloaded.app.now().manager.setChatMediaVisible(child.sessionId, view.ref, true);
       }
       await reloaded.app.until(
-        () =>
-          personItems.every(
-            (p) => reloadedMedia()?.items.find((v) => v.ref === p.ref)?.phase === 'ready',
-          ),
+        () => personItems.every((p) => reloadedItem(p.ref)?.phase === 'ready'),
         'reloaded person images ready',
         15_000,
       );
-      const readyPerson = (reloadedMedia()?.items ?? []).filter((v) => v.item.origin === 'person');
-      expect(digest(await bytesAt(readyPerson[0]?.url))).toBe(digest(ownA));
-      expect(digest(await bytesAt(readyPerson[1]?.url))).toBe(digest(ownB));
+      expect(digest(await bytesAt(reloadedItem(personItems[0]?.ref ?? '')?.url))).toBe(
+        digest(ownA),
+      );
+      expect(digest(await bytesAt(reloadedItem(personItems[1]?.ref ?? '')?.url))).toBe(
+        digest(ownB),
+      );
       reloaded.app.now().manager.forgetChatMediaSession(child.sessionId);
       expect(reloaded.platform.urls.size).toBe(0);
     },
@@ -227,19 +258,48 @@ for (const mode of ['direct', 'relay'] as const) {
 }
 
 test(
-  'a "No" during a 10 MiB image load over the relay arrives within a second',
+  'clicking "No" on QuestionCard during a 10 MiB relay load puts "No" on the wire ahead of the next read',
   async () => {
-    const busy = [isLoaded()];
     const bigBytes = 10 * 1024 * 1024 - 4096;
     const bigPng = png(100, 100, bigBytes);
     const history = new History();
     history.says('before');
     history.step([pngOf(bigPng)]);
 
-    const { child, openApp } = await startStack('relay', history);
+    const { fixture, child, openApp } = await startStack('relay', history);
     const { app } = await openApp();
 
+    // Observe every decrypted client-to-host application frame arriving at the real HubRelay in wire order.
+    const hubWire: Array<{ type: string; seq?: number; questionId?: string }> = [];
+    const relay = fixture.relay as HubRelay;
+    const origReceive = Reflect.get(relay, 'receiveApplication') as (
+      peer: unknown,
+      bytes: Uint8Array,
+    ) => void;
+    Reflect.set(
+      relay,
+      'receiveApplication',
+      function (this: HubRelay, peer: unknown, bytes: Uint8Array) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+            type?: string;
+            seq?: number;
+            questionId?: string;
+          };
+          if (parsed.type) {
+            hubWire.push({
+              type: parsed.type,
+              ...(parsed.seq !== undefined && { seq: parsed.seq }),
+              ...(parsed.questionId !== undefined && { questionId: parsed.questionId }),
+            });
+          }
+        } catch {}
+        return origReceive.call(this, peer, bytes);
+      },
+    );
+
     const sessionMedia = () => app.now().manager.chatMedia.get(child.sessionId);
+    const itemOf = (ref: string) => app.now().manager.getChatMediaItem(child.sessionId, ref);
     await app.until(
       () => (sessionMedia()?.items.length ?? 0) === 1,
       '10 MiB image announced',
@@ -248,7 +308,7 @@ test(
     const bigRef = sessionMedia()?.items[0]?.ref;
     if (!bigRef) throw new Error('Expected 10 MiB ref');
 
-    // Hold a permission question before or while transferring
+    // Hold a real permission question and render the real QuestionCard.
     await child.command('hold');
     await app.until(
       () => [...app.now().session.questions.values()].some((q) => q.sessionId === child.sessionId),
@@ -259,21 +319,22 @@ test(
       (q) => q.sessionId === child.sessionId,
     );
     if (!question) throw new Error('Expected permission question');
+    const card = await mountQuestionNoButton(question, (ans) =>
+      app.now().chat.handleAnswer(question, ans),
+    );
+    cleanups.push(card.unmount);
 
-    // Start the 10 MiB transfer
+    // Start the real 10 MiB transfer and wait until chunk reads are actively streaming on the wire.
     app.now().manager.setChatMediaVisible(child.sessionId, bigRef, true);
     await app.until(
-      () => sessionMedia()?.items[0]?.phase === 'loading',
-      'transfer started',
-      10_000,
+      () => hubWire.filter((f) => f.type === 'chat_media_fetch_read').length >= 3,
+      '10 MiB chunk reads streaming on the wire',
+      15_000,
     );
-    // Let a few chunks start moving
-    await Bun.sleep(40);
-    expect(sessionMedia()?.items[0]?.phase).toBe('loading');
+    const readsAtClick = hubWire.filter((f) => f.type === 'chat_media_fetch_read').length;
 
-    // Person clicks "No" while the 10 MiB transfer is in flight
-    const started = performance.now();
-    app.now().chat.handleAnswer(question, '2');
+    // Click the real "No" button on QuestionCard while chunks are actively flowing.
+    card.clickNo();
     await app.until(
       () => {
         const q = [...app.now().session.questions.values()].find((each) => each.id === question.id);
@@ -282,25 +343,31 @@ test(
       'No answer delivered over relay',
       15_000,
     );
-    const answerMs = performance.now() - started;
-    busy.push(isLoaded());
-    console.log(
-      `[chat-media-web] No answer during 10 MiB relay load: ${answerMs.toFixed(0)} ms, load ${loadavg()[0]?.toFixed(1)} on ${availableParallelism()} cores`,
-    );
-    // Transfer still finishes completely with exact verified bytes after the answer
-    await app.until(
-      () => sessionMedia()?.items[0]?.phase === 'ready',
-      '10 MiB transfer finished',
-      45_000,
-    );
-    expect(digest(await bytesAt(sessionMedia()?.items[0]?.url))).toBe(digest(bigPng));
-    if (!busy.includes(true)) expect(answerMs).toBeLessThan(1000);
+
+    // Transfer resumes and finishes completely with verified SHA-256 after the answer.
+    await app.until(() => itemOf(bigRef)?.phase === 'ready', '10 MiB transfer finished', 45_000);
+    expect(digest(await bytesAt(itemOf(bigRef)?.url))).toBe(digest(bigPng));
+
+    // Prove wire order (no wall-clock measurement, no load skip):
+    // "answer" arrived on the real HubRelay wire before the next chat_media_fetch_read!
+    const answerIdx = hubWire.findIndex((f) => f.type === 'answer' && f.questionId === question.id);
+    expect(answerIdx).toBeGreaterThan(0);
+    const readsBeforeAnswer = hubWire
+      .slice(0, answerIdx)
+      .filter((f) => f.type === 'chat_media_fetch_read').length;
+    const readsAfterAnswer = hubWire
+      .slice(answerIdx + 1)
+      .filter((f) => f.type === 'chat_media_fetch_read').length;
+    // At most 1 already-sent read could have been in transit at the instant of the click;
+    // the remaining ~315 reads waited behind the "No" answer on the wire!
+    expect(readsBeforeAnswer).toBeLessThanOrEqual(readsAtClick + 1);
+    expect(readsAfterAnswer).toBeGreaterThan(250);
   },
   TIMEOUT,
 );
 
 test(
-  'multi-frame load and Show older images paginate cleanly over the relay with ping pacing',
+  'multi-frame load, 65-image live burst, and Show older images paginate in history order over the relay',
   async () => {
     const history = new History();
     // 70 images -> load brings newest 64 across 2+ frames with more=true; Show older brings remaining 6.
@@ -319,7 +386,6 @@ test(
     const oldestBefore = sessionMedia()?.items[0]?.ref;
     expect(oldestBefore).toBeTruthy();
     expect(app.now().manager.loadOlderChatMedia(child.sessionId)).toBe(true);
-    // Duplicate click while in flight asks for nothing extra
     expect(app.now().manager.loadOlderChatMedia(child.sessionId)).toBe(false);
 
     await app.until(
@@ -333,15 +399,15 @@ test(
 );
 
 test(
-  'older hub and older session: nothing is asked, channel stays open, chat works as today',
+  'older hub that closes the channel on unknown chat_media frames, and older session: nothing is asked and chat works',
   async () => {
     const history = new History();
     history.says('hello');
     history.step([pngOf(png(32, 32))]);
 
-    // Older hub (does not advertise chat_media)
+    // Real pre-I2a hub behavior: no chat_media capability, and closes channel on any chat_media_* frame.
     const oldHub = await startStack('relay', history, {
-      hub: { relay: HubRelay, capabilities: DAEMON_CAPABILITIES },
+      hub: { relay: OlderHubRelay, capabilities: DAEMON_CAPABILITIES },
     });
     const { app: appOldHub } = await oldHub.openApp();
     expect(appOldHub.now().manager.chatMedia.get(oldHub.child.sessionId)).toBeUndefined();
@@ -351,6 +417,28 @@ test(
       'chat works over older hub',
       10_000,
     );
+    expect(appOldHub.now().manager.connections[0]?.status).toBe('connected');
+
+    // Prove the older hub really DOES close the channel if an unknown chat_media_* frame is sent!
+    const probeChannel = await connectRelay(oldHub.fixture, oldHub.device, {
+      clientCapabilities: [],
+    });
+    cleanups.push(() => probeChannel.close());
+    await probeChannel.raw(
+      encodeChatMediaFrame({
+        type: 'chat_media_list_request',
+        id: generateId(),
+        timestamp: now(),
+        sessionId: oldHub.child.sessionId,
+        before: 'ref0',
+      }),
+    );
+    await appOldHub.until(
+      () => probeChannel.ended,
+      'older hub closes channel on unknown frame',
+      10_000,
+    );
+    expect(probeChannel.ended).toBe(true);
 
     // Older session (chatMedia: false) over relay
     const oldSession = await startStack('relay', history, { chatMedia: false });
@@ -378,15 +466,12 @@ test(
     const { app, platform } = await openApp();
 
     const sessionMedia = () => app.now().manager.chatMedia.get(child.sessionId);
+    const itemOf = (ref: string) => app.now().manager.getChatMediaItem(child.sessionId, ref);
     await app.until(() => (sessionMedia()?.items.length ?? 0) === 1, 'old image announced', 15_000);
     const oldRef = sessionMedia()?.items[0]?.ref;
     if (!oldRef) throw new Error('Expected old ref');
     app.now().manager.setChatMediaVisible(child.sessionId, oldRef, true);
-    await app.until(
-      () => sessionMedia()?.items[0]?.phase === 'loading',
-      'transfer started',
-      10_000,
-    );
+    await app.until(() => itemOf(oldRef)?.phase === 'loading', 'transfer started', 10_000);
 
     // Rotate the conversation on the daemon and notify attached clients
     const oldId = child.binding().harnessSessionId as UUID;

@@ -304,3 +304,165 @@ export async function startAppClient(
   };
   return client;
 }
+
+/**
+ * Mount the real QuestionCard on the existing test document and return a handle that dispatches a
+ * real React click on its "No" button through the caller's `onAnswer` handler.
+ */
+export async function mountQuestionNoButton(
+  question: import('../../src/types').UIQuestion,
+  onAnswer: (answer: string) => void,
+): Promise<{ readonly clickNo: () => void; readonly unmount: () => void }> {
+  const [{ act }, { createRoot }, { QuestionCard }] = await Promise.all([
+    import('react'),
+    import('react-dom/client'),
+    import('../../src/components/chat/QuestionCard'),
+  ]);
+  const prevAct = Object.getOwnPropertyDescriptor(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+  const prevCreate = Object.getOwnPropertyDescriptor(document, 'createElement');
+  const prevCreateNs = Object.getOwnPropertyDescriptor(document, 'createElementNS');
+  const prevCreateText = Object.getOwnPropertyDescriptor(document, 'createTextNode');
+  class NodeStub extends EventTarget {
+    readonly nodeType: number;
+    readonly nodeName: string;
+    parentNode: NodeStub | null = null;
+    readonly childNodes: NodeStub[] = [];
+    ownerDocument: unknown = document;
+    nodeValue: string | null = null;
+    constructor(nodeType: number, nodeName: string) {
+      super();
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+    }
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
+    appendChild(child: NodeStub) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child: NodeStub, ref: NodeStub | null) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (idx < 0) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child: NodeStub) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    get textContent(): string {
+      return this.nodeType === 3
+        ? (this.nodeValue ?? '')
+        : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v: string) {
+      this.childNodes.length = 0;
+      if (v) this.appendChild(new TextStub(v));
+    }
+  }
+  class TextStub extends NodeStub {
+    constructor(text: string) {
+      super(3, '#text');
+      this.nodeValue = text;
+    }
+  }
+  class ElemStub extends NodeStub {
+    readonly tagName: string;
+    readonly namespaceURI = 'http://www.w3.org/1999/xhtml';
+    readonly attrs = new Map<string, string>();
+    readonly style: Record<string, string> = {};
+    constructor(tag: string) {
+      super(1, tag.toUpperCase());
+      this.tagName = tag.toUpperCase();
+    }
+    setAttribute(k: string, v: string) {
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k: string) {
+      return this.attrs.get(k) ?? null;
+    }
+    removeAttribute(k: string) {
+      this.attrs.delete(k);
+    }
+    click() {
+      const ev = new Event('click', { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'target', { value: this, configurable: true });
+      let cur: NodeStub | null = this;
+      while (cur) {
+        cur.dispatchEvent(ev);
+        cur = cur.parentNode;
+      }
+    }
+    buttons(): ElemStub[] {
+      const out: ElemStub[] = [];
+      const walk = (n: NodeStub) => {
+        for (const c of n.childNodes) {
+          if (c instanceof ElemStub) {
+            if (c.tagName === 'BUTTON') out.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+  const withAct = (fn: () => void) => {
+    Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
+      value: true,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      act(fn);
+    } finally {
+      if (prevAct) Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', prevAct);
+      else Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+    }
+  };
+  Object.defineProperty(document, 'createElement', {
+    value: (tag: string) => new ElemStub(tag),
+    configurable: true,
+  });
+  Object.defineProperty(document, 'createElementNS', {
+    value: (_ns: string, tag: string) => new ElemStub(tag),
+    configurable: true,
+  });
+  Object.defineProperty(document, 'createTextNode', {
+    value: (t: string) => new TextStub(t),
+    configurable: true,
+  });
+  const host = new ElemStub('div');
+  const root = createRoot(host as unknown as Element);
+  withAct(() => {
+    root.render(<QuestionCard question={question} onAnswer={onAnswer} />);
+  });
+  const noBtn = host.buttons().find((b) => b.textContent.includes('No'));
+  if (!noBtn) throw new Error('Expected QuestionCard to render a No button');
+  return {
+    clickNo: () => {
+      withAct(() => {
+        noBtn.click();
+      });
+    },
+    unmount: () => {
+      withAct(() => root.unmount());
+      if (prevCreate) Object.defineProperty(document, 'createElement', prevCreate);
+      else Reflect.deleteProperty(document, 'createElement');
+      if (prevCreateNs) Object.defineProperty(document, 'createElementNS', prevCreateNs);
+      else Reflect.deleteProperty(document, 'createElementNS');
+      if (prevCreateText) Object.defineProperty(document, 'createTextNode', prevCreateText);
+      else Reflect.deleteProperty(document, 'createTextNode');
+    },
+  };
+}
