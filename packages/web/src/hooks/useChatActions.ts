@@ -175,6 +175,9 @@ export function useChatActions({
     | 'routeComposerImages'
     | 'composerImages'
     | 'forgetSentImages'
+    | 'enterChatMediaSession'
+    | 'leaveChatMediaSession'
+    | 'forgetChatMediaSession'
   >;
   session: Pick<
     ReturnType<typeof useSessionState>,
@@ -220,6 +223,9 @@ export function useChatActions({
     routeComposerImages,
     composerImages,
     forgetSentImages,
+    enterChatMediaSession,
+    leaveChatMediaSession,
+    forgetChatMediaSession,
   } = manager;
   const {
     messages,
@@ -260,9 +266,19 @@ export function useChatActions({
       (previous.connectionId !== next?.connectionId || previous.sessionId !== next?.sessionId)
     ) {
       void cancelImageUpload(previous.connectionId, previous.sessionId).catch(() => {});
+      leaveChatMediaSession(previous.sessionId);
+    }
+    if (next && previous?.sessionId !== next.sessionId) {
+      enterChatMediaSession(next.sessionId);
     }
     previousImageAttachmentRef.current = next;
-  }, [selectedImageConnectionId, selectedImageSessionId, cancelImageUpload]);
+  }, [
+    selectedImageConnectionId,
+    selectedImageSessionId,
+    cancelImageUpload,
+    enterChatMediaSession,
+    leaveChatMediaSession,
+  ]);
   useEffect(() => {
     if (selectedImageConnectionId && selectedImageSessionId)
       routeComposerImages(selectedImageConnectionId, selectedImageSessionId);
@@ -317,9 +333,13 @@ export function useChatActions({
   const sessionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const here = new Set<string>(sessions.map(({ id }) => id));
-    for (const id of sessionIdsRef.current) if (!here.has(id)) forgetSentImages({ sessionId: id });
+    for (const id of sessionIdsRef.current)
+      if (!here.has(id)) {
+        forgetSentImages({ sessionId: id });
+        forgetChatMediaSession(id);
+      }
     sessionIdsRef.current = here;
-  }, [sessions, forgetSentImages]);
+  }, [sessions, forgetSentImages, forgetChatMediaSession]);
   const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
   // All pending prompts for the active session (main + any subagents), oldest
   // first; rendered as a stack of cards (#437).

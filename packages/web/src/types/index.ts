@@ -209,6 +209,8 @@ export interface UIMessage {
   readonly tool?: string;
   /** Transcript entry UUID for deduplication */
   readonly entryUuid?: string;
+  /** Conversation binding (`harnessSessionId` / `claudeSessionId`) when this transcript row arrived. */
+  readonly conversationId?: string;
   /** Source that produced this message (pty stream or transcript file) */
   readonly source?: MessageSource;
   /** Whether this message is currently being streamed */

@@ -149,6 +149,7 @@ Codex and OpenCode follow without a change to the contract or to a client.
 ## Consequences
 
 - A session process holds up to 64 MiB of images while clients fetch.
+- The web client keeps images in memory only, with separate pools and no waiting for memory: up to 64 MB of finished history image files in `ChatMediaStore` (evicting least recently seen ones that are neither on screen nor open in the dialog; if all held images are on screen or open, they stay and the screen bounds it), up to 64 MB of the person's own staged/sent previews in `SentImages` (neither pool evicts the other), plus running transfers bounded by concurrency (at most one on a relay channel, two direct, up to 10 MiB each). What the browser keeps while decoding or displaying an image is not counted.
 - A Claude session keeps two small indexes, one of its live history and one of the last load.
 - An image that the harness removed from its history is gone here too. Remi keeps no copy.
 - The type and size of an item can be wrong. The accepted values are the ones to use.
