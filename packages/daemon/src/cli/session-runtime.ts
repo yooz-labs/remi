@@ -355,6 +355,8 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               chatMode: sessionChatModeFor,
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
+                              terminalUnavailable: (sid) =>
+                                deps.terminalViewService.current?.whyUnavailable(sid),
                               subagentBoard: deps.subagentBoardFor,
                             },
                             connId,

@@ -17,6 +17,7 @@ public final class MachineStore {
         let authorityKey: Data?
         let socketEpoch: UUID?
         let isSessionlessHub: Bool
+        let terminalUnavailable: TerminalUnavailable?
         var localHubStatus: LocalHubStatus?
         /// The session this socket is attached to (M2): the ack's session when its `attachState` is
         /// `attached`, nil for a query, queued or failed attach, and cleared when the session ends.
@@ -32,17 +33,17 @@ public final class MachineStore {
     @ObservationIgnored var localConfigTimeout: Task<Void, Never>?
 
     var helloAcksByEndpoint: [MachineEndpoint: EndpointHelloRecord] = [:]
-    /// One read-only terminal view per session while its pane is open (#1639).
-    public internal(set) var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
-    /// Original N1 admission captured when a direct terminal view was opened; revalidated before every read/close.
-    @ObservationIgnored var terminalAdmissions: [MachineSessionKey: SecureDirectAdmission] = [:]
-    /// Live controller lifetime token so an old failed send cannot interrupt a reopened view (#1641).
-    @ObservationIgnored var terminalViewEpochs: [MachineSessionKey: UUID] = [:]
-    /// Outstanding `session_terminal_open` request id while the controller is `.opening` (#1641).
-    @ObservationIgnored var activeTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
-    /// An abandoned `open` request id after leaving while `.opening`, awaiting `.opened`/`.refused` (#1641).
-    @ObservationIgnored var abandonedTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
-    /// Per-session serialized pane write tasks so open/read/close never reorder across actor hops.
+    /// What Terminal shows for each session that someone looks at (T1b).
+    var terminalPanes: [MachineSessionKey: TerminalPane] = [:]
+    @ObservationIgnored var terminalWatches: [MachineSessionKey: TerminalWatch] = [:]
+    @ObservationIgnored var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
+    /// The relay channel for pictures beside a plain direct connection, by machine.
+    @ObservationIgnored var terminalLinks: [String: TerminalRelayLink] = [:]
+    @ObservationIgnored var terminalCloseTask: Task<Void, Never>?
+    @ObservationIgnored var terminalLinkMayStartAt: [String: TimeInterval] = [:]
+    /// Monotonic seconds, for how long a terminal waits.
+    @ObservationIgnored var terminalClock: () -> TimeInterval = { MachineStore.monotonicNow }
+    /// Serialized outgoing frames of each session's view, so that its order holds.
     @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
     public internal(set) var fileDownloads: [MachineSessionKey: FileDownloadFlow] = [:]
@@ -735,7 +736,9 @@ public final class MachineStore {
             switch state {
             case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
                 let machineID = machines[index].id
-                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+                // Without the computer's own admission no connection to it may show anything.
+                if endpoint.id == machines[index].endpoint.id { endTerminals(of: machineID) }
+                retireTerminalViews(on: [endpoint])
                 retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
             default:
                 panesConnectionLost(endpoint)
@@ -1013,7 +1016,7 @@ public final class MachineStore {
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
             noteComposerActivity(message.status.sessionStatus, sessionID: message.sessionId, machineID: machines[index].id)
         case .terminalView(let message):
-            receiveTerminalView(message, from: endpoint, machineIndex: index)
+            receiveTerminalView(message, on: endpoint, connection: generation, machineID: machines[index].id)
         case .fileFetch(let message):
             receiveFileFetch(message, from: endpoint, machineIndex: index)
         case .relayStreamEnded(let clean):
@@ -1108,9 +1111,9 @@ public final class MachineStore {
                     || prev.harness != acknowledgment.harness
                     || prev.harnessSessionId != acknowledgment.harnessSessionId
             } ?? false
-            if !supportsTerminal || identityChanged {
-                let machineID = machines[index].id
-                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            // Over the relay the session's own ack offers it, not the hub's.
+            if (endpoint.relayPin == nil && !supportsTerminal) || identityChanged {
+                retireTerminalViews(on: [endpoint])
             }
             if !supportsNativeImages || identityChanged {
                 let machineID = machines[index].id
@@ -1130,10 +1133,15 @@ public final class MachineStore {
                 authorityKey: authority,
                 socketEpoch: callbackEpoch,
                 isSessionlessHub: acknowledgment.isSessionlessHub,
+                terminalUnavailable: acknowledgment.terminalUnavailable,
                 localHubStatus: previousHello?.socketEpoch == callbackEpoch && !identityChanged && acknowledgment.isSessionlessHub
                     ? previousHello?.localHubStatus : nil,
                 attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
             )
+            // The session itself can name another conversation before the list does.
+            if let sessionID = acknowledgment.sessionId {
+                terminalFactsChanged(MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
+            }
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
             // A Hello does not settle a takeover in flight (M2): the daemon sends another
             // `hello_ack` on the same socket when its readiness changes, while the request may
@@ -1189,8 +1197,7 @@ public final class MachineStore {
             let activeOrigin = machines[index].endpoint.id == parent.id
             let machineID = machines[index].id
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
-            for key in Set(terminalViews.keys)
-                .union(abandonedTerminalOpenRequestIDs.keys)
+            for key in Set(terminalWatches.keys)
                 .union(imageAttachmentRuntimes.keys)
                 .union(activeImageAdmissions.values.map(\.key)) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)

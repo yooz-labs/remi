@@ -9,10 +9,10 @@ import Foundation
 ///
 /// ADR 0041, ADR 0042, ADR 0045 and ADR 0047 allow pane/image families only on qualified
 /// encrypted transports: a signed, admitted direct `wss://` connection, or the end-to-end
-/// encrypted relay. This version enables terminal views (`session_terminal_*`) on direct `wss://`,
-/// staged images (`image_upload_*`) on direct `wss://` and on the relay, and insertion into a draft
-/// (`image_insert_*`) on direct `wss://`. Plain `ws://`, file downloads (`file_fetch_*`) and
-/// terminal views on the relay stay off. Tests inject another policy through the store's internal
+/// encrypted relay. This version enables terminal views (`session_terminal_*`) on direct `wss://` and
+/// on the relay, staged images (`image_upload_*`) on direct `wss://` and on the relay, and insertion into a draft
+/// (`image_insert_*`) on direct `wss://`. Plain `ws://` carries none of them, and file downloads
+/// (`file_fetch_*`) stay off. Tests inject another policy through the store's internal
 /// seam; public callers always use `current`.
 public struct PaneTransportPolicy: Sendable, Equatable {
     /// Opt-in capability declared in `hello.clientCapabilities` and required as a positive server
@@ -25,10 +25,11 @@ public struct PaneTransportPolicy: Sendable, Equatable {
     public let directFileDownload: Bool
     /// Whether an admitted direct `wss://` child may carry native image staging and insertion.
     public let directImages: Bool
-    /// Whether a relay child may carry staged images (Q3). A flag of its own: `relaySemanticChild`
-    /// would open terminal views and file downloads on the relay too.
+    /// Whether the relay may carry `session_terminal_*` for a session that offers it (T1b).
+    public let relayTerminalView: Bool
+    /// Whether a relay child may carry staged images (Q3).
     public let relayImages: Bool
-    /// The app can open a relay child that carries terminal views and file downloads.
+    /// The app can open a relay child that carries file downloads.
     public let relaySemanticChild: Bool
 
     /// Convenience summary: true only when direct WSS may carry both terminal and file pane families.
@@ -38,12 +39,14 @@ public struct PaneTransportPolicy: Sendable, Equatable {
         directTerminalView: Bool,
         directFileDownload: Bool,
         directImages: Bool = false,
+        relayTerminalView: Bool = false,
         relayImages: Bool = false,
         relaySemanticChild: Bool
     ) {
         self.directTerminalView = directTerminalView
         self.directFileDownload = directFileDownload
         self.directImages = directImages
+        self.relayTerminalView = relayTerminalView
         self.relayImages = relayImages
         self.relaySemanticChild = relaySemanticChild
     }
@@ -53,6 +56,7 @@ public struct PaneTransportPolicy: Sendable, Equatable {
             directTerminalView: directSecureTransport,
             directFileDownload: directSecureTransport,
             directImages: directSecureTransport,
+            relayTerminalView: relaySemanticChild,
             relaySemanticChild: relaySemanticChild
         )
     }
@@ -61,12 +65,13 @@ public struct PaneTransportPolicy: Sendable, Equatable {
         directTerminalView: true,
         directFileDownload: false,
         directImages: true,
+        relayTerminalView: true,
         relayImages: true,
         relaySemanticChild: false
     )
 
     static let relayBlockedReason =
-        "Terminal views and file downloads do not yet work over the relay in this version of the app."
+        "This version of the app does not use the relay for this."
     static let insecureDirectReason =
         "Terminal views need a signed secure connection."
     static let terminalDisabledReason =
@@ -87,6 +92,7 @@ public struct PaneTransportPolicy: Sendable, Equatable {
             // A staged image alone: writing one into a draft stays a direct route's.
             if capability == .imageStaging { return relayImages ? nil : Self.imageRelayBlockedReason }
             if capability == .imageInsertion { return Self.imageRelayBlockedReason }
+            if capability == .terminalView { return relayTerminalView ? nil : Self.relayBlockedReason }
             return relaySemanticChild ? nil : Self.relayBlockedReason
         }
         guard secure else {

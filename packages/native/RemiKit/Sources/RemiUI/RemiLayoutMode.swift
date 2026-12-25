@@ -39,6 +39,26 @@ public extension View {
     /// sidebar opens, not at the next scroll.
     func remiReadableScrollColumn() -> some View {
         frame(maxWidth: RemiTheme.Size.readableContentWidth)
-            .containerRelativeFrame(.horizontal, alignment: .center)
+            .modifier(RemiScrollColumnWidth())
     }
+}
+
+/// The scroll view's width, as the container gives it. Beside another pane the Mac gives the width of
+/// the window instead, so `RemiSessionPanes` says its own there.
+private struct RemiScrollColumnWidth: ViewModifier {
+    @Environment(\.remiScrollColumnWidth) private var width
+
+    func body(content: Content) -> some View {
+        content
+            .containerRelativeFrame(.horizontal, alignment: .center) { container, _ in width ?? container }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var remiScrollColumnWidth: CGFloat?
+}
+
+public extension EnvironmentValues {
+    /// `RemiWaitingQuestionLine` is right above the message box.
+    @Entry var remiQuestionLineIsShown = false
 }

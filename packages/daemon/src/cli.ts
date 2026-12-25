@@ -1260,6 +1260,7 @@ const { resumeSessionHandlers } = createResumeHandlers({
   sessionChatModeFor,
   sessionRegistry,
   sessionStore,
+  terminalViewService,
   transcriptDiscovery,
   endpoints,
 });

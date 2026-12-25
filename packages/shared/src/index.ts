@@ -78,6 +78,7 @@ export type {
   ClientToDaemonType,
   HelloMessage,
   HelloAckMessage,
+  TerminalUnavailable,
   AgentOutputMessage,
   StructuredAgentOutputMessage,
   UserInputMessage,

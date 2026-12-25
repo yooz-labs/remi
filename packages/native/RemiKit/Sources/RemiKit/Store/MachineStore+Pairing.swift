@@ -55,9 +55,7 @@ extension MachineStore {
                 connectedRoutes.remove(route); failedDirectRoutes.remove(route); terminalRootStates[route] = nil
                 if let connection = connections.removeValue(forKey: route) { Task { await connection.stop() } }
             }
-            retireTerminalViews { key in
-                key.machineID == existing.id || routeBySession[key].map(affectedSet.contains) == true
-            }
+            endTerminals(of: existing.id)
             routeBySession = routeBySession.filter { !affectedSet.contains($0.value) }
             machines[index].replaceRoute(replacement)
             if let displayName { machines[index].displayName = displayName; machines[index].usesConfiguredDisplayName = true }
@@ -423,7 +421,7 @@ extension MachineStore {
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
         // Terminal text and partial file bytes go with the machine.
-        retireTerminalViews { keyMachineIDs.contains($0.machineID) }
+        for machineID in keyMachineIDs { endTerminals(of: machineID) }
         retireImageAttachments(where: { keyMachineIDs.contains($0.machineID) }, sessionEnded: true)
         cancelActiveImageAdmissions { keyMachineIDs.contains($0.machineID) }
         for (key, ids) in retiredImageCleanupRecordIDs where keyMachineIDs.contains(key.machineID) {

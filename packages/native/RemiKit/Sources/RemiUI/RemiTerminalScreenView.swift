@@ -6,34 +6,43 @@ import UIKit
 import AppKit
 #endif
 
-/// A read-only, monochrome view of a terminal screen (ADR 0046, #1639).
+/// A read-only, monochrome picture of a terminal screen (ADR 0046, #1639).
 ///
-/// - A monospaced grid of exactly `columns` by `rows`. The grid scrolls sideways (and up and
-///   down) when Dynamic Type makes it wider than the space it has; it never wraps a row.
-/// - Text is escaped for display. Selection is enabled on the grid, but a row with a wide
-///   character or the cursor is drawn cell by cell, so a selection there covers single cells
-///   and is not a reliable way to copy; "Copy screen" in the context menu always copies the
-///   whole screen as text.
-/// - The cursor is a filled block, so it never depends on color. There are no colors and no
-///   input: the screen cannot be typed into.
-/// - VoiceOver reads a summary of the screen with a "read only" note, then each row as one
-///   element; the cursor's row also says its column, so the cursor is reachable.
-/// - The view shows exactly the screen it is given. When the view behind it is interrupted or
-///   expired, the host keeps the last screen and dims it with a status line (iPhone
-///   `TerminalPane`), so stale text is never shown as live; the store clears it when the
-///   person leaves, on a refusal, and when the machine is removed.
+/// - The text is 13 points, and down to 11 when that makes every column fit. Beyond that the screen
+///   scrolls sideways; a row is never wrapped. Blank rows at the end are left out.
+/// - Text is escaped for display. "Copy screen" in the context menu copies the whole screen as text;
+///   selecting is for a word, because a row with a wide character or the cursor is drawn by cells.
+/// - The cursor is a filled block, so it never depends on color. There are no colors and no input.
+/// - VoiceOver has one element for it, with its last line; its "Read the screen" action says all lines.
+/// - It draws exactly the screen it is given. `RemiTerminalPaneView` decides when, and hides it.
 public struct RemiTerminalScreenView: View {
     let presentation: RemiTerminalScreenPresentation
 
-    @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = 13
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var appResignedActive = false
-    @State private var appHidden = false
-    @State private var windowMiniaturized = false
+    @ScaledMetric(relativeTo: .body) private var preferredSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .body) private var minimumSize: CGFloat = 11
+    @State private var width: CGFloat = 0
 
     public init(snapshot: SessionTerminalSnapshot) {
         presentation = RemiTerminalScreenPresentation(snapshot)
     }
+
+    /// The largest size at which `columns` fit in `width`, within the two bounds.
+    static func fontSize(width: CGFloat, columns: Int, preferred: CGFloat, minimum: CGFloat) -> CGFloat {
+        guard width > 0, columns > 0 else { return preferred }
+        let fitting = ((width - margin * 2) / (CGFloat(columns) * columnRatio) * 4).rounded(.down) / 4
+        return min(preferred, max(minimum, fitting))
+    }
+
+    static let margin = RemiTheme.Spacing.m
+    /// The width of one column of the system's monospaced font at one point.
+    static let columnRatio: CGFloat = {
+        #if canImport(UIKit)
+        let font = UIFont.monospacedSystemFont(ofSize: 100, weight: .regular)
+        #elseif canImport(AppKit)
+        let font = NSFont.monospacedSystemFont(ofSize: 100, weight: .regular)
+        #endif
+        return ("0" as NSString).size(withAttributes: [.font: font]).width / 100
+    }()
 
     /// Whether the terminal grid should be blanked to avoid app-switcher, screen-lock,
     /// window-minimization, or background window capture on both iOS/iPadOS and macOS (#1641).
@@ -67,84 +76,41 @@ public struct RemiTerminalScreenView: View {
         #endif
     }
 
-    private var isConcealed: Bool {
-        Self.shouldConcealDisplay(
-            scenePhase: scenePhase,
-            resignedActive: appResignedActive,
-            hiddenOrBackgrounded: appHidden,
-            windowMiniaturized: windowMiniaturized
-        )
+    private var fontSize: CGFloat {
+        Self.fontSize(width: width, columns: presentation.columns, preferred: preferredSize, minimum: minimumSize)
     }
-
-    private var cellWidth: CGFloat { fontSize * 0.6 }
-    private var rowHeight: CGFloat { (fontSize * 1.25).rounded(.up) }
+    private var cellWidth: CGFloat { fontSize * Self.columnRatio }
+    private var rowHeight: CGFloat { (fontSize * 1.35).rounded(.up) }
     private var font: Font { .system(size: fontSize, design: .monospaced) }
 
     public var body: some View {
-        Group {
-            if isConcealed {
-                RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-                    .fill(RemiTheme.Color.surface)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: RemiTheme.Radius.control).stroke(RemiTheme.Color.hairline)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 140)
-                    .accessibilityLabel("Terminal hidden")
-            } else {
-                ScrollView([.horizontal, .vertical]) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(presentation.rows) { row in
-                            rowView(row)
-                                .frame(height: rowHeight, alignment: .leading)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(row.accessibilityLabel)
-                        }
-                    }
-                    .padding(RemiTheme.Spacing.s)
-                    .frame(minWidth: cellWidth * CGFloat(presentation.columns) + RemiTheme.Spacing.s * 2, alignment: .leading)
-                    .textSelection(.enabled)
+        ScrollView([.horizontal, .vertical]) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(presentation.shownRows) { row in
+                    rowView(row).frame(height: rowHeight, alignment: .leading)
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
-                .overlay {
-                    RoundedRectangle(cornerRadius: RemiTheme.Radius.control).stroke(RemiTheme.Color.hairline)
-                }
-                .contextMenu {
-                    Button("Copy screen", systemImage: "doc.on.doc") { copy(presentation.plainText) }
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(presentation.accessibilitySummary)
             }
+            .frame(minWidth: cellWidth * CGFloat(presentation.columns), alignment: .leading)
+            .padding(.horizontal, Self.margin)
+            .padding(.bottom, RemiTheme.Spacing.xs)
+            .textSelection(.enabled)
         }
-        #if canImport(UIKit)
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            appResignedActive = true
+        .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
+        // A short screen starts at the top. A long one shows its end, where the agent writes.
+        .defaultScrollAnchor(.topLeading, for: .alignment)
+        .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
+        .defaultScrollAnchor(.bottomLeading, for: .sizeChanges)
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
+        .contextMenu {
+            Button("Copy screen", systemImage: "doc.on.doc") { RemiClipboard.copy(presentation.plainText) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            appResignedActive = false
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(presentation.accessibilityLabel)
+        .accessibilityValue(presentation.lastLine)
+        .accessibilityAction(named: "Read the screen") {
+            AccessibilityNotification.Announcement(presentation.spokenText).post()
         }
-        #elseif canImport(AppKit)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
-            appResignedActive = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            appResignedActive = false
-            appHidden = false
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willHideNotification)) { _ in
-            appHidden = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
-            appHidden = false
-        }
-        .background(
-            RemiMacWindowMiniaturizeObserver { miniaturized in
-                windowMiniaturized = miniaturized
-            }
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-        )
-        #endif
+        .accessibilityAction(named: "Copy screen") { RemiClipboard.copy(presentation.plainText) }
     }
 
     @ViewBuilder
@@ -189,15 +155,6 @@ public struct RemiTerminalScreenView: View {
             .foregroundStyle(.background)
             .background(.primary)
             .frame(width: cellWidth * CGFloat(cell?.width ?? 1), alignment: .leading)
-    }
-
-    private func copy(_ text: String) {
-        #if canImport(UIKit)
-        UIPasteboard.general.string = text
-        #elseif canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #endif
     }
 }
 

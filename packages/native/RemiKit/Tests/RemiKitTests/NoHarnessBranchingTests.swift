@@ -48,8 +48,7 @@ struct NoHarnessBranchingTests {
         Exemption(file: kit + "Protocol/TerminalViewProtocol.swift", code: "allowed: AttachedHarness.terminalView", why: hostFamily),
         Exemption(file: kit + "Protocol/FileFetchProtocol.swift", code: "AttachedHarness.fileFetch", why: hostFamily),
         Exemption(file: kit + "Protocol/FileFetchProtocol.swift", code: "static let fileFetch: Set<AttachedHarness>", why: hostFamily),
-        Exemption(file: kit + "Store/MachinePanes.swift", code: "!AttachedHarness.terminalView.contains(harness)", why: hostFamily),
-        Exemption(file: kit + "Store/MachinePanes.swift", code: "!AttachedHarness.fileFetch.contains(binding.harness)", why: hostFamily),
+        Exemption(file: kit + "Store/MachinePanes.swift", code: "AttachedHarness.fileFetch.contains(binding.harness)", why: hostFamily),
 
         Exemption(file: kit + "Store/MachinePanes.swift", code: "session.harness ?? LegacyComposer.unnamedHarness", why: unnamed),
         Exemption(file: kit + "Store/MachinePanes.swift", code: "session.claudeSessionId", why: "an older daemon sends this harness's id in a field of its own"),

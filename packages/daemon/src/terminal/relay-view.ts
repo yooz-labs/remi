@@ -26,6 +26,9 @@ export function terminalRefusal(request: TerminalCorrelation, code: TerminalView
 
 const READ_DEADLINE_MS = 15000;
 const CONTROL_LIMIT = 8;
+/** How long a challenge may be out before a read that needs the lane has it asked again. */
+const CHALLENGE_AGAIN_MS = 1500;
+const CHALLENGES = 4;
 type ReadRequest = Extract<TerminalViewRequest, { type: 'session_terminal_read' }>;
 interface Read {
   readonly request: ReadRequest;
@@ -41,8 +44,10 @@ interface Prefix {
   readonly sessionId: string;
   readonly viewId: string;
   readonly socket: WebSocket;
-  readonly challenge: string;
-  readonly ping: string;
+  /** Each challenge behind this snapshot, and whether it went out. The pong of any of them proves it. */
+  readonly challenges: Map<string, boolean>;
+  ping: { readonly id: string; readonly original: string };
+  pingedAt: number;
   deadline: number | undefined;
   emitted: boolean;
   pingStarted: boolean;
@@ -196,12 +201,32 @@ export class RelayTerminalView {
 
   pong(pingId: string): boolean {
     const prefix = this.prefix;
-    if (!prefix || prefix.challenge !== pingId) return false;
-    if (prefix.pingEmitted) {
+    const emitted = prefix?.challenges.get(pingId);
+    if (!prefix || emitted === undefined) return false;
+    if (emitted) {
       this.lastReply.set(prefix.socket, performance.now());
       this.prefix = undefined;
     }
     return true;
+  }
+
+  /**
+   * A read found the lane taken. A pong that got lost would hold it for as long as the channel lives,
+   * also where chat shares the channel, so the device is asked once more. The proof stays the same: a
+   * challenge that went out after the snapshot, on an ordered channel, answered by its own pong.
+   * Nothing is sent while nobody reads, and a stopped device is not asked at all.
+   */
+  challengeAgain(clock = performance.now()): void {
+    const prefix = this.prefix;
+    if (!prefix?.pingEmitted || clock - prefix.pingedAt < CHALLENGE_AGAIN_MS) return;
+    const ping = createPing();
+    prefix.ping = { id: ping.id, original: serialize(ping) };
+    prefix.challenges.set(ping.id, false);
+    const [oldest] = prefix.challenges.keys();
+    if (prefix.challenges.size > CHALLENGES && oldest) prefix.challenges.delete(oldest);
+    prefix.pingStarted = false;
+    prefix.pingEmitted = false;
+    this.tick();
   }
 
   forgetSession(sessionId: string, code: 'binding_changed' | 'unavailable' = 'unavailable'): void {
@@ -302,17 +327,20 @@ export class RelayTerminalView {
     if (!this.idle() || this.controls.length) return;
     if (prefix) {
       if (!prefix.emitted || prefix.pingStarted) {
-        // Only the matching pong or actual channel closure can release an assigned prefix.
+        // Only a matching pong or actual channel closure can release an assigned prefix.
         if (prefix.pingEmitted && prefix.deadline === undefined && !this.pending.size)
           this.stopTick();
         return;
       }
       try {
-        const sent = this.send(prefix.ping);
+        const { id, original } = prefix.ping;
+        const sent = this.send(original);
         if (!sent) return;
         prefix.pingStarted = true;
         void sent.then(
           () => {
+            prefix.challenges.set(id, true);
+            prefix.pingedAt = performance.now();
             prefix.pingEmitted = true;
           },
           () => this.log('unavailable'),
@@ -347,8 +375,9 @@ export class RelayTerminalView {
         sessionId: read.request.sessionId,
         viewId: read.request.viewId,
         socket: read.socket,
-        challenge: ping.id,
-        ping: serialize(ping),
+        challenges: new Map([[ping.id, false]]),
+        ping: { id: ping.id, original: serialize(ping) },
+        pingedAt: 0,
         deadline: read.deadline,
         emitted: false,
         pingStarted: false,

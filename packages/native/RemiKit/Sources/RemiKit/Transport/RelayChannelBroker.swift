@@ -17,6 +17,9 @@ final class RelayChannelBroker: @unchecked Sendable {
         let closing: Task<Void, Never>?
         let launch: Task<Void, Never>?
         let resume: (@Sendable () async -> Void)?
+        /// Whoever comes next does not wait until this one has said goodbye. The Worker has one socket for a
+        /// device, and it drops the older one, so nothing of the two can cross.
+        var givesWay = false
     }
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
@@ -26,9 +29,13 @@ final class RelayChannelBroker: @unchecked Sendable {
     #endif
     static func key(device: Data, room: Data) -> String { RelayCrypto.hex(device) + ":" + RelayCrypto.hex(room) }
     private func retirement(_ prior: Entry?) -> Task<Void, Never> {
-        Task { await prior?.closing?.value; await prior?.launch?.value; await prior?.connection?.stop() }
+        if let prior, prior.givesWay {
+            // Its launch is not waited for either: a connection that gave way never starts.
+            return Task { await prior.closing?.value; await prior.connection?.giveWay() }
+        }
+        return Task { await prior?.closing?.value; await prior?.launch?.value; await prior?.connection?.stop() }
     }
-    func adopt(key: String, id: UUID, connection: RemiConnection,
+    func adopt(key: String, id: UUID, connection: RemiConnection, givesWay: Bool = false,
                current: @escaping @Sendable () async -> Bool,
                resume: @escaping @Sendable () async -> Void) -> Task<Void, Never>? {
         lock.lock(); defer { lock.unlock() }
@@ -43,12 +50,19 @@ final class RelayChannelBroker: @unchecked Sendable {
             #endif
             await connection.start()
         }
-        entries[key] = .init(id: id, oneShot: false, connection: connection, closing: closing, launch: launch, resume: resume)
+        entries[key] = .init(id: id, oneShot: false, connection: connection, closing: closing, launch: launch, resume: resume, givesWay: givesWay)
         return launch
     }
     func retire(key: String, id: UUID) {
         lock.lock(); defer { lock.unlock() }
         guard let prior = entries[key], prior.id == id, !prior.oneShot else { return }
+        if prior.givesWay {
+            // It ends in its own time, with its BYE, unless somebody needs the channel before that.
+            Task { await prior.connection?.stop() }
+            entries[key] = .init(id: UUID(), oneShot: false, connection: prior.connection, closing: prior.closing,
+                                 launch: nil, resume: nil, givesWay: true)
+            return
+        }
         let closing = retirement(prior)
         entries[key] = .init(id: UUID(), oneShot: false, connection: nil, closing: closing, launch: nil, resume: nil)
     }
