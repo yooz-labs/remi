@@ -20,7 +20,7 @@ export interface RepeatedDecodeReady extends DecodedPixels {
 export interface DecoderChildExit {
   readonly pid: number;
   readonly exitCode: number | null;
-  readonly signalCode: string | null;
+  readonly signalCode: string | number | null;
   readonly elapsedMs: number;
 }
 export class DecoderProcessError extends Error {

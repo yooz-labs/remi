@@ -8,7 +8,7 @@ import { NO_AGENT_STATE } from '../no-agent-state.ts';
 export type ChildReceipt = {
   pid: number;
   exit: number;
-  signal: string | null;
+  signal: string | number | null;
   stdoutBytes: number;
   stderrBytes: number;
   awaitedExit: boolean;

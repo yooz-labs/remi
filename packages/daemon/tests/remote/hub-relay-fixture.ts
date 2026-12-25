@@ -32,6 +32,8 @@ export async function resumedHub(
     clientCapabilities?: readonly string[];
     prepareDirectory?: (directory: string) => void;
     events?: Partial<AdapterEvents>;
+    /** Puts something between the hub and the Worker: gets the Worker's URL, gives the hub's. */
+    between?: (workerUrl: string) => string;
   } = {},
 ) {
   const { notificationOnly = false, prepareDirectory } = options;
@@ -65,7 +67,7 @@ export async function resumedHub(
   const logs: string[] = [];
   const relay = new HubRelay(
     {
-      relayUrl: worker.wsUrl,
+      relayUrl: options.between?.(worker.wsUrl) ?? worker.wsUrl,
       identity,
       trust,
       dir,

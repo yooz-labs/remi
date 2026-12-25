@@ -80,6 +80,7 @@ import { NotificationDeviceStore } from './notification-device-store.ts';
 import { RelayDeviceStore } from './relay-device-store.ts';
 import { createRelayLanes } from './relay-lanes.ts';
 import { legacyRelayUrlNotice, relayWorkerUrl } from './relay-url.ts';
+import { closeUnanswered } from './unanswered-close.ts';
 import { WorkerControl } from './worker-control.ts';
 
 const AUTHORITY_GRACE_MS = 2000;
@@ -170,6 +171,8 @@ const keyBase64 = (key: Uint8Array) => Buffer.from(key).toString('base64');
  * peer that never closes costs: a revoke, a shutdown or a refused frame waits this long at most.
  */
 export const ORDERLY_CLOSE_GRACE_MS = 2000;
+/** How long a pipe the hub closed stays connected, so its last frames (a BYE, the Close) can leave. */
+const PIPE_CLOSE_LINGER_MS = 1000;
 /** Resolve when `promise` does or after `ms`, whichever is first. Never rejects. */
 async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -187,8 +190,8 @@ type Peer = {
   revisions: ReadonlyMap<string, number>;
   orderlyClosing: boolean;
   transportClosing: boolean;
-  /** The hub asked to close this pipe (its own close or a channel failure), for the close log. */
-  hubClosed: boolean;
+  /** The pipe's end has been handled, whichever side closed it. */
+  pipeEnded: boolean;
   /** Resolves once the pipe has closed or failed, whichever side ended it. */
   gone: Promise<void>;
   markGone: () => void;
@@ -635,7 +638,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       answerIds: new MessageIdTracker(),
       orderlyClosing: false,
       transportClosing: false,
-      hubClosed: false,
+      pipeEnded: false,
       gone,
       markGone,
       revisions: new Map(this.revisions),
@@ -831,10 +834,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
                   if (!(await this.waitForAuthority(peer, () => ws.send(frame), undefined, true)))
                     throw new Error('RELAY_CANCELLED');
                 },
-                close: (code, reason) => {
-                  if (ws.readyState < WebSocket.CLOSING) peer.hubClosed = true;
-                  ws.close(code, reason);
-                },
+                close: (code, reason) => this.closePipe(peer, code, reason),
               });
               const installed = await this.waitForAuthority(peer, () => {
                 peer.channel = ready.channel;
@@ -879,15 +879,27 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       peer.markGone();
       void this.closePeer(peer);
     };
-    ws.onclose = (event) => {
-      peer.markGone();
-      // Who ended the pipe and how this side saw the close (#1225), in a fixed form with no
-      // connection id (#1200).
-      this.log(
-        `Relay pipe closed by ${peer.hubClosed ? 'the hub' : 'the far side'} (${event.code}${event.wasClean ? '' : ', unclean'})`,
-      );
-      void this.transportEnd(peer);
-    };
+    ws.onclose = (event) =>
+      this.pipeEnded(peer, `the far side (${event.code}${event.wasClean ? '' : ', unclean'})`);
+  }
+  /**
+   * The hub's own close of a pipe. The pipe has ended for the hub from here: the Worker answers no
+   * Close, so the socket's close event would come only when the linger is over.
+   */
+  private closePipe(peer: Peer, code: number, reason: string): void {
+    const farSideFirst = peer.ws.readyState >= WebSocket.CLOSING;
+    closeUnanswered(peer.ws, code, reason, PIPE_CLOSE_LINGER_MS);
+    // A pipe the far side is closing already keeps its own code, from the close event.
+    if (!farSideFirst) queueMicrotask(() => this.pipeEnded(peer, `the hub (${code})`));
+  }
+  private pipeEnded(peer: Peer, by: string): void {
+    if (peer.pipeEnded) return;
+    peer.pipeEnded = true;
+    peer.markGone();
+    // Who ended the pipe and how this side saw the close (#1225), in a fixed form with no
+    // connection id (#1200).
+    this.log(`Relay pipe closed by ${by}`);
+    void this.transportEnd(peer);
   }
   private receiveApplication(peer: Peer, bytes: Uint8Array): void {
     // Notification-only enrollment grants no general application ingress,
@@ -1686,8 +1698,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         // After the BYE, leave the close to the far side for a while (#1225): the client closes
         // once it has the BYE, so the pipe ends without this side resetting it.
         if (byeSent) await waitAtMost(peer.gone, ORDERLY_CLOSE_GRACE_MS);
-        if (peer.ws.readyState < WebSocket.CLOSING) peer.hubClosed = true;
-        peer.ws.close(
+        this.closePipe(
+          peer,
           byeSent ? 1000 : relayV2.FAILURE_CLOSE.code,
           byeSent ? '' : relayV2.FAILURE_CLOSE.reason,
         );
