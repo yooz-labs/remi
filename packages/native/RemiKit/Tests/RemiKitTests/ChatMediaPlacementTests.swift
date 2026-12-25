@@ -26,7 +26,7 @@ struct ChatMediaPlacementTests {
         return ChatMediaItemState(
             ref: ref,
             item: item,
-            phase: .ready,
+            phase: .idle,
             width: 640,
             height: 400,
             mediaType: .png,

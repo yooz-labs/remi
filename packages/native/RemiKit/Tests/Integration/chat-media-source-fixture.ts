@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import {
   CHAT_MEDIA_CAPABILITY,
+  type ChatMediaMessage,
   type HelloAckMessage,
   type ProtocolMessage,
   type UUID,
@@ -21,6 +22,7 @@ import {
 } from '@remi/shared';
 import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from '../../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../../daemon/src/remote/hub-relay.ts';
+import { Connection } from '../../../../daemon/src/server/connection.ts';
 import { History, imageBlock, pngOf } from '../../../../daemon/tests/helpers/chat-media-history.ts';
 import {
   type ComposerMode,
@@ -39,6 +41,8 @@ const lifecycle = createFixtureLifecycle();
 console.log = (...args) => console.error(...args);
 const out = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
+const IMAGE_MARKER = 'REMI_IMAGE_PRIVACY_MARKER_94721';
+
 function pngChunk(type: string, data: Uint8Array): Buffer {
   const body = Buffer.concat([Buffer.from(type), data]);
   const buf = Buffer.alloc(body.length + 8);
@@ -48,7 +52,7 @@ function pngChunk(type: string, data: Uint8Array): Buffer {
   return buf;
 }
 
-/** Builds a valid RGB PNG (filter byte 0 per scanline) that Apple ImageIO decodes cleanly. */
+/** Builds a valid RGB PNG containing an identifiable ASCII marker in a tEXt chunk. */
 function validPng(width: number, height: number, seed: number): Buffer {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
@@ -68,6 +72,7 @@ function validPng(width: number, height: number, seed: number): Buffer {
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     pngChunk('IHDR', header),
+    pngChunk('tEXt', Buffer.from(`Comment\0${IMAGE_MARKER}`, 'utf8')),
     pngChunk('IDAT', deflateSync(raw, { level: 0 })),
     pngChunk('IEND', new Uint8Array()),
   ]);
@@ -82,6 +87,27 @@ const withoutChatMedia = (names: readonly string[] | undefined) =>
 
 const oldHub = flags.includes('old-hub');
 const oldSession = flags.includes('old-session');
+
+// Delay chat_media_fetch_chunk right where chunks really leave (`Connection.sendChatMediaFrame`).
+let chunkDelayMs = 0;
+const originalSendChatMediaFrame = Connection.prototype.sendChatMediaFrame;
+Connection.prototype.sendChatMediaFrame = function (message: ChatMediaMessage): boolean {
+  if (message.type === 'chat_media_fetch_chunk' && chunkDelayMs > 0) {
+    const delay = chunkDelayMs;
+    setTimeout(() => {
+      try {
+        originalSendChatMediaFrame.call(this, message);
+      } catch {
+        // connection already closed
+      }
+    }, delay);
+    return true;
+  }
+  return originalSendChatMediaFrame.call(this, message);
+};
+lifecycle.addCleanup(() => {
+  Connection.prototype.sendChatMediaFrame = originalSendChatMediaFrame;
+});
 
 const fixture = await startComposerFixture({
   mode: mode as ComposerMode,
@@ -103,7 +129,6 @@ const child = fixture.child('claude');
 if (!child.transcript) throw new Error('Expected transcript on claude child');
 const transcriptFile = child.transcript.file;
 
-// Record inbound wire order at both the relay hub and the session daemon.
 interface WireRecord {
   readonly type: string;
   readonly seq?: number;
@@ -174,6 +199,7 @@ if (fixture.relay) {
 
 const server = Reflect.get(child.adapter, 'server') as {
   handleMessage(ws: unknown, message: string | Buffer): void;
+  broadcast(message: ProtocolMessage): void;
 };
 const originalHandle = server.handleMessage.bind(server);
 server.handleMessage = (ws, message) => {
@@ -181,9 +207,7 @@ server.handleMessage = (ws, message) => {
   originalHandle(ws, message);
 };
 
-// Optional: strip chat_media from session hello_ack when testing an older session.
-// Optional: delay chunk delivery slightly when testing mid-transfer priority preemption.
-let chunkDelayMs = 0;
+// Strip chat_media from session hello_ack when testing an older session.
 const originalSendRaw = child.adapter.sendRaw.bind(child.adapter);
 child.adapter.sendRaw = (id: UUID, message: ProtocolMessage) => {
   if (message.type === 'hello_ack' && oldSession) {
@@ -192,11 +216,6 @@ child.adapter.sendRaw = (id: UUID, message: ProtocolMessage) => {
       capabilities: withoutChatMedia(message.capabilities),
     } as HelloAckMessage;
     return originalSendRaw(id, stripped);
-  }
-  if (message.type === 'chat_media_fetch_chunk' && chunkDelayMs > 0) {
-    const delay = chunkDelayMs;
-    setTimeout(() => void originalSendRaw(id, message), delay);
-    return true;
   }
   return originalSendRaw(id, message);
 };
@@ -244,6 +263,7 @@ out({
   sessionPort: child.port,
   binding: child.binding(),
   userEntryUuid: userEntry.uuid,
+  imageMarker: IMAGE_MARKER,
   historyImg1Sha: sha256b64u(historyImg1),
   historyImg1Bytes: historyImg1.length,
   historyImg2Sha: sha256b64u(historyImg2),
@@ -287,6 +307,33 @@ for await (const rawLine of lifecycle.lines) {
       case 'hold-question': {
         await child.command('hold');
         value = { held: true };
+        break;
+      }
+      case 'send-unsolicited': {
+        // Push an unsolicited chat_media_items frame to verify a default-off client ignores it.
+        const msg = {
+          type: 'chat_media_items',
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          sessionId: child.sessionId,
+          items: [],
+          final: true,
+          more: false,
+        } as unknown as ProtocolMessage;
+        server.broadcast(msg);
+        value = { sent: true };
+        break;
+      }
+      case 'wait-hub-read': {
+        const targetSeq = Number(arg ?? 0);
+        const waitUntil = Date.now() + 10_000;
+        while (!hubFrames.some((f) => f.type === 'chat_media_fetch_read' && f.seq === targetSeq)) {
+          if (Date.now() > waitUntil) {
+            throw new Error(`Timed out waiting for hub read seq ${targetSeq}`);
+          }
+          await Bun.sleep(5);
+        }
+        value = { seenSeq: targetSeq };
         break;
       }
       case 'stats': {
