@@ -16,10 +16,12 @@ extension SessionAddressingTests {
             TranscriptContentMessage.self, from: JSONSerialization.data(withJSONObject: payload))
     }
 
-    private func complete(sessionID: String) throws -> TranscriptLoadCompleteMessage {
+    private func complete(sessionID: String, store: MachineStore, machineID: String) throws -> TranscriptLoadCompleteMessage {
         var payload = try #require(try JSONSerialization.jsonObject(
             with: FixtureConformanceTests.fixture("transcript_load_complete")) as? [String: Any])
         payload["sessionId"] = sessionID
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        payload["requestId"] = try #require(store.transcriptLoadTimers[key]?.requestID)
         return try JSONDecoder().decode(
             TranscriptLoadCompleteMessage.self, from: JSONSerialization.data(withJSONObject: payload))
     }
@@ -69,7 +71,7 @@ extension SessionAddressingTests {
         }
         #expect(store.transcriptsBySession[key] == nil, "nothing is published while the history replays")
 
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: fixture.routes[0], generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: fixture.routes[0], generation: generation)
         #expect(store.transcriptsBySession[key]?.map(\.content) == ["m0", "m1", "m2"])
         #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: sid))
     }
@@ -92,7 +94,7 @@ extension SessionAddressingTests {
             store.receive(.transcript(message), from: route, generation: generation)
         }
         let stagedIdentity = try #require(store.ownedTranscriptStagingIdentity(for: key))
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: generation)
 
         let published = try #require(store.transcriptsBySession[key])
         #expect(ObjectIdentifier(published) == stagedIdentity)
@@ -119,7 +121,7 @@ extension SessionAddressingTests {
         for message in messages {
             store.receive(.transcript(message), from: route, generation: firstGeneration)
         }
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: firstGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: firstGeneration)
         #expect(store.transcriptsBySession[key]?.map(\.entryUuid) == expected)
 
         store.ownedReplaceConnectionGeneration(route)
@@ -133,7 +135,7 @@ extension SessionAddressingTests {
             "the prior transcript remains published until replay completes"
         )
         let visitsBeforeReplay = try #require(store.transcriptsBySession[key]).testingElementVisits
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: secondGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: secondGeneration)
 
         let replayed = try #require(store.transcriptsBySession[key])
         // The merged instance visits about 3N nodes: N removals, N appends, and N compaction visits.
@@ -153,7 +155,7 @@ extension SessionAddressingTests {
         let generation = try #require(store.connectionGenerations[fixture.routes[0]])
         store.loadTranscript(machineID: fixture.ids.a, sessionId: sid)
         store.receive(.transcript(try entry(sessionID: sid, id: "e0", text: "old")), from: fixture.routes[0], generation: generation)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: fixture.routes[0], generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: fixture.routes[0], generation: generation)
 
         store.receive(.transcript(try entry(sessionID: sid, id: "e1", text: "live")), from: fixture.routes[0], generation: generation)
         #expect(store.transcriptsBySession[key]?.map(\.content) == ["old", "live"])
@@ -178,7 +180,7 @@ extension SessionAddressingTests {
         let generation = try #require(store.connectionGenerations[route])
         store.loadTranscript(machineID: fixture.ids.a, sessionId: sid)
         store.receive(.transcript(try entry(sessionID: sid, id: "e0", text: "old")), from: route, generation: generation)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: generation)
         let published = try #require(store.transcriptsBySession[key])
 
         let changed = ChangeFlag()
@@ -204,7 +206,7 @@ extension SessionAddressingTests {
         let generation = try #require(store.connectionGenerations[route])
         store.loadTranscript(machineID: fixture.ids.a, sessionId: sid)
         store.receive(.transcript(try entry(sessionID: sid, id: "e0", text: "old")), from: route, generation: generation)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: generation)
         let published = try #require(store.transcriptsBySession[key])
 
         store.ownedReplaceConnectionGeneration(route)
@@ -219,7 +221,7 @@ extension SessionAddressingTests {
         } onChange: {
             changed.set()
         }
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: refreshGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: refreshGeneration)
 
         #expect(changed.isSet, "a merged refresh must notify observers")
         #expect(published.map(\.content) == ["old", "added"])
@@ -239,7 +241,7 @@ extension SessionAddressingTests {
         await waitForCount(sent, 1)
         #expect(sent.count == 1, "a load already running is not started again")
 
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: fixture.routes[0], generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: fixture.routes[0], generation: generation)
         #expect(!store.ensureTranscript(machineID: fixture.ids.a, sessionId: sid), "a loaded transcript is kept, not replayed on every selection")
         #expect(sent.count == 1)
 
@@ -272,7 +274,7 @@ extension SessionAddressingTests {
         try listSessions(fixture, machine: 0, ids: [sid])
         let generation = try #require(store.connectionGenerations[fixture.routes[0]])
         store.ensureTranscript(machineID: fixture.ids.a, sessionId: sid)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: fixture.routes[0], generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: fixture.routes[0], generation: generation)
         #expect(!store.ensureTranscript(machineID: fixture.ids.a, sessionId: sid))
         store.ownedReplaceConnectionGeneration(fixture.routes[0])
         #expect(store.ensureTranscript(machineID: fixture.ids.a, sessionId: sid))
@@ -291,7 +293,7 @@ extension SessionAddressingTests {
             store.routeBySession[MachineSessionKey(machineID: fixture.ids.a, sessionID: id)] = fixture.routes[0]
             let generation = try #require(store.connectionGenerations[fixture.routes[0]])
             #expect(store.ensureTranscript(machineID: fixture.ids.a, sessionId: id))
-            store.receive(.transcriptComplete(try complete(sessionID: id)), from: fixture.routes[0], generation: generation)
+            store.receive(.transcriptComplete(try complete(sessionID: id, store: store, machineID: fixture.ids.a)), from: fixture.routes[0], generation: generation)
             #expect(store.ensureTranscript(machineID: fixture.ids.a, sessionId: id), "\(id) has no live entries after a one-shot read")
         }
     }
