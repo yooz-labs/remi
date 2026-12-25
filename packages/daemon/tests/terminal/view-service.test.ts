@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { UUID } from '@remi/shared';
 import { createPing, encodeTerminalViewFrame, serialize } from '@remi/shared';
 import { MessageAPI } from '../../src/api/message-api.ts';
+import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
 import {
   InterprocessFileLockError,
   withInterprocessFileLockNonblocking,
@@ -1154,6 +1156,53 @@ for (const change of ['runtime', 'attachment', 'binding'] as const)
     ).toBe(false);
     expect(peer.connection()?.isConnected).toBe(true);
   });
+
+test('a session says why nobody can see its terminal, and nothing while it is recorded', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  let off = true;
+  const service = new TerminalViewService({
+    identityStore: f.trust,
+    sessions: f.registry,
+    bindings: f.bindings,
+    capture: f.capture,
+    directAdapter: () => f.adapter,
+    runtimeFor: () => ({}),
+    enabled: () => !off,
+    turnedOff: () => off,
+  });
+  const ackOf = (sessionId: string | null) =>
+    createConnectionHello(
+      {
+        harnesses: () => ['claude'],
+        remiVersion: '0.0.0',
+        terminalUnavailable: (id) => service.whyUnavailable(id),
+      },
+      peer.id as UUID,
+      sessionId as UUID | null,
+    );
+  try {
+    expect(ackOf(f.sessionId).terminalUnavailable).toBe('off');
+    expect(ackOf(null)).not.toHaveProperty('terminalUnavailable');
+    off = false;
+    expect(service.whyUnavailable(f.sessionId)).toBeUndefined();
+    expect(ackOf(f.sessionId)).not.toHaveProperty('terminalUnavailable');
+    expect(service.whyUnavailable(crypto.randomUUID())).toBeUndefined();
+
+    f.registry.handlePTYExit(f.sessionId);
+    expect(service.whyUnavailable(f.sessionId)).toBeUndefined();
+    f.registry.registerSession(
+      f.sessionId,
+      f.files.work,
+      headlessLaunch(4244),
+      new MessageAPI({ sessionId: f.sessionId }),
+      true,
+    );
+    expect(service.whyUnavailable(f.sessionId)).toBe('no_terminal');
+  } finally {
+    service.close();
+  }
+});
 
 for (const harness of ['claude', 'codex', 'agy'] as const)
   test(`isAvailable and startup enabled gate qualify ${harness} on signed WSS and fail closed otherwise`, async () => {

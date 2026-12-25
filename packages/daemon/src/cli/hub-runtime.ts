@@ -1025,6 +1025,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
     },
     runtimeFor: (id) => harnessSessions.get(id),
     enabled: () => terminalViewEnabled && authEnabled,
+    turnedOff: () => !terminalViewEnabled,
   });
   const wsAdapter = new WebSocketAdapter(
     websocketConfigFor(deps.network.PORT),

@@ -1183,6 +1183,18 @@ const variants: Record<
         composer: { input: true, attachments: false },
       }),
   },
+  hello_ack_terminal_unavailable: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'codex', harnessSessionId: 'fixture-codex-thread-id' },
+          transcriptPath: null,
+        },
+        capabilities: ['workspaces'],
+        terminalUnavailable: 'off',
+      }),
+  },
   session_list_response_composer: {
     type: 'session_list_response',
     build: () =>
