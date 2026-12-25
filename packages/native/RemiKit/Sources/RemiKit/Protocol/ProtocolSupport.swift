@@ -31,10 +31,10 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// Listed by a session with `[daemon.panes].terminal_view` on and a usable capture, to a signed
     /// public WSS connection (#1641) or an enrolled relay device (ADR 0047).
     case terminalView = "terminal_view"
-    /// The hub routes terminal views over the relay (ADR 0047). The session's own ack still has to list
-    /// `terminal_view`.
     case terminalViewStyled = "terminal_view_styled"
     case terminalViewHistory = "terminal_view_history"
+    /// The hub routes terminal views over the relay (ADR 0047). The session's own ack still has to list
+    /// `terminal_view`.
     case terminalViewRelay = "terminal_view_relay"
     /// The Board's delegated-worker wire (M2). Listing it describes wire support only: a takeover
     /// additionally needs a signed direct connection attached to the worker.

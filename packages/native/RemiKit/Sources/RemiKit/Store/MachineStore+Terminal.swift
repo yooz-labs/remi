@@ -24,7 +24,7 @@ struct TerminalWatch: Equatable {
     var mayOpenAt: TimeInterval = 0
     var askedAgainAfterMalformed = false
     var picture: TerminalPicture?
-    var lastReadAnswer: TimeInterval?
+    var lastHostAnswer: TimeInterval?
 }
 
 /// The last picture, with what it is a picture of. Only `MachineStore.shownPicture` shows it.
@@ -229,7 +229,7 @@ extension MachineStore {
         terminalWatches.contains { other, watch in
             guard other != key, let its = watch.route, its.connection == route.connection, its.socket == route.socket else { return false }
             return terminalViews[other]?.isReading == true
-                || watch.lastReadAnswer.map { now - $0 < Self.terminalReadGap } == true
+                || watch.lastHostAnswer.map { now - $0 < Self.terminalReadGap } == true
         }
     }
 
@@ -262,11 +262,13 @@ extension MachineStore {
     }
 
     /// The one place that decides whether a picture may be shown, whatever its view is doing: it is of the
-    /// conversation that every side names which has named one, and its answer is not older than ten
-    /// seconds. One that may not is forgotten here, also in the view that is over.
+    /// conversation every side names, and its host has answered within ten seconds. After the
+    /// view ends, retention and the displayed age are measured from the last viewport answer.
     private func shownPicture(_ key: MachineSessionKey) -> (screen: SessionTerminalSnapshot, staleSince: Date?)? {
         guard let picture = terminalWatches[key]?.picture else { return nil }
-        let age = terminalClock() - picture.answeredAt
+        let live = isTerminalLive(key)
+        let lastAnswer = live ? terminalWatches[key]?.lastHostAnswer ?? picture.answeredAt : picture.answeredAt
+        let age = terminalClock() - lastAnswer
         guard age < Self.terminalPictureLife, namedConversations(key).allSatisfy({
             WireGuards.same($0.harness, picture.binding.harness.rawValue)
                 && $0.harnessSessionID.map { WireGuards.same($0, picture.binding.harnessSessionId) } ?? true
@@ -275,7 +277,7 @@ extension MachineStore {
             if terminalViews[key]?.isActive != true { terminalViews[key]?.forgetScreen() }
             return nil
         }
-        let isLive = isTerminalLive(key) && age < Self.terminalPictureIsStale
+        let isLive = live && age < Self.terminalPictureIsStale
         return (picture.screen, isLive ? nil : picture.date)
     }
 
@@ -358,7 +360,7 @@ extension MachineStore {
             terminalViews[key]?.markDisconnected()
             watch.route = nil
             watch.admission = nil
-            watch.lastReadAnswer = nil
+            watch.lastHostAnswer = nil
             watch.epoch = UUID()
             watch.issue = nil
             watch.askedAgainAfterMalformed = false
@@ -459,8 +461,9 @@ extension MachineStore {
 
     private static func currentTerminalEvidence(_ hello: EndpointHelloRecord, binding: AttachedBinding?) -> Bool {
         guard let binding else { return hello.harnessSessionId == nil }
-        return (hello.harness.map { WireGuards.same($0, binding.harness.rawValue) } ?? true)
-            && (hello.harnessSessionId.map { WireGuards.same($0, binding.harnessSessionId) } ?? true)
+        guard let harness = hello.harness, let session = hello.harnessSessionId else { return false }
+        return WireGuards.same(harness, binding.harness.rawValue)
+            && WireGuards.same(session, binding.harnessSessionId)
     }
 
     private func secureTerminalRoute(_ key: MachineSessionKey, _ machine: MachineState) -> TerminalRouteResult {
@@ -496,7 +499,8 @@ extension MachineStore {
         if !chatIsOnRelay, let child = routeBySession[key], let hello = helloAcksByEndpoint[child],
            let generation = connectionGenerations[child], hello.generation == generation,
            let sessionId = hello.sessionId, WireGuards.same(sessionId, key.sessionID),
-           !hello.isSessionlessHub, let reason = hello.terminalUnavailable,
+           !hello.isSessionlessHub, hello.attachState == "attached", !Self.offersTerminal(hello.ack),
+           let reason = hello.terminalUnavailable,
            Self.currentTerminalEvidence(hello, binding: attachedBinding(of: machine, sessionID: key.sessionID)) {
             return .blocked(TerminalReason(reason))
         }
@@ -531,17 +535,14 @@ extension MachineStore {
         guard let child else { return isUnreachable ? .blocked(.sessionUnreachable) : .waiting(.sessionUnreachable) }
         guard child.isAttached else { return .blocked(.sessionUnreachable) }
         let attached = attachedBinding(of: machine, sessionID: key.sessionID)
-        if let own = child.binding, let attached,
-           !WireGuards.same(own.harness, attached.harness.rawValue)
-            || own.harnessSessionID.map({ !WireGuards.same($0, attached.harnessSessionId) }) == true {
-            return .waiting(.sessionUnreachable)
+        if let attached {
+            guard let own = child.binding, WireGuards.same(own.harness, attached.harness.rawValue),
+                  let session = own.harnessSessionID, WireGuards.same(session, attached.harnessSessionId)
+            else { return .waiting(.sessionUnreachable) }
         }
         if let reason = Self.terminalReason(of: child.ack, unavailable: child.terminalUnavailable) { return .blocked(reason) }
         guard let binding = attached else { return .waiting(.notStarted) }
         guard Self.offersTerminal(child.ack) else { return .waiting(.unavailable) }
-        guard let own = child.binding, WireGuards.same(own.harness, binding.harness.rawValue),
-              own.harnessSessionID.map({ WireGuards.same($0, binding.harnessSessionId) }) == true
-        else { return .waiting(.sessionUnreachable) }
         let optional = Self.terminalExtensions(child: child.ack, hub: routingAck)
         return .ready(TerminalRoute(id: .init(endpoint: relay, connection: generation, socket: socket, binding: binding,
                                               styled: optional.styled, history: optional.history),
@@ -740,7 +741,7 @@ extension MachineStore {
         let actions = controller.handle(.message(message), now: now, date: date)
         setTerminalView(key, controller)
         if controller.tookReadAnswer || controller.tookPageAnswer {
-            terminalWatches[key]?.lastReadAnswer = now
+            terminalWatches[key]?.lastHostAnswer = now
         }
         if controller.tookReadAnswer, let screen = controller.screen {
             terminalWatches[key]?.picture = TerminalPicture(

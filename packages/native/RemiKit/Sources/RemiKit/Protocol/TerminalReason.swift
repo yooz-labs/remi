@@ -15,7 +15,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
     case machineOutdated
     /// The session was started by a remi that knows no terminals.
     case sessionOutdated
-    /// The computer speaks a newer protocol than this app, or could not read its request.
+    /// The computer uses a newer protocol than this app supports.
     case appOutdated
     /// Chat is on a plain connection and this computer is not paired over the relay.
     case needsEncryption

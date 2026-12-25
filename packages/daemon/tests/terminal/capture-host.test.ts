@@ -537,3 +537,25 @@ test('T2 ledger contention and a proven policy failure have different reasons', 
     }
   });
 });
+
+test('T2 a view reservation storage failure retires the live capture with its reason', async () => {
+  await fixture(async (f) => {
+    expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
+    await f.pty.start();
+    (await take(f, 'FIRST')).release();
+    const context = f.host.contextFor(f.sessionId);
+    if (!context) throw new Error('Missing live terminal capture');
+    const ledger = join(f.home, 'terminal-view', 'reservations.json');
+    const original = fs.readFileSync(ledger);
+    try {
+      fs.writeFileSync(ledger, '{"version":2,"policy":{}}');
+      expect(() => context.reserveView('device', 'connection')).toThrow(
+        expect.objectContaining({ code: 'unavailable' }),
+      );
+      expect(f.host.contextFor(f.sessionId)).toBeNull();
+      expect(f.host.whyMissing(f.sessionId)).toBe('storage_unavailable');
+    } finally {
+      fs.writeFileSync(ledger, original);
+    }
+  });
+});

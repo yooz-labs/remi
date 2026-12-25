@@ -152,12 +152,14 @@ export class BoundedScreen {
       return false;
     });
     this.terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
-      // DECSTR resets modes, while leaving the normal buffer's scrollback in place.
+      // DECSTR starts a new history generation and keeps the observer marker on the last row.
       this.resetHistory(true);
       return false;
     });
     this.terminal.parser.registerCsiHandler({ final: 'J' }, (params) => {
-      if (params[0] === 3) this.resetHistory();
+      // The emulator erases only the active buffer. Keep the normal buffer's marker
+      // when erasing from the alternate screen so returning to normal cannot recopy its row.
+      if (params[0] === 3) this.resetHistory(this.terminal?.buffer.active.type === 'alternate');
       return false;
     });
     if (this.terminal.unicode.activeVersion !== '6') this.retire('unsupported_screen');
@@ -570,7 +572,7 @@ export class BoundedScreen {
               this.synchronizedOutput = character === 'h';
             }
           }
-          // Conceal cannot be silently turned into visible text in a monochrome view.
+          // Project supported styles, but never expose text hidden by conceal.
           if (character === 'm') {
             const attributes = safeAttributes(this.control.slice(2, -1));
             if (attributes === null) return this.unsupported();
@@ -598,7 +600,7 @@ export class BoundedScreen {
                     : 1;
             }
           }
-          // Discard attributes/replies/window metadata; cursor restore (`u`) still applies.
+          // Attributes were normalized above. Ignore terminal replies and window metadata.
           if (!'mncqt'.includes(character)) output.push(this.control);
           this.control = '';
           this.scanMode = 'text';

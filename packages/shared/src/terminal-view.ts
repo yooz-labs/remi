@@ -273,11 +273,16 @@ const columnsGuard = integer(TERMINAL_VIEW_LIMITS.minimumColumns, TERMINAL_VIEW_
 const bool: Guard = (value) => typeof value === 'boolean';
 
 function packed(value: unknown, stride: number, max: number): DataView | null {
-  if (!encoded(0, stride * max)(value)) return null;
-  const bytes = fromB64u(value as string);
-  return bytes.length % stride === 0
-    ? new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
-    : null;
+  const limit = stride * max;
+  if (typeof value !== 'string' || value.length > Math.ceil((limit * 4) / 3)) return null;
+  try {
+    const bytes = fromB64u(value);
+    return bytes.length <= limit && bytes.length % stride === 0
+      ? new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function pictureLines(value: unknown, columns: number, rows: number): boolean {

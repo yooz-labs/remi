@@ -10,8 +10,8 @@ import AppKit
 ///
 /// - The text is 13 points, and down to 11 when that makes every column fit. Beyond that the screen
 ///   scrolls sideways; a row is never wrapped. Blank rows at the end are left out.
-/// - Text is escaped for display. "Copy screen" in the context menu copies the whole screen as text;
-///   selecting is for a word, because a row with a wide character or the cursor is drawn by cells.
+/// - Text is escaped for display. Use "Copy screen" to copy the whole live screen as text,
+///   including styled rows drawn as cells.
 /// - Styled rows use host cell positions. The cursor is a filled block.
 /// - VoiceOver has one element for it, with its last line; its "Read the screen" action says all lines.
 /// - It draws exactly the screen it is given. `RemiTerminalPaneView` decides when, and hides it.
@@ -106,13 +106,15 @@ public struct RemiTerminalScreenView: View {
                     .padding(.horizontal, Self.margin)
                 }
                 ScrollView([.horizontal, .vertical]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    // History is capped at 120 rows. Lay them out before scrolling to an anchor
+                    // so a lazy estimate for newly inserted rows cannot move the viewport.
+                    VStack(alignment: .leading, spacing: 0) {
                         historyControls
                         ForEach(history?.rows ?? []) { row in
                             styledRow(row.picture.cells, cursor: nil)
                                 .id(ScrollTarget.history(row.id))
                         }
-                        liveScreen
+                        liveScreen.id(ScrollTarget.screen(0))
                         Color.clear.frame(height: 1).id(ScrollTarget.live).accessibilityHidden(true)
                     }
                     .frame(minWidth: cellWidth * CGFloat(presentation.columns), alignment: .leading)
@@ -123,9 +125,18 @@ public struct RemiTerminalScreenView: View {
                 .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
                 .defaultScrollAnchor(.topLeading, for: .alignment)
                 .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
+                .defaultScrollAnchor(history?.rows.isEmpty != false ? .bottomLeading : nil, for: .sizeChanges)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentSize.height > geometry.containerSize.height
+                        && geometry.contentOffset.y <= -geometry.contentInsets.top + 1
+                } action: { _, atTop in
+                    if atTop && history?.canReadEarlier == true && history?.loading == false {
+                        historyIntent(true)
+                    }
+                }
                 .onChange(of: history?.rows.first?.id) { previous, first in
-                    if first != nil, let anchor = previous ?? first {
-                        scroll.scrollTo(ScrollTarget.history(anchor), anchor: .topLeading)
+                    if first != nil {
+                        scroll.scrollTo(previous.map(ScrollTarget.history) ?? .screen(0), anchor: .topLeading)
                     }
                 }
                 .onChange(of: history?.generation) { _, _ in
@@ -156,7 +167,7 @@ public struct RemiTerminalScreenView: View {
     private var liveScreen: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(presentation.shownRows) { row in
-                rowView(row).frame(height: rowHeight, alignment: .leading).id(ScrollTarget.screen(row.id))
+                rowView(row).frame(height: rowHeight, alignment: .leading)
             }
         }
         .contextMenu {
@@ -220,7 +231,13 @@ public struct RemiTerminalScreenView: View {
             }
         }
         .frame(width: cellWidth * CGFloat(presentation.columns), height: rowHeight)
-        .accessibilityLabel(cells.map(\.text).joined())
+        .accessibilityLabel(Self.styledRowLabel(cells))
+    }
+
+    static func styledRowLabel(_ cells: [TerminalPictureCell]) -> String {
+        var text = cells.map(\.text).joined()
+        while text.last == " " { text.removeLast() }
+        return RemiDisplayText.escape(text)
     }
 
     private var defaultBackground: Color {

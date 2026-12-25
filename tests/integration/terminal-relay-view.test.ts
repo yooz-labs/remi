@@ -1126,6 +1126,8 @@ function exerciseT2Stack() {
       const captures = Reflect.get(f.capture, 'captures') as Map<string, { screen: BoundedScreen }>;
       const screen = captures.get(f.open.sessionId)?.screen;
       if (!screen) throw new Error('Missing live parser');
+      expect(Reflect.get(screen, 'historyBytes')).toBeGreaterThan(124 * 1024);
+      expect(Reflect.get(screen, 'historyBytes')).toBeLessThanOrEqual(128 * 1024);
       const viewId = await f.openView();
       const beforeFirstRead = retainedHeap();
       const read = { ...f.read(viewId), type: 'session_terminal_read_styled' as const };

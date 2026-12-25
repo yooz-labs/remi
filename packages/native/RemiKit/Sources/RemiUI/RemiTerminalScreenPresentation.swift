@@ -59,8 +59,13 @@ public struct RemiTerminalScreenPresentation: Sendable, Equatable {
 
     /// The rows to draw: blank ones after the last text and the cursor say nothing.
     public var shownRows: ArraySlice<Row> {
-        if rows.first?.styledCells != nil { return rows[...] }
-        let last = rows.lastIndex { $0.cursorColumn != nil || $0.text.contains { $0 != " " } } ?? 0
+        let last = rows.lastIndex { row in
+            if row.cursorColumn != nil { return true }
+            if let cells = row.styledCells {
+                return cells.contains { $0.text != " " || $0.background != 0 || $0.inverse }
+            }
+            return row.text.contains { $0 != " " }
+        } ?? 0
         return rows.prefix(last + 1)
     }
 

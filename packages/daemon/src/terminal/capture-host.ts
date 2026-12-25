@@ -256,7 +256,7 @@ export class TerminalCaptureHost {
       reservation = capture.ledger.reserveView(capture.reservation, device, connection);
     } catch (error) {
       if (!(error instanceof TerminalReservationError) || error.code !== 'busy')
-        this.retire(capture);
+        this.retire(capture, 'storage_unavailable');
       throw error;
     }
     const view: View = {

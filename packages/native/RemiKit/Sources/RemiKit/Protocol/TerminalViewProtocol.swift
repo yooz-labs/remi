@@ -187,7 +187,7 @@ public struct SessionTerminalRefused: Sendable, Equatable {
     }
 }
 
-/// The eight `session_terminal_*` messages (ADR 0047). Structural validity only: a valid frame
+/// The twelve `session_terminal_*` messages (ADR 0047). Structural validity only: a valid frame
 /// grants no authority, lease or revision freshness, and direct use still requires signed WSS
 /// admission, child route ownership and opt-in `[daemon.panes].terminal_view`.
 public enum TerminalViewMessage: Sendable, Equatable {

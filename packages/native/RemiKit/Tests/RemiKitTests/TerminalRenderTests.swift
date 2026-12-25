@@ -317,18 +317,116 @@ struct TerminalRenderTests {
         for scrolled in [true, false] {
             let history: TerminalHistoryDisplay? = scrolled
                 ? TerminalHistoryDisplay(viewId: snapshot.viewId, generation: 2,
-                    rows: [.init(id: 8, picture: text)], canReadEarlier: false, expired: true) : nil
+                    rows: [.init(id: 8, picture: text)], canReadEarlier: false, expired: true)
+                : TerminalHistoryDisplay(viewId: snapshot.viewId, generation: 2, canReadEarlier: true)
             let terminal = RemiSessionTerminal(
                 machineName: "Studio", pane: { .picture(snapshot, staleSince: nil) }, history: { history })
             let deviceSize = device == .iPad ? CGSize(width: 540, height: 820) : device.size
             let view = render(Session(device: device, terminal: terminal, question: "Waiting for your answer",
                                       uses: uses, chosen: .terminal), look, deviceSize)
             try await view.settle()
-            #expect(view.shows("Back to live") == scrolled)
+            #expect((view.element("Back to live") != nil) == scrolled)
+            #expect(view.shows("Earlier lines are no longer available") == scrolled)
+            #expect((view.element("Earlier lines") != nil) == !scrolled)
+            let selected = try #require(view.element("Terminal", role: .radioButton))
+            #expect(["1", "true"].contains(selected.value))
             #expect(view.shows("Terminal, view only"))
             try write(view, "\(device.rawValue)-styled-\(scrolled ? "history" : "live")-\(look.rawValue)")
             view.close()
         }
+    }
+
+    @Test func styledRowsKeepCursorAndVisibleBackgroundAndSpeakEscapedText() throws {
+        func row(text: String = "", palette: String = "", runs: String = "") throws -> TerminalPictureRow {
+            try TerminalPictureRow(WireJSON.parse(
+                Data(#"{"text":"\#(text)","geometry":"","palette":"\#(palette)","runs":"\#(runs)"}"#.utf8)), columns: 2)
+        }
+        let blank = try row()
+        let background = try row(palette: "AgAAAA", runs: "AAACAA")
+        let inverse = try row(runs: "AAAABA")
+        func shown(_ lines: [TerminalPictureRow], cursor: TerminalCursor? = nil) -> [Int] {
+            let snapshot = SessionTerminalSnapshot(
+                header: Self.screen.header, requestId: Self.screen.requestId, viewId: Self.screen.viewId,
+                revision: 0, columns: 2, rows: lines.count, lines: lines.map(\.text), cursor: cursor,
+                styledLines: lines)
+            return RemiTerminalScreenPresentation(snapshot).shownRows.map(\.id)
+        }
+        let word = try row(text: "x")
+        #expect(shown([word, blank, blank]) == [0])
+        #expect(shown([word, background, blank]) == [0, 1])
+        #expect(shown([word, inverse, blank]) == [0, 1])
+        #expect(shown([word, blank, blank], cursor: TerminalCursor(row: 1, column: 0)) == [0, 1])
+        let cells = [
+            TerminalPictureCell(text: "A\u{202E}", width: 1, foreground: 0, background: 0, inverse: false),
+            TerminalPictureCell(text: " ", width: 1, foreground: 0, background: 0, inverse: false),
+        ]
+        #expect(RemiTerminalScreenView.styledRowLabel(cells) == RemiDisplayText.escape("A\u{202E}"))
+    }
+
+    @Test func reachingTheTopRequestsHistoryButLoadingPreventsASecondRequest() async throws {
+        for loading in [false, true] {
+            let history = TerminalHistoryDisplay(viewId: Self.screen.viewId, generation: 2,
+                                                 canReadEarlier: true, loading: loading)
+            var intents: [Bool] = []
+            let view = render(RemiTerminalScreenView(snapshot: Self.screen, history: history) {
+                intents.append($0)
+            }, .light, CGSize(width: 440, height: 120))
+            defer { view.close() }
+            try await view.settle()
+            #expect(intents.isEmpty)
+            try view.scrollToTop()
+            try await view.settle()
+            #expect(intents == (loading ? [] : [true]))
+        }
+    }
+
+    @Observable final class ScrollingScreen {
+        var snapshot = TerminalRenderTests.screen
+        var history = TerminalHistoryDisplay(viewId: TerminalRenderTests.screen.viewId, generation: 2, canReadEarlier: false)
+    }
+
+    private struct ScrollProbe: View {
+        let screen: ScrollingScreen
+        var body: some View { RemiTerminalScreenView(snapshot: screen.snapshot, history: screen.history) }
+    }
+
+    @Test func firstHistoryPageAnchorsTheFirstLiveRow() async throws {
+        let screen = ScrollingScreen()
+        let view = render(ScrollProbe(screen: screen), .light, CGSize(width: 440, height: 120))
+        defer { view.close() }
+        try await view.settle()
+        #expect(try abs(view.scrollDistances().fromBottom) <= 1)
+        let plain = try TerminalPictureRow(
+            WireJSON.parse(#"{"text":"history","geometry":"","palette":"","runs":""}"#), columns: screen.snapshot.columns)
+        screen.history.rows = (30..<60).map { .init(id: $0, picture: plain) }
+        try await view.settle()
+        let offset = try view.scrollDistances()
+        let font = RemiTerminalScreenView.fontSize(width: 440, columns: screen.snapshot.columns, preferred: 13, minimum: 11)
+        let historyHeight = CGFloat(screen.history.rows.count) * (font * 1.35).rounded(.up)
+        #expect(abs(offset.fromTop - historyHeight) <= 2, "Live row anchor: \(offset), history height: \(historyHeight)")
+        try view.scrollToTop()
+        try await view.settle()
+        screen.history.rows.insert(contentsOf: (15..<30).map { .init(id: $0, picture: plain) }, at: 0)
+        try await view.settle()
+        let earlier = try view.scrollDistances()
+        #expect(abs(earlier.fromTop - historyHeight / 2) <= 2, "Previous oldest row anchor: \(earlier)")
+    }
+
+    @Test func theLiveBottomAnchorFollowsViewportSizeChangesWhileHistoryIsEmpty() async throws {
+        let screen = ScrollingScreen()
+        let view = render(ScrollProbe(screen: screen), .light, CGSize(width: 440, height: 120))
+        defer { view.close() }
+        try await view.settle()
+        let before = try view.scrollDistances()
+        #expect(before.fromTop > 0 && abs(before.fromBottom) <= 1)
+        let snapshot = screen.snapshot
+        screen.snapshot = SessionTerminalSnapshot(
+            header: snapshot.header, requestId: snapshot.requestId, viewId: snapshot.viewId,
+            revision: snapshot.revision + 1, columns: snapshot.columns, rows: snapshot.rows,
+            lines: Array(repeating: "live", count: snapshot.rows), cursor: nil)
+        try await view.settle()
+        let after = try view.scrollDistances()
+        #expect(after.fromTop > before.fromTop && abs(after.fromBottom) <= 1)
     }
 
     // MARK: Reasons

@@ -121,6 +121,7 @@ public struct TerminalViewController: Sendable, Equatable {
     private let styled: Bool
     private let pageable: Bool
     private var wantsEarlier = false
+    private var liveReadDueAfterPage = false
     private var pageWasCleared = false
     private var nextPage: TerminalHistoryPosition?
 
@@ -160,6 +161,7 @@ public struct TerminalViewController: Sendable, Equatable {
             && left.openAgainAt == right.openAgainAt && left.history == right.history
             && left.wantsEarlier == right.wantsEarlier && left.nextPage == right.nextPage
             && left.pageWasCleared == right.pageWasCleared
+            && left.liveReadDueAfterPage == right.liveReadDueAfterPage
     }
 
     /// A read is on its way, so nothing else may ask on the same connection.
@@ -274,7 +276,7 @@ public struct TerminalViewController: Sendable, Equatable {
         if let actions = advanceIfDue(now: now, date: date) { return actions }
         if closing != nil { return closeAgainIfDue(now: now) }
         guard case .open(let viewId, let revision) = state, pending == nil, now >= nextReadAt else { return [] }
-        if wantsEarlier, let position = nextPage ?? screen?.history {
+        if !liveReadDueAfterPage, wantsEarlier, let position = nextPage ?? screen?.history {
             wantsEarlier = false
             let id = makeRequestId()
             pageWasCleared = false
@@ -316,6 +318,7 @@ public struct TerminalViewController: Sendable, Equatable {
     // MARK: Intents
 
     private mutating func beginOpen(now: TimeInterval) -> [Action] {
+        liveReadDueAfterPage = false
         clearHistory()
         let id = makeRequestId()
         // The host has one view for a connection and a session: this Open ends the one before it.
@@ -392,7 +395,7 @@ public struct TerminalViewController: Sendable, Equatable {
             guard pageable, WireGuards.same(page.header.sessionId, sessionId),
                   case .open(let viewId, _) = state, WireGuards.same(page.viewId, viewId),
                   answers(page.requestId, .readHistory), page.position == pending?.position,
-                  page.expired || page.columns == screen?.columns
+                  page.columns == screen?.columns || (page.expired && page.lines.isEmpty)
             else { return [] }
             answered(now: now, live: false)
             if !pageWasCleared, var history, history.generation == page.position.generation {
@@ -483,6 +486,8 @@ public struct TerminalViewController: Sendable, Equatable {
     private mutating func answered(now: TimeInterval, live: Bool = true) {
         tookReadAnswer = live
         tookPageAnswer = !live
+        // Confirm the live revision between successful pages, even if more history is queued.
+        liveReadDueAfterPage = !live
         pending = nil
         busyTries = 0
         reopensLeft = 1

@@ -11,7 +11,7 @@ struct TerminalViewProtocolTests {
     @Test func corpusIsTheExpectedSize() throws {
         let v = try Self.vectors()
         #expect(v.positive.count == 15)
-        #expect(v.negative.count == 43)
+        #expect(v.negative.count == 59)
     }
 
     @Test func everyPositiveVectorDecodesToItsExpectedFrame() throws {
@@ -176,6 +176,15 @@ struct TerminalViewProtocolTests {
     @Test func frameOverSixtyFourKiBIsRefusedAsOversize() {
         let padded = String(repeating: " ", count: 65_536) + "{}"
         #expect(throws: WireFrameError.oversize) { try TerminalViewMessage.decode(padded) }
+    }
+
+    @Test(arguments: ["styled-wide-color", "history-page"])
+    func styledAndHistoryFrameLimitsIncludeOriginalWhitespace(_ name: String) throws {
+        let raw = try #require(try Self.vectors().positive.first { $0.name == name }).raw
+        let limit = raw + String(repeating: " ", count: 65_536 - raw.utf8.count)
+        #expect(try TerminalViewMessage.decode(limit) == TerminalViewMessage.decode(raw))
+        #expect(throws: WireFrameError.oversize) { try TerminalViewMessage.decode(limit + " ") }
+        #expect(throws: WireFrameError.oversize) { try TerminalViewMessage.decode(Data((limit + " ").utf8)) }
     }
 
     @Test func aNonCanonicalOrUppercaseIdIsRefused() throws {

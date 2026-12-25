@@ -435,6 +435,108 @@ struct TerminalViewControllerTests {
         #expect(c.history == nil)
     }
 
+    private static func pagingController(before: Int = 150) throws -> TerminalViewController {
+        let raw = try #require(try TerminalViewProtocolTests.vectors().positive.first { $0.name == "styled-wide-color" }).raw
+        var c = TerminalViewController(sessionId: session, styled: true, history: true, makeRequestId: { fixedRequest })
+        _ = c.handle(.open, now: 0, date: beforeLease)
+        _ = c.handle(.message(try frame("session_terminal_opened")), now: 0, date: beforeLease)
+        _ = c.handle(.tick, now: 0, date: beforeLease)
+        let styled = try TerminalViewMessage.decode(raw.replacingOccurrences(of: "\"before\":9", with: "\"before\":\(before)"))
+        _ = c.handle(.message(styled), now: 0, date: beforeLease)
+        return c
+    }
+
+    private static func historyPage(
+        before: Int = 150, generation: Int = 2, count: Int = 1, sessionId: String = session,
+        requestId: String = fixedRequest, columns: Int = 20, expired: Bool = false
+    ) throws -> TerminalViewMessage {
+        let raw = try #require(try TerminalViewProtocolTests.vectors().positive.first { $0.name == "history-page" }).raw
+        guard case .historyPage(let sample) = try TerminalViewMessage.decode(raw) else { throw CancellationError() }
+        let header = WireHeader(id: sample.header.id, timestamp: sample.header.timestamp, sessionId: sessionId)
+        let page = TerminalViewMessage.historyPage(SessionTerminalHistoryPage(
+            header: header, requestId: requestId, viewId: view, position: .init(generation: generation, before: before),
+            start: count == 0 && expired ? 0 : before - count, columns: columns, earlier: !expired, expired: expired,
+            lines: Array(repeating: try #require(sample.lines.first), count: count)))
+        return try TerminalViewMessage.decode(page.json.serialized())
+    }
+
+    @Test func historyRejectsForeignRepliesWithoutSettlingTheRequest() throws {
+        var c = try Self.pagingController()
+        let now = Self.beforeLease
+        _ = c.handle(.readEarlier, now: 0, date: now)
+        _ = c.handle(.tick, now: 1, date: now)
+        for message in [
+            try Self.historyPage(before: 149),
+            try Self.historyPage(generation: 1),
+            try Self.historyPage(sessionId: "00000000-0000-4000-8000-000000000033"),
+            try Self.historyPage(requestId: "00000000-0000-4000-8000-000000000022"),
+            try Self.historyPage(columns: 19),
+            try Self.historyPage(columns: 19, expired: true),
+        ] {
+            _ = c.handle(.message(message), now: 1, date: now)
+            #expect(c.isReading && !c.tookPageAnswer && c.history?.loading == true && c.history?.rows.isEmpty == true)
+        }
+        _ = c.handle(.message(try Self.historyPage()), now: 1, date: now)
+        #expect(c.tookPageAnswer && c.history?.rows.map(\.id) == [149])
+    }
+
+    @Test func busyHistoryRetriesTheSamePositionThreeTimes() throws {
+        var c = try Self.pagingController()
+        let date = Self.beforeLease
+        let action = TerminalViewController.Action.readHistory(
+            requestId: Self.fixedRequest, viewId: Self.view, position: .init(generation: 2, before: 150))
+        _ = c.handle(.readEarlier, now: 0, date: date)
+        var now = 1.0
+        #expect(c.handle(.tick, now: now, date: date) == [action])
+        let busy = try Self.busy(.readHistory)
+        for delay in TerminalViewController.busyDelays {
+            #expect(c.handle(.message(busy), now: now, date: date).isEmpty)
+            #expect(c.handle(.tick, now: now + delay - 0.01, date: date).isEmpty)
+            now += delay
+            #expect(c.handle(.tick, now: now, date: date) == [action])
+        }
+        #expect(c.handle(.message(busy), now: now, date: date) == [.close(requestId: Self.fixedRequest, viewId: Self.view)])
+        #expect(c.history == nil && c.state == .refused(.busy))
+    }
+
+    @Test func liveReadsAlternateWithPagesAndLoadedHistoryStopsAt120Rows() throws {
+        var c = try Self.pagingController()
+        let date = Self.beforeLease
+        for index in 0..<4 {
+            let now = Double(index * 2 + 1)
+            let before = 150 - index * 30
+            _ = c.handle(.readEarlier, now: now - 1, date: date)
+            if index > 0 {
+                #expect(c.handle(.tick, now: now - 1, date: date) ==
+                    [.readStyled(requestId: Self.fixedRequest, viewId: Self.view, afterRevision: 1)])
+                _ = c.handle(.message(try Self.frame("session_terminal_unchanged")), now: now - 1, date: date)
+            }
+            #expect(c.handle(.tick, now: now, date: date) == [.readHistory(
+                requestId: Self.fixedRequest, viewId: Self.view, position: .init(generation: 2, before: before))])
+            _ = c.handle(.message(try Self.historyPage(before: before, count: 30)), now: now, date: date)
+            #expect(c.history?.rows.count == (index + 1) * 30)
+        }
+        #expect(c.history?.rows.map(\.id) == Array(30..<150) && c.history?.canReadEarlier == false)
+        _ = c.handle(.readEarlier, now: 7, date: date)
+        #expect(c.history?.loading == false)
+    }
+
+    @Test func expiredHistoryDisablesPagingAndKeepsTheLoadedRows() throws {
+        var c = try Self.pagingController()
+        let now = Self.beforeLease
+        _ = c.handle(.readEarlier, now: 0, date: now)
+        _ = c.handle(.tick, now: 1, date: now)
+        _ = c.handle(.message(try Self.historyPage()), now: 1, date: now)
+        _ = c.handle(.readEarlier, now: 1, date: now)
+        _ = c.handle(.tick, now: 2, date: now)
+        _ = c.handle(.message(try Self.frame("session_terminal_unchanged")), now: 2, date: now)
+        _ = c.handle(.tick, now: 3, date: now)
+        // A reset or resize can expire the position and return the new geometry with an empty page.
+        _ = c.handle(.message(try Self.historyPage(before: 149, count: 0, columns: 21, expired: true)), now: 3, date: now)
+        #expect(c.tookPageAnswer && c.history?.expired == true && c.history?.canReadEarlier == false)
+        #expect(c.history?.loading == false && c.history?.rows.map(\.id) == [149])
+    }
+
     @Test func defaultRequestIdsAreLowercaseVersion4() {
         var c = TerminalViewController(sessionId: Self.session)
         guard case .open(let id)? = c.handle(.open, now: 0, date: Self.beforeLease).first else {

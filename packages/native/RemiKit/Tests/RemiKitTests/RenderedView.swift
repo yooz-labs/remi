@@ -143,6 +143,32 @@ import Testing
         return editor
     }
 
+    private var scrollView: NSScrollView? {
+        func find(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.documentView != nil { return scroll }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        return find(host)
+    }
+
+    func scrollDistances() throws -> (fromTop: CGFloat, fromBottom: CGFloat) {
+        let scroll = try #require(scrollView)
+        let document = try #require(scroll.documentView)
+        let visible = scroll.documentVisibleRect
+        let top = visible.minY - document.bounds.minY
+        let bottom = document.bounds.maxY - visible.maxY
+        return document.isFlipped ? (top, bottom) : (bottom, top)
+    }
+
+    /// Scrolls the offscreen view's actual clip view without sending a system input event.
+    func scrollToTop() throws {
+        let scroll = try #require(scrollView)
+        let document = try #require(scroll.documentView)
+        let top = document.isFlipped ? document.frame.minY : document.frame.maxY - scroll.contentSize.height
+        scroll.contentView.scroll(to: CGPoint(x: scroll.contentView.bounds.minX, y: top))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
     /// Chooses a part of the one segmented control, as a click on it does. An accessibility press on such
     /// a part leaves the main run loop stopped, which ends the whole test process with success.
     func choose(segment: Int) async throws {
