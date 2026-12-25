@@ -201,6 +201,7 @@ public struct RemiProfileManagerView: View {
     @State private var model: RemiProfileManagerModel
     @State private var paneWidth: CGFloat = 0
     @State private var presentedDetailID: String?
+    @State private var showsUsage = false
 
     public init(
         store: MachineStore,
@@ -239,6 +240,12 @@ public struct RemiProfileManagerView: View {
             if model.capability == .supported || (model.capability != .offline && model.entries.isEmpty) {
                 model.load(force: true)
             }
+        }
+        .task(id: store.profileUsageRoute(machineID: machineID)) {
+            store.requestProfileUsage(machineID: machineID)
+        }
+        .sheet(isPresented: $showsUsage) {
+            RemiMachineUsageView(store: store, machineID: machineID)
         }
         .onChange(of: isMachinePresent) { _, _ in
             model.reconcileStoreState()
@@ -290,22 +297,28 @@ public struct RemiProfileManagerView: View {
     private var singleColumn: some View {
         Group {
             if style == .compactCard {
-                RemiProfileListContent(
-                    model: model,
-                    onSelect: { entry in
-                        model.openDetail(for: entry.id)
-                        presentedDetailID = entry.id
-                    }
-                )
-            } else {
-                ScrollView {
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
+                    usageEntry
                     RemiProfileListContent(
                         model: model,
-                        pushesDetail: true,
-                        sessions: sessions,
-                        onOpenSession: onOpenSession,
-                        onSelect: { entry in model.openDetail(for: entry.id) }
+                        onSelect: { entry in
+                            model.openDetail(for: entry.id)
+                            presentedDetailID = entry.id
+                        }
                     )
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
+                        usageEntry
+                        RemiProfileListContent(
+                            model: model,
+                            pushesDetail: true,
+                            sessions: sessions,
+                            onOpenSession: onOpenSession,
+                            onSelect: { entry in model.openDetail(for: entry.id) }
+                        )
+                    }
                     .padding(RemiTheme.Spacing.m)
                 }
                 .navigationDestination(for: String.self) { profileID in
@@ -324,14 +337,31 @@ public struct RemiProfileManagerView: View {
         }
     }
 
+    @ViewBuilder private var usageEntry: some View {
+        if store.supportsProfileUsage(machineID: machineID) {
+            Button {
+                showsUsage = true
+            } label: {
+                Label("Profile Usage", systemImage: "gauge.with.dots.needle.50percent")
+                    #if os(iOS)
+                    .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                    #endif
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
     private var sideBySide: some View {
         HStack(alignment: .top, spacing: 0) {
             ScrollView {
-                RemiProfileListContent(
-                    model: model,
-                    selectedProfileID: model.selectedProfileID,
-                    onSelect: { entry in model.openDetail(for: entry.id) }
-                )
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
+                    usageEntry
+                    RemiProfileListContent(
+                        model: model,
+                        selectedProfileID: model.selectedProfileID,
+                        onSelect: { entry in model.openDetail(for: entry.id) }
+                    )
+                }
                 .padding(RemiTheme.Spacing.m)
             }
             .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
@@ -484,56 +514,120 @@ struct RemiProfileListContent: View {
                 .foregroundStyle(RemiTheme.Color.answerDetail)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(displayedEntries) { entry in
-                    let isSelected = selectedProfileID == entry.id
-                    let entryCurrent = isOffline ? false : (previewIsCurrent ?? model.isCurrent(entry.id))
-                    let row = RemiProfileRowPresentation(
-                        entry: entry,
-                        machineName: model.machineName,
-                        now: now,
-                        checking: !isOffline && model.isChecking(entry.id),
-                        isCurrent: entryCurrent
-                    )
-                    profileRowControl(entry: entry, row: row, isSelected: isSelected)
-                    if entry.id != displayedEntries.last?.id {
-                        Divider()
-                    }
+            if model.store.supportsProfileUsage(machineID: model.machineID) {
+                RemiProfileUsageClock(now: previewNow) { usageNow in
+                    profileRows(usageNow: usageNow)
                 }
+            } else {
+                profileRows(usageNow: nil)
             }
         }
     }
 
-    @ViewBuilder private func profileRowControl(
+    private func profileRows(usageNow: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(displayedEntries) { entry in
+                let isSelected = selectedProfileID == entry.id
+                let entryCurrent = isOffline ? false : (previewIsCurrent ?? model.isCurrent(entry.id))
+                let row = RemiProfileRowPresentation(
+                    entry: entry,
+                    machineName: model.machineName,
+                    now: now,
+                    checking: !isOffline && model.isChecking(entry.id),
+                    isCurrent: entryCurrent
+                )
+                if let usageNow, let usage = model.store.lastKnownProfileUsage(machineID: model.machineID)
+                    .first(where: { $0.id == entry.id }) {
+                    profileRowWithUsage(entry: entry, row: row, usage: usage, now: usageNow, isSelected: isSelected)
+                } else {
+                    profileRowControl(entry: entry, row: row, isSelected: isSelected)
+                }
+                if entry.id != displayedEntries.last?.id { Divider() }
+            }
+        }
+        #if os(macOS)
+        .frame(maxWidth: remiMacProfileUsageWidth, alignment: .leading)
+        #endif
+    }
+
+    private func profileRowWithUsage(
+        entry: ProfileStatusEntry,
+        row: RemiProfileRowPresentation,
+        usage: ProfileUsageRow,
+        now: Date,
+        isSelected: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
+            RemiProfileUsageSection(store: model.store, machineID: model.machineID, row: usage,
+                                    now: now, fixedClock: previewNow != nil) {
+                profileLink(entry) {
+                    HStack(spacing: RemiTheme.Spacing.xs) {
+                        Text(verbatim: row.label)
+                            .font(.headline)
+                            .fixedSize(horizontal: false, vertical: true)
+                        profileChevron
+                    }
+                    #if os(iOS)
+                    .frame(minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+                    #endif
+                    .accessibilityLabel(Text(verbatim: "Profile \(row.label)"))
+                }
+            }
+            if !row.notes.isEmpty || !row.agents.isEmpty {
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                    ForEach(row.notes, id: \.self) { note in
+                        Text(verbatim: note)
+                            .font(.footnote)
+                            .foregroundStyle(RemiTheme.Color.answerDetail)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(row.agents) { RemiProfileAgentLine($0) }
+                }
+            }
+        }
+        .padding(.vertical, RemiTheme.Spacing.s)
+        .padding(.horizontal, isSelected ? RemiTheme.Spacing.s : 0)
+        .background { profileSelection(isSelected) }
+    }
+
+    private func profileRowControl(
         entry: ProfileStatusEntry,
         row: RemiProfileRowPresentation,
         isSelected: Bool
     ) -> some View {
-        let content = RemiProfileRow(row) {
-            Image(systemName: "chevron.right")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
+        profileLink(entry) {
+            RemiProfileRow(row) { profileChevron }
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .padding(.horizontal, isSelected ? RemiTheme.Spacing.s : 0)
+                .background { profileSelection(isSelected) }
+                .contentShape(.rect)
         }
-        .padding(.vertical, RemiTheme.Spacing.xs)
-        .padding(.horizontal, isSelected ? RemiTheme.Spacing.s : 0)
-        .background {
-            if isSelected {
-                RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-                    .fill(RemiTheme.Color.surface)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-                            .strokeBorder(RemiTheme.Color.answerEdge(contrast), lineWidth: 1)
-                    }
-            }
-        }
-        .contentShape(.rect)
+    }
 
+    private var profileChevron: some View {
+        Image(systemName: "chevron.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.tertiary)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func profileSelection(_ isSelected: Bool) -> some View {
+        if isSelected {
+            RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+                .fill(RemiTheme.Color.surface)
+                .overlay {
+                    RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+                        .strokeBorder(RemiTheme.Color.answerEdge(contrast), lineWidth: 1)
+                }
+        }
+    }
+
+    @ViewBuilder private func profileLink<Label: View>(_ entry: ProfileStatusEntry, @ViewBuilder label: () -> Label) -> some View {
         if pushesDetail {
-            NavigationLink(value: entry.id) { content }
+            NavigationLink(value: entry.id, label: label)
                 .buttonStyle(.plain)
         } else {
-            Button { onSelect(entry) } label: { content }
+            Button(action: { onSelect(entry) }, label: label)
                 .buttonStyle(.plain)
         }
     }
