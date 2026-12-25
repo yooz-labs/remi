@@ -10,11 +10,18 @@ const running = (text: string) =>
 
 test('nothing of a closed fixture keeps running', async () => {
   const fixtures = new Fixtures();
-  await fixtures.launch('claude');
-  await fixtures.launch('agy');
-  const root = path.dirname(path.dirname(process.env['INERT_DIR'] as string));
-  await until(() => running(`cat ${root}/`).length === 2, 'both programs to wait for text');
-  await fixtures.close();
+  let root = '';
+  try {
+    const { pty } = (await fixtures.launch('claude')).session;
+    await fixtures.launch('agy');
+    root = path.dirname(path.dirname(process.env['INERT_DIR'] as string));
+    await until(() => running(`cat ${root}/`).length === 2, 'both programs to wait for text');
+    // One program ends by itself, the other one is still there at the close.
+    pty.signal('SIGKILL');
+    await until(() => !pty.isRunning, 'the first program to end');
+  } finally {
+    await fixtures.close();
+  }
   await until(() => running(root).length === 0, 'everything to end');
-  expect(running(root)).toEqual([]);
+  expect(root).not.toBe('');
 });

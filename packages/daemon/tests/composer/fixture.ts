@@ -172,15 +172,16 @@ export interface Transcript {
 }
 
 /**
- * End the `cat` of a program that is gone. It waits for a writer, so nothing else ends it: without
- * this each session left one behind, thousands of them on one Mac.
+ * End the `cat` of a program that ended by itself. It waits for a writer, so nothing else ends it:
+ * without this each session left one behind, thousands of them on one Mac.
  */
 function letGo(pipe: string): void {
   try {
     fs.closeSync(fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
   } catch (error) {
-    // ENXIO: nobody waits.
-    if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
+    // Nobody waits, or the launch failed before the FIFO was made.
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== 'ENXIO' && code !== 'ENOENT') throw error;
   }
 }
 
@@ -198,7 +199,9 @@ export class Fixtures {
 
   async close(): Promise<void> {
     for (const session of this.sessions) {
-      if (session.pty.isRunning) session.pty.signal('SIGKILL');
+      // The program leads a group of its own, with the `cat` that it may have started just now.
+      const pid = session.pty.childPid;
+      if (session.pty.isRunning && pid) process.kill(-pid, 'SIGKILL');
       session.dispose();
     }
     for (const cleanup of this.cleanups) await cleanup();
