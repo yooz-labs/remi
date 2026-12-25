@@ -192,12 +192,15 @@ describe('capability and transport safeguards', () => {
     expect(WEB_CLIENT_CAPABILITIES).toContain(CHAT_MEDIA_CAPABILITY);
     // Run the real RelayMachineChannel through a real relayV2 handshake over a real local socket.
     const { relayV2 } = await import('@remi/shared');
+    type HostStep1 = Awaited<ReturnType<typeof relayV2.hostOnHello>>;
+    type HostChannel = Awaited<ReturnType<Awaited<ReturnType<HostStep1['onAuth']>>['ready']>>['channel'];
     const machine = await relayV2.generateIdentity();
     const device = await relayV2.generateIdentity();
     const hostSent: Uint8Array[] = [];
     const clientReceivedOnHost: string[] = [];
-    let hostChannel: relayV2.Channel | null = null;
-    const hostReady = Promise.withResolvers<void>();
+    let hostChannel: HostChannel | null = null;
+    const hostReady = Promise.withResolvers<HostChannel>();
+    const step1BySocket = new WeakMap<object, HostStep1>();
 
     const server = Bun.serve({
       port: 0,
@@ -231,16 +234,17 @@ describe('capability and transport safeguards', () => {
               policy,
               Date.now(),
             );
-            Reflect.set(ws, 'step1', step1);
+            step1BySocket.set(ws, step1);
             ws.send(step1.helloAck);
             return;
           }
           if (parsed['t'] === 'auth') {
-            const step1 = Reflect.get(ws, 'step1') as relayV2.HostStep1;
+            const step1 = step1BySocket.get(ws);
+            if (!step1) throw new Error('missing host step1');
             const policy = { isEnrolled: () => true, offers: [] };
             const step2 = await step1.onAuth(text, policy, Date.now());
             const done = await step2.ready(Date.now(), {
-              emit: (f) => {
+              emit: (f: string | Uint8Array) => {
                 if (f instanceof Uint8Array) hostSent.push(f);
                 ws.send(f);
               },
@@ -248,7 +252,7 @@ describe('capability and transport safeguards', () => {
             });
             hostChannel = done.channel;
             ws.send(done.ready);
-            hostReady.resolve();
+            hostReady.resolve(done.channel);
           }
         },
       },
@@ -258,7 +262,7 @@ describe('capability and transport safeguards', () => {
     const mediaEvents: ChatMediaResponse[] = [];
     const errors: Error[] = [];
     const connected = Promise.withResolvers<void>();
-    const closed = Promise.withResolvers<relayV2.StreamEnd>();
+    const closed = Promise.withResolvers<unknown>();
     const channel = RelayMachineChannel.resume(
       {
         relayUrl: `ws://127.0.0.1:${server.port}`,
@@ -276,7 +280,7 @@ describe('capability and transport safeguards', () => {
       },
     );
     await channel.start();
-    await Promise.all([connected.promise, hostReady.promise]);
+    const [, readyHostChannel] = await Promise.all([connected.promise, hostReady.promise]);
 
     // 1. Valid chat_media_items frame is delivered to onChatMedia without closing the channel.
     const itemsMsg: ChatMediaResponse = {
@@ -289,14 +293,14 @@ describe('capability and transport safeguards', () => {
       final: true,
       more: false,
     };
-    await hostChannel!.send(new TextEncoder().encode(encodeChatMediaFrame(itemsMsg)));
+    await readyHostChannel.send(new TextEncoder().encode(encodeChatMediaFrame(itemsMsg)));
     await Bun.sleep(30);
     expect(mediaEvents).toEqual([itemsMsg]);
     expect(channel.connected).toBe(true);
 
     // 2. A ping behind the announcement is answered automatically with a pong.
     const ping = createPing();
-    await hostChannel!.send(new TextEncoder().encode(serialize(ping)));
+    await readyHostChannel.send(new TextEncoder().encode(serialize(ping)));
     await Bun.sleep(30);
     expect(
       clientReceivedOnHost.some((t) => {
@@ -319,14 +323,14 @@ describe('capability and transport safeguards', () => {
     expect(errors).toEqual([]);
 
     // 4. A client-direction chat_media request arriving from the host closes the channel with error.
-    await hostChannel!.send(new TextEncoder().encode(encodeChatMediaFrame(listReq)));
+    await readyHostChannel.send(new TextEncoder().encode(encodeChatMediaFrame(listReq)));
     await closed.promise;
     expect(channel.connected).toBe(false);
     expect(errors.some((e) => e.message === 'Unsupported relay application message.')).toBe(true);
   });
 
   test('WebSocketClient delivers valid chat_media responses and closes on malformed or request frames', async () => {
-    let serverSocket: { send(data: string): void; close(): void } | null = null;
+    const serverSocketReady = Promise.withResolvers<{ send(data: string): void; close(): void }>();
     const receivedOnServer: string[] = [];
     const server = Bun.serve({
       port: 0,
@@ -336,7 +340,7 @@ describe('capability and transport safeguards', () => {
       },
       websocket: {
         open(ws) {
-          serverSocket = ws;
+          serverSocketReady.resolve(ws);
         },
         message(_ws, msg) {
           receivedOnServer.push(String(msg));
@@ -357,7 +361,7 @@ describe('capability and transport safeguards', () => {
       },
     );
     client.connect();
-    await Bun.sleep(30);
+    const serverSocket = await serverSocketReady.promise;
     client.setConnected();
 
     // Send a request via sendChatMedia
@@ -383,12 +387,12 @@ describe('capability and transport safeguards', () => {
       final: true,
       more: false,
     };
-    serverSocket?.send(encodeChatMediaFrame(valid));
+    serverSocket.send(encodeChatMediaFrame(valid));
     await Bun.sleep(20);
     expect(media).toEqual([valid]);
 
     // Malformed chat_media frame closes the socket (1002)
-    serverSocket?.send(JSON.stringify({ type: 'chat_media_refused', bogus: 1 }));
+    serverSocket.send(JSON.stringify({ type: 'chat_media_refused', bogus: 1 }));
     await closed.promise;
     expect(client.isConnected).toBe(false);
   });

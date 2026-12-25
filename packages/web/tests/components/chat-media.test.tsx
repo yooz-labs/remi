@@ -21,7 +21,7 @@ import type { UIMessage } from '../../src/types';
 
 function makeView(
   ref: string,
-  more: Partial<ChatMediaView> & { item?: Partial<ChatMediaView['item']> } = {},
+  more: Partial<Omit<ChatMediaView, 'item'>> & { item?: Partial<ChatMediaView['item']> } = {},
 ): ChatMediaView {
   const { item: itemMore, ...viewMore } = more;
   return {
