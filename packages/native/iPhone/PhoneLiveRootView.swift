@@ -534,6 +534,7 @@ struct PhoneLiveRootView: View {
             onDismissError: store.clearLatestError,
             onDismissNotice: dismissNotice
         )
+        .remiAsksForUsage(of: store)
     }
 
     private func drawerContent(sessions: [RemiSessionSummary], machines: [RemiMachineSummary]) -> some View {
@@ -550,15 +551,16 @@ struct PhoneLiveRootView: View {
             onManageMachines: { present(.machines) },
             onResumeSession: resumeSession,
             onNewSessionHere: { present(.newSession(machineID: $0, repository: $1)) },
-            onSelectBoard: { shell.select(.board) },
             usageAction: usageAction,
+            onSelectBoard: { shell.select(.board) },
             onSelectInbox: { shell.select(.inbox) },
             onSelectSession: selectSession,
             onNewSession: { present(.newSession(machineID: shell.filteredMachineKey, repository: nil)) },
             onAddMachine: { present(.pairing) },
             onPreferences: { present(.preferences) }
         )
-        .remiListsSessionUsage(of: store)
+        // A hidden sidebar can stay in the hierarchy; the compact drawer leaves it.
+        .remiShowsSessionUsage(of: store, isShown: !chrome.usesSidebar || sidebarPlacement.visibility != .detailOnly)
     }
 
     private func present(_ sheet: PhoneShellSheet) {
@@ -1191,6 +1193,7 @@ struct PhoneLiveRootView: View {
             onSubagentControl: { requestSubagentControl(session, $0) },
             profileUsage: RemiSessionProfileUsage(store: store, session: session)
         )
+        .remiShowsSessionUsage(of: store, session: store.sessionKey(machineID: session.machineID, sessionID: session.id))
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
         .task(id: session.composerTransportID) {

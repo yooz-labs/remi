@@ -11,9 +11,10 @@ public struct SessionUsageSignal: Sendable, Equatable {
     public let accessibilityLabel: String
     public let isWait: Bool
 
-    init(wait: ProfileLimitWait, now: Date, timeZone: TimeZone = .current) {
-        let time = wait.continuesAt.map {
-            ProfileUsageCopy.resetTime(Date(timeIntervalSince1970: $0 / 1_000), now: now, timeZone: timeZone)
+    /// `continuesAt` in Unix seconds, and only when it is known.
+    init(waitUntil continuesAt: Double?, now: Date, timeZone: TimeZone = .current) {
+        let time = continuesAt.map {
+            ProfileUsageCopy.resetTime(Date(timeIntervalSince1970: $0), now: now, timeZone: timeZone)
         }
         text = "Waiting for the usage reset"
             + (time.map { "; Claude Code continues \($0.preposition) \($0.text)" } ?? "")
@@ -59,6 +60,7 @@ public struct ProfileUsageNotice: Sendable, Equatable, Identifiable {
     public let machineID: String
     public let profileID: String
     public let text: String
+    let machineKey: String
     let key: String
     let resetsAt: Double
 
@@ -66,51 +68,93 @@ public struct ProfileUsageNotice: Sendable, Equatable, Identifiable {
 }
 
 extension MachineStore {
-    /// The wait or the marker of a session, on the machine's clock.
+    /// The wait or the marker of a session, on the machine's clock. Both need evidence of now: the session
+    /// is in a list that came after its route's latest hello, and the usage came over this connection.
     public func sessionUsageSignal(machineID: String, session: DiscoverableSession) -> SessionUsageSignal? {
-        let now = usageSignalNow(machineID: machineID)
-        if let wait = session.limitWait { return SessionUsageSignal(wait: wait, now: now) }
-        guard let harness = session.harness, let machine = machine(withIdentifier: machineID),
-              sessionProfilesCapable(machine) else { return nil }
-        let key = MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)
-        let profileID = sessionProfileRecords[key]?.profile?.id ?? AccountProfileID.builtInDefault
+        guard let machine = machine(withIdentifier: machineID),
+              let listed = sessionProfileRecords[MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)],
+              listed.source == .census, let connection = connectionGenerations[listed.origin],
+              listedSinceHello[listed.origin] == connection else { return nil }
+        let now = usageSignalNow(machineID: machine.id)
+        var usage: ProfileUsageRow?
+        if sessionProfilesCapable(machine), profileUsageIsCurrent(machineID: machine.id) {
+            let profileID = listed.profile?.id ?? AccountProfileID.builtInDefault
+            usage = lastKnownProfileUsage(machineID: machine.id).first { $0.id == profileID }
+        }
         // One profile can hold the limits of two agents. Those of the other agent say nothing about this session.
-        return lastKnownProfileUsage(machineID: machineID).first { $0.id == profileID }
-            .flatMap { row in
-                ProfileUsageNearLimit.windows(of: row, now: now).first { near in
-                    near.source.map { WireGuards.same(harness, $0) } == true
-                }
-            }.map(SessionUsageSignal.init)
+        func isOwn(_ reportedFor: String?) -> Bool {
+            guard let reportedFor, let own = session.harness else { return false }
+            return WireGuards.same(own, reportedFor)
+        }
+        if let wait = session.limitWait {
+            let usedUp = (usage?.windows ?? []).filter { isOwn($0.source.name) && $0.usedPercent ?? 0 >= 100 }
+            // It goes on when the last of them resets.
+            let known = wait.continuesAt.map { $0 / 1_000 } ?? usedUp.compactMap(\.resetsAt).max()
+            return SessionUsageSignal(waitUntil: known.flatMap { $0 > now.timeIntervalSince1970 ? $0 : nil }, now: now)
+        }
+        return usage.flatMap { ProfileUsageNearLimit.windows(of: $0, now: now).first { isOwn($0.source) } }
+            .map(SessionUsageSignal.init)
     }
 
-    /// Only a session list carries the wait, and the machine sends none when the wait ends. A session that
-    /// waits and changes its status may have gone on, so the list is asked for again.
-    func recheckLimitWait(sessionID: String, status: String, machineIndex index: Int, on endpoint: MachineEndpoint) {
-        guard let session = machines[index].sessions.first(where: { $0.sessionId == sessionID }), session.limitWait != nil,
+    // Only a session list carries the wait, and the machine sends none when a wait begins or ends. So a
+    // session that changes its status makes its route's list worth asking for again.
+
+    func noteStatusForWaits(_ status: String, sessionID: String, machineIndex index: Int, on endpoint: MachineEndpoint) {
+        guard let session = machines[index].sessions.first(where: { $0.sessionId == sessionID }),
               machines[index].activityStatus(for: session) != status else { return }
-        requestSessions(from: endpoint)
+        sessionsToRecheck[endpoint, default: []].insert(MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
+        recheckSessionLists()
     }
+
+    func finishSessionListRequest(_ requestID: String, on endpoint: MachineEndpoint) {
+        guard openSessionLists[endpoint]?.requestID == requestID else { return }
+        openSessionLists[endpoint] = nil
+        recheckSessionLists()
+    }
+
+    /// At most one open request for each route, for a session that is on the screen or while a list is.
+    private func recheckSessionLists() {
+        let surfaces = Array(usageSurfaces.values)
+        for (endpoint, keys) in sessionsToRecheck {
+            guard openSessionLists[endpoint].map({ $0.generation != connectionGenerations[endpoint] }) ?? true,
+                  keys.contains(where: { key in
+                      surfaces.contains { $0 == nil || $0 == key } && supportsProfileUsage(machineID: key.machineID)
+                  }) else { continue }
+            requestSessions(from: endpoint)
+        }
+    }
+
+    /// A list of sessions (nil) or one session came on the screen as `id`.
+    public func showUsageSurface(_ id: UUID, session: MachineSessionKey?) {
+        usageSurfaces[id] = .some(session)
+        recheckSessionLists()
+    }
+
+    public func hideUsageSurface(_ id: UUID) { usageSurfaces.removeValue(forKey: id) }
 
     /// The profiles near their limit that this device did not dismiss for the current period.
     public var profileUsageNotices: [ProfileUsageNotice] {
         machines.flatMap { machine in
             nearLimits(of: machine).compactMap { row, windows in
                 guard let near = windows.first else { return nil }
-                let key = [machine.durableMachinePublicKey ?? machine.id, row.id, near.window.id]
-                    .joined(separator: "|")
+                let machineKey = machine.durableMachinePublicKey ?? machine.id
+                let key = [machineKey, row.id, near.window.id].joined(separator: "|")
                 guard near.resetsAt > dismissedUsageNotices[key] ?? 0 else { return nil }
                 let name = HubText.oneLine(machine.displayName, limit: 80)
                 let window = near.window.spokenName.prefix(1).lowercased() + near.window.spokenName.dropFirst()
                 return ProfileUsageNotice(machineID: machine.id, profileID: row.id,
-                    text: "\(row.displayLabel) on \(name): \(window) \(near.percent)% used", key: key, resetsAt: near.resetsAt)
+                    text: "\(row.displayLabel) on \(name): \(window) \(near.percent)% used", machineKey: machineKey, key: key, resetsAt: near.resetsAt)
             }
         }
     }
 
     /// Hides the notice on this device until its window has a later reset.
     public func dismissUsageNotice(_ notice: ProfileUsageNotice) {
+        // Each machine has its own clock, so only its own notices can be over.
         let now = usageSignalNow(machineID: notice.machineID).timeIntervalSince1970
-        dismissedUsageNotices = dismissedUsageNotices.filter { $0.value > now }
+        dismissedUsageNotices = dismissedUsageNotices.filter {
+            !$0.key.hasPrefix(notice.machineKey + "|") || $0.value > now
+        }
         dismissedUsageNotices[notice.key] = notice.resetsAt
         usageNoticeDefaults?.set(dismissedUsageNotices, forKey: Self.dismissedUsageNoticesKey)
     }

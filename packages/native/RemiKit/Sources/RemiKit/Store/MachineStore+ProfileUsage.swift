@@ -46,10 +46,13 @@ extension MachineStore {
         return machine.status != .connected || helloAcksByEndpoint[machine.endpoint]?.authorityKey != nil
     }
 
+    /// Equal for every hello of one socket, because the machine subscribes the socket.
     public func profileUsageRoute(machineID: String) -> AccountProfileRoute? {
         guard supportsProfileUsage(machineID: machineID),
               let route = profileStatusSupport(machineID: machineID).route else { return nil }
-        return route
+        return AccountProfileRoute(machineID: route.machineID, endpoint: route.endpoint, lifetime: route.lifetime,
+                                   generation: route.generation,
+                                   admission: profileAdmissions[route.endpoint]?.socket ?? route.admission)
     }
 
     private func knownProfileUsage(machineID: String) -> ProfileUsageState.Machine? {

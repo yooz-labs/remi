@@ -146,6 +146,7 @@ struct MacLiveRootView: View {
                                 onDismissUsage: store.dismissUsageNotice,
                                 onNewSession: { presentNewSession() }
                             )
+                            .remiAsksForUsage(of: store, isShown: columnVisibility != .detailOnly)
                         } else if let responder = localDiscovery.responder,
                                   case .saved(let id, .waitingForApproval, _) = store.localHubMatch(responder),
                                   id == selectedMachineID {
@@ -166,7 +167,7 @@ struct MacLiveRootView: View {
                                 onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) },
                                 usageAction: usageAction
                             )
-                            .remiListsSessionUsage(of: store)
+                            .remiShowsSessionUsage(of: store, isShown: columnVisibility != .detailOnly)
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 380, ideal: 480, max: 620)
@@ -277,6 +278,7 @@ struct MacLiveRootView: View {
                             onSubagentControl: { requestSubagentControl(session, $0) },
                             profileUsage: RemiSessionProfileUsage(store: store, session: session)
                         )
+                        .remiShowsSessionUsage(of: store, session: viewsKey)
                         .task(id: session.key) {
                             store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id)
                         }
@@ -745,14 +747,14 @@ struct MacLiveRootView: View {
         }.map(\.id))
     }
 
-    private var boardDetail: some View {
-        MacCommandCenter(
     private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
         RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
             openedUsage = .init(machineID: machineID, profileID: profileID)
         }
     }
 
+    private var boardDetail: some View {
+        MacCommandCenter(
             sessions: allSessions,
             machines: machineSummaries,
             settledMachines: settledMachineIDs,
@@ -770,10 +772,10 @@ struct MacLiveRootView: View {
             onRemoveImage: { session in
                 Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
             },
+            usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
-            usageAction: usageAction,
-        .remiListsSessionUsage(of: store)
+        .remiShowsSessionUsage(of: store)
         .navigationTitle("Board")
         .toolbar {
             ToolbarItem {
@@ -1473,10 +1475,10 @@ private struct MacSessionsColumn: View {
     let onNewSession: () -> Void
     let onNewSessionHere: (String) -> Void
     let onTerminate: (RemiSessionSummary) -> Void
-
-    var body: some View {
     /// What "Show Usage" does for a session; nil where its badge opens no usage.
     var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
+
+    var body: some View {
         Group {
             if let machine, shouldShowSessions(machine) {
                 if sessions.isEmpty {
@@ -1519,9 +1521,9 @@ private struct MacSessionList: View {
     let onResume: (RemiSessionSummary) -> Void
     let onNewSessionHere: (String) -> Void
     let onTerminate: (RemiSessionSummary) -> Void
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     @State private var searchText = ""
     @State private var scope = RemiSessionScope.all
-    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     @State private var profileFilter = RemiProfileFilterState()
     @State private var expandedWorkspaces: Set<String> = []
     @State private var workspacesSeenNeedingYou: Set<String> = []
@@ -1749,9 +1751,9 @@ private struct MacSessionList: View {
                     }
                     .disabled(session.isResuming)
                 }
+                if let showUsage = usageAction(session) { RemiShowUsageButton(action: showUsage) }
                 Button("Copy directory", systemImage: "folder") {
                     NSPasteboard.general.clearContents()
-                if let showUsage = usageAction(session) { RemiShowUsageButton(action: showUsage) }
                     NSPasteboard.general.setString(session.projectPath, forType: .string)
                 }
                 Button("Copy session ID", systemImage: "doc.on.doc") {
