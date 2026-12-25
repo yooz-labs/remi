@@ -99,7 +99,7 @@ public final class ChatMediaPreviewCache: @unchecked Sendable {
 ///
 /// - At most 200 MB across all machines; evicts least recently seen files that are not on screen
 ///   or open in the viewer.
-/// - Every file name is a keyed HMAC of `(machineKey, sessionId, ref)` using a random 32-byte key
+/// - Every file name is a keyed HMAC of `(machineKey, sessionId, binding, ref)` using a random 32-byte key
 ///   stored beside the files; neither file names nor the index hold raw refs, paths, or digests.
 /// - Files are excluded from backup, use `FileProtectionType.complete` (and Class A on iOS), and
 ///   have mode `0600` in a `0700` folder.
@@ -110,11 +110,13 @@ public actor ChatMediaDiskCache {
     public struct ProtectedItem: Sendable, Hashable {
         public let machineKey: Data
         public let sessionId: String
+        public let binding: ChatMediaBinding
         public let ref: String
 
-        public init(machineKey: Data, sessionId: String, ref: String) {
+        public init(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) {
             self.machineKey = machineKey
             self.sessionId = sessionId
+            self.binding = binding
             self.ref = ref
         }
     }
@@ -192,11 +194,11 @@ public actor ChatMediaDiskCache {
 
     // MARK: - Public API
 
-    /// Deterministic opaque file name for `(machineKey, sessionId, ref)` under this cache's random key.
-    public func fileName(machineKey: Data, sessionId: String, ref: String) -> String? {
+    /// Deterministic opaque file name for `(machineKey, sessionId, binding, ref)` under this cache's random key.
+    public func fileName(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) -> String? {
         ensureLoaded(creatingIfNeeded: false)
         guard let key = hmacKey else { return nil }
-        return Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, ref: ref)
+        return Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
     }
 
     public func totalBytes() -> Int {
@@ -232,7 +234,7 @@ public actor ChatMediaDiskCache {
             return false
         }
 
-        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, ref: ref)
+        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
         let targetURL = directory.appendingPathComponent(name, isDirectory: false)
         do {
             try writeProtectedFile(bytes, to: targetURL)
@@ -260,7 +262,7 @@ public actor ChatMediaDiskCache {
         entriesByFileName[name] = entry
 
         var protectedNames = Set(protectedItems.map {
-            Self.computeFileName(key: key, machineKey: $0.machineKey, sessionId: $0.sessionId, ref: $0.ref)
+            Self.computeFileName(key: key, machineKey: $0.machineKey, sessionId: $0.sessionId, binding: $0.binding, ref: $0.ref)
         })
         protectedNames.insert(name)
         trimLocked(protectedFileNames: protectedNames)
@@ -292,7 +294,7 @@ public actor ChatMediaDiskCache {
     ) -> LoadedImage? {
         precondition(!Thread.isMainThread, "ChatMediaDiskCache must never run on the main actor")
         guard ensureLoaded(creatingIfNeeded: false), let key = hmacKey else { return nil }
-        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, ref: ref)
+        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
         guard var entry = entriesByFileName[name] else { return nil }
 
         let expectedMachine = Self.computeMachineTag(key: key, machineKey: machineKey)
@@ -363,7 +365,7 @@ public actor ChatMediaDiskCache {
     ) -> Data? {
         precondition(!Thread.isMainThread, "ChatMediaDiskCache must never run on the main actor")
         guard ensureLoaded(creatingIfNeeded: false), let key = hmacKey else { return nil }
-        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, ref: ref)
+        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
         guard var entry = entriesByFileName[name] else { return nil }
         let expectedMachine = Self.computeMachineTag(key: key, machineKey: machineKey)
         let expectedSession = Self.computeSessionTag(key: key, machineKey: machineKey, sessionId: sessionId)
@@ -400,9 +402,9 @@ public actor ChatMediaDiskCache {
     }
 
     /// Marks an item as recently seen for LRU ordering.
-    public func touch(machineKey: Data, sessionId: String, ref: String) {
+    public func touch(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) {
         guard ensureLoaded(creatingIfNeeded: false), let key = hmacKey else { return }
-        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, ref: ref)
+        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
         guard var entry = entriesByFileName[name] else { return }
         clock &+= 1
         entry.lastSeen = clock
@@ -414,7 +416,7 @@ public actor ChatMediaDiskCache {
     public func trim(protectedItems: Set<ProtectedItem>) {
         guard ensureLoaded(creatingIfNeeded: false), let key = hmacKey else { return }
         let protectedNames = Set(protectedItems.map {
-            Self.computeFileName(key: key, machineKey: $0.machineKey, sessionId: $0.sessionId, ref: $0.ref)
+            Self.computeFileName(key: key, machineKey: $0.machineKey, sessionId: $0.sessionId, binding: $0.binding, ref: $0.ref)
         })
         if trimLocked(protectedFileNames: protectedNames) {
             _ = persistIndex()
@@ -422,9 +424,9 @@ public actor ChatMediaDiskCache {
     }
 
     /// Removes one cached file (for example after `gone` from the host).
-    public func remove(machineKey: Data, sessionId: String, ref: String) {
+    public func remove(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) {
         guard ensureLoaded(creatingIfNeeded: false), let key = hmacKey else { return }
-        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, ref: ref)
+        let name = Self.computeFileName(key: key, machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
         if entriesByFileName[name] != nil {
             removeFileAndEntry(fileName: name)
             _ = persistIndex()
@@ -802,11 +804,19 @@ public actor ChatMediaDiskCache {
         return code.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func computeFileName(key: SymmetricKey, machineKey: Data, sessionId: String, ref: String) -> String {
+    private static func computeFileName(
+        key: SymmetricKey,
+        machineKey: Data,
+        sessionId: String,
+        binding: ChatMediaBinding,
+        ref: String
+    ) -> String {
         hmacHex(key: key, parts: [
             Data("remi-chat-media-file-v1".utf8),
             machineKey,
             Data(sessionId.utf8),
+            Data(binding.harness.utf8),
+            Data(binding.harnessSessionId.utf8),
             Data(ref.utf8),
         ])
     }

@@ -7,6 +7,7 @@ enum ImageIngressPreflight {
         case image(type: String)
         case structuredChat
         case composer
+        case chatMedia
         case other
     }
 
@@ -15,6 +16,7 @@ enum ImageIngressPreflight {
     private static let imageTypePrefixLimit = imageTypePrefixes.map { $0.utf8.count }.max() ?? 0
     private static let structuredChatPrefix = Array("chat_submit_".utf8)
     private static let composerPrefix = Array("composer_submit_".utf8)
+    private static let chatMediaPrefix = Array("chat_media_".utf8)
     private static let maxTypeCaptureBytes = 64
 
     static func isImageType(_ type: String) -> Bool {
@@ -23,6 +25,7 @@ enum ImageIngressPreflight {
 
     static func isStructuredChatType(_ type: String) -> Bool { type.hasPrefix("chat_submit_") }
     static func isComposerType(_ type: String) -> Bool { type.hasPrefix("composer_submit_") }
+    static func isChatMediaType(_ type: String) -> Bool { type.hasPrefix("chat_media_") }
 
     static func isPaneType(_ type: String) -> Bool {
         paneTypePrefixes.contains { type.hasPrefix($0) }
@@ -64,6 +67,8 @@ enum ImageIngressPreflight {
             throw WireFrameError.invalid("structured_chat")
         } catch where scanner.sawComposerType {
             throw WireFrameError.invalid("composer")
+        } catch where scanner.sawChatMediaType {
+            throw WireFrameError.invalid("chat_media")
         } catch {
             // Preserve the general decoder's error mapping for small ordinary frames.
             if oversized || scanner.sawImageType { throw error }
@@ -100,6 +105,7 @@ enum ImageIngressPreflight {
         var sawImageType = false
         var sawStructuredChatType = false
         var sawComposerType = false
+        var sawChatMediaType = false
 
         init(bytes: Bytes) {
             self.bytes = bytes
@@ -151,7 +157,8 @@ enum ImageIngressPreflight {
                 ImageIngressPreflight.imageTypePrefixLimit,
                 ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0,
                 ImageIngressPreflight.structuredChatPrefix.count,
-                ImageIngressPreflight.composerPrefix.count
+                ImageIngressPreflight.composerPrefix.count,
+                ImageIngressPreflight.chatMediaPrefix.count
             )
             skipDocumentBOM()
             whitespace()
@@ -183,6 +190,9 @@ enum ImageIngressPreflight {
                         if ImageIngressPreflight.isComposerType(text) {
                             guard count <= ComposerFrame.frameBytes else { throw WireFrameError.invalid("composer") }
                             matched = .composer
+                        }
+                        if ImageIngressPreflight.isChatMediaType(text) {
+                            throw WireFrameError.invalid("chat_media")
                         }
                         if ImageIngressPreflight.isPaneType(text) {
                             throw WireFrameError.invalid("pane_oversize")
@@ -234,6 +244,9 @@ enum ImageIngressPreflight {
                             } else if ImageIngressPreflight.isComposerType(text) {
                                 sawComposerType = true
                                 matched = .composer
+                            } else if ImageIngressPreflight.isChatMediaType(text) {
+                                sawChatMediaType = true
+                                matched = .chatMedia
                             }
                         }
                     } else {
@@ -384,6 +397,10 @@ enum ImageIngressPreflight {
                 if readingInboundType, result.length == ImageIngressPreflight.composerPrefix.count,
                    result.prefix == ImageIngressPreflight.composerPrefix {
                     sawComposerType = true
+                }
+                if readingInboundType, result.length == ImageIngressPreflight.chatMediaPrefix.count,
+                   result.prefix == ImageIngressPreflight.chatMediaPrefix {
+                    sawChatMediaType = true
                 }
             }
             throw WireFrameError.malformedJSON

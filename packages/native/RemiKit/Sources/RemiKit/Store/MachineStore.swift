@@ -151,6 +151,23 @@ public final class MachineStore {
     var composerNotices: [MachineSessionKey: ComposerNotice] = [:]
     @ObservationIgnored var composerTimeout: Duration = .seconds(15)
 
+    /// Observable snapshots of announced chat media per session (ADR 0054).
+    public internal(set) var chatMediaSnapshots: [MachineSessionKey: SessionChatMediaSnapshot] = [:]
+    @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRouteState] = [:]
+    @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSessionState] = [:]
+    @ObservationIgnored var chatMediaCache: ChatMediaDiskCache?
+    @ObservationIgnored var chatMediaPreviewCache = ChatMediaPreviewCache()
+    @ObservationIgnored var chatMediaLog: ChatMediaLogSink?
+    @ObservationIgnored var chatMediaEager = true
+    @ObservationIgnored var chatMediaLeaveGrace: Duration = .milliseconds(300)
+    @ObservationIgnored var chatMediaPriorityReleases: [MachineEndpoint: [UUID: @MainActor () -> Void]] = [:]
+    @ObservationIgnored var chatMediaPendingDiskOps = 0
+    @ObservationIgnored var chatMediaDiskDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    #if DEBUG
+    @ObservationIgnored var ownedChatMediaEnabled: Bool?
+    @ObservationIgnored var ownedChatMediaSend: (@MainActor (MachineEndpoint, ChatMediaMessage) -> Bool)?
+    #endif
+
     /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
     var outgoingByGroup: [OutgoingGroupID: OutgoingMessages] = [:]
     @ObservationIgnored var outgoingLabels: [OutgoingGroupID: (key: MachineSessionKey, machine: String, session: String)] = [:]
@@ -377,6 +394,7 @@ public final class MachineStore {
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
                 loseStructuredChatTransport(route)
                 loseComposerTransport(route)
+                loseChatMediaTransport(route)
                 endProfileRequests(on: route, generation: oldGeneration)
                 if structuredChatReconnects[route]?.connection == oldGeneration { structuredChatReconnects[route] = nil }
                 if composerReconnects[route]?.connection == oldGeneration { composerReconnects[route] = nil }
@@ -696,6 +714,7 @@ public final class MachineStore {
         if case .connected = state {} else {
             loseStructuredChatTransport(endpoint)
             loseComposerTransport(endpoint)
+            loseChatMediaTransport(endpoint)
             if helloAcksByEndpoint[endpoint]?.generation == generation {
                 helloAcksByEndpoint[endpoint] = nil
             }
@@ -894,6 +913,27 @@ public final class MachineStore {
             updateComposerAttachment(sessionID, attachment, on: endpoint, socket: socket, machineID: machines[index].id)
         case .composerResult(let result, let socket):
             composerRoutes[endpoint]?.controller.receive(result, socket: socket)
+        case .chatMediaAdmission(let socket, let isRelay, let hub, let authorityKey):
+            admitChatMedia(
+                on: endpoint,
+                socket: socket,
+                isRelay: isRelay,
+                hub: hub,
+                authorityKey: authorityKey,
+                machine: machines[index]
+            )
+        case .chatMediaSession(let sessionID, let ack, let binding, let attachState, let socket):
+            updateChatMediaSession(
+                sessionID,
+                ack: ack,
+                binding: binding,
+                attachState: attachState,
+                on: endpoint,
+                socket: socket,
+                machineID: machines[index].id
+            )
+        case .chatMedia(let message, let socket):
+            receiveChatMedia(message, on: endpoint, socket: socket)
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
@@ -965,6 +1005,7 @@ public final class MachineStore {
             // Child-owner loss closes the machine channel with an authenticated BYE.
             loseStructuredChatTransport(endpoint, blockIfUsed: true)
             loseComposerTransport(endpoint)
+            loseChatMediaTransport(endpoint)
             if !clean { latestOperationError = "The relay closed without an authenticated ending. Check the session for uncertain delivery." }
         case .relayReady:
             pendingRelayIDs.remove(parent.id)
@@ -1150,6 +1191,7 @@ public final class MachineStore {
                 machines[index].sessions,
                 with: response.sessions
             )
+            noteChatMediaSessionList(response.sessions, endpoint: endpoint, machineID: machineID)
             clearUnlistedSubagentState(from: endpoint, listed: response.sessions, machineIndex: index)
             noteSubagentChanges(from: sessionsBeforeMerge, machineIndex: index)
             for (key, previousBinding) in oldBindings {
@@ -1368,6 +1410,7 @@ public final class MachineStore {
                 }
                 retireTerminalViews { $0 == killedKey }
                 retireImageAttachments(where: { $0 == killedKey }, sessionEnded: true)
+                forgetChatMediaForSession(killedKey)
                 fileDownloads[killedKey] = nil
                 requestSessions(from: parent)
             } else {

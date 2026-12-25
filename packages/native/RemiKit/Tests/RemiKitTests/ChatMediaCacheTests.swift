@@ -65,11 +65,14 @@ struct ChatMediaCacheTests {
         let dirValues = try dir.resourceValues(forKeys: [.isExcludedFromBackupKey])
         #expect(dirValues.isExcludedFromBackup == true)
 
-        // Opaque HMAC file name reveals nothing of machine, session, or ref.
-        let fileName = try #require(await cache.fileName(machineKey: machineA, sessionId: sessionA, ref: ref))
+        // Opaque HMAC file name reveals nothing of machine, session, conversation, or ref.
+        let fileName = try #require(await cache.fileName(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: ref))
         #expect(fileName.count == 64)
         #expect(!fileName.contains(ref))
         #expect(!fileName.contains(sessionA))
+        #expect(!fileName.contains("conv-1"))
+        let otherConvName = try #require(await cache.fileName(machineKey: machineA, sessionId: sessionA, binding: conv2, ref: ref))
+        #expect(otherConvName != fileName)
 
         let fileURL = dir.appendingPathComponent(fileName)
         let keyURL = dir.appendingPathComponent(".cache-key")
@@ -115,8 +118,9 @@ struct ChatMediaCacheTests {
         #expect(await cache.load(machineKey: machineA, sessionId: sessionB, binding: conv1, ref: "r1") == nil)
         #expect(await cache.load(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r2") == nil)
 
-        // Wrong conversation on same (machine, session, ref) -> miss and cleans up stale entry.
+        // Wrong conversation on same (machine, session, ref) -> miss; rotation cleans up old entry.
         #expect(await cache.load(machineKey: machineA, sessionId: sessionA, binding: conv2, ref: "r1") == nil)
+        await cache.removeConversation(machineKey: machineA, sessionId: sessionA, keeping: conv2)
         #expect(await cache.entryCount() == 0)
 
         // Store again, then corrupt the file on disk -> digest check fails, file is deleted, returns nil.
@@ -124,7 +128,7 @@ struct ChatMediaCacheTests {
             machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r1",
             bytes: bytes, mediaType: .png, width: 20, height: 20, digest: digest
         ))
-        let name = try #require(await cache.fileName(machineKey: machineA, sessionId: sessionA, ref: "r1"))
+        let name = try #require(await cache.fileName(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r1"))
         let fileURL = dir.appendingPathComponent(name)
         var tampered = bytes
         tampered[tampered.count - 1] ^= 0xFF
@@ -148,10 +152,12 @@ struct ChatMediaCacheTests {
         #expect(await cache.store(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r2",
                                   bytes: img, mediaType: .png, width: 16, height: 16, digest: digest))
         // Touch r1 so r2 becomes least recently seen.
-        await cache.touch(machineKey: machineA, sessionId: sessionA, ref: "r1")
+        await cache.touch(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r1")
 
         // Protect r2 as on-screen, then store r3 -> r1 must be evicted while r2 and r3 stay.
-        let onScreen: Set<ChatMediaDiskCache.ProtectedItem> = [.init(machineKey: machineA, sessionId: sessionA, ref: "r2")]
+        let onScreen: Set<ChatMediaDiskCache.ProtectedItem> = [
+            .init(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r2")
+        ]
         #expect(await cache.store(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r3",
                                   bytes: img, mediaType: .png, width: 16, height: 16, digest: digest,
                                   protectedItems: onScreen))
@@ -162,8 +168,8 @@ struct ChatMediaCacheTests {
 
         // When ALL items are on screen, adding a 3rd keeps all 3 (never blocks or evicts on-screen).
         let allOnScreen: Set<ChatMediaDiskCache.ProtectedItem> = [
-            .init(machineKey: machineA, sessionId: sessionA, ref: "r2"),
-            .init(machineKey: machineA, sessionId: sessionA, ref: "r3"),
+            .init(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r2"),
+            .init(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r3"),
         ]
         #expect(await cache.store(machineKey: machineB, sessionId: sessionB, binding: conv1, ref: "r4",
                                   bytes: img, mediaType: .png, width: 16, height: 16, digest: digest,
@@ -172,8 +178,8 @@ struct ChatMediaCacheTests {
 
         // Once r2 leaves the screen, trim brings total back to budget.
         await cache.trim(protectedItems: [
-            .init(machineKey: machineA, sessionId: sessionA, ref: "r3"),
-            .init(machineKey: machineB, sessionId: sessionB, ref: "r4"),
+            .init(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r3"),
+            .init(machineKey: machineB, sessionId: sessionB, binding: conv1, ref: "r4"),
         ])
         #expect(await cache.totalBytes() == img.count * 2)
         #expect(await cache.load(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "r2") == nil)
@@ -243,7 +249,7 @@ struct ChatMediaCacheTests {
                                   bytes: bytes, mediaType: .png, width: 16, height: 12, digest: digest))
 
         // 1. `gone` removes only a1.
-        await cache.remove(machineKey: machineA, sessionId: sessionA, ref: "a1")
+        await cache.remove(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "a1")
         #expect(await cache.entryCount() == 3)
         #expect(await cache.load(machineKey: machineA, sessionId: sessionA, binding: conv1, ref: "a1") == nil)
 

@@ -387,6 +387,26 @@ extension MachineStore {
         for route in endpoints {
             helloAcksByEndpoint[route] = nil
         }
+        var chatMediaKeysToWipe: Set<Data> = []
+        if let encoded = removedMachine?.durableMachinePublicKey,
+           let key = try? RelayCrypto.unb64(encoded), key.count == 32 {
+            chatMediaKeysToWipe.insert(key)
+        }
+        for route in configuredRoutes {
+            if let pin = route.relayPin,
+               let key = try? RelayCrypto.unb64(pin.machinePublicKey), key.count == 32 {
+                chatMediaKeysToWipe.insert(key)
+            }
+            if let expected = route.expectedPublicKey,
+               let key = Data(base64Encoded: expected), key.count == 32 {
+                chatMediaKeysToWipe.insert(key)
+            }
+        }
+        forgetChatMediaForMachine(
+            machineIDs: keyMachineIDs,
+            endpoints: endpoints,
+            machineKeys: chatMediaKeysToWipe
+        )
         for route in endpoints {
             loseStructuredChatTransport(route)
             blockedStructuredChat[route] = nil
