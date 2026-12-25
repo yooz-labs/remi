@@ -575,3 +575,10 @@ describe('the OSC 7501 query', () => {
     expect(raw).toContain('\x1b]7501;state=idle:app=claude-code\x1b\\');
   });
 });
+
+test('Ctrl-C cannot clear a draft before the PTY enables bracketed paste', async () => {
+  const session = await open({ paste: false });
+  await session.write('draft\x03', undefined, 'local');
+  expect(await settled(session)).toBe('draft\x03');
+  expect(session.input.state).toBe('draft');
+});

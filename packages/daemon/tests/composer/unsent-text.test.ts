@@ -23,10 +23,10 @@ const arrived = (bytes: string) => until(() => it.bytes().endsWith(bytes), 'the 
 const acked = { type: 'kill_session_response', success: true };
 
 /** A Send whose sender loses its authority after the paste, so that its Enter is never written. */
-async function leave(text: string, during: () => unknown = () => {}): Promise<void> {
+async function leave(text: string, during: () => unknown = () => {}, reset = true): Promise<void> {
   const grant = await fixtures.grant();
   it.beforeEnter(async () => {
-    await arrived(paste(text));
+    await arrived(paste(text, reset));
     await grant.revoke();
     await during();
   });
@@ -44,7 +44,7 @@ async function closedWith(bytes: string): Promise<void> {
 /** The exit input was typed, and nothing was forced. */
 async function exitTyped(after: string): Promise<void> {
   await until(() => it.bytes().endsWith('/exit\r'), 'the exit input');
-  expect(it.bytes()).toBe(`${after}\x7f/exit\r`);
+  expect(it.bytes()).toBe(`${after}/exit\r`);
   expect(it.registry.getSession(it.sessionId)).toBeDefined();
 }
 
@@ -128,11 +128,12 @@ describe('what shows that the text is gone', () => {
   test('not a report of an Enter from before it, although that holds the same words', async () => {
     await it.took('from the terminal');
     await it.send('please delete it');
-    await leave('delete it');
+    await leave('delete it', undefined, false);
     await it.took('please delete it');
+    expect(it.pty.input.mayWrite('exit')).toBe(false);
     await it.type('\r');
     await it.took('something else');
-    expect(it.pty.input.mayWrite('exit')).toBe(false);
+    expect(it.pty.input.mayWrite('exit')).toBe(true);
   });
 
   test('not a Ctrl-C, but the report of a later message that Remi sent', async () => {
@@ -401,10 +402,11 @@ describe('Ctrl-U in the box', () => {
 
 describe('ordinary chat after a recovery that proves nothing', () => {
   // Stop still closes without typing then. The session was to end anyway.
-  test('an edited text that was sent, once a person clears the box', async () => {
+  test('a later draft stays after an edited message was sent', async () => {
     await leave('delete it');
     await it.type(' not');
     await it.type('\r');
+    await it.type('new draft');
     await it.took('something else');
     await it.ended();
     expect(await it.send('next')).toEqual(refused('tui_busy'));

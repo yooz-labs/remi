@@ -235,7 +235,7 @@ describe('an older client of this daemon', () => {
       for (const answer of expected.answers) expect(answer).toMatch(/"messageId":"<request \d>"/);
       expect(actual.answers).toEqual(expected.answers);
       expect(expected.bytes).toBe('one\rtwo\r\x1b');
-      expect(actual.bytes).toBe('\x7fone\r\x7ftwo\r\x1b');
+      expect(actual.bytes).toBe('\x7fone\rtwo\r\x1b');
       expect(current.received.some(({ type }) => type === 'composer_submit_result')).toBe(false);
 
       // Its decoder ignores the new field and name, and decides as before.

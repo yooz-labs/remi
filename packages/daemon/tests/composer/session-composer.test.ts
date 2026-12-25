@@ -320,6 +320,11 @@ test('7. a delegated worker: its inbox keeps the order, and both see each other'
   });
   const inbox = new SessionInbox(writer);
   writer.noteStatus('idle');
+  await it.type('!ls\x15');
+  expect(await inbox.sendAgent('shell', 'parent', '\u200b!ls')).toEqual({
+    outcome: 'refused',
+    code: 'unavailable',
+  });
   const agent = inbox.sendAgent('agent-1', 'parent', 'from the parent');
   const human = inbox.runHuman(() => it.send('from a person'));
   expect(await agent).toMatchObject({ outcome: 'accepted' });
@@ -329,7 +334,7 @@ test('7. a delegated worker: its inbox keeps the order, and both see each other'
     outcome: 'refused',
     code: 'human_active',
   });
-  expect(await written(it)).toEqual(['\x7ffrom the parent\r']);
+  expect(await written(it)).toEqual(['!ls\x15\x7ffrom the parent\r']);
 });
 
 test('the last 64 finished ids are known', async () => {
@@ -356,10 +361,10 @@ test("an older client's image reference is a draft with one reset", async () => 
 });
 
 describe('an older client beside the composer', () => {
-  test('its message during a turn is typed at once, with one reset before typing', async () => {
+  test('its message during a turn is typed at once, without interrupting the earlier input', async () => {
     await it.took('from the terminal');
     await it.legacy('hello\nthere');
-    expect(await written(it)).toEqual(['\x7fhello\nthere\r']);
+    expect(await written(it)).toEqual(['hello\nthere\r']);
     expect(it.replies).toEqual([]);
   });
 
@@ -388,7 +393,7 @@ describe('an older client beside the composer', () => {
     });
     await other;
     expect(await written(it)).toEqual([
-      `${paste('pasted')}\r\x7ftyped\r\x7ftyped again\r${paste('pasted again')}\r`,
+      `${paste('pasted')}\rtyped\rtyped again\r${paste('pasted again', false)}\r`,
     ]);
   });
 

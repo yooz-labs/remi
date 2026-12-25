@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 const directory = process.argv[2];
 if (directory === undefined) throw new Error('Missing fixture directory');
+const agy = process.argv[3] === 'agy';
 const input = join(directory, 'input');
 const submits = join(directory, 'submits');
 const pasteStart = '\x1b[200~';
@@ -39,7 +40,9 @@ for await (const chunk of process.stdin) {
     }
     const key = pending[0];
     pending = pending.slice(1);
-    if (key === '\x03' || key === '\x15') line = '';
+    if (key === '\x03') {
+      if (!agy) line = '';
+    } else if (key === '\x15') line = '';
     else if (key === '\x7f') {
       if (line === '') shell = false;
       else line = line.slice(0, -1);

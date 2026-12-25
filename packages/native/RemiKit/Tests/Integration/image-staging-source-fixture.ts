@@ -85,6 +85,7 @@ const pty = new PTYSession(
     args: ['-c', 'stty raw -echo; printf "READY\\n"; exec /bin/cat'],
     cwd: home,
     size: { cols: 500, rows: 40 },
+    atRest: () => true,
   },
   {
     onData(data) {

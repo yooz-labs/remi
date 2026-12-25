@@ -51,8 +51,9 @@ export const uncertain = (code: 'delivery_unknown' | 'partial_input'): InputOutc
   outcome: 'uncertain',
   code,
 });
-/** Exact bytes of a composer paste into a clean box, before Enter. */
-export const paste = (text: string) => `\x7f\x1b[200~${text}\x1b[201~`;
+/** Exact composer paste bytes before Enter. Set reset to false during a normal running turn. */
+export const paste = (text: string, reset = true) =>
+  `${reset ? '\x7f' : ''}\x1b[200~${text}\x1b[201~`;
 /** What Codex is sent for one message, as `written` shows it. */
 export const turn = (method: 'turn/start' | 'turn/steer', text: string) =>
   `${method} ${JSON.stringify([{ type: 'text', text }])}`;
@@ -223,7 +224,7 @@ export class Fixtures {
         path.join(import.meta.dir, 'shell-box-fixture.ts'),
         path.join(inert, 'box.ts'),
       );
-      program = INERT.replace('cat <&3 >> "$d/input" &', '"$d/bun" "$d/box.ts" "$d" <&3 &');
+      program = INERT.replace('cat <&3 >> "$d/input" &', `"$d/bun" "$d/box.ts" "$d" ${name} <&3 &`);
     }
     fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
     Bun.spawnSync(['/usr/bin/mkfifo', path.join(inert, 'print')]);
