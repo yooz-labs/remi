@@ -150,7 +150,7 @@ struct RemiComposerClearNotice: View {
 }
 
 /// A small capsule to look at with a full touch target around it: `.bordered` would grow with the target.
-private struct RemiSmallTouchButtonStyle: ButtonStyle {
+struct RemiSmallTouchButtonStyle: ButtonStyle {
     let minimumSize: CGFloat
 
     func makeBody(configuration: Configuration) -> some View {

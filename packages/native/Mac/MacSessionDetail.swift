@@ -5,6 +5,7 @@ import SwiftUI
 
 struct MacSessionDetail: View {
     let session: RemiSessionSummary
+    let chatMediaStore: MachineStore?
     let transcript: [RemiTranscriptEntry]
     let questions: [RemiQuestionCardModel]
     let views: [SessionViewMeta]
@@ -61,6 +62,7 @@ struct MacSessionDetail: View {
 
     init(
         session: RemiSessionSummary,
+        chatMediaStore: MachineStore? = nil,
         transcript: [RemiTranscriptEntry],
         questions: [RemiQuestionCardModel],
         views: [SessionViewMeta] = [],
@@ -95,6 +97,7 @@ struct MacSessionDetail: View {
         self.terminal = terminal
         self.imageAttachment = imageAttachment
         self.session = session
+        self.chatMediaStore = chatMediaStore
         self.transcript = transcript
         self.questions = questions
         self.views = views
@@ -188,6 +191,9 @@ struct MacSessionDetail: View {
             }
             .remiEscapeReturnsToChat(shown == .terminal && waitingQuestion == nil) { chosenView = .chat }
         }
+        .remiChatMedia(store: chatMediaStore,
+                       session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
+                       showing: showsConversation && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .onChange(of: route, initial: true) { old, new in
             // A connection that comes back keeps the view; another session starts with its conversation.

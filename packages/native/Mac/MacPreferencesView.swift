@@ -133,6 +133,9 @@ struct MacPreferencesView: View {
             title: "General",
             subtitle: "Control how Remi gets your attention."
         ) {
+            PreferencesCard(title: "Chat", systemImage: "bubble.left") {
+                RemiChatMediaSetting()
+            }
             PreferencesCard(title: "Menu bar", systemImage: "menubar.rectangle") {
                 Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
             }

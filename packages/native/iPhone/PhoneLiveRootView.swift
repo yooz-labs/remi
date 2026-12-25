@@ -1130,6 +1130,7 @@ struct PhoneLiveRootView: View {
         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
         return SessionScreen(
             session: session,
+            chatMediaStore: store,
             transcript: transcript(machineID: session.machineID, sessionID: session.id),
             questions: questions(machineID: session.machineID, sessionID: session.id),
             views: store.sessionViewsBySession[viewsKey] ?? [],
