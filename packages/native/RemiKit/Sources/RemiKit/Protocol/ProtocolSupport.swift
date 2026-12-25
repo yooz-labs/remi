@@ -36,6 +36,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// The daemon speaks the composer contract (ADR 0053). Listed on every ack of such a daemon, also
     /// for a session that takes no message; `HelloAckMessage.composer` says that.
     case unifiedComposer = "unified_composer"
+    /// ADR 0054: announce and serve the images of the attached session's history.
+    case chatMedia = "chat_media"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -56,6 +58,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .terminalView: "show the terminal of the attached session"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"
+        case .chatMedia: "show the images of the attached session"
         }
     }
 
