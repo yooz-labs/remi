@@ -3,9 +3,9 @@ import AppKit
 import SwiftUI
 
 public extension View {
-    /// Escape goes from Terminal back to Chat, while the focus is in this view (the terminal and the message
-    /// box) or nowhere. Whoever has a use for the key comes first: a field elsewhere in the window, such as
-    /// the search of the sessions; a sheet, a popover or a menu, which has a window of its own; an input
+    /// Escape goes from Terminal back to Chat, unless the focus is in a text field outside this view (the
+    /// terminal and the message box). Whoever has a use for the key comes first: a field elsewhere in the
+    /// window, such as the search of the sessions; a sheet, a popover or a menu, which has a window of its own; an input
     /// method that composes in the message box. `isOn` is false while a question waits, for which Escape is
     /// no answer.
     func remiEscapeReturnsToChat(_ isOn: Bool, action: @escaping () -> Void) -> some View {
@@ -35,17 +35,17 @@ private struct RemiEscapeKey: NSViewRepresentable {
         /// It only marks the area behind the view.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-        /// The window itself, or a view that holds this one, has the focus when nothing else has it.
-        private func isFocusHereOrNowhere(in window: NSWindow) -> Bool {
-            guard let focused = window.firstResponder as? NSView, !isDescendant(of: focused) else { return true }
+        /// Something else with the focus, such as the list of sessions after a click, has no use for Escape.
+        private func isFocusInAnotherField(in window: NSWindow) -> Bool {
+            guard let focused = window.firstResponder as? NSView, focused is NSTextInputClient else { return false }
             let shown = focused.convert(focused.visibleRect, to: nil)
-            return !shown.isEmpty && convert(bounds, to: nil).contains(NSPoint(x: shown.midX, y: shown.midY))
+            return shown.isEmpty || !convert(bounds, to: nil).contains(NSPoint(x: shown.midX, y: shown.midY))
         }
 
         private func takes(_ event: NSEvent) -> Bool {
             guard let action, event.keyCode == 53, let window, event.window === window, window.attachedSheet == nil,
                   event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
-                  isFocusHereOrNowhere(in: window), (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
+                  !isFocusInAnotherField(in: window), (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
             action()
             return true
         }

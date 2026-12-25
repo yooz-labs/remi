@@ -236,6 +236,11 @@ struct TerminalRenderTests {
         try searching.pressEscape()
         try await searching.settle()
         #expect(searching.shows("Terminal, view only"))
+        // A list there has no use for it.
+        searching.focusList()
+        try searching.pressEscape()
+        try await searching.settle()
+        #expect(!searching.shows("Terminal, view only"))
         searching.close()
 
         let asked = draw(.mac, .light, .terminal, question: "Allow Bash to run the tests?")

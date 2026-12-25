@@ -108,6 +108,16 @@ import Testing
         #expect(window.firstResponder is NSTextView)
     }
 
+    /// The focus goes to something at the top of the window that takes no text, as after a click on a
+    /// session in the sidebar.
+    func focusList() {
+        final class List: NSView { override var acceptsFirstResponder: Bool { true } }
+        let list = List(frame: NSRect(x: 0, y: host.isFlipped ? 0 : host.bounds.maxY - 20, width: 80, height: 20))
+        host.addSubview(list)
+        #expect(window.makeFirstResponder(list))
+        #expect(window.firstResponder === list, "\(String(describing: window.firstResponder))")
+    }
+
     /// Puts text into the message box that an input method has not committed yet.
     func composeText(_ text: String) throws -> NSTextView {
         func find(_ view: NSView) -> NSTextField? {
