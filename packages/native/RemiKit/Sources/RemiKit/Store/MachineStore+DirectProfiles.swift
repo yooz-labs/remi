@@ -97,6 +97,17 @@ extension MachineStore {
         }
     }
 
+    private func pruneChatMediaAfterProfileLoad() {
+        guard chatMediaEnabled, !chatMediaStartupPruned, secureProfilesReconciled, secureConflicts.isEmpty else { return }
+        chatMediaStartupPruned = true
+        scheduleDiskOp { [weak self] cache in
+            await cache.pruneAtStartup { [weak self] in
+                guard let self, self.secureProfilesReconciled, self.secureConflicts.isEmpty else { return nil }
+                return self.knownChatMediaMachineKeys()
+            }
+        }
+    }
+
     /// A conflict between this session and the file: the entry is stopped (nothing is dialed for
     /// it), no save runs, and the file is left as the other writer wrote it until the person
     /// Forgets the entry here (#1641).

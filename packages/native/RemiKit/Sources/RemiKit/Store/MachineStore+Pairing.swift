@@ -48,6 +48,7 @@ extension MachineStore {
             }
             for route in affected {
                 helloAcksByEndpoint[route] = nil
+                loseChatMediaTransport(route)
                 if let key = brokerKey(route), let generation = connectionGenerations[route] {
                     RelayChannelBroker.shared.retire(key: key, id: generation)
                 }
@@ -58,6 +59,7 @@ extension MachineStore {
             endTerminals(of: existing.id)
             routeBySession = routeBySession.filter { !affectedSet.contains($0.value) }
             machines[index].replaceRoute(replacement)
+            removeReplacedChatMediaKeys(previous: existing, current: machines[index])
             if let displayName { machines[index].displayName = displayName; machines[index].usesConfiguredDisplayName = true }
             if let secret = endpoint.relayPairingSecret {
                 // Keep an enrolled route durable during a memory-only refresh.
@@ -223,17 +225,15 @@ extension MachineStore {
             index = machines.count - 1
             machines[index].connectionPreference = preference
         }
-        let navigationID = machines[index].id
+        let previous = machines[index]
+        let navigationID = previous.id
         for hint in hints {
             if machines[index].routes.contains(where: { $0.id == hint.id }) { machines[index].replaceRoute(hint) }
             else { machines[index].appendPairingHint(hint) }
         }
         machines[index].preserveNavigationID(navigationID)
-        if let previous = machines[index].durableMachinePublicKey.flatMap({ try? RelayCrypto.unb64($0) }),
-           previous != authority {
-            forgetChatMediaForMachine(machineIDs: [machines[index].id], endpoints: [], machineKeys: [previous])
-        }
         machines[index].bindAuthenticatedPublicKey(authority)
+        removeReplacedChatMediaKeys(previous: previous, current: machines[index])
         machines[index].activate(endpoint)
         let generation = UUID()
         running = true
@@ -313,7 +313,10 @@ extension MachineStore {
         let endpoints = parentByConnection.compactMap { connection, parent in
             configuredRoutes.contains(where: { $0.id == parent.id }) ? connection : nil
         }
-        let activeChatMediaKeys = Set(endpoints.compactMap { chatMediaRoutes[$0]?.authorityKey }.filter { $0.count == 32 })
+        let mediaKeys: Set<Data> = chatMediaEnabled
+            ? Set(endpoints.compactMap { chatMediaRoutes[$0]?.authorityKey }.filter { $0.count == 32 })
+                .union(removedMachine.map(chatMediaKeys(of:)) ?? [])
+            : []
         for child in endpoints {
             if let generation = connectionGenerations[child] {
                 for key in outgoingByGroup.keys {
@@ -390,26 +393,7 @@ extension MachineStore {
         for route in endpoints {
             helloAcksByEndpoint[route] = nil
         }
-        var chatMediaKeysToWipe = activeChatMediaKeys
-        if let encoded = removedMachine?.durableMachinePublicKey,
-           let key = try? RelayCrypto.unb64(encoded), key.count == 32 {
-            chatMediaKeysToWipe.insert(key)
-        }
-        for route in configuredRoutes {
-            if let pin = route.relayPin,
-               let key = try? RelayCrypto.unb64(pin.machinePublicKey), key.count == 32 {
-                chatMediaKeysToWipe.insert(key)
-            }
-            if let expected = route.expectedPublicKey,
-               let key = Data(base64Encoded: expected), key.count == 32 {
-                chatMediaKeysToWipe.insert(key)
-            }
-        }
-        forgetChatMediaForMachine(
-            machineIDs: keyMachineIDs,
-            endpoints: endpoints,
-            machineKeys: chatMediaKeysToWipe
-        )
+        forgetChatMediaForMachine(machineIDs: keyMachineIDs, endpoints: endpoints, machineKeys: mediaKeys)
         for route in endpoints {
             loseStructuredChatTransport(route)
             blockedStructuredChat[route] = nil

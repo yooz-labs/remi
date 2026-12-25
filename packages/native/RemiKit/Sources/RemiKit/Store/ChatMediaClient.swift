@@ -324,6 +324,12 @@ public final class ChatMediaClient {
         var openLoadID: String?
         var activeList: PendingList?
         var finalRefusals: [Data: ChatMediaPhase] = [:]
+        var cancelFence = OSAllocatedUnfairLock(initialState: true)
+
+        func retireCancels() {
+            cancelFence.withLock { $0 = false }
+            cancelFence = OSAllocatedUnfairLock(initialState: true)
+        }
 
         init(ack: HubSupportAck, binding: ChatMediaBinding?, attachState: String?) {
             self.ack = ack
@@ -468,6 +474,10 @@ public final class ChatMediaClient {
         return HubSupport.check(route.ack, needs: [.chatMedia]).isSupported
     }
 
+    func hasAttachment(for sessionId: String) -> Bool {
+        sessions[sessionId].map { HubSupport.check($0.ack, needs: [.chatMedia]).isSupported } == true
+    }
+
     public func binding(for sessionId: String) -> ChatMediaBinding? {
         sessions[sessionId]?.binding
     }
@@ -499,7 +509,7 @@ public final class ChatMediaClient {
 
         let prev = sessions[sessionId]
         let wasCapable = canRequest(sessionId: sessionId)
-        if let prev, let oldBinding = prev.binding, let binding, oldBinding != binding {
+        if let prev, let oldBinding = prev.binding, oldBinding != binding {
             resetConversation(sessionId: sessionId, route: prev)
         }
         let route = prev ?? SessionRoute(ack: ack, binding: binding, attachState: attachState)
@@ -617,9 +627,15 @@ public final class ChatMediaClient {
         pump()
     }
 
+    func releaseSessionOwnership(_ sessionId: String) {
+        cancelSession(sessionId)
+        sessions[sessionId]?.retireCancels()
+    }
+
     public func forgetSession(_ sessionId: String) {
         cancelSession(sessionId, markLeft: true)
-        if sessions.removeValue(forKey: sessionId) != nil {
+        if let route = sessions.removeValue(forKey: sessionId) {
+            route.retireCancels()
             events.onSessionReset?(sessionId, .ended)
         }
     }
@@ -633,6 +649,7 @@ public final class ChatMediaClient {
             abortTransfer(transfer, sendCancel: false, nextStatus: .idle)
         }
         for (sid, route) in sessions {
+            route.retireCancels()
             route.openLoadID = nil
             if let list = route.activeList {
                 list.cancel()
@@ -1030,22 +1047,25 @@ public final class ChatMediaClient {
         if nextStatus.isFinalRefusal {
             sessions[transfer.sessionId]?.finalRefusals[Data(transfer.ref.utf8)] = nextStatus
         }
-        if sendCancel, !transfer.beginId.isEmpty, canRequest(sessionId: transfer.sessionId) {
+        if sendCancel, !transfer.beginId.isEmpty, canRequest(sessionId: transfer.sessionId),
+           let route = sessions[transfer.sessionId], route.binding == transfer.binding {
+            let fence = route.cancelFence
             let cancelMsg = ChatMediaMessage.fetchCancel(ChatMediaFetchCancel(
                 header: WireHeader(id: Self.newID(), timestamp: WireTimestamp.string(), sessionId: transfer.sessionId),
                 beginId: transfer.beginId
             ))
             Task { @MainActor [weak self] in
-                _ = await self?.sendFrame(cancelMsg, { true })
+                _ = await self?.sendFrame(cancelMsg, { fence.withLock { $0 } })
             }
         }
         events.onFetchStatus?(transfer.sessionId, transfer.ref, nextStatus)
     }
 
     private func resetConversation(sessionId: String, route: SessionRoute) {
+        route.retireCancels()
         queue.removeAll { WireGuards.same($0.sessionId, sessionId) }
         for transfer in Array(active.values) where WireGuards.same(transfer.sessionId, sessionId) {
-            abortTransfer(transfer, sendCancel: true, nextStatus: .idle)
+            abortTransfer(transfer, sendCancel: false, nextStatus: .idle)
         }
         route.openLoadID = nil
         route.finalRefusals.removeAll()

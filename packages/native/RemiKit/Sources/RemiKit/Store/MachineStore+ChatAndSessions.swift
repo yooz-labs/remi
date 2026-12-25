@@ -77,7 +77,7 @@ extension MachineStore {
     /// failure from a replaced request must not end the newer one.
     func finishTranscriptLoad(_ key: MachineSessionKey, requestID: String? = nil, completed: Bool = false) {
         if let requestID, transcriptLoadTimers[key]?.requestID != requestID { return }
-        let completedRequestID = requestID ?? transcriptLoadTimers[key]?.requestID
+        let failedRequestID = completed ? nil : transcriptLoadTimers[key]?.requestID
         transcriptLoadTimers.removeValue(forKey: key)?.task.cancel()
         transcriptKeyByRequest = transcriptKeyByRequest.filter { $0.value != key }
         // What arrived is shown even when the load did not finish; only a complete one counts as cached.
@@ -111,7 +111,9 @@ extension MachineStore {
             transcriptLoadedOn[key] = generation
         }
         transcriptsLoading.remove(key)
-        noteChatMediaTranscriptLoadFinished(key: key, requestID: completedRequestID, completed: completed)
+        if let id = requestID ?? failedRequestID {
+            noteChatMediaTranscriptLoadFinished(key: key, requestID: id, completed: completed)
+        }
     }
 
     /// Whether the key is a session of its machine's own daemon (listed with source "daemon").

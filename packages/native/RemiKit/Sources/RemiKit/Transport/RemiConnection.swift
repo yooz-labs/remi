@@ -368,7 +368,7 @@ public actor RemiConnection {
     /// update it inside this actor before callbacks can be queued or delayed.
     nonisolated let directParentHelloFence = DirectParentHelloFence()
     nonisolated let secureNegotiation = SecureNegotiationNote()
-    nonisolated let chatMediaGate = ChatMediaWriteGate()
+    nonisolated let chatMediaGate: ChatMediaWriteGate?
 
     private var configuration: RemiConnectionConfiguration
     private nonisolated let expectedMachineID: String?
@@ -392,6 +392,10 @@ public actor RemiConnection {
     private var ownedImageBeforeSend: (@Sendable () async throws -> Void)?
     private var ownedImageAfterSend: (@Sendable () async throws -> Void)?
     private var ownedBeforeChildSignature: (@Sendable () async throws -> Void)?
+    private var ownedBeforeRelayWrite: (@Sendable (Data) async -> Void)?
+    func ownedSetBeforeRelayWrite(_ hook: (@Sendable (Data) async -> Void)?) { ownedBeforeRelayWrite = hook }
+    var ownedRelayQueue: (ordinary: Int, media: Int, pongs: Int) { (pendingSends, pendingRelayMedia, pendingRelayPongs) }
+    var ownedBoardSocketID: UUID? { boardSocketID }
     private var ownedPongsToLose = 0
     private var ownedBeforeStop: (@Sendable () async throws -> Void)?
     #endif
@@ -437,6 +441,9 @@ public actor RemiConnection {
     private var chatMediaHubSupported = false
     private var chatMediaSessions: Set<String> = []
     private var pendingRelayPongs = 0
+    private var pendingRelayMedia = 0
+    private static let relayQueueForMedia = 8
+    private var relayQueueLength: Int { pendingSends + pendingRelayPongs + pendingRelayMedia }
     private var imageBeginOperation: ImageBeginOperation?
     private var imageProgressWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var imageTransportPolicy: PaneTransportPolicy = .current
@@ -475,6 +482,7 @@ public actor RemiConnection {
         eventHandler: @escaping EventHandler
     ) {
         self.configuration = configuration
+        chatMediaGate = configuration.advertiseChatMedia && !configuration.terminalOnly ? ChatMediaWriteGate() : nil
         expectedMachineID = configuration.expectedMachineID
         self.authenticationRetryHandler = authenticationRetryHandler
         self.identity = identity
@@ -1043,17 +1051,22 @@ public actor RemiConnection {
         socket: UUID,
         shouldSend: @escaping @Sendable () -> Bool
     ) async -> ChatMediaSendOutcome {
-        guard configuration.advertiseChatMedia, applicationAdmitted, boardSocketID == socket,
+        guard let gate = chatMediaGate, applicationAdmitted, boardSocketID == socket,
               chatMediaHubSupported, message.isRequest, chatMediaSessions.contains(message.sessionId),
               let frame = try? message.encodedFrame()
         else { return .failed }
-        if chatMediaGate.isPriorityActive { return .deferredForPriority }
+        // A frame waits here, not in the queue, until few are ahead of it: it takes no message's place.
+        while configuration.relayPin != nil, relayQueueLength > Self.relayQueueForMedia {
+            await sendTail?.value
+            await Task.yield()
+            guard applicationAdmitted, boardSocketID == socket else { return .failed }
+            if !shouldSend() { return .cancelled }
+        }
         if !shouldSend() { return .cancelled }
-        if configuration.relayPin != nil, pendingSends >= 48 { return .failed }
-        let gate = chatMediaGate
+        if gate.isPriorityActive { return .deferredForPriority }
         let boundaryCheck: @Sendable () throws -> Void = {
-            if gate.isPriorityActive { throw ChatMediaDeferredForPriority() }
             if !shouldSend() { throw ChatMediaCancelledAtWrite() }
+            if gate.isPriorityActive { throw ChatMediaDeferredForPriority() }
         }
         do {
             try await deliver(Data(frame.utf8), validateBeforeSend: boundaryCheck, chatMedia: true)
@@ -1601,16 +1614,23 @@ public actor RemiConnection {
         guard let socket else { throw URLError(.notConnectedToInternet) }
         if configuration.relayPin != nil {
             guard relayChannel != nil, !relayClosing else { throw RelayFailure.closed }
-            if isRelayPong {
+            guard !data.isEmpty, data.count <= RelayCrypto.maxPlaintext else { throw RelayFailure.oversize }
+            if chatMedia {
+                guard relayQueueLength <= Self.relayQueueForMedia else { throw RelayFailure.closed }
+                pendingRelayMedia += 1
+            } else if isRelayPong {
                 guard pendingRelayPongs < 64 else { throw RelayFailure.closed }
+                pendingRelayPongs += 1
             } else {
                 guard pendingSends < 64 else { throw RelayFailure.closed }
+                pendingSends += 1
             }
-            guard !data.isEmpty, data.count <= RelayCrypto.maxPlaintext else { throw RelayFailure.oversize }
-            if isRelayPong { pendingRelayPongs += 1 } else { pendingSends += 1 }
             let prior = sendTail
             let job = Task {
                 await prior?.value
+                #if DEBUG
+                await ownedBeforeRelayWrite?(data)
+                #endif
                 guard self.socket === socket, let channel = self.relayChannel else { throw RelayFailure.closed }
                 try validateBeforeSend?()
                 // Re-check outgoing frame policy right before sealing in case transport state changed while waiting.
@@ -1644,7 +1664,11 @@ public actor RemiConnection {
                 }
             }
             sendTail = Task { _ = try? await job.value }
-            defer { if isRelayPong { pendingRelayPongs -= 1 } else { pendingSends -= 1 } }
+            defer {
+                if chatMedia { pendingRelayMedia -= 1 }
+                else if isRelayPong { pendingRelayPongs -= 1 }
+                else { pendingSends -= 1 }
+            }
             try await job.value
         } else {
             guard applicationAdmitted else { throw RelayFailure.closed }
@@ -2127,7 +2151,7 @@ public actor RemiConnection {
                 pingId: ping.id
             )
             if configuration.relayPin != nil {
-                try await deliver(try encoder.encode(pong), validateBeforeSend: nil, isRelayPong: true)
+                try await deliver(try encoder.encode(pong), validateBeforeSend: nil, isRelayPong: chatMediaGate != nil)
             } else {
                 try await task.send(.data(encoder.encode(pong)))
             }
@@ -2222,7 +2246,7 @@ public actor RemiConnection {
             let message = try decoder.decode(SessionUpdateMessage.self, from: data)
             if message.session.endedAt != nil { retireAttachments(message.session.id) }
             eventHandler(.sessionUpdate(message))
-        case "session_rotated":
+        case "session_rotated" where chatMediaGate != nil:
             let message = try decoder.decode(SessionRotatedMessage.self, from: data)
             eventHandler(.sessionRotated(message))
         case "detach_session_ack":

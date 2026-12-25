@@ -158,15 +158,16 @@ public final class MachineStore {
     public internal(set) var chatMediaPreviewRevisions: [MachineSessionKey: UInt64] = [:]
     @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRoute] = [:]
     @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSession] = [:]
-    @ObservationIgnored var chatMediaCache: ChatMediaDiskCache?
-    @ObservationIgnored var chatMediaPreviewCache = ChatMediaPreviewCache()
+    @ObservationIgnored var chatMediaClearedBindings: [MachineSessionKey: ChatMediaBinding] = [:]
+    @ObservationIgnored var chatMediaCache = ChatMediaFeature.enabled ? ChatMediaDiskCache.appCache() : nil
+    @ObservationIgnored var chatMediaPreviewCache: ChatMediaPreviewCache?
     @ObservationIgnored var chatMediaLog: ChatMediaLogSink?
     @ObservationIgnored var chatMediaEager = true
     @ObservationIgnored var chatMediaLeaveGrace: Duration = .milliseconds(300)
     @ObservationIgnored var chatMediaRetryTimeout: Duration = .seconds(15)
     @ObservationIgnored var chatMediaStartupPruned = false
-    @ObservationIgnored var chatMediaPendingDiskOps = 0
-    @ObservationIgnored var chatMediaDiskDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored var chatMediaDiskWork: Task<Void, Never>?
+    @ObservationIgnored var chatMediaPendingLoads: [MachineSessionKey: PendingChatMediaLoad] = [:]
     #if DEBUG
     @ObservationIgnored var ownedChatMediaEnabled: Bool?
     @ObservationIgnored var ownedChatMediaSend: (@MainActor (MachineEndpoint, ChatMediaMessage, @escaping @Sendable () -> Bool) async -> ChatMediaSendOutcome)?
@@ -949,7 +950,7 @@ public final class MachineStore {
                 machineID: machines[index].id
             )
         case .chatMedia(let message, let socket):
-            receiveChatMedia(message, on: endpoint, socket: socket)
+            receiveChatMedia(message, on: endpoint, socket: socket, machineID: machines[index].id)
         case .sessionRotated(let message):
             handleChatMediaSessionRotated(message, on: endpoint, machineID: machines[index].id)
         case .hubStatus(let status):
@@ -1085,13 +1086,7 @@ public final class MachineStore {
                 retireChildrenWithOldAuthority(parent: parent, key: nil,
                     parentEpoch: directParentHelloFences[parent]?.snapshot().0, machineIndex: index)
             }
-            if let authority {
-                if let previous = machines[index].durableMachinePublicKey.flatMap({ try? RelayCrypto.unb64($0) }),
-                   previous != authority {
-                    forgetChatMediaForMachine(machineIDs: [machines[index].id], endpoints: [], machineKeys: [previous])
-                }
-                machines[index].bindAuthenticatedPublicKey(authority)
-            }
+            if let authority { machines[index].bindAuthenticatedPublicKey(authority) }
             outgoingAuthenticatedAuthorities[machines[index].pairingLifetime] = authority
             _ = ensureOutgoingScope(for: machines[index])
             publishPolicy(machineIndex: index)
@@ -1278,6 +1273,7 @@ public final class MachineStore {
                     }
                     noteSubagentChanges(from: rowsBeforeRetire, machineIndex: index)
                     for key in retiredChildren {
+                        forgetChatMediaForSession(key)
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
                         }
@@ -1437,6 +1433,7 @@ public final class MachineStore {
                 subagentControlNotices[killedKey] = nil
                 composerNotices[killedKey] = nil
                 if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
+                forgetChatMediaForSession(killedKey)
                 routeBySession[killedKey] = nil
                 if let questionEndpointID,
                    !machines[index].questionConnectionSnapshots.values.contains(where: { $0.endpointID == questionEndpointID }),
@@ -1445,7 +1442,6 @@ public final class MachineStore {
                 }
                 retireTerminalViews { $0 == killedKey }
                 retireImageAttachments(where: { $0 == killedKey }, sessionEnded: true)
-                forgetChatMediaForSession(killedKey)
                 fileDownloads[killedKey] = nil
                 requestSessions(from: parent)
             } else {
@@ -1495,10 +1491,9 @@ public final class MachineStore {
                 }
             }
         case .transcriptComplete(let complete):
-            finishTranscriptLoad(
-                MachineSessionKey(machineID: machines[index].id, sessionID: complete.sessionId),
-                completed: true
-            )
+            let key = MachineSessionKey(machineID: machines[index].id, sessionID: complete.sessionId)
+            guard routeBySession[key] == endpoint, transcriptLoadStartedOn[key] == generation else { return }
+            finishTranscriptLoad(key, requestID: complete.requestId, completed: true)
         case .subagentSessionState(let message):
             receiveSubagentState(message, from: endpoint, machineIndex: index)
         case .subagentControlResult(let result, let socket):

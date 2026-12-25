@@ -8,18 +8,8 @@ import os
 public final class ChatMediaPreviewCache: @unchecked Sendable {
     public static let defaultMaxBytes = 48 * 1024 * 1024
 
-    private final class Entry: @unchecked Sendable {
-        let image: CGImage
-        let cost: Int
-        init(image: CGImage) {
-            self.image = image
-            self.cost = max(1, max(image.bytesPerRow, image.width * 4) * max(1, image.height))
-        }
-    }
-
     public let maxBytes: Int
-    private let cache = NSCache<NSString, Entry>()
-    private let trackedKeys = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+    private let cache = NSCache<NSString, CGImage>()
 
     public init(maxBytes: Int = defaultMaxBytes) {
         self.maxBytes = maxBytes
@@ -27,54 +17,35 @@ public final class ChatMediaPreviewCache: @unchecked Sendable {
     }
 
     public func preview(machineID: String, sessionID: String, ref: String) -> CGImage? {
-        cache.object(forKey: Self.key(machineID, sessionID, ref) as NSString)?.image
+        cache.object(forKey: Self.key(machineID, sessionID, ref) as NSString)
     }
 
     public func store(_ image: CGImage, machineID: String, sessionID: String, ref: String) {
         let key = Self.key(machineID, sessionID, ref)
-        let entry = Entry(image: image)
-        cache.setObject(entry, forKey: key as NSString, cost: entry.cost)
-        trackedKeys.withLock { _ = $0.insert(key) }
+        cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
     }
 
     public func remove(machineID: String, sessionID: String, ref: String) {
-        let key = Self.key(machineID, sessionID, ref)
-        cache.removeObject(forKey: key as NSString)
-        trackedKeys.withLock { _ = $0.remove(key) }
+        cache.removeObject(forKey: Self.key(machineID, sessionID, ref) as NSString)
     }
 
-    public func removeSession(machineID: String, sessionID: String) { removePrefix("\(machineID)\0\(sessionID)\0") }
-    public func removeMachine(machineID: String) { removePrefix("\(machineID)\0") }
-    public func removeAll() { cache.removeAllObjects(); trackedKeys.withLock { $0.removeAll() } }
-
-    private func removePrefix(_ prefix: String) {
-        let keys = trackedKeys.withLock { state -> [String] in
-            let hits = state.filter { $0.hasPrefix(prefix) }
-            hits.forEach { state.remove($0) }
-            return Array(hits)
-        }
-        keys.forEach { cache.removeObject(forKey: $0 as NSString) }
-    }
+    func removeAll() { cache.removeAllObjects() }
 
     private static func key(_ machineID: String, _ sessionID: String, _ ref: String) -> String {
         "\(machineID)\0\(sessionID)\0\(ref)"
     }
 }
 
-/// Protected on-device cache for verified chat history images (ADR 0054).
-///
-/// The app is one process, and nothing else opens this folder. Size and age come from the file
-/// system: the first use lists the tree to compute the byte sum and drop leftover temporary files,
-/// and this single actor carries the sum and modification timestamps in memory.
-///
-/// Path: `<cache>/<SHA-256(machineKey)>/<SHA-256(session + conversation)>/<SHA-256(ref)>` (hex).
-/// File: 34-byte header (`[version: 1][type: 1 (png=1, jpeg=2)][sha256: 32]`) + image bytes.
-/// Every open uses `O_NOFOLLOW | O_NONBLOCK`; symlink folders are never entered.
+/// Protected image cache (ADR 0054). The app owns the directory in one process and
+/// keeps one actor for it. Admission inventories the whole tree before allocating a
+/// temporary, so a failed listing or deletion cannot leave a usable partial count.
 public actor ChatMediaDiskCache {
     public static let defaultMaxBytes = 200 * 1024 * 1024
-    private static let headerVersion: UInt8 = 1
     private static let headerBytes = 34
-    private static let dirOpenFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    private static let openFlags = O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    private static let directoryFlags = O_RDONLY | O_DIRECTORY | openFlags
+    private struct MissingRoot: Error {}
+    private static let backupAttribute = "com.apple.metadata:com_apple_backup_excludeItem"
 
     public struct ProtectedItem: Sendable, Hashable {
         public let machineKey: Data
@@ -86,13 +57,9 @@ public actor ChatMediaDiskCache {
         }
     }
 
-    /// Ticket issued for one `{machineKey, sessionId, binding}` object; removals void it synchronously.
-    public struct WriteTicket: Sendable, Hashable {
-        fileprivate let machineHex: String
-        fileprivate let convHex: String
-        fileprivate let globalEpoch: UInt64
-        fileprivate let machineEpoch: UInt64
-        fileprivate let convEpoch: UInt64
+    public struct WriteTicket: Sendable {
+        fileprivate let machineKey: Data
+        fileprivate let generation: UUID
     }
 
     public struct LoadedPreview: @unchecked Sendable {
@@ -100,146 +67,111 @@ public actor ChatMediaDiskCache {
         public let width: Int
         public let height: Int
         public let mediaType: ChatMediaType
-        public let byteLength: Int
-        public let digest: String
     }
 
-    /// File-system seam used directly in production and wrapped by tests for empty-file inspection
-    /// and per-call failure injection.
     public struct FileOps: Sendable {
-        public var createDirectory: @Sendable (URL) throws -> Void
-        public var openTempFile: @Sendable (URL) throws -> Int32
-        public var protectEmptyFile: @Sendable (Int32, URL) throws -> Void
-        public var excludeFromBackup: @Sendable (URL) throws -> Void
+        public var createDirectory: @Sendable (Int32, String) throws -> Void
+        public var openTempFile: @Sendable (Int32, String) throws -> Int32
+        public var protectEmptyFile: @Sendable (Int32) throws -> Void
+        public var excludeFromBackup: @Sendable (Int32) throws -> Void
         public var writeAll: @Sendable (Int32, Data) throws -> Void
-        public var renameFile: @Sendable (URL, URL) throws -> Void
-        public var unlinkFile: @Sendable (URL) -> Bool
+        public var renameFile: @Sendable (Int32, String, String) throws -> Void
+        public var unlinkFile: @Sendable (Int32, String, Int32) -> Bool
+        public var touchFile: @Sendable (Int32) -> Void
+        public var list: @Sendable (Int32) throws -> [String]
 
         public static let live = FileOps(
-            createDirectory: { url in
-                try FileManager.default.createDirectory(
-                    at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-                )
+            createDirectory: { parent, name in
+                guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw posixError() }
             },
-            openTempFile: { url in
-                let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-                guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                guard fchmod(fd, 0o600) == 0 else {
-                    let err = errno; _ = Darwin.close(fd); _ = unlink(url.path)
-                    throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EPERM)
-                }
+            openTempFile: { parent, name in
+                let fd = openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | openFlags, 0o600)
+                guard fd >= 0 else { throw posixError() }
                 return fd
             },
-            protectEmptyFile: { fd, url in
+            protectEmptyFile: { fd in
                 #if os(iOS)
-                if fcntl(fd, F_SETPROTECTIONCLASS, Int32(1)) != 0 {
-                    #if !targetEnvironment(simulator)
-                    throw CocoaError(.fileWriteNoPermission)
-                    #endif
-                }
+                guard fcntl(fd, F_SETPROTECTIONCLASS, Int32(1)) == 0,
+                      fcntl(fd, F_GETPROTECTIONCLASS) == 1 else { throw posixError() }
                 #endif
-                try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
             },
-            excludeFromBackup: { url in
-                var mutable = url
-                var values = URLResourceValues()
-                values.isExcludedFromBackup = true
-                try mutable.setResourceValues(values)
+            excludeFromBackup: { fd in
+                // Same inode attribute as URLResourceValues.isExcludedFromBackup.
+                let value = try PropertyListSerialization.data(
+                    fromPropertyList: "com.apple.backupd", format: .binary, options: 0
+                )
+                guard value.withUnsafeBytes({ fsetxattr(fd, backupAttribute, $0.baseAddress, $0.count, 0, 0) }) == 0
+                else { throw posixError() }
             },
             writeAll: { fd, data in
                 try data.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
                     var offset = 0
                     while offset < raw.count {
-                        let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                        let n = write(fd, raw.baseAddress?.advanced(by: offset), raw.count - offset)
                         if n > 0 { offset += n }
-                        else if n < 0 && errno == EINTR { continue }
-                        else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        else if n == 0 || errno != EINTR { throw posixError() }
                     }
                 }
-                guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard fsync(fd) == 0 else { throw posixError() }
             },
-            renameFile: { from, to in
-                guard rename(from.path, to.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            renameFile: { parent, from, to in
+                guard renameat(parent, from, parent, to) == 0 else { throw posixError() }
             },
-            unlinkFile: { url in unlink(url.path) == 0 || errno == ENOENT }
+            unlinkFile: { parent, name, flags in unlinkat(parent, name, flags) == 0 || errno == ENOENT },
+            touchFile: { _ = futimens($0, nil) },
+            list: { fd in
+                // A new open has its own enumeration offset.
+                let copy = openat(fd, ".", directoryFlags)
+                guard copy >= 0 else { throw posixError() }
+                guard let stream = fdopendir(copy) else {
+                    let error = posixError()
+                    close(copy)
+                    throw error
+                }
+                defer { closedir(stream) }
+                var names: [String] = []
+                while true {
+                    errno = 0
+                    guard let entry = readdir(stream) else {
+                        if errno != 0 { throw posixError() }
+                        return names
+                    }
+                    let name = withUnsafeBytes(of: &entry.pointee.d_name) { raw in
+                        String(validatingCString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                    }
+                    guard let name else { throw POSIXError(.EILSEQ) }
+                    if name != "." && name != ".." { names.append(name) }
+                }
+            }
         )
     }
-
-    private struct TicketState {
-        var globalEpoch: UInt64 = 0
-        var machineEpochs: [String: UInt64] = [:]
-        var convEpochs: [String: UInt64] = [:]
-        var revokedRefs: [String: UInt64] = [:]
-    }
-
-    private struct FileMeta { var size: Int; var mtimeNs: Int64 }
 
     public let directory: URL
     public let maxBytes: Int
     private let ops: FileOps
     private let logSink: ChatMediaLogSink?
-    private nonisolated let tickets = OSAllocatedUnfairLock(initialState: TicketState())
-
-    private var scanned = false
-    private var totalByteCount = 0
-    private var files: [String: FileMeta] = [:]
-    private var mtimeTick: Int64 = 0
+    private nonisolated let tickets = OSAllocatedUnfairLock(initialState: [Data: UUID]())
 
     public init(directory: URL, maxBytes: Int = defaultMaxBytes, fileOps: FileOps = .live, log: ChatMediaLogSink? = nil) {
         self.directory = directory; self.maxBytes = maxBytes; self.ops = fileOps; self.logSink = log
     }
 
-    public static var shared: ChatMediaDiskCache {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
+    static func appCache() -> ChatMediaDiskCache {
+        let base = URL.applicationSupportDirectory
         return ChatMediaDiskCache(directory: base.appendingPathComponent("RemiChatMedia", isDirectory: true))
     }
 
-    // MARK: - Write Tickets
-
-    public nonisolated func issueTicket(machineKey: Data, sessionId: String, binding: ChatMediaBinding) -> WriteTicket {
-        let m = Self.machineHash(machineKey), c = Self.conversationHash(sessionId: sessionId, binding: binding)
-        return tickets.withLock { s in
-            WriteTicket(machineHex: m, convHex: c, globalEpoch: s.globalEpoch,
-                        machineEpoch: s.machineEpochs[m] ?? 0, convEpoch: s.convEpochs["\(m)/\(c)"] ?? 0)
+    public nonisolated func issueTicket(machineKey: Data) -> WriteTicket {
+        tickets.withLock { generations in
+            let generation = generations[machineKey] ?? UUID()
+            generations[machineKey] = generation
+            return WriteTicket(machineKey: machineKey, generation: generation)
         }
-    }
-
-    public nonisolated func invalidateRef(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) {
-        let m = Self.machineHash(machineKey), c = Self.conversationHash(sessionId: sessionId, binding: binding)
-        let rel = "\(m)/\(c)/\(Self.refHash(ref))"
-        tickets.withLock { $0.revokedRefs[rel] = ($0.convEpochs["\(m)/\(c)"] ?? 0) &+ 1 }
-    }
-
-    public nonisolated func invalidateConversation(machineKey: Data, sessionId: String, binding: ChatMediaBinding) {
-        let key = "\(Self.machineHash(machineKey))/\(Self.conversationHash(sessionId: sessionId, binding: binding))"
-        tickets.withLock { $0.convEpochs[key] = ($0.convEpochs[key] ?? 0) &+ 1 }
     }
 
     public nonisolated func invalidateMachine(machineKey: Data) {
-        let m = Self.machineHash(machineKey)
-        tickets.withLock { $0.machineEpochs[m] = ($0.machineEpochs[m] ?? 0) &+ 1 }
+        tickets.withLock { $0[machineKey] = nil }
     }
-
-    public nonisolated func invalidateAll() {
-        tickets.withLock { s in
-            s.globalEpoch &+= 1; s.machineEpochs.removeAll(); s.convEpochs.removeAll(); s.revokedRefs.removeAll()
-        }
-    }
-
-    private nonisolated func isTicketValid(_ ticket: WriteTicket, refHex: String) -> Bool {
-        let convKey = "\(ticket.machineHex)/\(ticket.convHex)"
-        return tickets.withLock { s in
-            guard s.globalEpoch == ticket.globalEpoch,
-                  (s.machineEpochs[ticket.machineHex] ?? 0) == ticket.machineEpoch,
-                  (s.convEpochs[convKey] ?? 0) == ticket.convEpoch else { return false }
-            if let revokedAt = s.revokedRefs["\(convKey)/\(refHex)"], revokedAt > ticket.convEpoch { return false }
-            return true
-        }
-    }
-
-    // MARK: - Path Hashing
 
     public nonisolated static func machineHash(_ machineKey: Data) -> String { sha256Hex([Data("m1".utf8), machineKey]) }
 
@@ -249,7 +181,7 @@ public actor ChatMediaDiskCache {
 
     public nonisolated static func refHash(_ ref: String) -> String { sha256Hex([Data("r1".utf8), Data(ref.utf8)]) }
 
-    public nonisolated func fileURL(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) -> URL {
+    nonisolated func fileURL(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) -> URL {
         directory
             .appendingPathComponent(Self.machineHash(machineKey), isDirectory: true)
             .appendingPathComponent(Self.conversationHash(sessionId: sessionId, binding: binding), isDirectory: true)
@@ -270,366 +202,261 @@ public actor ChatMediaDiskCache {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Inspection & Store
+    private struct FileEntry {
+        let path: [String]
+        let bytes: Int
+        let age: timespec
+        let regular: Bool
 
-    public func totalBytes() -> Int { ensureScanned(); return totalByteCount }
-    public func entryCount() -> Int { ensureScanned(); return files.count }
+        var relativePath: String { path.joined(separator: "/") }
 
-    @discardableResult
+        func isOlder(than other: Self) -> Bool {
+            if age.tv_sec != other.age.tv_sec { return age.tv_sec < other.age.tv_sec }
+            if age.tv_nsec != other.age.tv_nsec { return age.tv_nsec < other.age.tv_nsec }
+            return relativePath < other.relativePath
+        }
+    }
+
+    func totalBytes() -> Int? {
+        try? inventory().reduce(0) { $0 + $1.bytes }
+    }
+
+    func entryCount() -> Int? {
+        try? inventory().filter { $0.regular && $0.path.count == 3 && !$0.path[2].hasPrefix(".tmp-") }.count
+    }
+
     public func store(
         machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String,
         bytes: Data, mediaType: ChatMediaType, digest: String,
         ticket: WriteTicket, protectedItems: Set<ProtectedItem> = []
     ) -> Bool {
-        precondition(!Thread.isMainThread, "ChatMediaDiskCache must never run on the main actor")
         guard (1...ChatMediaLimits.imageBytes).contains(bytes.count),
-              let digestBytes = WireGuards.decodeBase64URL(digest), digestBytes.count == 32 else { return false }
+              let digestBytes = WireGuards.decodeBase64URL(digest), digestBytes.count == 32,
+              ticket.machineKey == machineKey,
+              tickets.withLock({ $0[machineKey] == ticket.generation }) else { return false }
 
-        let mHex = Self.machineHash(machineKey)
-        let cHex = Self.conversationHash(sessionId: sessionId, binding: binding)
-        let rHex = Self.refHash(ref)
-        guard ticket.machineHex == mHex, ticket.convHex == cHex, isTicketValid(ticket, refHex: rHex) else { return false }
-
-        ensureScanned()
-        let fileSize = Self.headerBytes + bytes.count
-        let rel = "\(mHex)/\(cHex)/\(rHex)"
-        let existingSize = files[rel]?.size ?? 0
-
-        let protectedRels = Set(protectedItems.map { Self.relativePath($0.machineKey, $0.sessionId, $0.binding, $0.ref) })
-        if totalByteCount - existingSize + fileSize > maxBytes {
-            evictToFit(neededBytes: fileSize - existingSize, excluding: protectedRels.union([rel]))
-        }
-        guard totalByteCount - existingSize + fileSize <= maxBytes else {
-            log("chat_media cache_full bytes=\(bytes.count)")
-            return false
-        }
-
-        let machineDir = directory.appendingPathComponent(mHex, isDirectory: true)
-        let convDir = machineDir.appendingPathComponent(cHex, isDirectory: true)
-        guard ensureSafeDirectory(directory), ensureSafeDirectory(machineDir), ensureSafeDirectory(convDir) else {
-            log("chat_media cache_write_failed bytes=\(bytes.count)")
-            return false
-        }
-
-        var payload = Data(capacity: fileSize)
-        payload.append(Self.headerVersion)
-        payload.append(mediaType == .png ? 1 : 2)
-        payload.append(digestBytes)
-        payload.append(bytes)
-
-        let destURL = convDir.appendingPathComponent(rHex, isDirectory: false)
-        let tempURL = convDir.appendingPathComponent(".tmp-\(UUID().uuidString.lowercased())", isDirectory: false)
-        var fd: Int32 = -1
-        var renamed = false
+        let path = Self.relativePath(machineKey, sessionId, binding, ref)
+        let components = path.split(separator: "/").map(String.init)
+        let size = Self.headerBytes + bytes.count
         do {
-            fd = try ops.openTempFile(tempURL)
-            try ops.protectEmptyFile(fd, tempURL)
-            try ops.excludeFromBackup(tempURL)
-            try ops.writeAll(fd, payload)
-            _ = Darwin.close(fd); fd = -1
-            guard isTicketValid(ticket, refHex: rHex) else { _ = ops.unlinkFile(tempURL); return false }
-            try ops.renameFile(tempURL, destURL)
-            renamed = true
-            try ops.excludeFromBackup(destURL)
+            let protected = Set(protectedItems.map { Self.relativePath($0.machineKey, $0.sessionId, $0.binding, $0.ref) })
+            guard try makeRoom(for: size, keeping: protected.union([path])) else {
+                logSink?("chat_media cache_full bytes=\(bytes.count)")
+                return false
+            }
+            let stored = try withDirectory(Array(components.dropLast()), create: true) { parent in
+                let temp = ".tmp-\(UUID().uuidString)"
+                let fd = try ops.openTempFile(parent, temp)
+                var renamed = false
+                defer {
+                    close(fd)
+                    if !renamed { _ = ops.unlinkFile(parent, temp, 0) }
+                }
+                guard fchmod(fd, 0o600) == 0 else { throw Self.posixError() }
+                try ops.protectEmptyFile(fd)
+                try ops.excludeFromBackup(fd)
+                var payload = Data([1, mediaType == .png ? 1 : 2])
+                payload.append(digestBytes)
+                payload.append(bytes)
+                try ops.writeAll(fd, payload)
+                renamed = try tickets.withLock { generations in
+                    guard generations[machineKey] == ticket.generation else { return false }
+                    try ops.renameFile(parent, temp, components[2])
+                    return true
+                }
+                return renamed
+            }
+            if stored { logSink?("chat_media cache_stored bytes=\(bytes.count)") }
+            return stored
         } catch {
-            if fd >= 0 { _ = Darwin.close(fd) }
-            _ = ops.unlinkFile(renamed ? destURL : tempURL)
-            log("chat_media cache_write_failed bytes=\(bytes.count)")
+            logSink?("chat_media cache_write_failed bytes=\(bytes.count)")
             return false
         }
-
-        totalByteCount = totalByteCount - existingSize + fileSize
-        files[rel] = FileMeta(size: fileSize, mtimeNs: nextMtimeNs())
-        log("chat_media cache_stored bytes=\(bytes.count)")
-        return true
     }
-
-    // MARK: - Unified Verified Read
 
     public func loadPreview(
         machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String,
         maxPreviewPixelSize: Int = ChatMediaVerifier.defaultPreviewMaxPixelSize
     ) -> LoadedPreview? {
-        precondition(!Thread.isMainThread, "ChatMediaDiskCache must never run on the main actor")
-        guard let v = readVerifiedFile(machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref) else { return nil }
-        do {
-            let decoded = try ChatMediaVerifier.decodeAndPreview(
-                bytes: v.bytes, mediaType: v.mediaType, maxPreviewPixelSize: maxPreviewPixelSize
-            )
-            log("chat_media cache_hit bytes=\(v.bytes.count)")
-            return LoadedPreview(preview: decoded.preview, width: decoded.decodedWidth, height: decoded.decodedHeight,
-                                 mediaType: v.mediaType, byteLength: v.bytes.count, digest: v.digest)
-        } catch {
-            removeVerifiedPath(rel: v.rel, url: v.url)
-            log("chat_media cache_damaged bytes=\(v.bytes.count)")
-            return nil
-        }
+        guard let (bytes, mediaType) = readVerified(machineKey, sessionId, binding, ref),
+              let decoded = try? ChatMediaVerifier.decodeAndPreview(
+                bytes: bytes, mediaType: mediaType, maxPreviewPixelSize: maxPreviewPixelSize
+              ) else { return nil }
+        return LoadedPreview(preview: decoded.preview, width: decoded.decodedWidth,
+                             height: decoded.decodedHeight, mediaType: mediaType)
     }
 
     public func loadBytes(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) -> Data? {
-        precondition(!Thread.isMainThread, "ChatMediaDiskCache must never run on the main actor")
-        guard let v = readVerifiedFile(machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref) else { return nil }
-        log("chat_media cache_hit bytes=\(v.bytes.count)")
-        return v.bytes
+        readVerified(machineKey, sessionId, binding, ref)?.0
     }
 
     public func touch(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) {
-        ensureScanned()
-        let m = Self.machineHash(machineKey), c = Self.conversationHash(sessionId: sessionId, binding: binding), r = Self.refHash(ref)
-        let rel = "\(m)/\(c)/\(r)"
-        guard files[rel] != nil, case .opened(let fd) = openSafeFile(m, c, r) else { return }
-        defer { _ = Darwin.close(fd) }
-        _ = futimens(fd, nil)
-        files[rel]?.mtimeNs = nextMtimeNs()
+        let path = Self.relativePath(machineKey, sessionId, binding, ref)
+        try? withFile(path) { _, _, fd, _ in ops.touchFile(fd) }
     }
 
-    private struct VerifiedFile { let rel: String; let url: URL; let bytes: Data; let mediaType: ChatMediaType; let digest: String }
-    private enum OpenResult { case opened(Int32), missing, unreadable, wrongKind }
-
-    private func readVerifiedFile(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) -> VerifiedFile? {
-        ensureScanned()
-        let m = Self.machineHash(machineKey), c = Self.conversationHash(sessionId: sessionId, binding: binding), r = Self.refHash(ref)
-        let rel = "\(m)/\(c)/\(r)"
-        let url = fileURL(machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
-        switch openSafeFile(m, c, r) {
-        case .missing:
-            if let old = files.removeValue(forKey: rel) { totalByteCount = max(0, totalByteCount - old.size) }
-            return nil
-        case .unreadable, .wrongKind:
-            return nil // Locked, unreadable, or non-regular: miss and delete nothing.
-        case .opened(let fd):
-            defer { _ = Darwin.close(fd) }
-            var info = stat()
-            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid() else { return nil }
+    private func readVerified(_ machineKey: Data, _ session: String, _ binding: ChatMediaBinding, _ ref: String)
+        -> (Data, ChatMediaType)? {
+        let path = Self.relativePath(machineKey, session, binding, ref)
+        return try? withFile(path) { parent, name, fd, info in
             let size = Int(info.st_size)
-            guard size >= Self.headerBytes, size <= Self.headerBytes + ChatMediaLimits.imageBytes else {
-                removeVerifiedPath(rel: rel, url: url); log("chat_media cache_damaged"); return nil
+            guard (Self.headerBytes + 1...Self.headerBytes + ChatMediaLimits.imageBytes).contains(size) else {
+                _ = ops.unlinkFile(parent, name, 0)
+                return nil
             }
             var raw = Data(count: size)
-            let readErr = raw.withUnsafeMutableBytes { buf -> Int32 in
-                guard let base = buf.baseAddress else { return EIO }
+            let didRead = raw.withUnsafeMutableBytes { buffer in
                 var offset = 0
                 while offset < size {
-                    let n = read(fd, base.advanced(by: offset), size - offset)
+                    let n = read(fd, buffer.baseAddress?.advanced(by: offset), size - offset)
                     if n > 0 { offset += n }
-                    else if n < 0 && errno == EINTR { continue }
-                    else { return n < 0 ? errno : EIO }
+                    else if n == 0 || errno != EINTR { return false }
                 }
-                return 0
+                return true
             }
-            if readErr != 0 { return nil } // Unreadable mid-read: miss, delete nothing.
-            guard raw[0] == Self.headerVersion, let type: ChatMediaType = (raw[1] == 1 ? .png : (raw[1] == 2 ? .jpeg : nil)) else {
-                removeVerifiedPath(rel: rel, url: url); log("chat_media cache_damaged"); return nil
+            guard didRead else { return nil }
+            let bytes = raw.subdata(in: Self.headerBytes..<size)
+            guard raw[0] == 1, raw[1] == 1 || raw[1] == 2,
+                  Data(SHA256.hash(data: bytes)) == raw.subdata(in: 2..<Self.headerBytes) else {
+                _ = ops.unlinkFile(parent, name, 0)
+                logSink?("chat_media cache_damaged")
+                return nil
             }
-            let imageBytes = raw.subdata(in: Self.headerBytes..<size)
-            let actualHash = Data(SHA256.hash(data: imageBytes))
-            guard actualHash == raw.subdata(in: 2..<Self.headerBytes) else {
-                removeVerifiedPath(rel: rel, url: url); log("chat_media cache_damaged bytes=\(imageBytes.count)"); return nil
-            }
-            _ = futimens(fd, nil)
-            totalByteCount = totalByteCount - (files[rel]?.size ?? 0) + size
-            files[rel] = FileMeta(size: size, mtimeNs: nextMtimeNs())
-            return VerifiedFile(rel: rel, url: url, bytes: imageBytes, mediaType: type, digest: WireGuards.encodeBase64URL(actualHash))
+            ops.touchFile(fd)
+            logSink?("chat_media cache_hit bytes=\(bytes.count)")
+            return (bytes, raw[1] == 1 ? .png : .jpeg)
         }
     }
-
-    private func openSafeFile(_ m: String, _ c: String, _ r: String) -> OpenResult {
-        let rootFD = open(directory.path, Self.dirOpenFlags)
-        guard rootFD >= 0 else { return classifyOpenError(errno) }
-        defer { _ = Darwin.close(rootFD) }
-        let machFD = openat(rootFD, m, Self.dirOpenFlags)
-        guard machFD >= 0 else { return classifyOpenError(errno) }
-        defer { _ = Darwin.close(machFD) }
-        let convFD = openat(machFD, c, Self.dirOpenFlags)
-        guard convFD >= 0 else { return classifyOpenError(errno) }
-        defer { _ = Darwin.close(convFD) }
-        let fd = openat(convFD, r, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return classifyOpenError(errno) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            _ = Darwin.close(fd); return .wrongKind
-        }
-        return .opened(fd)
-    }
-
-    private func classifyOpenError(_ code: Int32) -> OpenResult {
-        code == ENOENT ? .missing : (code == ELOOP || code == ENOTDIR ? .wrongKind : .unreadable)
-    }
-
-    // MARK: - Removal
 
     public func remove(machineKey: Data, sessionId: String, binding: ChatMediaBinding, ref: String) {
-        invalidateRef(machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref)
-        ensureScanned()
-        removeVerifiedPath(rel: Self.relativePath(machineKey, sessionId, binding, ref),
-                           url: fileURL(machineKey: machineKey, sessionId: sessionId, binding: binding, ref: ref))
+        let path = Self.relativePath(machineKey, sessionId, binding, ref).split(separator: "/").map(String.init)
+        _ = try? unlink(path)
     }
 
-    public func removeConversation(machineKey: Data, sessionId: String, binding: ChatMediaBinding) {
-        invalidateConversation(machineKey: machineKey, sessionId: sessionId, binding: binding)
-        ensureScanned()
-        let m = Self.machineHash(machineKey), c = Self.conversationHash(sessionId: sessionId, binding: binding)
-        guard let rootFD = openRootDirectoryIfReal() else { return }
-        defer { _ = Darwin.close(rootFD) }
-        let machFD = openat(rootFD, m, Self.dirOpenFlags)
-        guard machFD >= 0 else { return }
-        defer { _ = Darwin.close(machFD) }
-        removeSubtree(parentFD: machFD, name: c, relPrefix: "\(m)/\(c)/")
-        log("chat_media cache_removed_conversation")
+    /// Ticket invalidation belongs to the caller, before this work is queued.
+    func removeMachine(machineKey: Data) {
+        _ = try? withDirectory([]) { try removeTree(parent: $0, name: Self.machineHash(machineKey)) }
     }
 
-    public func removeMachine(machineKey: Data) {
-        invalidateMachine(machineKey: machineKey)
-        ensureScanned()
-        let m = Self.machineHash(machineKey)
-        guard let rootFD = openRootDirectoryIfReal() else { return }
-        defer { _ = Darwin.close(rootFD) }
-        removeSubtree(parentFD: rootFD, name: m, relPrefix: "\(m)/")
-        log("chat_media cache_removed_machine")
-    }
-
-    public func pruneUnknownMachines(knownMachineKeys: Set<Data>) {
-        ensureScanned()
-        let allowed = Set(knownMachineKeys.map(Self.machineHash))
-        guard let rootFD = openRootDirectoryIfReal() else { return }
-        defer { _ = Darwin.close(rootFD) }
-        for entry in listEntries(dirFD: rootFD) where !allowed.contains(entry) {
-            tickets.withLock { $0.machineEpochs[entry] = ($0.machineEpochs[entry] ?? 0) &+ 1 }
-            removeSubtree(parentFD: rootFD, name: entry, relPrefix: "\(entry)/")
+    func pruneAtStartup(knownKeys: @MainActor @Sendable () -> Set<Data>?) async {
+        guard let root = try? withDirectory([], missingRootIsEmpty: true, { dup($0) }), root >= 0 else { return }
+        defer { close(root) }
+        guard let names = try? ops.list(root) else { return }
+        for name in names {
+            guard let keys = await knownKeys() else { return }
+            if keys.contains(where: { Self.machineHash($0) == name }) { continue }
+            try? removeTree(parent: root, name: name)
         }
-        log("chat_media cache_pruned")
-    }
-
-    public func removeAll() {
-        invalidateAll()
-        scanned = false
-        if let rootFD = openRootDirectoryIfReal() {
-            defer { _ = Darwin.close(rootFD) }
-            for entry in listEntries(dirFD: rootFD) { removeSubtree(parentFD: rootFD, name: entry, relPrefix: "\(entry)/") }
+        guard let files = try? inventory() else { return }
+        for file in files where file.path.count == 3 && file.path[2].hasPrefix(".tmp-") {
+            _ = try? unlink(file.path)
         }
-        files.removeAll()
-        totalByteCount = 0
-        log("chat_media cache_cleared")
     }
 
-    // MARK: - Scan, Eviction & Safe Directory Helpers
+    private func makeRoom(for bytes: Int, keeping protected: Set<String>) throws -> Bool {
+        guard bytes <= maxBytes else { return false }
+        let files = try inventory()
+        var used = files.reduce(0) { $0 + $1.bytes }
+        if used <= maxBytes - bytes { return true }
+        for file in files.filter({ !protected.contains($0.relativePath) }).sorted(by: { $0.isOlder(than: $1) }) {
+            if used <= maxBytes - bytes { break }
+            guard try unlink(file.path) else { return false }
+            used -= file.bytes
+        }
+        return used <= maxBytes - bytes
+    }
 
-    private func ensureScanned() {
-        guard !scanned else { return }
-        scanned = true; files.removeAll(); totalByteCount = 0
-        guard let rootFD = openRootDirectoryIfReal() else { return }
-        defer { _ = Darwin.close(rootFD) }
-        for m in listEntries(dirFD: rootFD) {
-            if m.hasPrefix(".tmp-") { _ = unlinkat(rootFD, m, 0); continue }
-            let mFD = openat(rootFD, m, Self.dirOpenFlags)
-            guard mFD >= 0 else { continue }
-            defer { _ = Darwin.close(mFD) }
-            for c in listEntries(dirFD: mFD) {
-                if c.hasPrefix(".tmp-") { _ = unlinkat(mFD, c, 0); continue }
-                let cFD = openat(mFD, c, Self.dirOpenFlags)
-                guard cFD >= 0 else { continue }
-                defer { _ = Darwin.close(cFD) }
-                for r in listEntries(dirFD: cFD) {
-                    if r.hasPrefix(".tmp-") { _ = unlinkat(cFD, r, 0); continue }
-                    var info = stat()
-                    guard fstatat(cFD, r, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                          (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid(), info.st_size >= 0 else { continue }
-                    let size = Int(info.st_size)
-                    let mtimeNs = Int64(info.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(info.st_mtimespec.tv_nsec)
-                    files["\(m)/\(c)/\(r)"] = FileMeta(size: size, mtimeNs: mtimeNs)
-                    totalByteCount += size
+    private func inventory() throws -> [FileEntry] {
+        do { return try withDirectory([], missingRootIsEmpty: true) { try scan($0, path: []) } }
+        catch is MissingRoot { return [] }
+    }
+
+    private func scan(_ parent: Int32, path: [String]) throws -> [FileEntry] {
+        try ops.list(parent).flatMap { name -> [FileEntry] in
+            var info = stat()
+            guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw Self.posixError() }
+            let child = path + [name]
+            if (info.st_mode & S_IFMT) == S_IFDIR {
+                return try Self.withOpenedDirectory(parent, name) { try scan($0, path: child) }
+            }
+            return [FileEntry(path: child, bytes: Int(info.st_size), age: info.st_mtimespec,
+                              regular: (info.st_mode & S_IFMT) == S_IFREG)]
+        }
+    }
+
+    private func unlink(_ path: [String]) throws -> Bool {
+        try withDirectory(Array(path.dropLast())) { ops.unlinkFile($0, path.last!, 0) }
+    }
+
+    private func removeTree(parent: Int32, name: String) throws {
+        var info = stat()
+        guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw Self.posixError()
+        }
+        let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
+        if isDirectory {
+            try Self.withOpenedDirectory(parent, name) { child in
+                for entry in try ops.list(child) { try? removeTree(parent: child, name: entry) }
+            }
+        }
+        guard ops.unlinkFile(parent, name, isDirectory ? AT_REMOVEDIR : 0) else { throw POSIXError(.EIO) }
+    }
+
+    private func withFile<T>(_ path: String, _ body: (Int32, String, Int32, stat) throws -> T) throws -> T {
+        let parts = path.split(separator: "/").map(String.init)
+        return try withDirectory(Array(parts.dropLast())) { parent in
+            let name = parts[2]
+            let fd = openat(parent, name, O_RDONLY | Self.openFlags)
+            guard fd >= 0 else { throw Self.posixError() }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_uid == geteuid(), info.st_nlink == 1 else { throw POSIXError(.EPERM) }
+            return try body(parent, name, fd, info)
+        }
+    }
+
+    /// The system's folder around the cache is opened by its path: a sandboxed app may not open the
+    /// folders above it, and one of them can be a link. From the cache folder on, no link is followed.
+    private func withDirectory<T>(_ path: [String], create: Bool = false, missingRootIsEmpty: Bool = false,
+                                  _ body: (Int32) throws -> T) throws -> T {
+        guard directory.isFileURL else { throw POSIXError(.EINVAL) }
+        let container = directory.deletingLastPathComponent()
+        if create { try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true) }
+        let base = open(container.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard base >= 0 else {
+            if missingRootIsEmpty && errno == ENOENT { throw MissingRoot() }
+            throw Self.posixError()
+        }
+        defer { close(base) }
+        func walk(_ fd: Int32, _ rest: ArraySlice<String>) throws -> T {
+            guard let name = rest.first else { return try body(fd) }
+            var info = stat()
+            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT {
+                if create { try ops.createDirectory(fd, name) }
+                else if missingRootIsEmpty && rest.startIndex == 0 { throw MissingRoot() }
+            }
+            return try Self.withOpenedDirectory(fd, name) { child in
+                if create {
+                    guard fchmod(child, 0o700) == 0 else { throw Self.posixError() }
+                    try ops.excludeFromBackup(child)
                 }
+                return try walk(child, rest.dropFirst())
             }
         }
+        return try walk(base, ([directory.lastPathComponent] + path)[...])
     }
 
-    private func evictToFit(neededBytes: Int, excluding protected: Set<String>) {
-        guard neededBytes > 0 else { return }
-        let target = maxBytes - neededBytes
-        let candidates = files.filter { !protected.contains($0.key) }.sorted {
-            $0.value.mtimeNs != $1.value.mtimeNs ? $0.value.mtimeNs < $1.value.mtimeNs : $0.key < $1.key
-        }
-        var evicted = 0
-        for (rel, meta) in candidates {
-            guard totalByteCount > target else { break }
-            guard ops.unlinkFile(directory.appendingPathComponent(rel, isDirectory: false)) else { continue }
-            files.removeValue(forKey: rel)
-            totalByteCount = max(0, totalByteCount - meta.size)
-            evicted += 1
-        }
-        if evicted > 0 { log("chat_media cache_evicted count=\(evicted)") }
-    }
-
-    private func removeVerifiedPath(rel: String, url: URL) {
-        guard ops.unlinkFile(url) else { return }
-        if let old = files.removeValue(forKey: rel) { totalByteCount = max(0, totalByteCount - old.size) }
-    }
-
-    private func ensureSafeDirectory(_ url: URL) -> Bool {
+    private static func withOpenedDirectory<T>(_ parent: Int32, _ name: String,
+                                                _ body: (Int32) throws -> T) throws -> T {
+        let child = openat(parent, name, directoryFlags)
+        guard child >= 0 else { throw posixError() }
+        defer { close(child) }
         var info = stat()
-        if lstat(url.path, &info) != 0 {
-            do { try ops.createDirectory(url) } catch { if lstat(url.path, &info) != 0 { return false } }
-            guard lstat(url.path, &info) == 0 else { return false }
-        }
-        guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == geteuid() else { return false }
-        if (info.st_mode & 0o7777) != 0o700, chmod(url.path, 0o700) != 0 { return false }
-        do {
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-            try ops.excludeFromBackup(url)
-            return true
-        } catch {
-            return false
-        }
+        guard fstat(child, &info) == 0, info.st_uid == geteuid() else { throw POSIXError(.EPERM) }
+        return try body(child)
     }
 
-    private func openRootDirectoryIfReal() -> Int32? {
-        let fd = open(directory.path, Self.dirOpenFlags)
-        guard fd >= 0 else { return nil }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == geteuid() else {
-            _ = Darwin.close(fd); return nil
-        }
-        return fd
-    }
-
-    private func removeSubtree(parentFD: Int32, name: String, relPrefix: String) {
-        var info = stat()
-        guard fstatat(parentFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return }
-        if (info.st_mode & S_IFMT) != S_IFDIR {
-            if unlinkat(parentFD, name, 0) == 0 {
-                let rel = relPrefix.hasSuffix("/") ? String(relPrefix.dropLast()) : relPrefix
-                if let old = files.removeValue(forKey: rel) { totalByteCount = max(0, totalByteCount - old.size) }
-            }
-            return
-        }
-        let childFD = openat(parentFD, name, Self.dirOpenFlags)
-        guard childFD >= 0 else { return }
-        for child in listEntries(dirFD: childFD) { removeSubtree(parentFD: childFD, name: child, relPrefix: "\(relPrefix)\(child)/") }
-        _ = Darwin.close(childFD)
-        _ = unlinkat(parentFD, name, AT_REMOVEDIR)
-        for key in Array(files.keys) where key.hasPrefix(relPrefix) {
-            if let old = files.removeValue(forKey: key) { totalByteCount = max(0, totalByteCount - old.size) }
-        }
-    }
-
-    private func listEntries(dirFD: Int32) -> [String] {
-        let dupFD = dup(dirFD)
-        guard dupFD >= 0, let dir = fdopendir(dupFD) else { if dupFD >= 0 { _ = Darwin.close(dupFD) }; return [] }
-        defer { closedir(dir) }
-        var names: [String] = []
-        while let entry = readdir(dir) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) { String(cString: $0) }
-            }
-            if name != "." && name != ".." { names.append(name) }
-        }
-        return names
-    }
-
-    private func nextMtimeNs() -> Int64 {
-        mtimeTick = max(Int64(Date().timeIntervalSince1970 * 1_000_000_000), mtimeTick + 1)
-        return mtimeTick
-    }
-
-    private func log(_ line: String) { logSink?(line) }
+    private static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 }
