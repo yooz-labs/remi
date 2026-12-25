@@ -12,7 +12,7 @@ struct ProfileUsageTests {
 
     static func window(_ edits: [String: Any] = [:]) throws -> ProfileUsageWindow {
         var object: [String: Any] = [
-            "id": "test", "source": "codex", "lengthMinutes": 10_080, "usedPercent": 10,
+            "id": "\(edits["source"] as? String ?? "codex"):test", "source": "codex", "lengthMinutes": 10_080, "usedPercent": 10,
             "observedAt": (now.timeIntervalSince1970 - 240) * 1_000,
             "resetsAt": now.timeIntervalSince1970 + 900,
         ]
@@ -56,11 +56,11 @@ struct ProfileUsageTests {
                     let metadata = window.visibleMetadata(sharedSource: usage.sharedSource)
                     #expect(metadata.contains(window.inlineSource) || usage.sharedSource == window.source)
                     #expect(metadata.contains(window.age))
-                    #expect(window.age.hasSuffix(" ago"))
+                    #expect(window.age == "just now" || window.age.hasSuffix(" ago"))
                     let reset = window.reset.isEmpty ? window.reading : window.reset
-                    #expect(reset.hasPrefix("Resets ") || reset.hasPrefix("Reset at ") || reset == "Reset time unknown")
+                    #expect(reset.hasPrefix("Resets ") || reset.hasPrefix("Reset at ") || reset.hasPrefix("Reset on ") || reset == "Reset time unknown")
                     #expect(window.accessibilityValue.contains(window.source))
-                    #expect(window.accessibilityValue.contains("ago"))
+                    #expect(window.accessibilityValue.contains("ago") || window.accessibilityValue.contains("just now"))
                     #expect(window.accessibilityValue.contains("Reset"))
                     if window.fraction != nil { #expect(window.accessibilityValue.contains("percent used")) }
                 }
@@ -127,8 +127,8 @@ struct ProfileUsageTests {
 
     @Test(arguments: ProfileState.allCases) func profileStates(_ state: ProfileState) throws {
         let edits: [String: Any] = switch state {
-        case .apiKey: ["billing": "api_key", "accountChangedAt": NSNull()]
-        case .unreported: ["billing": "unreported", "windows": [], "buckets": [],
+        case .apiKey: ["billing": "api_key", "refreshSource": NSNull(), "ordinaryUsageAllowed": NSNull()]
+        case .unreported: ["billing": "unreported", "refreshSource": NSNull(), "windows": [], "buckets": [],
                            "ordinaryUsageAllowed": NSNull(), "accountChangedAt": NSNull()]
         case .noWindows: ["refreshSource": NSNull(), "windows": [], "buckets": [],
                           "ordinaryUsageAllowed": NSNull(), "accountChangedAt": NSNull()]
@@ -141,13 +141,16 @@ struct ProfileUsageTests {
             #expect(usage.status == "Billed per request; there is nothing to refresh")
             #expect(usage.windows.isEmpty && !usage.offersRefresh)
             #expect(!usage.notes.contains { $0.hasPrefix("Warning at") })
-        case .unreported, .noWindows:
+        case .unreported:
             #expect(usage.status == "Usage is not reported for this profile")
+            #expect(!usage.offersRefresh)
+        case .noWindows:
+            #expect(usage.status == "Usage unknown. A running session may report usage.")
             #expect(!usage.offersRefresh)
         case .accountChanged:
             #expect(usage.notes.contains { $0.hasPrefix("Usage cleared because the account changed at") })
             #expect(usage.notes.contains("Same account as Default sign-in"))
-            #expect(usage.notes.contains("Same account: cannot tell for Claude Code"))
+            #expect(!usage.notes.contains { $0.contains("cannot tell") })
             #expect(usage.status == nil)
         }
     }
@@ -191,14 +194,14 @@ struct ProfileUsageTests {
 
     @Test func sharedSourceAndStatusStayInTheirOwnPlaces() throws {
         let windows: [[String: Any]] = [
-            ["id": "weekly", "source": "codex", "observedAt": Self.now.timeIntervalSince1970 * 1_000,
+            ["id": "codex:weekly", "source": "codex", "observedAt": Self.now.timeIntervalSince1970 * 1_000,
              "usedPercent": 21],
         ]
         let row = try Self.row(["windows": windows, "buckets": [], "ordinaryUsageAllowed": true])
         let reported = ProfileUsagePresentation(row, profiles: [], now: Self.now)
         let window = try #require(reported.windows.first)
         #expect(reported.sharedSource == "Reported by Codex")
-        #expect(window.visibleMetadata(sharedSource: nil) == ["Reset time unknown", "0 s ago", "Codex"])
+        #expect(window.visibleMetadata(sharedSource: nil) == ["Reset time unknown", "just now", "Codex"])
         #expect(!window.visibleMetadata(sharedSource: reported.sharedSource).contains(window.inlineSource))
         #expect(window.accessibilityValue.contains(window.source))
 
@@ -206,18 +209,87 @@ struct ProfileUsageTests {
         #expect(mixed.sharedSource == nil)
         #expect(mixed.windows.allSatisfy { $0.visibleMetadata(sharedSource: mixed.sharedSource).contains($0.inlineSource) })
 
-        let changed = try Self.row(["windows": [], "buckets": []])
+        let changed = try Self.row(["windows": [], "buckets": [], "ordinaryUsageAllowed": true])
         let empty = ProfileUsagePresentation(changed, profiles: [], now: Self.now)
         #expect(empty.status?.hasPrefix("Usage cleared because the account") == true)
+        #expect(empty.offersRefresh)
         #expect(!empty.notes.contains { $0.hasPrefix("Usage cleared") })
 
         var attempt = ProfileUsageRefreshState()
         attempt.result = .reported(.init(.timeout))
-        attempt.availableAt = Self.now.addingTimeInterval(30)
+        attempt.availableAt = ContinuousClock.now.advanced(by: .seconds(30))
         let finished = ProfileUsagePresentation(changed, profiles: [], refresh: attempt, now: Self.now)
         #expect(finished.status == "Codex did not answer in time")
         #expect(finished.cooldownHint == "Refresh available after 30 seconds")
         #expect(finished.notes.contains { $0.hasPrefix("Usage cleared") })
+    }
+
+    @Test(arguments: [
+        (-1.0, "Usage unknown", false), (101.0, "Usage unknown", false),
+        (0.4, "under 1% used", false), (89.6, "89% used", false), (99.6, "99% used", true),
+    ]) func boundsAndPercentText(_ percent: Double, _ text: String, _ marked: Bool) throws {
+        let window = try Self.window(["usedPercent": percent])
+        let reading = ProfileUsageWindowPresentation(window, blocked: false, warningThreshold: 90, now: Self.now)
+        #expect(reading.reading == text)
+        #expect(reading.isAtWarningThreshold == marked)
+    }
+
+    @Test func futureAndDistantResetCopy() throws {
+        let future = try Self.window(["observedAt": Self.now.timeIntervalSince1970 * 1_000 + 500,
+                                      "resetsAt": Self.now.timeIntervalSince1970 + 1])
+        let reading = ProfileUsageWindowPresentation(future, blocked: false,
+            now: Self.now.addingTimeInterval(0.5), timeZone: Self.zone)
+        #expect(reading.age == "just now")
+        #expect(reading.reset.hasSuffix(", now"))
+        let verySoon = ProfileUsageWindowPresentation(future, blocked: false, now: Self.now, timeZone: Self.zone)
+        #expect(verySoon.reset.hasSuffix(", in under 1 min"))
+        let expired = try Self.window(["resetsAt": Self.now.timeIntervalSince1970 - 8 * 86_400])
+        let past = ProfileUsageWindowPresentation(expired, blocked: false, now: Self.now, timeZone: Self.zone)
+        #expect(past.reading.hasPrefix("Reset on "))
+    }
+
+    struct StatusCase: Sendable {
+        var blocked = false
+        var billed = false
+        var outcome: String?
+        var changed: String?
+        var billing: ProfileUsageBilling?
+        var hasWindows = false
+        let expected: String?
+    }
+
+    @Test(arguments: [
+        StatusCase(blocked: true, billed: true, outcome: "Outcome", changed: "Changed", expected: "Blocked by Codex"),
+        StatusCase(billed: true, outcome: "Outcome", changed: "Changed", expected: "Billed per request; there is nothing to refresh"),
+        StatusCase(outcome: "Outcome", changed: "Changed", expected: "Outcome"),
+        StatusCase(changed: "Changed", expected: "Changed"),
+        StatusCase(billing: .unreported, expected: "Usage is not reported for this profile"),
+        StatusCase(expected: "Usage unknown. A running session may report usage."),
+        StatusCase(hasWindows: true, expected: nil),
+    ]) func statusOrder(_ state: StatusCase) {
+        let status = ProfileUsagePresentation.status(blocked: state.blocked, perRequest: state.billed,
+            outcome: state.outcome, accountChange: state.changed, billing: state.billing, hasWindows: state.hasWindows)
+        #expect(status == state.expected)
+    }
+
+    @Test func blockedAndHiddenWindowsKeepTheirStatus() throws {
+        let mixed = ProfileUsagePresentation(try Self.row(), profiles: [], now: Self.now)
+        #expect(mixed.windows.map(\.reading) == ["90% used", "Blocked by Codex"])
+
+        var attempt = ProfileUsageRefreshState()
+        attempt.result = .reported(.init(.error))
+        let blocked = try Self.row(["windows": [], "buckets": []])
+        #expect(ProfileUsagePresentation(blocked, profiles: [], refresh: attempt, now: Self.now).status == "Blocked by Codex")
+
+        let buckets = try Self.row(["windows": [], "ordinaryUsageAllowed": true, "accountChangedAt": NSNull()])
+        let bucketOnly = ProfileUsagePresentation(buckets, profiles: [], now: Self.now)
+        #expect(bucketOnly.status == "Usage unknown. A running session may report usage.")
+
+        let expired = try Self.row(["windows": [[
+            "id": "codex:expired", "source": "codex", "observedAt": Self.now.timeIntervalSince1970 * 1_000,
+            "usedPercent": 20, "resetsAt": Self.now.timeIntervalSince1970 - 1,
+        ]], "ordinaryUsageAllowed": true])
+        #expect(ProfileUsagePresentation(expired, profiles: [], now: Self.now).status?.hasPrefix("Usage cleared") == true)
     }
 
 }

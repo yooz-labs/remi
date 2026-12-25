@@ -42,7 +42,7 @@ struct ProfileUsageRenderTests {
         let perRequest = try ProfileUsageTests.row(withoutReports.merging(["billing": "api_key"]) { _, new in new })
         let unreported = try ProfileUsageTests.row(withoutReports.merging(["billing": "unreported"]) { _, new in new })
         let changed = try ProfileUsageTests.row(withoutReports.merging([
-            "accountChangedAt": now.timeIntervalSince1970 * 1_000,
+            "accountChangedAt": now.timeIntervalSince1970 * 1_000, "refreshSource": "codex",
         ]) { _, new in new })
         let unknown = try #require(profiles.last)
         let incomplete = try ProfileUsageTests.row([
@@ -75,7 +75,7 @@ struct ProfileUsageRenderTests {
             var refresh = ProfileUsageRefreshState()
             refresh.isPending = name == "Refreshing"
             refresh.result = outcome.map { .reported(.init($0)) }
-            refresh.availableAt = outcome == nil ? nil : now.addingTimeInterval(30)
+            refresh.availableAt = outcome == nil ? nil : ContinuousClock.now.advanced(by: .seconds(30))
             return Sample(id: name, usage: ProfileUsagePresentation(row, profiles: profiles, refresh: refresh, now: now),
                           enabled: !refresh.isPending && outcome == nil)
         } + [
@@ -114,8 +114,7 @@ struct ProfileUsageRenderTests {
                 #expect(!view.shows("Other limits reported by Codex"))
                 #expect(!view.shows("Codex plan:"))
             }
-            let png = try #require(try view.bitmap().representation(using: .png, properties: [:]))
-            try png.write(to: picturesDirectory().appendingPathComponent("usage-\(scene.testDescription)-\(start / 5 + 1).png"))
+            try write(view, name: "usage-\(scene.testDescription)-\(start / 5 + 1)")
         }
     }
 
@@ -141,6 +140,65 @@ struct ProfileUsageRenderTests {
         #expect(beforeFrame.width >= 44 && beforeFrame.height >= 44)
         #expect(beforeFrame == duringFrame)
         #expect(before.isEnabled && !during.isEnabled)
+    }
+
+    nonisolated static let screenScenes = [
+        Scene(width: .phone, look: .light, largest: false),
+        Scene(width: .pad, look: .dark, largest: true),
+        Scene(width: .mac, look: .dark, largest: false),
+    ]
+
+    @Test(arguments: screenScenes) func realScreensShowUsageAndKeepRefreshSeparate(_ scene: Scene) async throws {
+        let now = ProfileUsageTests.now
+        let (store, model) = try ProfileManagerRenderTests.makeSeededModel(now: now, includesUsage: true)
+        let (offlineStore, offlineModel) = try ProfileManagerRenderTests.makeSeededModel(
+            now: now, offline: true, includesUsage: true
+        )
+        defer { store.stop(); offlineStore.stop() }
+        let entry = try #require(model.entry(for: "work"))
+
+        var selected: [String] = []
+        let row = screen(RemiProfileListContent(
+            model: model, previewNow: now, onSelect: { selected.append($0.id) }
+        ).padding(RemiTheme.Spacing.m), scene: scene)
+        let detail = screen(RemiProfileDetailView(model: model, entry: entry, now: now), scene: scene)
+        let machine = screen(RemiMachineUsageView(store: offlineStore, machineID: offlineModel.machineID, fixedNow: now),
+                             scene: scene)
+        defer { row.close(); detail.close(); machine.close() }
+        for (name, view) in [("row", row), ("detail", detail), ("machine", machine)] {
+            try await view.settle()
+            let reading = try #require(view.elements.first { $0.text.contains("90 percent used") })
+            #expect(view.localFrame(of: reading).maxX <= scene.width.points + 1)
+            #expect(view.shows("Blocked by Codex"))
+            try write(view, name: "usage-screen-\(name)-\(scene.testDescription)")
+        }
+        #expect(machine.shows("Offline; showing the last known readings."))
+        let guide = try #require(machine.element("About profile usage", role: .link))
+        if scene.width != .mac { #expect(machine.localFrame(of: guide).height >= 44) }
+
+        let refresh = try #require(row.element("Refresh"))
+        if scene.width != .mac { #expect(row.localFrame(of: refresh).height >= 44) }
+        try await row.press("Refresh")
+        #expect(selected.isEmpty)
+        #expect(store.profileUsageRefreshState(machineID: model.machineID, profileID: "work").isPending)
+        try await row.press("Profile Work")
+        #expect(selected == ["work"])
+    }
+
+    private func screen(_ view: some View, scene: Scene) -> ProfileRenderSurface {
+        ProfileRenderSurface(
+            view
+                .font(scene.largest ? .system(size: 22) : .body)
+                .environment(\.dynamicTypeSize, scene.largest ? .accessibility5 : .large)
+                .environment(\.remiProfileUsageLargePreview, scene.largest)
+                .environment(\.remiProfileTouchTargetFloor, scene.width != .mac),
+            width: scene.width.points, height: scene.largest ? 1350 : 900, colorScheme: scene.look.colorScheme
+        )
+    }
+
+    private func write(_ view: ProfileRenderSurface, name: String) throws {
+        let png = try #require(try view.bitmap().representation(using: .png, properties: [:]))
+        try png.write(to: picturesDirectory().appendingPathComponent(name + ".png"))
     }
 
     private func gallery(_ cases: [Sample], scene: Scene) -> some View {

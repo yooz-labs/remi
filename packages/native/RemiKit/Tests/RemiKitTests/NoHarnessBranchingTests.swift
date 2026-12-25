@@ -24,11 +24,8 @@ struct NoHarnessBranchingTests {
     private static let usagePresentation = kit + "Store/ProfileUsagePresentation.swift"
 
     static let exemptions = [
-        Exemption(file: usagePresentation, code: "case .claude:", why: usageCopy),
-        Exemption(file: usagePresentation, code: "case .codex:", why: usageCopy),
-        Exemption(file: usagePresentation, code: #"inlineSource = "Codex""#, why: usageCopy),
-        Exemption(file: usagePresentation, code: "row.refreshSource?.known == .claude", why: usageCopy),
-        Exemption(file: usagePresentation, code: "$0.source.known == .claude", why: usageCopy),
+        Exemption(file: usagePresentation, code: #""claude": ("#, why: usageCopy),
+        Exemption(file: usagePresentation, code: #""codex": ("#, why: usageCopy),
         Exemption(file: kit + "Store/LegacyComposer.swift", why: olderPath),
         Exemption(file: kit + "Protocol/HarnessLabel.swift", why: "names a harness on screen, and says which one a small card leaves out"),
         Exemption(file: ui + "PreviewData.swift", why: "previews"),

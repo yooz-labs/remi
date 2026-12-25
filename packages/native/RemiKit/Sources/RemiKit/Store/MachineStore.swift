@@ -244,6 +244,7 @@ public final class MachineStore {
     var profileUsage = ProfileUsageState()
     @ObservationIgnored var profileUsageTimeout: Duration = .seconds(15)
     @ObservationIgnored var profileUsageNow: () -> Date = { Date() }
+    @ObservationIgnored var profileUsageUptime: () -> ContinuousClock.Instant = { .now }
     /// Where the last-known lists are kept between runs; nil keeps them in memory only.
     @ObservationIgnored var profileStatusCache: ProfileStatusCache?
     /// How long a screen waits. The machine may run each harness's own check first, for up to
@@ -1336,6 +1337,8 @@ public final class MachineStore {
             if let route = currentUsageRoute() { receiveProfileUsage(response, on: route) }
         case .profileUsageUpdate(let update):
             if let route = currentUsageRoute() { receiveProfileUsage(update, on: route) }
+        case .profileUsageUnreadable(let requestID):
+            if let route = currentUsageRoute() { receiveUnreadableProfileUsage(requestID, on: route) }
         case .resumeSessionResponse(let response):
             guard currentParentSocket else {
                 finishResume(requestID: response.requestId,

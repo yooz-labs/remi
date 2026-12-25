@@ -48,7 +48,8 @@ The app keeps readings in memory for offline display and clears them when the ma
 
 Use **Refresh** to ask for an update.
 Codex reads through a running session on that profile, and Claude Code rereads the latest status-line report.
-API-key profiles are billed per request, and profiles without reported windows have no Refresh control.
+API-key profiles are billed per request.
+Refresh is available when the hub reports a refresh source, including while a profile is waiting for its first reading.
 The last readings stay visible while the request runs and if it fails.
 
 The local usage observer keeps a separate Claude and Codex partition per profile under `<remi home>/profile-usage`, with individual observation times. Claude's installed status line records only the reported five-hour and seven-day numeric windows; it does not fetch usage. An unchanged status-line replay retains its original capture time, and a missing or malformed window stays absent. A configured API-key Claude profile is billed per request and does not ingest these windows. The built-in profile has no configured billing expectation. A Claude authentication change clears that profile's Claude observation; Claude account equality remains unknown. The writer token is visible to same-user processes, which could use it to write false readings (#1252). A symlinked ancestor of the remi home disables recording and produces a specific local diagnostic.

@@ -30,19 +30,19 @@ public struct ProfileUsageWindowPresentation: Sendable, Equatable, Identifiable 
         let resetDate = window.resetDate
         let expired = resetDate.map { $0 <= now } ?? false
         let spokenReading: String
-        let resetText = resetDate.map { ProfileUsageCopy.resetTime($0, now: now, timeZone: timeZone) }
+        let resetTime = resetDate.map { ProfileUsageCopy.resetTime($0, now: now, timeZone: timeZone) }
         if blocked {
             reading = "Blocked by Codex"
             spokenReading = reading
             fraction = nil
-        } else if expired, let resetDate, let resetText {
-            reading = "Reset at \(resetText); no reading since"
+        } else if expired, let resetDate, let resetTime {
+            reading = "Reset \(resetTime.preposition) \(resetTime.text); no reading since"
             spokenReading = "Reset at \(ProfileUsageCopy.localTime(resetDate, timeZone: timeZone)); no reading since"
             fraction = nil
         } else if let used = window.usedPercent, (0...100).contains(used) {
-            let rounded = Int(used.rounded())
-            reading = "\(rounded)% used"
-            spokenReading = "\(rounded) percent used"
+            let rounded = Int(used)
+            reading = rounded == 0 && used > 0 ? "under 1% used" : "\(rounded)% used"
+            spokenReading = rounded == 0 && used > 0 ? "under 1 percent used" : "\(rounded) percent used"
             fraction = used / 100
         } else {
             reading = "Usage unknown"
@@ -51,39 +51,31 @@ public struct ProfileUsageWindowPresentation: Sendable, Equatable, Identifiable 
         }
 
         isAtWarningThreshold = fraction != nil && warningThreshold.map {
-            (window.usedPercent ?? 0) >= Double($0)
+            Int(window.usedPercent ?? 0) >= $0
         } == true
 
-        switch (resetDate, resetText) {
-        case let (_?, text?) where expired:
-            reset = blocked ? "Reset at \(text); no reading since" : ""
-        case let (date?, text?):
-            reset = ProfileUsageCopy.isToday(date, now: now, timeZone: timeZone)
-                ? "Resets \(text), in \(ProfileUsageCopy.age(date.timeIntervalSince(now)))"
-                : "Resets \(text)"
+        switch (resetDate, resetTime) {
+        case let (_, time?) where expired:
+            reset = blocked ? "Reset \(time.preposition) \(time.text); no reading since" : ""
+        case let (date?, time?):
+            reset = time.today
+                ? "Resets \(time.text), \(ProfileUsageCopy.until(date.timeIntervalSince(now)))"
+                : "Resets \(time.text)"
         default:
             reset = "Reset time unknown"
         }
 
-        switch window.source.known {
-        case .claude:
-            source = "Reported by Claude Code's status line"
-            inlineSource = "Claude Code status line"
-        case .codex:
-            source = "Reported by Codex"
-            inlineSource = "Codex"
-        case nil:
-            source = "Source unknown"
-            inlineSource = source
-        }
+        let sourceCopy = ProfileUsageCopy.sources[window.source.name ?? ""]
+        source = sourceCopy?.full ?? "Source unknown"
+        inlineSource = sourceCopy?.short ?? source
 
         let elapsed = now.timeIntervalSince(window.observationDate)
-        age = "\(ProfileUsageCopy.age(elapsed)) ago"
-        let spokenAge = "\(ProfileUsageCopy.age(elapsed, spoken: true)) ago"
+        age = ProfileUsageCopy.ago(elapsed)
+        let spokenAge = ProfileUsageCopy.ago(elapsed, spoken: true)
         let spokenReset: String
         if let resetDate, !expired {
             let time = ProfileUsageCopy.localTime(resetDate, timeZone: timeZone)
-            spokenReset = "Resets \(time), in \(ProfileUsageCopy.age(resetDate.timeIntervalSince(now), spoken: true))"
+            spokenReset = "Resets \(time), \(ProfileUsageCopy.until(resetDate.timeIntervalSince(now), spoken: true))"
         } else if let resetDate, blocked {
             spokenReset = "Reset at \(ProfileUsageCopy.localTime(resetDate, timeZone: timeZone)); no reading since"
         } else {
@@ -124,15 +116,15 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
         profiles: [ProfileUsageRow],
         refresh: ProfileUsageRefreshState = .init(),
         now: Date,
-        actionNow: Date? = nil,
+        actionNow: ContinuousClock.Instant = .now,
         timeZone: TimeZone = .current
     ) {
         label = row.displayLabel
         let blocked = row.ordinaryUsageAllowed == false
         let perRequest = row.billing.known == .apiKey
         let present: (ProfileUsageWindow) -> ProfileUsageWindowPresentation = {
-            ProfileUsageWindowPresentation($0, blocked: blocked, warningThreshold: row.thresholds.warn,
-                                           now: now, timeZone: timeZone)
+            ProfileUsageWindowPresentation($0, blocked: blocked && $0.source.known == ProfileUsageSource.codex,
+                                           warningThreshold: row.thresholds.warn, now: now, timeZone: timeZone)
         }
         windows = perRequest ? [] : row.windows.map(present)
         buckets = perRequest ? [] : (row.buckets ?? []).map {
@@ -148,25 +140,12 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
             let date = Date(timeIntervalSince1970: changed / 1_000)
             return "Usage cleared because the account changed at \(ProfileUsageCopy.localTime(date, timeZone: timeZone))"
         }
-        let hasReading = !perRequest && row.allWindows.contains {
-            $0.usedPercent.map { (0...100).contains($0) } ?? false
-        }
-        if let refreshOutcome {
-            status = refreshOutcome
-        } else if let accountChange, !hasReading {
-            status = accountChange
-        } else if perRequest {
-            status = "Billed per request; there is nothing to refresh"
-        } else if blocked && row.allWindows.isEmpty {
-            status = "Blocked by Codex"
-        } else if row.billing.known == .unreported
-                    || (row.allWindows.isEmpty && row.planDeclared?.known == .subscription && row.refreshSource?.known == nil) {
-            status = "Usage is not reported for this profile"
-        } else if row.allWindows.isEmpty {
-            status = "Usage unknown. A running session may report usage."
-        } else {
-            status = nil
-        }
+        let hasReading = windows.contains { $0.fraction != nil }
+        status = Self.status(
+            blocked: blocked && (perRequest || !row.windows.contains { $0.source.known == ProfileUsageSource.codex }),
+            perRequest: perRequest, outcome: refreshOutcome, accountChange: hasReading ? nil : accountChange,
+            billing: row.billing.known, hasWindows: !row.windows.isEmpty
+        )
 
         var notes: [String] = []
         if let accountChange, status != accountChange { notes.append(accountChange) }
@@ -184,30 +163,38 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
         if row.sameAccount == false {
             notes.append("Not the same account as any other profile")
         }
-        if row.planDeclared?.known == .subscription || row.refreshSource?.known == .claude
-            || row.windows.contains(where: { $0.source.known == .claude }) {
-            notes.append("Same account: cannot tell for Claude Code")
-        }
         if !perRequest {
             notes.append("Warning at \(row.thresholds.warn)%, offer at \(row.thresholds.offer)%")
         }
         self.notes = notes
 
         offersRefresh = row.offersRefresh
-        switch offersRefresh ? row.refreshSource?.known : nil {
-        case .claude:
-            refreshNote = "Claude Code reports usage only when a session on this profile runs; this shows its latest report."
-        case .codex:
-            refreshNote = "Codex refreshes through a running session on this profile."
-        case nil:
-            refreshNote = nil
-        }
-        cooldownHint = !refresh.isPending && refresh.availableAt.map { $0 > (actionNow ?? now) } == true
+        refreshNote = offersRefresh ? ProfileUsageCopy.sources[row.refreshSource?.name ?? ""]?.refresh : nil
+        cooldownHint = !refresh.isPending && refresh.availableAt.map { $0 > actionNow } == true
             ? "Refresh available after 30 seconds" : nil
     }
+
+    static func status(blocked: Bool, perRequest: Bool, outcome: String?, accountChange: String?,
+                       billing: ProfileUsageBilling?, hasWindows: Bool) -> String? {
+        if blocked { return "Blocked by Codex" }
+        if perRequest { return "Billed per request; there is nothing to refresh" }
+        if let outcome { return outcome }
+        if let accountChange { return accountChange }
+        if billing == .unreported { return "Usage is not reported for this profile" }
+        return hasWindows ? nil : "Usage unknown. A running session may report usage."
+    }
+
 }
 
 private enum ProfileUsageCopy {
+    static let sources: [String: (full: String, short: String, refresh: String, noSession: String)] = [
+        "claude": ("Reported by Claude Code's status line", "Claude Code status line",
+                   "Claude Code reports usage only when a session on this profile runs; this shows its latest report.",
+                   "No running session on this profile"),
+        "codex": ("Reported by Codex", "Codex", "Codex refreshes through a running session on this profile.",
+                  "No running Codex session on this profile"),
+    ]
+
     static func safeText(_ text: String, fallback: String) -> String {
         let escaped = HubText.oneLine(text, limit: 128)
         return ProfileLabelPrivacy.isEmailShaped(escaped) ? fallback : escaped
@@ -219,31 +206,33 @@ private enum ProfileUsageCopy {
         return date.formatted(style)
     }
 
-    static func isToday(_ date: Date, now: Date, timeZone: TimeZone) -> Bool {
-        calendar(timeZone).isDate(date, inSameDayAs: now)
-    }
-
-    static func resetTime(_ date: Date, now: Date, timeZone: TimeZone) -> String {
-        let calendar = calendar(timeZone)
+    static func resetTime(_ date: Date, now: Date, timeZone: TimeZone)
+        -> (text: String, preposition: String, today: Bool) {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
                                            to: calendar.startOfDay(for: date)).day ?? 0
         var time = Date.FormatStyle().hour().minute()
         time.timeZone = timeZone
-        if days == 0 { return date.formatted(time) }
-        if (1..<7).contains(abs(days)) {
+        if days == 0 { return (date.formatted(time), "at", true) }
+        if (-6...6).contains(days) {
             var weekday = Date.FormatStyle().weekday(.abbreviated)
             weekday.timeZone = timeZone
-            return "\(date.formatted(weekday)) \(date.formatted(time))"
+            return ("\(date.formatted(weekday)) \(date.formatted(time))", "at", false)
         }
         var day = Date.FormatStyle(date: .abbreviated, time: .omitted)
         day.timeZone = timeZone
-        return date.formatted(day)
+        return (date.formatted(day), "on", false)
     }
 
-    private static func calendar(_ timeZone: TimeZone) -> Calendar {
-        var calendar = Calendar.current
-        calendar.timeZone = timeZone
-        return calendar
+    static func ago(_ interval: TimeInterval, spoken: Bool = false) -> String {
+        interval < 60 ? "just now" : "\(age(interval, spoken: spoken)) ago"
+    }
+
+    static func until(_ interval: TimeInterval, spoken: Bool = false) -> String {
+        if interval < 1 { return "now" }
+        if interval < 60 { return spoken ? "in under 1 minute" : "in under 1 min" }
+        return "in \(age(interval, spoken: spoken))"
     }
 
     static func age(_ interval: TimeInterval, spoken: Bool = false) -> String {
@@ -262,7 +251,7 @@ private enum ProfileUsageCopy {
 
     static func outcome(_ result: ProfileUsageRefreshResult, row: ProfileUsageRow, now: Date) -> String {
         let newest = row.allWindows.map(\.observationDate).max()
-        let readingAge = newest.map { "; the numbers are from \(age(now.timeIntervalSince($0))) ago" } ?? ""
+        let readingAge = newest.map { "; the numbers are from \(ago(now.timeIntervalSince($0)))" } ?? ""
         switch result {
         case .failed(.timedOut): return "The machine did not answer in time\(readingAge)"
         case .failed: return "Could not refresh\(readingAge)"
@@ -272,12 +261,12 @@ private enum ProfileUsageCopy {
             case .reread: return "Showing Claude Code's latest report"
             case .tooSoon:
                 if let date = row.refreshDate {
-                    return "Refreshed \(age(now.timeIntervalSince(date))) ago; try again later"
+                    return "Refreshed \(ago(now.timeIntervalSince(date))); try again later"
                 }
                 return "Refresh already requested; try again later"
             case .noLiveSession:
-                if row.refreshSource?.known == .claude { return "No running session on this profile\(readingAge)" }
-                return "No running Codex session on this profile\(readingAge)"
+                let message = sources[row.refreshSource?.name ?? ""]?.noSession ?? "No running session on this profile"
+                return "\(message)\(readingAge)"
             case .notApplicable: return "There is nothing to refresh for this profile"
             case .timeout: return "Codex did not answer in time\(readingAge)"
             case .error, nil: return "Could not refresh\(readingAge)"

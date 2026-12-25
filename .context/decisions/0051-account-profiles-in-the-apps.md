@@ -273,6 +273,7 @@ From phase 3, each profile has a usage section, and a machine-wide Usage view li
 - Each window is one row: its name ("5-hour", "Weekly", from the reported window length), "N% used" as text and a bar, the reset time in the viewer's time zone with a relative form, the source in words ("Reported by Claude Code's status line" or "Reported by Codex"), and the observation's age.
   Every number is shown with its source, its age and its reset time, or says that the reset time is unknown.
   Percentages are shown as reported, rounded to a whole number; nothing is extrapolated, paced or summed.
+  The native apps round down and show a positive fraction below one percent as “under 1% used”.
 - A window whose reset time has passed shows "Reset at 3:45 PM; no reading since", never 0%, and offers Refresh (A8).
 - "Usage unknown" when nothing was observed, with what would update it.
 - "Billed per request" for an API-key profile [0049 D2].
@@ -557,7 +558,7 @@ Placement:
 | Refreshing | a refresh in flight | the numbers stay, with "Refreshing…" | none |
 | Refreshed | outcome `refreshed` or `reread` | the numbers with their new age; for Claude Code, the note of A8 | Refresh after the interval |
 | Too soon | outcome `too_soon` | "Refreshed 12 s ago" | Refresh after the interval |
-| No running session | outcome `no_live_session` | "No running Codex session on this profile; the numbers are from <age>" | none until a session runs |
+| No running session | outcome `no_live_session` | "No running Codex session on this profile; the numbers are from <age>" | Refresh after the interval |
 | Failed | outcome `timeout` or `error` | the reason and "the numbers are from <age>" | Refresh after the interval |
 | Offline | machine unreachable | last known, dimmed, with its age | none |
 

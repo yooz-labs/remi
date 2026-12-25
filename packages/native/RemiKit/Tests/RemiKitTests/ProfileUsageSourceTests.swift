@@ -87,7 +87,7 @@ struct ProfileUsageSourceTests {
             let newReading = try #require(row(first, "default")?.windows.first)
             #expect(newReading.observationDate > original.observationDate)
             let firstID = first.machines[0].id
-            #expect(!first.canRefreshProfileUsage(machineID: firstID, profileID: "default", now: Date()))
+            #expect(!first.canRefreshProfileUsage(machineID: firstID, profileID: "default", now: .now))
 
             let absent = try #require(row(first, "absent")?.windows)
             refresh(first, "absent")
@@ -98,12 +98,12 @@ struct ProfileUsageSourceTests {
             try await wait { result(first, "work") == .reread }
             #expect(row(first, "work")?.windows == claude)
             let reread = ProfileUsagePresentation(try #require(row(first, "work")), profiles: rows(first),
-                refresh: first.profileUsageRefreshState(machineID: firstID, profileID: "work"), now: Date())
+                refresh: first.profileUsageRefreshState(machineID: firstID, profileID: "work"), now: first.profileUsageHubTime(machineID: firstID, deviceNow: Date()))
             #expect(reread.refreshOutcome == "Showing Claude Code's latest report")
             #expect(try await command("reads") == baseline + 1)
 
             _ = try await command("hold")
-            first.profileUsageNow = { Date().addingTimeInterval(31) }
+            first.profileUsageUptime = { .now.advanced(by: .seconds(31)) }
             refresh(first, "default")
             #expect(row(first, "default")?.windows.first == newReading)
             try await wait { result(first, "default") == .timeout }

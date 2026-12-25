@@ -185,6 +185,7 @@ public struct RemiProfileDetailView: View {
     @Bindable private var model: RemiProfileManagerModel
     @Environment(\.remiProfileTouchTargetFloor) private var enforceTouchTarget
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.remiProfileUsageLargePreview) private var largeUsagePreview
     private let entry: ProfileStatusEntry
     private let sessions: [RemiSessionSummary]
     private let onOpenSession: ((RemiSessionSummary) -> Void)?
@@ -288,11 +289,12 @@ public struct RemiProfileDetailView: View {
         let usage = store.lastKnownProfileUsage(machineID: machineID).first { $0.id == entry.id }
         return VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
             if let usage {
-                RemiProfileUsageClock(now: previewNow) { usageNow in
-                    RemiProfileUsageSection(store: store, machineID: machineID, row: usage,
-                                            now: usageNow, fixedClock: previewNow != nil) {
+                RemiProfileUsageClock(store: store, machineID: machineID, profiles: [usage],
+                                      fixedNow: previewNow) { usageNow in
+                    RemiProfileUsageSection(store: store, machineID: machineID, row: usage, now: usageNow) {
                         profileTitle
                     }
+                    .id(usage.id)
                 }
             } else {
                 profileTitle
@@ -312,7 +314,7 @@ public struct RemiProfileDetailView: View {
     private var profileTitle: some View {
         HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
             Text(verbatim: row.label)
-                .font(.title2.weight(.semibold))
+                .font(largeUsagePreview ? .system(size: 32, weight: .semibold) : .title2.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if model.isOffline {

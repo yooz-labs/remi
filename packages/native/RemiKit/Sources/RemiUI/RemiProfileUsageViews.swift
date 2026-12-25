@@ -3,28 +3,42 @@ import SwiftUI
 
 let remiMacProfileUsageWidth: CGFloat = 560
 
-/// Keep age and reset copy on one clock for the visible surface. The action has its own
-/// one-shot timer so its shorter cooldown can end without updating these readings.
-struct RemiProfileUsageClock<Content: View>: View {
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var now: Date
-    private let fixedNow: Date?
-    private let content: (Date) -> Content
+extension EnvironmentValues {
+    @Entry var remiProfileUsageVisible = true
+    @Entry var remiProfileUsageLargePreview = false
+}
 
-    init(now: Date? = nil, @ViewBuilder content: @escaping (Date) -> Content) {
-        fixedNow = now
-        _now = State(initialValue: now ?? Date())
-        self.content = content
+/// Refresh age copy once a minute and stop showing a reading when its reset comes due.
+struct RemiProfileUsageClock<Content: View>: View {
+    let store: MachineStore
+    let machineID: String
+    let profiles: [ProfileUsageRow]
+    var fixedNow: Date?
+    @ViewBuilder let content: (Date) -> Content
+
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.remiProfileUsageVisible) private var visible
+    @State private var deviceNow = Date()
+
+    private struct Schedule: Equatable {
+        let visible: Bool
+        let offset: TimeInterval
+        let resets: [Date]
     }
 
     var body: some View {
-        content(fixedNow ?? now)
-            .task(id: scenePhase) {
-                guard fixedNow == nil, scenePhase == .active else { return }
-                now = Date()
+        let schedule = Schedule(visible: visible && scenePhase == .active,
+            offset: store.profileUsageClockOffset(machineID: machineID),
+            resets: profiles.flatMap(\.allWindows).compactMap(\.resetDate))
+        content(fixedNow ?? store.profileUsageHubTime(machineID: machineID, deviceNow: deviceNow))
+            .task(id: schedule) {
+                guard fixedNow == nil, schedule.visible, !profiles.isEmpty else { return }
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                    now = Date()
+                    deviceNow = Date()
+                    let hubNow = store.profileUsageHubTime(machineID: machineID, deviceNow: deviceNow)
+                    let nextReset = schedule.resets.lazy.filter { $0 > hubNow }.min()
+                    let delay = min(60, nextReset?.timeIntervalSince(hubNow) ?? 60)
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 }
             }
     }
@@ -120,6 +134,7 @@ struct RemiProfileUsageCard<Title: View>: View {
     var largestTextPreview = false
     @State var detailsExpanded = false
     let onRefresh: () -> Void
+    var onOpen: (() -> Void)?
     @ViewBuilder let title: () -> Title
 
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -128,12 +143,15 @@ struct RemiProfileUsageCard<Title: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
             heading
-            if !usage.windows.isEmpty {
+            if !usage.windows.isEmpty || usage.status != nil {
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
                     ForEach(usage.windows) { window in windowRow(window) }
+                    if let status = usage.status { quiet(status) }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { onOpen?() }
             }
-            if let status = usage.status { quiet(status) }
             if usage.sharedSource != nil || !usage.notes.isEmpty || usage.refreshNote != nil || !usage.buckets.isEmpty {
                 details
             }
@@ -177,11 +195,10 @@ struct RemiProfileUsageCard<Title: View>: View {
                 if let source = usage.sharedSource { quiet(source) }
                 if !usage.buckets.isEmpty {
                     VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-                        Text("Other limits reported by Codex")
-                            .font(.subheadline.weight(.semibold))
+                        Text("Other limits reported by Codex").font(detailsHeadingFont)
                         quiet("The meaning of these limits is not documented.")
                         ForEach(usage.buckets) { bucket in
-                            Text(verbatim: bucket.title).font(.subheadline.weight(.semibold))
+                            Text(verbatim: bucket.title).font(detailsHeadingFont)
                             ForEach(bucket.windows) { window in windowRow(window) }
                         }
                     }
@@ -195,6 +212,10 @@ struct RemiProfileUsageCard<Title: View>: View {
             Text("Details")
                 .font(largestTextPreview ? .system(size: 22, weight: .medium) : .subheadline.weight(.medium))
         }
+    }
+
+    private var detailsHeadingFont: Font {
+        largestTextPreview ? .system(size: 24, weight: .semibold) : .subheadline.weight(.semibold)
     }
 
     private func windowRow(_ window: ProfileUsageWindowPresentation) -> some View {
@@ -215,22 +236,22 @@ struct RemiProfileUsageSection<Title: View>: View {
     let machineID: String
     let row: ProfileUsageRow
     let now: Date
-    var fixedClock = false
+    var onOpen: (() -> Void)?
     @ViewBuilder let title: () -> Title
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var actionTime = Date()
+    @Environment(\.timeZone) private var timeZone
+    @Environment(\.remiProfileUsageLargePreview) private var largePreview
+    @State private var actionNow = ContinuousClock.now
     @State private var announcesNextOutcome = false
 
     private var refresh: ProfileUsageRefreshState {
         store.profileUsageRefreshState(machineID: machineID, profileID: row.id)
     }
 
-    private var actionNow: Date { fixedClock ? now : max(now, actionTime) }
-
     private var usage: ProfileUsagePresentation {
         ProfileUsagePresentation(row, profiles: store.lastKnownProfileUsage(machineID: machineID),
-                                 refresh: refresh, now: now, actionNow: actionNow)
+                                 refresh: refresh, now: now, actionNow: actionNow, timeZone: timeZone)
     }
 
     var body: some View {
@@ -238,19 +259,19 @@ struct RemiProfileUsageSection<Title: View>: View {
             usage: usage,
             enabled: store.canRefreshProfileUsage(machineID: machineID, profileID: row.id, now: actionNow),
             isCurrent: store.profileUsageIsCurrent(machineID: machineID),
+            largestTextPreview: largePreview,
             onRefresh: {
                 announcesNextOutcome = true
                 store.refreshProfileUsage(machineID: machineID, profileID: row.id)
             },
+            onOpen: onOpen,
             title: title
         )
         .task(id: Cooldown(deadline: refresh.availableAt, phase: scenePhase)) {
-            guard !fixedClock, scenePhase == .active, let deadline = refresh.availableAt else { return }
-            let delay = deadline.timeIntervalSinceNow
-            if delay > 0 {
-                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            }
-            actionTime = Date()
+            actionNow = .now
+            guard scenePhase == .active, let deadline = refresh.availableAt, deadline > actionNow else { return }
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            actionNow = max(.now, deadline)
         }
         .onChange(of: refresh.result) { _, result in
             if announcesNextOutcome, result != nil, let outcome = usage.refreshOutcome {
@@ -261,7 +282,7 @@ struct RemiProfileUsageSection<Title: View>: View {
     }
 
     private struct Cooldown: Equatable {
-        let deadline: Date?
+        let deadline: ContinuousClock.Instant?
         let phase: ScenePhase
     }
 
@@ -276,6 +297,7 @@ struct RemiProfileUsageRefreshControl: View {
     let onRefresh: () -> Void
 
     @Environment(\.remiProfileTouchTargetFloor) private var touchTargetFloor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var iconSize = 15.0
 
     private var target: CGFloat {
@@ -295,17 +317,26 @@ struct RemiProfileUsageRefreshControl: View {
             }
             .contentShape(Rectangle())
         }
+        #if os(macOS)
+        .buttonStyle(.borderless)
+        .opacity(enabled || pending ? 1 : 0.55)
+        #else
         .buttonStyle(.plain)
+        #endif
         .foregroundStyle(RemiTheme.Color.answerDetail)
         .disabled(!enabled || pending)
         .overlay(alignment: .leading) {
             if pending {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(RemiTheme.Color.answerDetail)
-                    .frame(width: target, height: target)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                Group {
+                    if reduceMotion {
+                        Image(systemName: "hourglass").font(.system(size: iconSize))
+                    } else {
+                        ProgressView().controlSize(.small).tint(RemiTheme.Color.answerDetail)
+                    }
+                }
+                .frame(width: target, height: target)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
         .accessibilityLabel("Refresh")
@@ -344,17 +375,27 @@ public struct RemiMachineUsageView: View {
     @Environment(\.dismiss) private var dismiss
     private let store: MachineStore
     private let machineID: String
+    private let fixedNow: Date?
+    @Environment(\.remiProfileTouchTargetFloor) private var touchTargetFloor
+    @Environment(\.remiProfileUsageLargePreview) private var largePreview
 
     public init(store: MachineStore, machineID: String) {
+        self.init(store: store, machineID: machineID, fixedNow: nil)
+    }
+
+    init(store: MachineStore, machineID: String, fixedNow: Date?) {
         self.store = store
         self.machineID = machineID
+        self.fixedNow = fixedNow
     }
 
     public var body: some View {
         NavigationStack {
             ScrollView {
                 if store.supportsProfileUsage(machineID: machineID) {
-                    RemiProfileUsageClock { now in
+                    RemiProfileUsageClock(store: store, machineID: machineID,
+                                          profiles: store.lastKnownProfileUsage(machineID: machineID),
+                                          fixedNow: fixedNow) { now in
                         content(now: now)
                     }
                     .padding(RemiTheme.Spacing.m)
@@ -372,16 +413,11 @@ public struct RemiMachineUsageView: View {
                 }
             }
         }
-        .task(id: store.profileUsageRoute(machineID: machineID)) {
-            store.requestProfileUsage(machineID: machineID)
-        }
         .onChange(of: store.supportsProfileUsage(machineID: machineID)) { _, supported in
             if !supported { dismiss() }
         }
         #if os(iOS)
         .environment(\.remiProfileTouchTargetFloor, true)
-        #elseif os(macOS)
-        .frame(minWidth: 500, idealWidth: 640, minHeight: 440, idealHeight: 620)
         #endif
     }
 
@@ -403,12 +439,16 @@ public struct RemiMachineUsageView: View {
                 Divider()
                 RemiProfileUsageSection(store: store, machineID: machineID, row: row, now: now) {
                     Text(verbatim: row.displayLabel)
-                        .font(.headline)
+                        .font(largePreview ? .system(size: 28, weight: .semibold) : .headline)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                 }
             }
-            Link("About profile usage", destination: Self.guideURL)
+            Link(destination: Self.guideURL) {
+                Text("About profile usage")
+                    .frame(minHeight: touchTargetFloor ? RemiTheme.Size.minimumTapTarget : nil, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
