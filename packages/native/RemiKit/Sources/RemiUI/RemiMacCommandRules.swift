@@ -29,6 +29,7 @@ public struct RemiMacCommandAvailability: Equatable, Sendable {
     public let previousMachine: Bool
     public let nextMachine: Bool
     public let reconnect: Bool
+    public let showProfiles: Bool
 
     /// - Parameters:
     ///   - machineCount: Saved machines.
@@ -38,12 +39,14 @@ public struct RemiMacCommandAvailability: Equatable, Sendable {
     ///   - reconnect: What Reconnect would do for the selected machine.
     ///   - showsInbox: The Inbox is shown, so the selected machine is not on screen and
     ///     Reconnect would act on something the person cannot see.
+    ///   - hasSelectedMachine: Whether a saved machine is selected (defaults to `machineCount > 0 && !showsInbox`).
     public init(
         machineCount: Int,
         needsYouSessionCount: Int,
         sessionListCount: Int,
         reconnect: Reconnect?,
-        showsInbox: Bool = false
+        showsInbox: Bool = false,
+        hasSelectedMachine: Bool? = nil
     ) {
         goToInbox = machineCount > 0
         nextNeedsYou = needsYouSessionCount > 0
@@ -52,6 +55,7 @@ public struct RemiMacCommandAvailability: Equatable, Sendable {
         previousMachine = machineCount > 1
         nextMachine = machineCount > 1
         self.reconnect = reconnect != nil && !showsInbox
+        showProfiles = hasSelectedMachine ?? (machineCount > 0 && !showsInbox)
     }
 
     /// Find in Conversation needs something to search: an entry in the open conversation.
@@ -83,4 +87,46 @@ public enum RemiNeedsYouJump {
             .map { $0.element.key }
         return RemiOrderedSelection.shifted(selection: current, orderedIDs: waiting, offset: offset)
     }
+}
+
+/// The Mac app's menu command shortcuts, checked for collisions by `RemiMacCommandRulesTests` (#1789).
+public enum RemiMacCommandRules {
+    public struct Shortcut: Hashable, Sendable {
+        public let command: String
+        public let key: String
+        public let modifiers: Set<String>
+
+        public init(command: String, key: String, modifiers: Set<String>) {
+            self.command = command
+            self.key = key
+            self.modifiers = modifiers
+        }
+    }
+
+    public static let showProfilesShortcut = Shortcut(
+        command: "Show Profiles and Usage",
+        key: "p",
+        modifiers: ["command", "option"]
+    )
+
+    public static let allShortcuts: [Shortcut] = [
+        Shortcut(command: "New Session", key: "n", modifiers: ["command"]),
+        Shortcut(command: "Add Machine", key: "n", modifiers: ["command", "shift"]),
+        Shortcut(command: "Show or Hide Machines", key: "1", modifiers: ["command", "control"]),
+        Shortcut(command: "Show or Hide Sessions", key: "2", modifiers: ["command", "control"]),
+        Shortcut(command: "Focus Conversation", key: "3", modifiers: ["command", "control"]),
+        Shortcut(command: "Jump to", key: "k", modifiers: ["command"]),
+        Shortcut(command: "Go to Inbox", key: "i", modifiers: ["command", "shift"]),
+        Shortcut(command: "Next Needs You", key: "j", modifiers: ["command", "option"]),
+        Shortcut(command: "Previous Needs You", key: "j", modifiers: ["command", "option", "shift"]),
+        Shortcut(command: "Previous Session", key: "upArrow", modifiers: ["command", "option"]),
+        Shortcut(command: "Next Session", key: "downArrow", modifiers: ["command", "option"]),
+        Shortcut(command: "Previous Conversation", key: "leftArrow", modifiers: ["command", "option"]),
+        Shortcut(command: "Next Conversation", key: "rightArrow", modifiers: ["command", "option"]),
+        Shortcut(command: "Previous Machine", key: "upArrow", modifiers: ["control", "option"]),
+        Shortcut(command: "Next Machine", key: "downArrow", modifiers: ["control", "option"]),
+        Shortcut(command: "Reconnect", key: "r", modifiers: ["command", "shift"]),
+        showProfilesShortcut,
+        Shortcut(command: "Find in Conversation", key: "f", modifiers: ["command"]),
+    ]
 }

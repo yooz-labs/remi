@@ -108,33 +108,23 @@ struct ProfileStatusCodecTests {
         if let name = fields["login"] as? String { #expect(row.login.name == name) }
     }
 
-    /// The wire has no revision of a profile, so only check times of the same harnesses order two rows.
-    @Test func onlyNewerChecksOutliveALaterRow() throws {
-        func row(_ label: String, _ harnesses: [[String: Any]]) throws -> ProfileStatusEntry {
-            let entry: [String: Any] = ["id": "work", "label": label, "isDefault": false, "selectable": true, "harnesses": harnesses]
+    /// `checkTimes` records every harness check time when all harnesses have one, else none.
+    @Test func checkTimesRequiresEveryHarnessTimestamp() throws {
+        func row(_ harnesses: [[String: Any]]) throws -> ProfileStatusEntry {
+            let entry: [String: Any] = ["id": "work", "label": "Work", "isDefault": false, "selectable": true, "harnesses": harnesses]
             return try #require(try Self.status("profile_status_response", ["profiles": [entry]]).profiles.first)
         }
-        func harness(_ name: String, _ minute: Int?, expects: String = "subscription") -> [String: Any] {
-            var row: [String: Any] = ["harness": name, "expects": expects, "login": "signed_in"]
+        func harness(_ name: String, _ minute: Int?) -> [String: Any] {
+            var row: [String: Any] = ["harness": name, "expects": "subscription", "login": "signed_in"]
             if let minute { row["checkedAt"] = "2026-01-01T00:0\(minute):00.000Z" }
             return row
         }
-        let later = try row("Office", [harness("claude", 2), harness("codex", 2)])
-        let kept = later.keepingNewerCheck(of: try row("Work", [harness("claude", 3), harness("codex", 2)]))
-        #expect(kept.label == "Office")
-        #expect(kept.checkTimes == ["claude": "2026-01-01T00:03:00.000Z", "codex": "2026-01-01T00:02:00.000Z"])
-        for earlier in [
-            [harness("claude", 1), harness("codex", 1)], [harness("claude", 2), harness("codex", 2)],
-            [harness("claude", 3), harness("codex", 1)], [harness("claude", 3), harness("codex", nil)],
-            [harness("claude", 3)], [harness("claude", 3), harness("codex", 3, expects: "api_key")],
-            [harness("claude", 3), harness("other", 3)], [],
-        ] {
-            #expect(later.keepingNewerCheck(of: try row("Work", earlier)) == later, "\(earlier)")
-        }
-        // The later row was sent with no result: its profile changed during the check.
-        let changed = try row("Office", [])
-        #expect(changed.keepingNewerCheck(of: later) == changed)
-        #expect(later.keepingNewerCheck(of: nil) == later)
+        let complete = try row([harness("claude", 2), harness("codex", 3)])
+        #expect(complete.checkTimes == ["claude": "2026-01-01T00:02:00.000Z", "codex": "2026-01-01T00:03:00.000Z"])
+        let partial = try row([harness("claude", 2), harness("codex", nil)])
+        #expect(partial.checkTimes.isEmpty)
+        let empty = try row([])
+        #expect(empty.checkTimes.isEmpty)
     }
 
     /// The names are the ones of `protocol.ts`, all of them.
