@@ -1,6 +1,5 @@
 import {
   type ProtocolMessage,
-  SESSION_CONTROLS_CAPABILITY,
   type SessionChatMode,
   type SessionControls,
   type UUID,
@@ -56,6 +55,7 @@ import { createConnectionHello } from './handlers/connection-events.ts';
 import {
   broadcastSessionList,
   broadcastWorkspaceChange,
+  publishSessionControls,
   pushCodexBindingCommit,
   sessionChatMode,
   sessionHasChatWriter,
@@ -302,19 +302,16 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
       logError(`[SessionList] Could not broadcast: ${errorToString(error)}`);
     }
   }
-  function publishSessionControls(id: UUID, controls: SessionControls | undefined): void {
-    const session = sessionRegistry.getSession(id);
-    if (!session || JSON.stringify(session.controls) === JSON.stringify(controls)) return;
-    session.controls = controls;
+  function publishReportedSessionControls(id: UUID, controls: SessionControls | undefined): void {
     try {
       const adapter = deps.registry.getAdapter('websocket');
-      if (!(adapter instanceof WebSocketAdapter)) return;
       remotePolicy.run(() =>
-        broadcastSessionList({
-          ...sessionListBroadcastDeps(),
-          // Old peers must not receive an extra list just because a model changed.
-          broadcast: (message) => adapter.broadcast(message, SESSION_CONTROLS_CAPABILITY),
-        }),
+        publishSessionControls(
+          sessionListBroadcastDeps(),
+          id,
+          controls,
+          adapter instanceof WebSocketAdapter ? adapter : undefined,
+        ),
       );
     } catch (error) {
       logError(`[SessionControls] Could not publish reported controls: ${errorToString(error)}`);
@@ -614,7 +611,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     },
     transcriptIndex,
     pendingCodexBindingPush,
-    publishSessionControls,
+    publishSessionControls: publishReportedSessionControls,
     publishSessionList,
   };
 }

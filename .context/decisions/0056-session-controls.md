@@ -1,10 +1,11 @@
 # ADR 0056: Model and effort for a new session
 
-Status: Accepted for the S3a contract, 2026-12-24.
+Status: Accepted for the S3a contract and S4 Claude Code and Antigravity support, 2026-12-25.
 
 ## Decision
 
-A hub advertises `session_controls` under protocol version 1.
+A hub advertises `session_controls` in its session-less `hello_ack` under protocol version 1.
+Session-bearing acknowledgments can carry reported controls.
 A client with a supporting hub can ask for the choices of one remotely selectable profile and harness.
 It can include an optional model and effort when creating a session.
 An account change in the creation sheet returns to that account's default, and the account is fixed once the session starts.
@@ -59,10 +60,17 @@ Default omits both fields. Explicit choices replace model and effort options bef
 Claude reports the latest main-conversation assistant answer in the bound transcript, including on resume.
 The model comes from `message.model` and the effort from `perTurnEffort` or `effort` on that entry.
 Antigravity reports the model from its latest root `PreInvocation` hook without a separate effort.
-A binding change or session disposal clears the old report. Until there is an observation the session shows “Model unreported.”
+A binding change or session disposal clears the old report.
+The web header uses the hub's capability to show “Model unreported” while a live session has no report.
+Native session details show “Model unreported” whenever the report is absent, including on a legacy hub.
+Native creation offers the optional legacy model text field on a hub without `session_controls` or when the agent returns `not_offered`.
 A later control for a running session takes effect with its next message.
 
 ## Evidence
+
+S4 exercises the Claude catalog and Antigravity listing, launch arguments, observed controls, and updates through Direct WebSocket and the Relay child proxy.
+Web header tests use a session-less hub acknowledgment for the capability and a session-bearing acknowledgment for the report.
+S4 native render evidence covers the Mac picker and session details offscreen. iPhone and iPad simulator captures for S4 are pending.
 
 S0 D1 observed a paginated catalog and thread reports.
 S0 D2 observed a session-only settings update, a first request with the selected values, and identical approval and sandbox values across the update.

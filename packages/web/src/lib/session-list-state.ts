@@ -8,7 +8,7 @@ import { cleanPreviewText } from '@/lib/message-filter';
 import { dedupSessions } from '@/lib/session-dedup';
 import { delegationFrom, withDelegation } from '@/lib/subagent-board';
 import type { ConnectionId, UISession } from '@/types';
-import { type HelloAckMessage, type SessionChatMode, hubSupport, isSessionChatMode } from '@remi/shared';
+import { type HelloAckMessage, type SessionChatMode, isSessionChatMode } from '@remi/shared';
 import type { DiscoverableSession, UUID } from '@remi/shared/types.ts';
 
 /** Map DiscoverableSession status to UISession agent status */
@@ -42,10 +42,9 @@ export interface HelloAckSessionUpdate {
   readonly claudeSessionId: string | undefined;
   readonly transcriptPath: string | undefined;
   readonly profileDisplay: UISession['profileDisplay'];
+  readonly reportsModel?: boolean;
   readonly message: Pick<
     HelloAckMessage,
-    | 'capabilities'
-    | 'protocolVersion'
     | 'harness'
     | 'harnessSessionId'
     | 'acceptsTypedChat'
@@ -61,10 +60,9 @@ export interface HelloAckSessionUpdate {
 
 /** The `hello_ack` update: patch the acked session, or add it. */
 export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionUpdate): UISession[] {
-  const { connectionId, sessionId, relayConnection, message, profileDisplay } = update;
+  const { connectionId, sessionId, relayConnection, message, profileDisplay, reportsModel } = update;
   const ackClaudeSessionId = update.claudeSessionId;
   const ackTranscriptPath = update.transcriptPath;
-  const reportsModel = hubSupport(message, ['session_controls']).supported;
   const ackChatMode = validChatMode(message.chatMode);
   // A session-bearing ack is a current snapshot of its session's delegation (M2): absent fields
   // mean an ordinary session, which clears what a previous socket showed.
@@ -144,6 +142,7 @@ export interface SessionListContext {
   readonly activeSessionId: string | null;
   readonly helloAckSessionId: string | null;
   readonly profileDisplay: UISession['profileDisplay'];
+  readonly reportsModel?: boolean;
 }
 
 /** Map, filter, and sort a list response's DiscoverableSession[] to UISession[]. */
@@ -192,6 +191,7 @@ export function discoveredSessions(
         canResume: showResume,
         profile: ds.profile,
         controls: ds.controls,
+        reportsModel: isInteractable && context.reportsModel,
         profileDisplay,
         ...(ds.claudeSessionId !== undefined && { claudeSessionId: ds.claudeSessionId }),
         ...(ds.transcriptPath !== undefined && { transcriptPath: ds.transcriptPath }),
@@ -232,6 +232,7 @@ export interface SessionListMerge {
   readonly discovered: readonly UISession[];
   readonly evicted: ReadonlySet<string>;
   readonly helloAckSessionId: string | null;
+  readonly reportsModel?: boolean;
 }
 
 /**
@@ -252,7 +253,7 @@ export function mergeSessionList(prev: UISession[], merge: SessionListMerge): UI
   const result = [...otherConnSessions];
   // Add attached session if not already in discovered list
   if (attachedSession && !discoveredIds.has(attachedSession.id)) {
-    result.push(attachedSession);
+    result.push({ ...attachedSession, reportsModel: merge.reportsModel });
   }
   result.push(...discovered.map(session => {
     const previous = live.find(item => item.id === session.id && item.connectionId === connectionId);
@@ -264,7 +265,6 @@ export function mergeSessionList(prev: UISession[], merge: SessionListMerge): UI
     return {
       ...kept,
       ...(previous?.attachState && { attachState: previous.attachState }),
-      ...(previous?.reportsModel !== undefined && { reportsModel: previous.reportsModel }),
     };
   }));
   // Ensure the hello_ack session is always marked connected

@@ -152,6 +152,7 @@ export class TranscriptBinder {
   // --- Owned binding state (the OWN pre-adopt copy is the snapshot source) ---
   /** Our currently-bound Claude session id, or null before first adopt. */
   private currentBoundId: string | null = null;
+  private controlsGeneration = 0;
   /** Set when main explicitly ended (SessionEnd id-match) or the SessionStart
    *  pre-empt fired; makes the classifier treat the next id as 'restart'. */
   private mainSessionEnded = false;
@@ -638,12 +639,14 @@ export class TranscriptBinder {
   private watcherControls(fallbackId?: string): { controls?: WatcherControls } {
     const publish = this.deps.onControlsChanged;
     if (!publish) return {};
+    const generation = this.controlsGeneration;
     const owner = this.currentBoundId ?? fallbackId;
     return {
       controls: {
         binding: () => {
+          if (this.closed || this.controlsGeneration !== generation) return null;
           const current = this.currentBoundId ?? fallbackId;
-          return !this.closed && current !== undefined && current === owner ? current : null;
+          return current !== undefined && current === owner ? current : null;
         },
         publish,
       },
@@ -770,6 +773,7 @@ export class TranscriptBinder {
     previousId: string | null,
     isRotation: boolean,
   ): boolean {
+    this.controlsGeneration++;
     this.teardownWatcher('restart');
     // Injected: clear presence-tracker pending + sessionRegistry questions.
     this.deps.onRotation();
@@ -1013,6 +1017,7 @@ export class TranscriptBinder {
    */
   close(): void {
     this.closed = true;
+    this.controlsGeneration++;
     this.teardownWatcher('close');
     this.cancelFallbackTimer();
     this.cancelRotationPoll();

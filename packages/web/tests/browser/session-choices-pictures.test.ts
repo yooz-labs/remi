@@ -29,6 +29,15 @@ capture('new-session model picker pictures and phone keyboard layout', async () 
             await page.getByText(shown, { exact: true }).waitFor();
             await page.evaluate(() => document.fonts.ready.then(() => undefined));
             await page.screenshot({ path: join(output, `${width}-${theme}-${state}.png`), animations: 'disabled' });
+            await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+            const header = page.locator('header');
+            expect(await header.evaluate((node) => {
+              const bounds = node.getBoundingClientRect();
+              return bounds.left >= 0 && bounds.right <= window.innerWidth &&
+                [node, ...node.querySelectorAll('p')].every(
+                  (element) => element.scrollWidth <= element.clientWidth + 1,
+                );
+            }), `${width}px ${theme} ${state} at 200% font size`).toBe(true);
           }
           for (const state of [
             'default', 'chosen', 'many', 'signed-out', 'unavailable', 'refused',

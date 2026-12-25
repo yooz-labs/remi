@@ -135,6 +135,7 @@ export async function startAppClient(
     });
     protocol.connectionModeRef.current = manager.getConnectionMode;
     protocol.directConnectionUrlRef.current = manager.getDirectConnectionUrl;
+    protocol.connectDirectRef.current = manager.connectDirect;
     protocol.getSessionIdRef.current = manager.getSessionId;
     session.sessionsRef.current = session.sessions;
     protocol.requestSessionListRef.current = manager.requestSessionList;

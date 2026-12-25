@@ -10,7 +10,7 @@ import {
   profileSheetReducer,
   type ProfileSheetState,
 } from '../../src/lib/profile-sheet-state';
-import { launchChoice, reportedControlsLabel } from '../../src/lib/session-choices';
+import { launchChoice, reportedControlsLabel, sessionControlsHubSupport } from '../../src/lib/session-choices';
 import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '../../src/lib/session-list-state';
 import type { ConnectionId } from '../../src/types';
 import { agyCatalog, answerChoices, catalog, claudeCatalog, connectionId, directory, readyChoiceSheet, startChoices } from '../helpers/session-choices-sheet';
@@ -167,19 +167,30 @@ test('a correlated choice refusal preserves the form, clears the rejected choice
 test('a live session row replaces or clears the attached model and effort report', () => {
   const id = generateId();
   const connection = connectionId as ConnectionId;
-  const ack = { ...createHelloAck('fixture', id), capabilities: ['session_controls'], controls: { model: { id: 'luna', label: 'GPT-6 Luna' }, effort: 'high' } };
-  const attached = applyHelloAckSession([], {
-    connectionId: connection, sessionId: id, relayConnection: true, profileDisplay: 'header',
-    claudeSessionId: undefined, transcriptPath: undefined, message: ack,
+  const hub = createHelloAck('fixture', null, { capabilities: ['session_controls'] });
+  const reportsModel = sessionControlsHubSupport(hub);
+  const ack = createHelloAck('fixture', id, {
+    harness: 'codex', attachState: 'attached',
+    controls: { model: { id: 'luna', label: 'GPT-6 Luna' }, effort: 'high' },
   });
+  expect(sessionControlsHubSupport(ack)).toBeUndefined();
+  const updateFromAck = {
+    connectionId: connection, sessionId: id, relayConnection: true, profileDisplay: 'header',
+    claudeSessionId: undefined, transcriptPath: undefined,
+  } as const;
+  const attached = applyHelloAckSession([], { ...updateFromAck, reportsModel, message: ack });
+  const absent = applyHelloAckSession([], {
+    ...updateFromAck, reportsModel, message: createHelloAck('fixture', id, { harness: 'codex', attachState: 'attached' }),
+  });
+  expect(renderToStaticMarkup(<ChatHeader session={absent[0]} />)).toContain('Model unreported');
   const session = attached[0];
   if (!session) throw Error('Missing attached session');
   expect(renderToStaticMarkup(<ChatHeader session={session} />)).toContain('GPT-6 Luna · High');
   expect(renderToStaticMarkup(<ChatHeader session={{ ...session, controls: undefined }} />))
     .toContain('Model unreported');
   const legacy = applyHelloAckSession(attached, {
-    connectionId: connection, sessionId: id, relayConnection: true, profileDisplay: 'header',
-    claudeSessionId: undefined, transcriptPath: undefined, message: createHelloAck('legacy', id),
+    ...updateFromAck, reportsModel: sessionControlsHubSupport(createHelloAck('legacy', null)),
+    message: createHelloAck('legacy', id),
   })[0];
   if (!legacy) throw Error('Missing legacy session');
   expect(renderToStaticMarkup(<ChatHeader session={legacy} />)).not.toContain('Model unreported');
@@ -195,9 +206,10 @@ test('a live session row replaces or clears the attached model and effort report
   const update = (controls?: DiscoverableSession['controls']) => mergeSessionList(attached, {
     connectionId: connection,
     helloAckSessionId: id,
+    reportsModel,
     evicted: new Set(),
     discovered: discoveredSessions([{ ...row, controls }], {
-      connectionId: connection, activeSessionId: id, helloAckSessionId: id, profileDisplay: 'header',
+      connectionId: connection, activeSessionId: id, helloAckSessionId: id, profileDisplay: 'header', reportsModel,
     }),
   });
   const changed = update({ model: { id: 'sol' }, effort: 'medium' })[0];
@@ -207,6 +219,10 @@ test('a live session row replaces or clears the attached model and effort report
   expect(cleared.controls).toBeUndefined();
   expect(renderToStaticMarkup(<ChatHeader session={cleared} />)).toContain('Model unreported');
   expect(renderToStaticMarkup(<ChatHeader session={cleared} />)).not.toContain('GPT-6 Luna');
+  const [retained] = mergeSessionList(absent, {
+    connectionId: connection, discovered: [], evicted: new Set(), helloAckSessionId: id, reportsModel: false,
+  });
+  expect(renderToStaticMarkup(<ChatHeader session={retained} />)).not.toContain('Model unreported');
   expect(reportedControlsLabel({ model: { id: 's\u202eol\n' } })).toBe('s\\u202Eol\\u000A');
   expect(reportedControlsLabel({ model: { id: 's'.repeat(200) } })).toHaveLength(128);
   expect(reportedControlsLabel({ model: { id: 's'.repeat(125) + '\tmore' } })).toBe('s'.repeat(125) + '…');
@@ -216,8 +232,12 @@ test('a live session row replaces or clears the attached model and effort report
 test('Claude offers a separate effort and Antigravity offers atomic model ids', () => {
   const claudePending = startChoices(readyChoiceSheet('claude'));
   const claude = answerChoices(claudePending, 'listed', claudeCatalog);
-  expect(render(claude)).toContain('Claude Sonnet');
-  expect(launchChoice(claude.choices[claudePending.key], { model: 'sonnet', effort: 'high' })).toEqual({ model: 'sonnet', effort: 'high' });
+  const claudeSelection = { model: 'sonnet', effort: 'high' };
+  const selectedClaude = profileSheetReducer(claude, { type: 'choice-selected', selection: claudeSelection });
+  const claudePicker = render(selectedClaude);
+  expect(claudePicker).toContain('Claude Sonnet');
+  expect(claudePicker).toContain('>Effort</legend>');
+  expect(launchChoice(claude.choices[claudePending.key], claudeSelection)).toEqual(claudeSelection);
   const agyPending = startChoices(readyChoiceSheet('agy'));
   const agy = answerChoices(agyPending, 'listed', agyCatalog);
   const choice = { model: 'gemini-4-neon-high' };

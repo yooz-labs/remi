@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type ProtocolMessage, createSessionChoicesRequest } from '@remi/shared';
 import { createCreateSessionHandlers } from '../../../src/cli/handlers/create-session-events.ts';
+import { parseClaudeModels } from '../../../src/config/claude-models.ts';
 import { parseConfigText } from '../../../src/config/config.ts';
 import { validateAgyRemoteArgs } from '../../../src/harness/agy/agy-args.ts';
 import { listAgyModelChoices } from '../../../src/harness/agy/agy-model-choices.ts';
@@ -160,6 +161,7 @@ test('empty Claude config lists only the client default and invalid rows fail cl
     }
   }
   for (const config of [
+    '[[claude.model]]\nid = "sonnet"\nlabel = "Claude Sonnet"',
     '[claude]\nmodels = "private-value"',
     CLAUDE.replace('id = "haiku"', 'id = "sonnet"'),
     CLAUDE.replace('"low", "high"', '"low", "low"'),
@@ -181,6 +183,10 @@ test('empty Claude config lists only the client default and invalid rows fail cl
       f.close();
     }
   }
+});
+
+test('Claude catalog rejects a parent with a non-plain prototype', () => {
+  expect(parseClaudeModels(Object.create({ models: [] }))).toBeNull();
 });
 
 test('Agy lists complete atomic rows from argv and selected environment, and shares the read', async () => {

@@ -13,7 +13,8 @@ export function claudeAnswerControls(
     entry.sessionId !== boundId ||
     (entry.isSidechain !== undefined && entry.isSidechain !== false) ||
     entry.isMeta ||
-    raw?.['agentId'] !== undefined ||
+    (raw?.['agentId'] !== undefined && raw?.['agentId'] !== null) ||
+    (raw?.['agent_id'] !== undefined && raw?.['agent_id'] !== null) ||
     raw?.['isSynthetic'] === true ||
     raw?.['isApiErrorMessage'] === true ||
     model === '<synthetic>' ||

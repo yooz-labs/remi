@@ -12,7 +12,10 @@ const ROW_KEYS = new Set(['id', 'label', 'efforts', 'default_effort']);
 export function parseClaudeModels(table: unknown): readonly SessionModelChoice[] | null {
   if (table === undefined) return [];
   const claude = choiceRecord(table);
-  if (!claude || table instanceof Date) return null;
+  if (!claude) return null;
+  const prototype = Object.getPrototypeOf(claude);
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  if (Reflect.ownKeys(claude).some((key) => key !== 'models')) return null;
   const rows = claude['models'];
   if (rows === undefined) return [];
   if (!Array.isArray(rows) || rows.length > SESSION_CHOICE_MODELS_MAX) return null;

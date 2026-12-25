@@ -29,8 +29,8 @@ import { loadOrCreateCapabilityToken } from '../../src/auth/capability-token.ts'
 import { parseArgs } from '../../src/cli/arg-parser.ts';
 import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
 import {
-  broadcastSessionList,
   buildSessionList,
+  publishSessionControls,
 } from '../../src/cli/handlers/session-list-entries.ts';
 import { expectedTranscriptPath } from '../../src/cli/transcript-fallback.ts';
 import { AgyHarness } from '../../src/harness/agy/agy.ts';
@@ -189,7 +189,7 @@ test.each([
   },
 );
 
-test('Claude reads resumed answers, ignores foreign and synthetic entries, and clears on rotation', async () => {
+function claudeTranscriptFixture() {
   const dir = mkdtempSync(join(tmpdir(), 's4-claude-answer-'));
   const id = generateId();
   const resumed = generateId();
@@ -242,13 +242,37 @@ test('Claude reads resumed answers, ignores foreign and synthetic entries, and c
       message: { role: 'assistant', model, content: [{ type: 'text', text: 'Fixture reply' }] },
       ...rest,
     })}\n`;
+  const close = async () => {
+    binder.close();
+    await registry.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  };
+  const firstFile = expectedTranscriptPath(discovery, dir, resumed);
+  mkdirSync(dirname(firstFile), { recursive: true });
+  return { dir, id, resumed, rotated, watchers, reports, binder, answer, firstFile, close };
+}
+
+test('Claude reads resumed answers, ignores foreign and synthetic entries, and clears on rotation', async () => {
+  const { dir, id, resumed, rotated, watchers, reports, binder, answer, firstFile, close } =
+    claudeTranscriptFixture();
   try {
-    const firstFile = expectedTranscriptPath(discovery, dir, resumed);
-    mkdirSync(dirname(firstFile), { recursive: true });
     writeFileSync(
       firstFile,
-      answer(resumed, 'actual-sonnet', { perTurnEffort: 'high', effort: 'low' }) +
+      answer(resumed, 'earlier-answer') +
+        answer(resumed, 'actual-sonnet', {
+          agentId: null,
+          agent_id: null,
+          perTurnEffort: 'high',
+          effort: 'low',
+        }) +
         answer(resumed, 'sidechain', { isSidechain: true }) +
+        answer(resumed, 'meta', { isMeta: true }) +
+        answer(resumed, 'subagent-camel', { agentId: 'sub-1' }) +
+        answer(resumed, 'subagent-snake', { agent_id: 'sub-1' }) +
+        answer(resumed, 'synthetic-answer', { isSynthetic: true }) +
+        answer(resumed, 'empty-answer', {
+          message: { role: 'assistant', model: 'empty-answer', content: [] },
+        }) +
         answer(resumed, '<synthetic>') +
         answer(resumed, 'ignored-error', { isApiErrorMessage: true }) +
         answer(resumed, 'bad\u202evalue') +
@@ -296,9 +320,27 @@ test('Claude reads resumed answers, ignores foreign and synthetic entries, and c
     binder.close();
     expect(reports.at(-1)).toBeUndefined();
   } finally {
-    binder.close();
-    await registry.shutdown();
-    rmSync(dir, { recursive: true, force: true });
+    await close();
+  }
+});
+
+test('Claude fallback cannot publish the old transcript after a path-less rotation', async () => {
+  const { id, resumed, rotated, watchers, reports, binder, answer, firstFile, close } =
+    claudeTranscriptFixture();
+  try {
+    binder.start(resumed);
+    binder.onHookEvent({ session_id: resumed, hook_event_name: 'SessionStart' });
+    expect(binder.snapshot().claudeSessionId).toBe(resumed);
+    binder.onSessionEnd({ session_id: resumed });
+    binder.onHookEvent({ session_id: rotated, hook_event_name: 'SessionStart' });
+    expect(binder.snapshot().claudeSessionId).toBeNull();
+    expect(reports).toEqual([undefined]);
+
+    writeFileSync(firstFile, answer(resumed, 'stale-fallback'));
+    await until(() => watchers.get(id)?.getEntries().length === 1);
+    expect(reports).toEqual([undefined]);
+  } finally {
+    await close();
   }
 });
 
@@ -446,8 +488,6 @@ test.each([
     const bindings = new SessionBindingStore(store);
     const live = new SessionRegistryFile(join(dir, 'live'));
     registry.registerSession(id, dir, new PTYSession(), new MessageAPI({ sessionId: id }));
-    const session = registry.getSession(id);
-    if (!session) throw Error('Session registration failed');
     const listDeps = {
       sessionRegistry: registry,
       bindingStore: bindings,
@@ -515,13 +555,13 @@ test.each([
       expect(ack['type']).toBe('ack');
       return { socket, hello: await socket.json() };
     };
-    const broadcast = () =>
-      broadcastSessionList({
-        ...listDeps,
-        currentPort: () => server.port,
-        getLivePorts: () => [],
-        broadcast: (frame) => server.broadcast(frame, SESSION_CONTROLS_CAPABILITY),
-      });
+    const publish = (report: SessionControls | undefined) =>
+      publishSessionControls(
+        { ...listDeps, currentPort: () => server.port, getLivePorts: () => [] },
+        id,
+        report,
+        server,
+      );
     try {
       await server.start();
       expect(server.port).toBeGreaterThanOrEqual(18790);
@@ -557,13 +597,14 @@ test.each([
       expect(received.at(-1)).toMatchObject({ type: 'hello_ack', sessionId: id, harness });
       expect(received.at(-1)).not.toHaveProperty('controls');
 
-      session.controls = controls;
-      broadcast();
+      const old = await open(false);
+      publish(controls);
       expect(await socket.json()).toMatchObject({
         type: 'session_list_response',
         sessions: [{ sessionId: id, controls }],
       });
-      await until(() => changes > 0);
+      expect(await old.socket.quiet()).toBe(true);
+      await until(() => changes === 1);
       expect((await proxy.list(id, false)).response.sessions[0]).toMatchObject({
         sessionId: id,
         controls,
@@ -575,7 +616,6 @@ test.each([
         sessionId: id,
         controls,
       });
-      const old = await open(false);
       expect(old.hello).not.toHaveProperty('controls');
       old.socket.sendText(serialize(createSessionListRequest(false)));
       expect(await old.socket.json()).toMatchObject({ type: 'ack' });
@@ -586,9 +626,15 @@ test.each([
       });
       expect(oldList).not.toHaveProperty('sessions.0.controls');
 
-      session.controls = undefined;
-      broadcast();
-      expect(await socket.json()).not.toHaveProperty('sessions.0.controls');
+      publish(undefined);
+      const clearedList = await socket.json();
+      expect(clearedList).toMatchObject({
+        type: 'session_list_response',
+        sessions: [{ sessionId: id }],
+      });
+      expect(clearedList).not.toHaveProperty('sessions.0.controls');
+      expect(await old.socket.quiet()).toBe(true);
+      await until(() => changes === 2);
       expect((await proxy.list(id, false)).response.sessions[0]).not.toHaveProperty('controls');
       await proxy.send(id, relayHello);
       expect(received.at(-1)).not.toHaveProperty('controls');

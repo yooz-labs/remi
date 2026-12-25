@@ -5,6 +5,7 @@ import { createHelloAck, generateId, now } from '@remi/shared';
 import { useReducer } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChatHeader } from '../../src/components/chat/ChatHeader';
+import { sessionControlsHubSupport } from '../../src/lib/session-choices';
 import { applyHelloAckSession } from '../../src/lib/session-list-state';
 import type { ConnectionId } from '../../src/types';
 import { NewSessionModal } from '../../src/components/session/NewSessionModal';
@@ -68,6 +69,7 @@ function Sheet() {
 const root = document.getElementById('root');
 function Header() {
   const sessionId = generateId();
+  const hub = createHelloAck('fixture', null, { capabilities: ['session_controls'] });
   const [session] = applyHelloAckSession([], {
     connectionId: connectionId as ConnectionId,
     sessionId,
@@ -75,13 +77,13 @@ function Header() {
     claudeSessionId: undefined,
     transcriptPath: undefined,
     profileDisplay: 'header',
-    message: {
-      ...createHelloAck('fixture', sessionId),
+    reportsModel: sessionControlsHubSupport(hub),
+    message: createHelloAck('fixture', sessionId, {
       harness: view === 'agy-report' ? 'agy' : 'claude',
-      capabilities: ['session_controls'],
+      attachState: 'attached',
       ...(view === 'claude-report' && { controls: { model: { id: 'claude-sonnet-5-6' }, effort: 'high' } }),
       ...(view === 'agy-report' && { controls: { model: { id: 'gemini-4-neon-high' } } }),
-    },
+    }),
   });
   return session ? <ChatHeader session={{ ...session, cwd: directory }} /> : null;
 }
