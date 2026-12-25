@@ -146,7 +146,8 @@ struct RemiWaitingQuestionLine: View {
         layout {
             if !isLarge { RemiStatusDot(status: .needsYou) }
             Text(verbatim: question)
-                .lineLimit(isLarge ? 2 : 1)
+                // Only the terminal is above it, so a large text may take the room that it needs.
+                .lineLimit(isLarge ? 6 : 1)
                 .padding(.top, isLarge ? RemiTheme.Spacing.xs : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Answer", action: onAnswer)

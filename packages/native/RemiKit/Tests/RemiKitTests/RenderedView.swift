@@ -91,6 +91,28 @@ import Testing
         try await settle()
     }
 
+    /// The Escape key, on its way through the app as a person's would be.
+    func pressEscape(modifiers: NSEvent.ModifierFlags = [], inAnotherWindow: Bool = false) throws {
+        NSApp.sendEvent(try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: inAnotherWindow ? 0 : window.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)))
+    }
+
+    /// Puts text into the message box that an input method has not committed yet.
+    func composeText(_ text: String) throws -> NSTextView {
+        func find(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        func findText(_ view: NSView) -> NSTextView? { view as? NSTextView ?? view.subviews.lazy.compactMap(findText).first }
+        let target: NSView = try #require(find(host) ?? findText(host))
+        #expect(window.makeFirstResponder(target))
+        let editor = try #require(window.firstResponder as? NSTextView)
+        editor.setMarkedText(text, selectedRange: NSRange(location: 0, length: 1), replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(editor.hasMarkedText())
+        return editor
+    }
+
     /// Chooses a part of the one segmented control, as a click on it does. An accessibility press on such
     /// a part leaves the main run loop stopped, which ends the whole test process with success.
     func choose(segment: Int) async throws {

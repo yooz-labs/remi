@@ -436,6 +436,22 @@ import AppKit
         }
     }
 
+    @Observable final class SelectedRoute {
+        var route: RemiSessionPaneRoute
+        init(_ route: RemiSessionPaneRoute) { self.route = route }
+    }
+
+    struct TerminalOfSelectedRoute: View {
+        let store: MachineStore
+        let selected: SelectedRoute
+        var body: some View {
+            RemiTerminalPaneView(
+                terminal: RemiSessionTerminal(store: store, machineID: selected.route.machineID, sessionID: selected.route.sessionID, onPairRelay: {}),
+                onOpenChat: {})
+                .id(selected.route.sessionKey)
+        }
+    }
+
     @Test func productionCoordinatorSwitchBetweenTwoMachinesWithSameSessionIDBlocksLateProviderCompletion() async throws {
         let harness = try MachineHarness()
         defer { harness.cleanup() }
@@ -448,8 +464,13 @@ import AppKit
         let coordinator = harness.makeCoordinator()
         harness.synchronize(coordinator, to: routeA)
 
-        // The pane of machine A opens its terminal.
-        #expect(harness.store.openTerminal(machineID: harness.machineA, sessionID: Self.sharedSession) == .started)
+        // The real pane of machine A opens its terminal, as `MacSessionDetail` places it.
+        let selected = SelectedRoute(routeA)
+        let window = RenderedView(TerminalOfSelectedRoute(store: harness.store, selected: selected).environment(\.scenePhase, .active),
+                                  size: CGSize(width: 500, height: 400))
+        defer { window.close() }
+        try await window.settle()
+        #expect(harness.store.terminalView(machineID: harness.machineA, sessionID: Self.sharedSession)?.state == .opening)
         guard case .open(let openMsgA)? = harness.decodedTerminal().last else {
             Issue.record("Expected open frame for machine A")
             return
@@ -500,14 +521,19 @@ import AppKit
             selectedSessionID: Self.sharedSession
         )
         harness.synchronize(coordinator, to: routeB)
-        harness.store.leaveTerminal(machineID: harness.machineA, sessionID: Self.sharedSession)
+        selected.route = routeB
+        try await window.settle()
 
-        // The view that went away closed machine A's terminal and cleared its screen. The transition
-        // revoked presented pickers, and synchronously cancelled machine A's provider task.
-        guard case .close(let closeA)? = harness.decodedTerminal().last else {
-            Issue.record("Expected close frame for machine A")
-            return
+        // The pane that went away closed machine A's terminal and cleared its screen, and the one that came
+        // opened machine B's. The transition revoked presented pickers, and synchronously cancelled machine
+        // A's provider task.
+        let closes = harness.decodedTerminal().compactMap { message -> SessionTerminalClose? in
+            if case .close(let close) = message { return close }
+            return nil
         }
+        let closeA = try #require(closes.first, "Expected close frame for machine A")
+        #expect(closes.count == 1)
+        #expect(harness.store.terminalView(machineID: harness.machineB, sessionID: Self.sharedSession)?.state == .opening)
         #expect(closeA.viewId == Self.viewID)
         #expect(harness.store.terminalView(machineID: harness.machineA, sessionID: Self.sharedSession)?.screen == nil)
         #expect(harness.revokedPickerCount == 1)

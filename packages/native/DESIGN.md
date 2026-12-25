@@ -98,6 +98,7 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
   The width is the session's own, never the device's.
   A finished session has no terminal and no switch.
 - **The message box stays** in every choice, with its draft; a person can send from Terminal.
+  At the accessibility text sizes its field has the whole width, over its buttons.
   The conversation keeps its reading position.
 - **The terminal is the screen the machine reports,** read only, monochrome, with a block cursor and escaped text.
   Its text is 13 points and shrinks to 11 so that the columns fit; below that it scrolls sideways.
@@ -114,6 +115,8 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
   A reason that the app cannot prove is "Terminal is not available for this session" with "Open Chat".
 - **A waiting question** shows one line above the message box while the conversation is not on screen.
   Its "Answer" goes to the card in Chat; the terminal itself answers nothing.
+  At the accessibility text sizes it takes up to six lines, with "Answer" under them.
+- **Escape on the Mac** goes from Terminal back to Chat, unless a question waits, a sheet is open or an input method is composing in the message box.
 - **Files stay hidden** (`PaneTransportPolicy.current.directFileDownload` is false).
 - Files are downloaded by typing a path relative to the session workspace; there is no folder browser.
   The sheet shows the escaped name and size, progress, and "Verified" once every byte matched its checksum.

@@ -103,6 +103,8 @@ struct TerminalRenderTests {
                 } terminal: { pane }
             }
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
+            // As in `MacSessionDetail`.
+            .remiEscapeReturnsToChat(shown == .terminal && question == nil) { chosen = .chat }
         }
 
         private var pane: some View {
@@ -195,6 +197,57 @@ struct TerminalRenderTests {
         view.close()
     }
 
+    @Test func escapeGoesBackToChatUnlessSomebodyElseNeedsIt() async throws {
+        let view = draw(.mac, .light, .terminal)
+        try await view.settle()
+        // A key for another window, such as a sheet, is not this one's.
+        try view.pressEscape(inAnotherWindow: true)
+        try view.pressEscape(modifiers: .command)
+        try await view.settle()
+        #expect(view.shows("Terminal, view only"))
+        try view.pressEscape()
+        try await view.settle()
+        #expect(!view.shows("Terminal, view only"))
+        view.close()
+
+        // An input method that composes in the message box has the key first.
+        let composing = draw(.mac, .light, .terminal)
+        try await composing.settle()
+        let field = try composing.composeText("あ")
+        try composing.pressEscape()
+        try await composing.settle()
+        #expect(composing.shows("Terminal, view only"))
+        field.unmarkText()
+        try composing.pressEscape()
+        try await composing.settle()
+        #expect(!composing.shows("Terminal, view only"), "The box is only focused")
+        composing.close()
+
+        let asked = draw(.mac, .light, .terminal, question: "Allow Bash to run the tests?")
+        try await asked.settle()
+        try asked.pressEscape()
+        try await asked.settle()
+        #expect(asked.shows("Terminal, view only"))
+        asked.close()
+    }
+
+    /// The field over its buttons at the accessibility sizes, in Chat as well. macOS draws the text itself
+    /// no larger, so this is the arrangement; the pictures of the iPhone show the sizes.
+    @Test func theMessageBoxKeepsTheWholeWidthAtTheLargestText() async throws {
+        for (look, isLarge) in [(Look.light, false), (.largest, true)] {
+            for chosen in [RemiSessionView.chat, .terminal] {
+                let view = draw(.iPhone, look, chosen)
+                try await view.settle()
+                let field = try #require(view.elements.first { [NSAccessibility.Role.textField.rawValue, NSAccessibility.Role.textArea.rawValue].contains($0.role) })
+                let button = try #require(view.elements.first { $0.text == "Jump to latest" })
+                // Screen coordinates count from the bottom.
+                #expect((field.frame.minY >= button.frame.maxY) == isLarge, "\(look) \(field.frame) \(button.frame)")
+                if isLarge { #expect(field.frame.width > 300) }
+                view.close()
+            }
+        }
+    }
+
     // MARK: The picture
 
     @Test func thePictureIsOneElementThatReadsOnDemand() async throws {
@@ -267,6 +320,20 @@ struct TerminalRenderTests {
     }
 
     // MARK: A waiting question
+
+    @Test func aLongQuestionTakesTheRoomItNeedsAtTheLargestText() async throws {
+        let question = "Allow Claude to run `rsync -a --delete --exclude .git --exclude node_modules ~/remi/ studio:/Volumes/S1/backup/remi/` "
+            + "and after that `git push --force-with-lease origin feature/session-controls` in this repository?"
+        var heights: [CGFloat] = []
+        for look in [Look.light, .largest] {
+            let view = draw(.iPhone, look, .terminal, question: question)
+            try await view.settle()
+            heights.append(try #require(view.elements.first { $0.text == question }).frame.height)
+            view.close()
+        }
+        // macOS draws both at the same size: one line, and then all four that the question has.
+        #expect(heights[1] >= heights[0] * 3.5, "\(heights)")
+    }
 
     @Test(arguments: Look.allCases)
     func aWaitingQuestionShowsOneLineAndAnswerGoesToChat(_ look: Look) async throws {

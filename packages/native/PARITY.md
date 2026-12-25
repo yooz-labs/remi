@@ -124,10 +124,13 @@ Limitations found:
   `TerminalRelayLink` opens the relay beside a plain direct chat.
   Its connection can send only its Hello, terminal requests and pongs, so chat keeps its one connection, order and drafts.
   It closes twenty seconds after the last look, with the background, and when something else needs the device's one channel to that computer.
+  Whoever needs that channel, such as an answer from a notification, has it at once: the terminal's connection gives way without a goodbye.
 - **Lifetime.**
   Views count who looks (one viewer per pane and window); the last one closes the view at once.
   Every frame is checked again against the connection, the admission and the conversation that the view was opened with.
   Pictures are kept in memory only, for ten seconds at most after the last answer.
+  `MachineStore.shownPicture` alone decides whether one may be shown.
+  A connection carries one read at a time over all its sessions, and a Close is followed until the host has confirmed it.
 - **What remains separate:** device and Mac visuals (`OG-VIS`), two-machine system-trusted WSS (`OG-TRUST`), and the installed Mac Release (`OG-DIRECT-TERMINAL`).
 
 ## Direct Claude image paste and attach (#1313)
