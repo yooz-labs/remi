@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { tmpdir } from 'node:os';
 import {
   SESSION_CONTROLS_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
@@ -361,7 +362,7 @@ for (const change of ['revision', 'hidden'] as const) {
         args: [],
         folders: [],
         env: {},
-        agy: { dir: '/private/tmp', expects: 'subscription' },
+        agy: { dir: tmpdir(), expects: 'subscription' },
       };
       const agyProfile = { id: 'work', revision: profile.revision };
       fixture = await startComposerFixture({
