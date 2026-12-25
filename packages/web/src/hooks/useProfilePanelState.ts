@@ -12,13 +12,17 @@ import { ProfileUsageState, usageConnectionLabel } from '@/lib/profile-usage';
 import { CHOICE_TIMEOUT_MS, choiceText, supportsSessionChoices } from '@/lib/session-choices';
 import type { ConnectionId } from '@/types';
 import { type HarnessId, createSessionChoicesRequest, hubSupport } from '@remi/shared';
-import type { ProtocolMessage, RecentDirectory } from '@remi/shared/protocol.ts';
+import type { ProtocolMessage, RecentDirectory, SessionChoicesResponseMessage } from '@remi/shared/protocol.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export function useProfilePanelModel() {
   // New-session sheet (#638): recent project directories from the daemon.
   const [profileSheetState, publishProfileSheet] = useState(createInitialProfileSheetState);
   const profileSheetRef = useRef(profileSheetState);
+  const composerChoicesRef = useRef(new Map<string, {
+    readonly connectionId: ConnectionId;
+    readonly receive: (response: SessionChoicesResponseMessage) => void;
+  }>());
   const choicesRequestsRef = useRef(new Map<string, ConnectionId>());
   // Request ownership is recorded before another click, frame, or effect can run.
   const dispatchProfileSheet = useCallback((action: ProfileSheetAction): boolean => {
@@ -70,6 +74,7 @@ export function useProfilePanelModel() {
     profileSheetState,
     profileSheetRef,
     choicesRequestsRef,
+    composerChoicesRef,
     dispatchProfileSheet,
     connectionHarnesses,
     setConnectionHarnesses,

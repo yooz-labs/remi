@@ -1,3 +1,5 @@
+import { ComposerModelChip } from '@/components/chat/ComposerModelChip';
+import { useComposerModel } from '@/hooks/useComposerModel';
 /**
  * Remi App - Claude Code Session Monitor
  *
@@ -381,6 +383,17 @@ function App() {
     ],
   );
 
+  const composerModel = useComposerModel({
+    session: activeSession,
+    connection: activeConnection,
+    connections,
+    sendMessage: manager.sendMessage,
+    requests: profile.composerChoicesRef,
+    usage: usageMachines,
+    send: handleSend,
+    openNewSession: handleOpenNewSession,
+  });
+
   // Main content
   const main = activeSession ? (
     <ChatView
@@ -388,7 +401,9 @@ function App() {
       messages={sessionMessages}
       questions={sessionQuestions}
       error={chatError}
-      onSend={handleSend}
+      onSend={composerModel.send}
+      modelChip={<ComposerModelChip controls={activeSession.controls} picker={composerModel.picker} />}
+      modelNotice={composerModel.notice}
       composerReadiness={activeComposerReadiness}
       codexNotice={activeCodexNotice}
       onDismissCodexNotice={() =>
