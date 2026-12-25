@@ -5,6 +5,7 @@ import UIKit
 
 struct SessionScreen: View {
     let session: RemiSessionSummary
+    let chatMediaStore: MachineStore?
     let transcript: [RemiTranscriptEntry]
     let questions: [RemiQuestionCardModel]
     let views: [SessionViewMeta]
@@ -68,6 +69,7 @@ struct SessionScreen: View {
 
     init(
         session: RemiSessionSummary,
+        chatMediaStore: MachineStore? = nil,
         transcript: [RemiTranscriptEntry],
         questions: [RemiQuestionCardModel],
         views: [SessionViewMeta] = [],
@@ -103,6 +105,7 @@ struct SessionScreen: View {
         self.imageAttachment = imageAttachment
         _chosenView = State(initialValue: initialView)
         self.session = session
+        self.chatMediaStore = chatMediaStore
         self.transcript = transcript
         self.questions = questions
         self.views = views
@@ -354,6 +357,9 @@ struct SessionScreen: View {
         } terminal: {
             terminalPane
         }
+        .remiChatMedia(store: chatMediaStore,
+                       session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
+                       showing: shown != .terminal && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .sheet(isPresented: $isShowingFiles) { FilesPane(panes: panes) }
         .phoneImageAttachmentPickers(

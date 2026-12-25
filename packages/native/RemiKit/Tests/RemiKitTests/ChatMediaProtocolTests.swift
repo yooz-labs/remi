@@ -39,8 +39,13 @@ struct ChatMediaProtocolTests {
         }
     }
 
-    @Test func featureFlagDefaultsOffAndErrorHoldsNoSecret() throws {
-        #expect(ChatMediaFeature.enabled == false)
+    @Test func explicitOptInRequiresSecureTransportAndErrorHoldsNoSecret() throws {
+        let secure = RemiConnectionConfiguration(url: try #require(URL(string: "wss://127.0.0.1:19910/ws")),
+                                                 clientVersion: "test", clientId: "dev", advertiseChatMedia: true)
+        let plain = RemiConnectionConfiguration(url: try #require(URL(string: "ws://127.0.0.1:19910/ws")),
+                                                clientVersion: "test", clientId: "dev", advertiseChatMedia: true)
+        #expect(secure.advertiseChatMedia)
+        #expect(!plain.advertiseChatMedia)
         let bad = ChatMediaMessage.listRequest(
             ChatMediaListRequest(
                 header: WireHeader(
@@ -58,6 +63,28 @@ struct ChatMediaProtocolTests {
             #expect(error == .invalid("chat_media"))
             #expect(!String(describing: error).contains("secret"))
         }
+    }
+
+    @Test func recoveryAndNotificationConfigurationsDoNotOptIn() throws {
+        let url = try #require(URL(string: "wss://127.0.0.1:19910/ws"))
+        let recovery = RemiConnectionConfiguration(url: url, clientVersion: "test", clientId: "dev",
+                                                   directRetryPolicy: .recoveryProbe)
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test",
+                                      machinePublicKey: RelayCrypto.b64(ClientIdentity().publicKeyRaw))
+        let notification = RemiConnectionConfiguration(url: try #require(pin.clientURL),
+                                                        clientVersion: "test", clientId: "dev", relayPin: pin)
+        #expect(!recovery.advertiseChatMedia)
+        #expect(!notification.advertiseChatMedia)
+    }
+
+    @Test func changelogDescribesNativeHistoryMedia() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let changelog = try String(contentsOf: root.appendingPathComponent("CHANGELOG.md"), encoding: .utf8)
+        let entry = try #require(changelog.components(separatedBy: "\n- **Images from the chat history").dropFirst().first)
+        #expect(entry.components(separatedBy: "\n- ").first?.contains(
+            "iPhone, iPad and Mac on supporting WSS and relay connections") == true)
     }
 
     @Test func bindingEqualityIsByteExact() {

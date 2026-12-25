@@ -198,6 +198,7 @@ struct MacLiveRootView: View {
                         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
                         MacSessionDetail(
                             session: session,
+                            chatMediaStore: store,
                             transcript: transcript(machineID: session.machineID, sessionID: session.id),
                             questions: questions(for: session.id),
                             views: store.sessionViewsBySession[viewsKey] ?? [],

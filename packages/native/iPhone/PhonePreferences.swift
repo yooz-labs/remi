@@ -34,6 +34,8 @@ struct PhonePreferencesSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Chat") { RemiChatMediaSetting().pickerStyle(.inline) }
+
                 Section {
                     Toggle("Question notifications", isOn: $notificationsEnabled)
                     Toggle("Turn-complete notifications", isOn: $turnCompleteEnabled)

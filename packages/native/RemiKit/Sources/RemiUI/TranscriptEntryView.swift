@@ -1,10 +1,15 @@
 import Foundation
+import RemiKit
 import SwiftUI
 #if os(macOS)
 import AppKit
 #elseif os(iOS)
 import UIKit
 #endif
+
+private extension EnvironmentValues {
+    @Entry var remiPersonalMedia: PlacedChatMediaStrip? = nil
+}
 
 public struct RemiTranscriptEntryView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -111,6 +116,8 @@ private struct TranscriptMessage: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isExpanded = false
+    @Environment(\.remiChatMedia) private var media
+    @Environment(\.remiPersonalMedia) private var personalMedia
     let text: String
     let role: Role
     /// A search match is never hidden inside a collapsed message.
@@ -178,6 +185,9 @@ private struct TranscriptMessage: View {
                     maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : messageMaximumWidth,
                     alignment: role == .user ? .trailing : .leading
                 )
+            if let media, let personalMedia {
+                RemiChatMediaStrip(strip: personalMedia, context: media)
+            }
             if let pending {
                 Text(pending.title)
                     .font(.caption.weight(.semibold))
@@ -352,6 +362,7 @@ public struct RemiToolGroupHeader: View {
 public struct RemiTranscriptRowsView<EntryContent: View>: View {
     private let rows: [RemiTranscriptRow]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.remiChatMedia) private var media
     @Binding private var expandedEntryIDs: Set<String>
     private let entry: (RemiTranscriptEntry) -> EntryContent
 
@@ -366,21 +377,101 @@ public struct RemiTranscriptRowsView<EntryContent: View>: View {
     }
 
     public var body: some View {
-        ForEach(RemiTranscriptGrouping.displayRows(for: rows, expanded: expandedEntryIDs)) { row in
+        let displayed = RemiTranscriptGrouping.displayRows(for: rows, expanded: expandedEntryIDs)
+        let placed = media.map { place($0, rows: displayed) } ?? .empty
+
+        if let media {
+            if placed.olderAnchor == .beforeAll { RemiChatMediaOlder(context: media) }
+            ForEach(placed.beforeAll) { RemiChatMediaStrip(strip: $0, context: media) }
+        }
+        ForEach(Array(displayed.enumerated()), id: \.element.id) { index, row in
             VStack(alignment: .leading, spacing: 0) {
-                switch row {
-                case .entry(let transcriptEntry):
-                    entry(transcriptEntry)
-                case .groupHeader(let group, let isExpanded):
-                    RemiToolGroupHeader(group: group, isExpanded: isExpanded) {
-                        let toggle = { expandedEntryIDs = RemiTranscriptGrouping.toggled(group, in: expandedEntryIDs) }
-                        if reduceMotion { toggle() } else { withAnimation(RemiTheme.Motion.standard, toggle) }
+                if let media, placed.olderAnchor == .userEntry(row.id) {
+                    RemiChatMediaOlder(context: media)
+                }
+                render(row)
+                    .environment(\.remiPersonalMedia, placed.byUserEntryUUID[row.id].map {
+                        PlacedChatMediaStrip(id: row.id, align: .end, items: $0)
+                    })
+                if let media {
+                    if placed.olderAnchor == .afterRow(index) {
+                        RemiChatMediaOlder(context: media)
                     }
-                case .groupMember(let grouped):
-                    entry(grouped).padding(.leading, RemiTheme.Spacing.m)
+                    ForEach(placed.afterRow[index] ?? []) { RemiChatMediaStrip(strip: $0, context: media) }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func render(_ row: RemiTranscriptDisplayRow) -> some View {
+        switch row {
+        case .entry(let transcriptEntry):
+            entry(transcriptEntry)
+        case .groupHeader(let group, let isExpanded):
+            RemiToolGroupHeader(group: group, isExpanded: isExpanded) {
+                let toggle = { expandedEntryIDs = RemiTranscriptGrouping.toggled(group, in: expandedEntryIDs) }
+                if reduceMotion { toggle() } else { withAnimation(RemiTheme.Motion.standard, toggle) }
+            }
+        case .groupMember(let grouped):
+            entry(grouped).padding(.leading, RemiTheme.Spacing.m)
+        }
+    }
+
+    private func place(_ media: RemiChatMediaContext, rows: [RemiTranscriptDisplayRow]) -> PlacedChatMedia {
+        guard let snapshot = media.snapshot, !snapshot.items.isEmpty || snapshot.hasMore else { return .empty }
+        return media.store.placeChatMedia(machineID: media.key.machineID, sessionID: media.key.sessionID,
+                                          rows: placementRows(media, rows: rows, snapshot: snapshot))
+    }
+
+    private func placementRows(_ media: RemiChatMediaContext, rows: [RemiTranscriptDisplayRow],
+                               snapshot: SessionChatMediaSnapshot) -> [ChatMediaPlacementRow] {
+        let placements = rows.map { row in
+            switch row {
+            case .entry(.pending):
+                return ChatMediaPlacementRow(entryUUIDs: [])
+            case .entry(.user(let id, _)):
+                return ChatMediaPlacementRow(entryUUIDs: [id], userEntryUUID: id)
+            case .entry, .groupMember:
+                return ChatMediaPlacementRow(entryUUIDs: [row.id])
+            case .groupHeader(let group, let expanded):
+                return ChatMediaPlacementRow(entryUUIDs: expanded ? [] : group.entries.map(\.id))
+            }
+        }
+        let times = RemiTranscriptMediaTimes.load(rows: placements, snapshot: snapshot) {
+            media.store.transcriptsBySession[media.key]?.entries.reduce(into: [Data: Date]()) { times, entry in
+                times[Data(entry.entryUuid.utf8)] = RemiTranscriptMediaTimes.parse(entry.timestamp)
+            } ?? [:]
+        }
+        guard !times.isEmpty else { return placements }
+        return placements.map { row in
+            guard let id = row.entryUUIDs.last, let time = times[Data(id.utf8)] else { return row }
+            let conversation = media.store.chatMediaConversationID(
+                machineID: media.key.machineID, sessionID: media.key.sessionID, entryUUID: id)
+            return ChatMediaPlacementRow(entryUUIDs: row.entryUUIDs, userEntryUUID: row.userEntryUUID,
+                                         timestamp: time, conversationID: conversation)
+        }
+    }
+}
+
+enum RemiTranscriptMediaTimes {
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let plain = Date.ISO8601FormatStyle()
+
+    static func parse(_ timestamp: String) -> Date? {
+        (try? fractional.parse(timestamp)) ?? (try? plain.parse(timestamp))
+    }
+
+    static func load(rows: [ChatMediaPlacementRow], snapshot: SessionChatMediaSnapshot,
+                     _ timestamps: () -> [Data: Date]) -> [Data: Date] {
+        guard !snapshot.requireVisibleEntry else { return [:] }
+        let anchors = snapshot.items.compactMap { state in
+            state.anchorSettled ? state.item.afterEntryUuid : nil
+        }
+        guard !anchors.isEmpty else { return [:] }
+        let rendered = Set(rows.flatMap(\.entryUUIDs).map { Data($0.utf8) })
+        guard anchors.contains(where: { !rendered.contains(Data($0.utf8)) }) else { return [:] }
+        return timestamps()
     }
 }
 

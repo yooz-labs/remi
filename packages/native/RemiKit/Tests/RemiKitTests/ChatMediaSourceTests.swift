@@ -4,8 +4,12 @@ import Testing
 @testable import RemiKit
 
 #if os(macOS) && DEBUG
+import AppKit
+import SwiftUI
+@testable import RemiUI
+
 /// End-to-end tests of RemiKit chat media against the real daemon, hub, and relay Worker (ADR 0054):
-/// - Default-off normal start: zero options passed, unsolicited `chat_media_items` ignored without disconnecting.
+/// - Explicitly disabled: unsolicited `chat_media_items` ignored without disconnecting.
 /// - Direct WSS: history + live images arrive, verify SHA-256 & ImageIO, persist to protected disk cache,
 ///   second start serves from disk with zero wire fetches, and whole-run logs leak nothing sensitive.
 /// - Relay (real Worker + HubRelay, gated on `REMI_DELIVERY_RELAY_TESTS=1`): read 1 is held
@@ -53,10 +57,9 @@ struct ChatMediaSourceTests {
                 let sink: ChatMediaLogSink = { line in buffer.withLock { $0.append(line) } }
                 let diskCache = ChatMediaDiskCache(directory: resolvedCache, log: sink)
                 self.cache = diskCache
-                store.ownedChatMediaEnabled = true
                 store.configureChatMediaCache(diskCache, log: sink)
             } else {
-                // Default-off observation: touch ZERO chat media options!
+                store.ownedChatMediaEnabled = false
                 self.cacheDirectory = nil
                 self.cache = nil
             }
@@ -158,6 +161,9 @@ struct ChatMediaSourceTests {
         }
         let port = try #require(ready.hubPort)
         try #require(!(18765...18785).contains(port))
+        if mode == "direct" {
+            return MachineEndpoint(host: "127.0.0.1", port: port, expectedPublicKey: ready.publicKey)
+        }
         return .secureDirect(host: "127.0.0.1", port: port, expectedPublicKey: ready.publicKey)
     }
 
@@ -238,14 +244,14 @@ struct ChatMediaSourceTests {
 
     // MARK: - 0. Default-off normal start (Finding 1)
 
-    @Test func defaultOffNormalConnectionCreatesNothingAndIgnoresUnsolicitedFrames() async throws {
+    @Test func disabledConnectionCreatesNothingAndIgnoresUnsolicitedFrames() async throws {
         try await withFixture(mode: "direct-tls") { process, ready, identity, _ in
             let client = try Client(identity: identity, caPath: ready.caPath, enableChatMedia: false)
             do {
                 let store = client.store
                 store.start()
                 store.addMachine(try endpoint(for: "direct-tls", ready: ready))
-                try await until("default-off session child connected", state: {
+                try await until("disabled-media session child connected", state: {
                     "status=\(String(describing: store.machines.first?.status)) routes=\(store.routeBySession)"
                 }) {
                     guard let m = store.machines.first else { return false }
@@ -297,7 +303,7 @@ struct ChatMediaSourceTests {
     }
 
     @Test(.enabled(if: relayRuns))
-    func defaultOffPongAt64UsesBaseRelayQueue() async throws {
+    func disabledMediaPongAt64UsesBaseRelayQueue() async throws {
         try await withFixture(mode: "relay") { process, ready, identity, _ in
             let client = try Client(identity: identity, caPath: ready.caPath, enableChatMedia: false)
             let pause = RelayPause()
@@ -484,6 +490,7 @@ struct ChatMediaSourceTests {
                     store.chatMediaPreview(machineID: machineID, sessionID: ready.sessionId, ref: liveItem.ref) != nil
                 }
 
+                try await verifyDrawnHistory(store, machineID: machineID, sessionID: ready.sessionId, name: "wss")
                 await store.waitForChatMediaDiskIdle()
                 #expect(await client1.cache?.entryCount() == 3)
 
@@ -498,6 +505,16 @@ struct ChatMediaSourceTests {
                 let firstFetchBegins = ((statsAfterFirst["sessionFrames"] as? [[String: Any]]) ?? [])
                     .filter { ($0["type"] as? String) == "chat_media_fetch_begin" }.count
                 #expect(firstFetchBegins == 3)
+
+                let priorOwner = try #require(store.chatMedia(machineID: machineID, sessionID: ready.sessionId)?.presentationID)
+                store.leaveChatMediaSession(machineID: machineID, sessionID: ready.sessionId)
+                #expect(store.chatMedia(machineID: machineID, sessionID: ready.sessionId) == nil)
+                #expect(store.chatMediaPreview(machineID: machineID, sessionID: ready.sessionId, ref: liveItem.ref) == nil)
+                store.enterChatMediaSession(machineID: machineID, sessionID: ready.sessionId)
+                try await until("reopened chat has fresh image metadata") {
+                    guard let reopened = store.chatMedia(machineID: machineID, sessionID: ready.sessionId) else { return false }
+                    return reopened.presentationID != priorOwner && reopened.items.count == 3
+                }
 
                 #expect(store.persistSecureProfiles())
                 await client1.close(removeCache: false)
@@ -628,6 +645,7 @@ struct ChatMediaSourceTests {
                         store.chatMediaPreview(machineID: machineID, sessionID: ready.sessionId, ref: $0.ref) != nil
                     }
                 }
+                try await verifyDrawnHistory(store, machineID: machineID, sessionID: ready.sessionId, name: "relay")
                 await store.waitForChatMediaDiskIdle()
 
                 let bigBytes = try #require(await store.loadChatMediaBytes(machineID: machineID, sessionID: ready.sessionId, ref: bigItem.ref))
@@ -675,16 +693,63 @@ struct ChatMediaSourceTests {
         }
     }
 
+    private func verifyDrawnHistory(_ store: MachineStore, machineID: String, sessionID: String, name: String) async throws {
+        let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
+        let transcript = try #require(store.transcriptsBySession[key])
+        let entries = transcript.entries.compactMap(RemiTranscriptEntry.init(transcript:))
+        let rows = RemiTranscriptGrouping.rows(for: entries, pinnedEntryIDs: [])
+        let snapshot = try #require(store.chatMedia(machineID: machineID, sessionID: sessionID))
+        let context = RemiChatMediaContext(store: store, key: key, owner: snapshot.presentationID, oneLine: false,
+                                           visible: true, automatic: false, open: { _, _, _ in }, returnFocus: nil)
+        let view = RenderedView(ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                RemiTranscriptRowsView(rows: rows, expandedEntryIDs: .constant([])) {
+                    RemiTranscriptEntryView(entry: $0)
+                }
+            }.padding(16)
+        }
+        .environment(\.remiChatMedia, context), size: CGSize(width: 540, height: 620))
+        defer { view.close() }
+        try await view.settle()
+        let elements = view.elements.filter {
+            $0.role == NSAccessibility.Role.button.rawValue
+                && ($0.text == "Your image" || $0.text.hasPrefix("Image from the agent"))
+        }
+        try #require(elements.count == 3)
+        let bitmap = try view.bitmap()
+        for element in elements {
+            let origin = view.onScreen(.zero).origin
+            let scale = CGFloat(bitmap.pixelsWide) / view.size.width
+            let x = Int((element.frame.midX - origin.x) * scale)
+            let y = Int((origin.y - element.frame.midY) * scale)
+            let colors = (-8...8).compactMap { delta -> NSColor? in
+                guard x + delta >= 0, x + delta < bitmap.pixelsWide, y >= 0, y < bitmap.pixelsHigh else { return nil }
+                return bitmap.colorAt(x: x + delta, y: y)?.usingColorSpace(.deviceRGB)
+            }
+            #expect(colors.contains { color in
+                max(color.redComponent, color.greenComponent, color.blueComponent)
+                    - min(color.redComponent, color.greenComponent, color.blueComponent) > 0.12
+            }, "Missing rendered pixels for \(element.text)")
+        }
+        if let directory = ProcessInfo.processInfo.environment["REMI_CHAT_MEDIA_RENDER_DIR"] {
+            let url = URL(fileURLWithPath: directory)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try #require(bitmap.representation(using: .png, properties: [:]))
+                .write(to: url.appendingPathComponent("mac-source-\(name).png"))
+        }
+    }
+
     // MARK: - 3. Older peers
 
-    @Test func olderSessionOnDirectWSSReceivesZeroChatMediaFramesAndStaysUsable() async throws {
-        try await withFixture(mode: "direct-tls", flags: ["old-session"]) { process, ready, identity, _ in
+    @Test(arguments: ["direct-tls", "direct"])
+    func olderSessionOrPlainConnectionReceivesZeroChatMediaFramesAndStaysUsable(mode: String) async throws {
+        try await withFixture(mode: mode, flags: mode == "direct-tls" ? ["old-session"] : []) { process, ready, identity, _ in
             let client = try Client(identity: identity, caPath: ready.caPath)
             do {
                 let store = client.store
                 store.start()
-                store.addMachine(try endpoint(for: "direct-tls", ready: ready))
-                try await until("older session child connected") {
+                store.addMachine(try endpoint(for: mode, ready: ready))
+                try await until("session child connected without media") {
                     guard let m = store.machines.first else { return false }
                     let key = store.sessionKey(machineID: m.id, sessionID: ready.sessionId)
                     guard let route = store.routeBySession[key], route.port == ready.sessionPort else { return false }
@@ -692,16 +757,18 @@ struct ChatMediaSourceTests {
                 }
                 let machineID = try #require(store.machines.first?.id)
                 _ = store.loadTranscript(machineID: machineID, sessionId: ready.sessionId)
-                try await until("transcript loaded from older session") {
+                try await until("transcript loaded without media") {
                     let key = store.sessionKey(machineID: machineID, sessionID: ready.sessionId)
                     return !store.isLoadingTranscript(machineID: machineID, sessionID: ready.sessionId)
                         && (store.transcriptsBySession[key]?.entries.isEmpty == false)
                 }
                 try await Task.sleep(for: .milliseconds(100))
                 let stats = try await runCommand(process, "stats")
-                let mediaRequests = ((stats["sessionFrames"] as? [[String: Any]]) ?? [])
+                let mediaRequests = (try #require(stats["sessionFrames"] as? [[String: Any]]))
                     .filter { ($0["type"] as? String)?.hasPrefix("chat_media_") == true }
                 #expect(mediaRequests.isEmpty)
+                #expect(store.chatMedia(machineID: machineID, sessionID: ready.sessionId) == nil)
+                if mode == "direct" { #expect(store.chatMediaRoutes.isEmpty) }
                 #expect(store.machines.first?.status == .connected)
                 await client.close()
             } catch {
@@ -732,12 +799,13 @@ struct ChatMediaSourceTests {
                 }
                 try await Task.sleep(for: .milliseconds(100))
                 let stats = try await runCommand(process, "stats")
-                let hubMediaRequests = ((stats["hubFrames"] as? [[String: Any]]) ?? [])
+                let hubMediaRequests = (try #require(stats["hubFrames"] as? [[String: Any]]))
                     .filter { ($0["type"] as? String)?.hasPrefix("chat_media_") == true }
-                let sessionMediaRequests = ((stats["sessionFrames"] as? [[String: Any]]) ?? [])
+                let sessionMediaRequests = (try #require(stats["sessionFrames"] as? [[String: Any]]))
                     .filter { ($0["type"] as? String)?.hasPrefix("chat_media_") == true }
                 #expect(hubMediaRequests.isEmpty)
                 #expect(sessionMediaRequests.isEmpty)
+                #expect(store.chatMedia(machineID: machineID, sessionID: ready.sessionId) == nil)
                 #expect(store.machines.first?.status == .connected)
                 await client.close()
             } catch {

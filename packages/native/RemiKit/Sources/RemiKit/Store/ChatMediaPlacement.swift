@@ -63,6 +63,7 @@ public struct ChatMediaItemState: Sendable, Equatable, Identifiable {
 
 /// Immutable per-session chat media snapshot exposed by the store.
 public struct SessionChatMediaSnapshot: Sendable, Equatable {
+    public let presentationID: UUID?
     public let sessionId: String
     /// Images in history order (oldest first, newest last).
     public let items: [ChatMediaItemState]
@@ -85,8 +86,10 @@ public struct SessionChatMediaSnapshot: Sendable, Equatable {
         gapBeforeRef: String? = nil,
         loadingMore: Bool = false,
         moreError: Bool = false,
-        requireVisibleEntry: Bool = false
+        requireVisibleEntry: Bool = false,
+        presentationID: UUID? = nil
     ) {
+        self.presentationID = presentationID
         self.sessionId = sessionId
         self.items = items
         self.hasMore = hasMore

@@ -376,6 +376,7 @@ public final class NativeRelayNotifications {
                     identity: identity,
                     clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0",
                     clientId: clientID(), pushStore: pushStore)
+                if ChatMediaFeature.enabled { current.configureChatMediaCache(.appCache()) }
                 // A preference cannot install missing or revoked SQLite trust.
                 for endpoint in current.notificationEligibleEndpoints where intents.contains(endpoint.id) {
                     current.restoreRelayNotificationIntent(on: endpoint)

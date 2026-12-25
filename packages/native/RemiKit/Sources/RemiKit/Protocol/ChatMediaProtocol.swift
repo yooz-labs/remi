@@ -1,10 +1,9 @@
 import Foundation
 
 /// Single feature gate for the `chat_media` client capability (ADR 0054).
-/// Stays off until card I2c2 adds the UI.
 public enum ChatMediaFeature {
     public static let capability = HubCapability.chatMedia.rawValue
-    public static let enabled = false
+    public static let enabled = true
 }
 
 /// Limits of ADR 0054, mirroring `CHAT_MEDIA_LIMITS` in `packages/shared/src/chat-media.ts`.

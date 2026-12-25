@@ -81,7 +81,8 @@ extension MachineStore {
         transcriptLoadTimers.removeValue(forKey: key)?.task.cancel()
         transcriptKeyByRequest = transcriptKeyByRequest.filter { $0.value != key }
         // What arrived is shown even when the load did not finish; only a complete one counts as cached.
-        if let staged = transcriptStaging.removeValue(forKey: key) {
+        let staged = transcriptStaging.removeValue(forKey: key)
+        if let staged {
             let transcript: RemiOrderedTranscript
             if let published = transcriptsBySession[key] {
                 transcript = published
@@ -112,7 +113,7 @@ extension MachineStore {
         }
         transcriptsLoading.remove(key)
         if let id = requestID ?? failedRequestID {
-            noteChatMediaTranscriptLoadFinished(key: key, requestID: id, completed: completed)
+            noteChatMediaTranscriptLoadFinished(key: key, requestID: id, completed: completed, replay: staged)
         }
     }
 
