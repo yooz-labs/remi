@@ -489,7 +489,8 @@ export async function relayChatAcceptanceFixture(
           () => {
             // The PTY can split writes; only a complete recorded line proves Enter reached it.
             const lines = readFileSync(terminalInput, 'utf8').split(/\r?\n/).slice(0, -1);
-            return lines.includes(`\x7f${text}`);
+            // Backspace goes first only at rest, or when shell mode is possible (ADR 0053).
+            return lines.some((line) => line === text || line === `\x7f${text}`);
           },
           4000,
           'input and Enter in real Claude daemon PTY',
