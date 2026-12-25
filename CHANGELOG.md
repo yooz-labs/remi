@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Next-message model on Antigravity:** Select a model from the current profile in the web, Mac, iPhone and iPad composer, and see when Antigravity reports it.
+
 - **Claude Code and Antigravity model choices:** Choose a model at launch on web, iPhone, iPad and Mac, and see the model reported by the latest Claude answer or Antigravity invocation.
 
 - **Model and effort for a new session on iPhone, iPad and Mac (ADR 0056):** The new-session sheet now uses two groups ("Where" and "Agent") with a Start button, one line of profile usage under Profile, and a Model picker with efforts on hubs that advertise `session_controls`.

@@ -433,3 +433,11 @@ There is therefore no version or help text to record, and OpenCode was not insta
 - **Signals from hooks need hooks.** With no matcher for a tool, `agy` gives no earlier warning of its prompt. This includes `ask_question`, which needs its own.
 - **Versions move.** `agy` 1.6.3, Claude Code 2.1.357 and Codex 0.179.0 were tested. `agy`'s server calls are internal and can change without notice.
 - **No Remi path was tested.** These are writes by a probe, not by the daemon, a relay or an app.
+
+## Antigravity model choice
+
+On a route that advertises model selection, the existing managed PTY writer accepts one listed id from the fixed profile.
+It applies the same guarded paste and Enter to the combined `/model <id> <prompt>` text, checks the limit on the combined text, and requires an idle runtime.
+The first eligible root `PreInvocation` must report the exact original prompt and the selected model ID to supply a model observation.
+The ordinary delivery outcome is available if the prompt is taken without a matching model report.
+The mode has no slash command of its own apart from the combined paste.
