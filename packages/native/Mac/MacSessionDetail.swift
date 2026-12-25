@@ -169,6 +169,7 @@ struct MacSessionDetail: View {
                         onSend: onSend,
                         onInterrupt: nil
                     )
+                    .environment(\.remiQuestionLineIsShown, waitingQuestion != nil)
                     .macImageAttachmentPickers(
                         attachment: imageAttachment,
                         coordinator: sessionCoordinator,

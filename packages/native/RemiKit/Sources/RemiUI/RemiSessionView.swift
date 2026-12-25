@@ -125,7 +125,8 @@ public extension View {
         }
     }
 
-    /// One line above the message box while a question waits and the conversation is not on screen.
+    /// One line above the message box while a question waits and the conversation is not on screen. The
+    /// message box around it learns of it from `remiQuestionLineIsShown`.
     func remiWaitingQuestionLine(_ question: String?, onAnswer: @escaping () -> Void) -> some View {
         safeAreaInset(edge: .bottom, spacing: 0) {
             if let question { RemiWaitingQuestionLine(question: question, onAnswer: onAnswer) }

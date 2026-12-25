@@ -57,3 +57,8 @@ private struct RemiScrollColumnWidth: ViewModifier {
 extension EnvironmentValues {
     @Entry var remiScrollColumnWidth: CGFloat?
 }
+
+public extension EnvironmentValues {
+    /// `RemiWaitingQuestionLine` is right above the message box.
+    @Entry var remiQuestionLineIsShown = false
+}

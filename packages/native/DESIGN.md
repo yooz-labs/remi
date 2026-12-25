@@ -116,6 +116,7 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
 - **A waiting question** shows one line above the message box while the conversation is not on screen.
   Its "Answer" goes to the card in Chat; the terminal itself answers nothing.
   At the accessibility text sizes it takes up to six lines, with "Answer" under them.
+  The message box leaves its own hint out then, because the line says the same and needs the room.
 - **Escape on the Mac** goes from Terminal back to Chat, unless a question waits, a sheet is open or an input method is composing in the message box.
 - **Files stay hidden** (`PaneTransportPolicy.current.directFileDownload` is false).
 - Files are downloaded by typing a path relative to the session workspace; there is no folder browser.

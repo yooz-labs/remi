@@ -345,6 +345,7 @@ struct SessionScreen: View {
                     onSend: onSend,
                     onInterrupt: nil
                 )
+                .environment(\.remiQuestionLineIsShown, waitingQuestion != nil)
         } terminal: {
             terminalPane
         }

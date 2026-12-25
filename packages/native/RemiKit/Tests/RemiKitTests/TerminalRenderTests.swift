@@ -100,6 +100,7 @@ struct TerminalRenderTests {
                     .remiSessionInteractionBar(draft: draft, state: .liveMain(promptWaiting: question != nil),
                                                composer: ComposerPresentation(state: .ready, takesImages: true),
                                                atLatest: true, onJumpToLatest: {}, onSend: { _ in true }, onInterrupt: nil)
+                    .environment(\.remiQuestionLineIsShown, shown == .terminal && question != nil)
                 } terminal: { pane }
             }
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
@@ -329,6 +330,8 @@ struct TerminalRenderTests {
             let view = draw(.iPhone, look, .terminal, question: question)
             try await view.settle()
             heights.append(try #require(view.elements.first { $0.text == question }).frame.height)
+            // The hint under it says the same, and took five lines from it on the iPhone.
+            #expect(view.elements.contains { $0.text.contains(ComposerCopy.waitingPrompt) } == (look == .light))
             view.close()
         }
         // macOS draws both at the same size: one line, and then all four that the question has.

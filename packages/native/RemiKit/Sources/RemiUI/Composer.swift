@@ -57,6 +57,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     private let promptWaiting: Bool
     private let isSending: Bool
     private let hasConfirmedImageDraft: Bool
+    @Environment(\.remiQuestionLineIsShown) private var questionLineIsShown
     /// Send is off, while the field still takes text.
     private let sendDisabled: Bool
     private let onSend: () -> Void
@@ -94,7 +95,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-            if promptWaiting {
+            // The question itself is right above then, and at the accessibility sizes it needs the room.
+            if promptWaiting, !(questionLineIsShown && dynamicTypeSize.isAccessibilitySize) {
                 Label(ComposerCopy.waitingPrompt, systemImage: "questionmark.bubble")
                     .font(.caption)
                     .foregroundStyle(.secondary)
