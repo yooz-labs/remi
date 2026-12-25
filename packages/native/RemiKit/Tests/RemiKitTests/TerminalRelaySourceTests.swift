@@ -128,7 +128,9 @@ struct TerminalRelaySourceTests {
 
     /// The same "No" and the same message, by turns without and with a terminal whose agent writes all the
     /// time and whose reads go on. What counts is the difference, from the middle one of each, so that a
-    /// busy computer weighs on both alike.
+    /// busy computer weighs on both alike. Chat is on the direct connection and the terminal on the relay.
+    /// Two seconds of each message are the daemon's wait for the agent's `UserPromptSubmit` hook, which
+    /// this fixture never sends.
     @Test func answersAndMessagesTakeNoLongerBesideTheTerminal() async throws {
         try await withHome { home in
             _ = try await home.fixture.command(["cmd": "emit_all_the_time", "on": true])
@@ -179,8 +181,10 @@ struct TerminalRelaySourceTests {
     }
 
     /// An answer from a notification dials its own channel. The terminal's one is in the way, and its
-    /// goodbye hangs here: the answer has to be through before that ends.
-    @Test func aNotificationAnswerHasTheChannelBeforeTheTerminalSaidGoodbye() async throws {
+    /// goodbye hangs here: the hub has to have the signed answer, and its reply has to be back, before that
+    /// ends. The answer names a session that the hub does not have. `session-not-found` comes only after
+    /// the hub's handler has checked the signature and looked for the session; a bad one gets `stale`.
+    @Test func aNotificationAnswerIsAnsweredBeforeTheTerminalSaidGoodbye() async throws {
         final class Order: @unchecked Sendable {
             private let lock = NSLock()
             private var events: [String] = [], isFree = false
@@ -210,8 +214,22 @@ struct TerminalRelaySourceTests {
             try await answer.configureOneShot()
             await answer.start()
             try await answer.waitForRelayReady(until: .now.advanced(by: .seconds(60)))
-            order.note("the hub takes the answer")
-            #expect(order.all.filter { $0 != "goodbye begins" } == ["the channel is free", "the hub takes the answer"])
+            let now = UInt64(Date().timeIntervalSince1970), machine = try RelayCrypto.unb64(pin.machinePublicKey)
+            var proof = NativeAnswerProof(
+                type: "native_answer", v: 2, id: UUID().uuidString.lowercased(), timestamp: NativeAnswerProof.timestamp(now),
+                rid: RelayCrypto.hex(RelayCrypto.room(machine)), machinePublicKey: pin.machinePublicKey,
+                devicePublicKey: RelayCrypto.b64(home.identity.publicKeyRaw), sessionId: UUID().uuidString.lowercased(),
+                runtimeInstance: RelayCrypto.b64(try RelayCrypto.random(32)), questionId: UUID().uuidString.lowercased(),
+                collapseId: RelayCrypto.b64(try RelayCrypto.random(16)), revision: 1, contentDigest: RelayCrypto.b64(try RelayCrypto.random(32)),
+                nonce: RelayCrypto.b64(try RelayCrypto.random(32)), issuedAt: now, expiresAt: now + 30, answer: "No",
+                claudeSessionId: nil, selections: nil, cancel: nil, message: nil, signature: nil)
+            proof.signature = RelayCrypto.b64(try home.identity.signature(for: proof.signingInput()))
+            let result = try await answer.exchange(proof, id: proof.id, expected: .answer(session: proof.sessionId, question: proof.questionId),
+                                                   until: .now.advanced(by: .seconds(25)), validate: {})
+            guard case .answer(let response) = result else { Issue.record("\(result)"); throw CancellationError() }
+            #expect(response.outcome == "session-not-found")
+            order.note("the hub answered")
+            #expect(order.all.filter { $0 != "goodbye begins" } == ["the channel is free", "the hub answered"])
             // The terminal's connection never comes back to take the channel away.
             await link.connection.start()
             try await until("the view that ended with its channel", home, ticking: false) { try await home.stats()["reservedViews"] as? Int == 0 }
