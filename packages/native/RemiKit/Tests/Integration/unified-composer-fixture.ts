@@ -18,6 +18,7 @@ import {
   type ProtocolMessage,
   UNIFIED_COMPOSER_CAPABILITY,
   type UUID,
+  createAnswerResult,
   generateId,
   now,
   relayV2,
@@ -82,11 +83,63 @@ function release(harness: ComposerHarness, type: string): void {
 /** Every frame that arrived at a session, and at the relay hub: a message whole, others by type. */
 const frames = new Map<ComposerHarness | 'hub', unknown[]>([['hub', []]]);
 const WHOLE = new Set([
+  'answer',
   'user_input',
   'chat_submit_request',
   'composer_submit_request',
   'composer_clear_request',
 ]);
+/** Pending held-No questions created by `ask-no`, resolved only by a matching `no` answer. */
+const pendingNoQuestions = new Map<string, { harness: ComposerHarness; sessionId: UUID }>();
+
+function sendToAllPeers(child: ComposerChild, message: ProtocolMessage): number {
+  let sent = 0;
+  if (fixture.relay) {
+    const peers = Reflect.get(fixture.relay, 'peers') as Map<UUID, unknown>;
+    for (const id of peers.keys()) {
+      if (fixture.relay.sendRaw(id, message)) sent += 1;
+    }
+  } else {
+    for (const { id } of child.adapter.directConnections()) {
+      if (child.adapter.sendRaw(id, message)) sent += 1;
+    }
+  }
+  return sent;
+}
+
+function tryResolvePendingNo(
+  raw: { type: string; id?: UUID; sessionId?: UUID; questionId?: UUID; answer?: string },
+  replyPeerID?: UUID,
+): boolean {
+  if (raw.type !== 'answer' || !raw.questionId) return false;
+  const pending = pendingNoQuestions.get(raw.questionId);
+  if (!pending || raw.sessionId !== pending.sessionId) return false;
+  if (raw.answer !== 'no') return false;
+  pendingNoQuestions.delete(raw.questionId);
+  const child = fixture.child(pending.harness);
+  const resolved: ProtocolMessage = {
+    type: 'question_resolved',
+    id: generateId(),
+    timestamp: now(),
+    sessionId: child.sessionId,
+    questionId: raw.questionId,
+    reason: 'answered',
+    resolvedBy: 'phone',
+  };
+  if (fixture.relay && replyPeerID) {
+    if (raw.id) {
+      fixture.relay.sendRaw(
+        replyPeerID,
+        createAnswerResult(raw.id, child.sessionId, raw.questionId, 'delivered'),
+      );
+    }
+    fixture.relay.sendRaw(replyPeerID, resolved);
+  } else {
+    sendToAllPeers(child, resolved);
+  }
+  return true;
+}
+
 function record(at: ComposerHarness | 'hub', frame: string | Uint8Array): void {
   const text = typeof frame === 'string' ? frame : new TextDecoder().decode(frame);
   const { type, ...rest } = JSON.parse(text) as { type: string };
@@ -94,12 +147,29 @@ function record(at: ComposerHarness | 'hub', frame: string | Uint8Array): void {
 }
 if (fixture.relay) {
   const hub = fixture.relay as unknown as {
-    route(peer: unknown, message: ProtocolMessage): Promise<void>;
+    route(peer: { cid: UUID }, message: ProtocolMessage): Promise<void>;
     routeStrict(peer: unknown, frame: unknown, original: string): Promise<void>;
   };
   const [route, routeStrict] = [hub.route.bind(hub), hub.routeStrict.bind(hub)];
-  hub.route = (peer, message) => {
-    record('hub', JSON.stringify(message));
+  hub.route = async (peer, message) => {
+    const serialized = JSON.stringify(message);
+    record('hub', serialized);
+    if (message.type === 'answer') {
+      const candidate = message as {
+        type: 'answer';
+        id?: UUID;
+        sessionId?: UUID;
+        questionId?: UUID;
+        answer?: string;
+      };
+      const pending = candidate.questionId
+        ? pendingNoQuestions.get(candidate.questionId)
+        : undefined;
+      if (pending && candidate.sessionId === pending.sessionId) {
+        record(pending.harness, serialized);
+        if (tryResolvePendingNo(candidate, peer.cid)) return;
+      }
+    }
     return route(peer, message);
   };
   hub.routeStrict = (peer, frame, original) => {
@@ -116,6 +186,15 @@ for (const child of fixture.children) {
   const handle = server.handleMessage.bind(server);
   server.handleMessage = (ws, message) => {
     record(child.harness, message);
+    const text = typeof message === 'string' ? message : new TextDecoder().decode(message);
+    const parsed = JSON.parse(text) as {
+      type: string;
+      id?: UUID;
+      sessionId?: UUID;
+      questionId?: UUID;
+      answer?: string;
+    };
+    if (tryResolvePendingNo(parsed)) return;
     handle(ws, message);
   };
   if (flags.includes('held-acks')) held.set(heldKey(child.harness, 'hello_ack'), []);
@@ -194,6 +273,34 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
       return;
     case 'reattach':
       return repeatAck(child, (ack) => ack);
+    case 'ask-no': {
+      const questionId = generateId();
+      const question: ProtocolMessage = {
+        type: 'question',
+        id: generateId(),
+        timestamp: now(),
+        sessionId: child.sessionId,
+        question: {
+          id: questionId,
+          text: 'Allow command?',
+          options: [
+            { label: 'Yes', value: 'yes', isRecommended: true, isYes: true, isNo: false },
+            { label: 'No', value: 'no', isRecommended: false, isYes: false, isNo: true },
+          ],
+          allowsFreeText: false,
+          isAnswered: false,
+          held: true,
+          answerPath: 'structured',
+        },
+      };
+      pendingNoQuestions.set(questionId, { harness: child.harness, sessionId: child.sessionId });
+      const sent = sendToAllPeers(child, question);
+      if (sent === 0) {
+        pendingNoQuestions.delete(questionId);
+        throw new Error('ask-no: no peer accepted the question frame');
+      }
+      return { questionId, sent };
+    }
     case 'push-clear-result': {
       const result: ProtocolMessage = {
         type: 'composer_clear_result',

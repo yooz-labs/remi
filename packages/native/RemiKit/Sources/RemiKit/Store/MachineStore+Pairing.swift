@@ -57,6 +57,8 @@ extension MachineStore {
                 if let connection = connections.removeValue(forKey: route) { Task { await connection.stop() } }
             }
             endTerminals(of: existing.id)
+            retireImageAttachments(where: { $0.machineID == existing.id })
+            clearOwnImages(machineIDs: [existing.id])
             routeBySession = routeBySession.filter { !affectedSet.contains($0.value) }
             machines[index].replaceRoute(replacement)
             removeReplacedChatMediaKeys(previous: existing, current: machines[index])
@@ -234,6 +236,10 @@ extension MachineStore {
         machines[index].preserveNavigationID(navigationID)
         machines[index].bindAuthenticatedPublicKey(authority)
         removeReplacedChatMediaKeys(previous: previous, current: machines[index])
+        if origin != nil {
+            retireImageAttachments(where: { $0.machineID == previous.id })
+            clearOwnImages(machineIDs: [previous.id])
+        }
         machines[index].activate(endpoint)
         let generation = UUID()
         running = true
@@ -358,11 +364,15 @@ extension MachineStore {
         for route in configuredRoutes {
             connectedRoutes.remove(route); failedDirectRoutes.remove(route); terminalRootStates[route] = nil
         }
+        let retiredScopes: Set<OutgoingProfileScope>
         if let removedMachine {
             let retired = currentOutgoingScopes(for: removedMachine)
+            retiredScopes = retired
             if let scope = outgoingProfileScopes.removeValue(forKey: removedMachine.pairingLifetime) { outgoingConsolidatedScopes[scope] = nil }
             outgoingAuthenticatedAuthorities[removedMachine.pairingLifetime] = nil
             for scope in outgoingConsolidatedScopes.keys { outgoingConsolidatedScopes[scope]?.subtract(retired) }
+        } else {
+            retiredScopes = []
         }
         // A secure profile forgotten in this session is never re-added from an older file (#1641).
         if let forgotten = removedMachine?.secureProfile?.id {
@@ -395,6 +405,7 @@ extension MachineStore {
             helloAcksByEndpoint[route] = nil
         }
         forgetChatMediaForMachine(machineIDs: keyMachineIDs, endpoints: endpoints, machineKeys: mediaKeys)
+        clearOwnImages(machineIDs: keyMachineIDs, profileScopes: retiredScopes)
         for route in endpoints {
             loseStructuredChatTransport(route)
             blockedStructuredChat[route] = nil

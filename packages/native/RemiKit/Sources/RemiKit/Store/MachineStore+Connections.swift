@@ -354,6 +354,7 @@ extension MachineStore {
             }
         }
         retireImageAttachmentsForLifecycle()
+        if invalidateAnswers { clearLocalSentImages() }
         composerClearStates.removeAll()
         for task in resumeTimeoutTasks.values { task.cancel() }
         resumeTimeoutTasks.removeAll()
@@ -1028,6 +1029,7 @@ extension MachineStore {
         machines[machineIndex].helloAck = nil
         machines[machineIndex].capabilities = []
         endTerminals(of: machineID)
+        clearOwnImages(machineIDs: [machineID])
         composerClearStates = composerClearStates.filter { $0.key.machineID != machineID }
         retireImageAttachments(where: { $0.machineID == machineID })
         fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }

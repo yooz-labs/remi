@@ -932,6 +932,9 @@ extension MachineStore {
         initialRoute: ImageRoute,
         normalizeTask: Task<RemiImageNormalizer.Result, Error>
     ) -> Task<Void, Never> {
+        if let previous = imageAttachmentRuntimes[key] {
+            discardStagedOwnImage(uploadID: previous.id)
+        }
         let runtime = SessionImageAttachmentRuntime(
             key: key,
             endpoint: initialRoute.endpoint,
@@ -1184,6 +1187,14 @@ extension MachineStore {
         }
 
         guard imageAttachmentRuntimes[key] === runtime else { return }
+        if runtime.goesWithMessage, holds(runtime.admission) {
+            switch owner.state {
+            case .staged, .stagedCleanupPending:
+                offerStagedOwnImage(uploadID: runtime.id, key: key, binding: runtime.binding, normalized: normalized)
+            default:
+                break
+            }
+        }
         await applyTransferState(
             owner.state,
             runtime: runtime,
@@ -1277,6 +1288,7 @@ extension MachineStore {
               current.isInFlight, !runtime.sendClaimed || !runtime.goesWithMessage
         else { return }
         drafts[key].touch()
+        discardStagedOwnImage(uploadID: runtime.id)
 
         if case .preparing = current.phase {
             runtime.task?.cancel()
@@ -1554,6 +1566,9 @@ extension MachineStore {
     /// installation owner releases cleanly, and retains only cleanup-only record IDs (#1313).
     public func retireImageAttachmentsForLifecycle() {
         cancelActiveImageAdmissions { _ in true }
+        ownImages.discardAllStaged()
+        cancelOwnImageStripDecodes()
+        releaseOwnImageViewerDisplay()
         for (key, runtime) in Array(imageAttachmentRuntimes) {
             runtime.cancelTasks()
             let sendRetirement = runtime.sendPermit?.retire()
@@ -1684,6 +1699,7 @@ extension MachineStore {
         sessionEnded: Bool
     ) {
         cancelActiveImageAdmissions { $0 == key }
+        discardStagedOwnImage(uploadID: runtime.id)
         runtime.cancelTasks()
         let sendRetirement = runtime.sendPermit?.retire()
         runtime.sendPermit = nil
@@ -2023,6 +2039,7 @@ extension MachineStore {
         guard imageAttachmentRuntimes[key] === runtime, let current = imageAttachments[key] else { return }
         // A message has claimed the image: the host decides, and the message's result settles it.
         if runtime.goesWithMessage, runtime.sendClaimed { return }
+        discardStagedOwnImage(uploadID: runtime.id)
         runtime.cancelTasks()
         _ = runtime.sendPermit?.retire()
         runtime.sendPermit = nil
@@ -2281,6 +2298,7 @@ extension MachineStore {
         }
         var sessionRecordIDs = retiredImageCleanupRecordIDs.removeValue(forKey: key) ?? []
         if let runtime = imageAttachmentRuntimes.removeValue(forKey: key) {
+            discardStagedOwnImage(uploadID: runtime.id)
             noteEndOfSetAsideImage(runtime)
             runtime.cancelTasks()
             _ = runtime.sendPermit?.retire()

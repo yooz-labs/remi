@@ -112,6 +112,8 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     public let arrivalAtSend: Int
     /// An image went out with the text, which the transcript then shows inside a longer entry.
     public let hasImage: Bool
+    /// True when the person sent an image with no text of their own.
+    public let isImageOnly: Bool
     /// Set with a refusal that could not go back into the draft by itself.
     public internal(set) var unsent: UnsentMessage?
 
@@ -136,10 +138,11 @@ public struct OutgoingMessages: Sendable, Equatable {
     @discardableResult
     public mutating func add(id: String, content: String, origin: OutgoingOrigin, groupID: OutgoingGroupID? = nil,
                              awaitsAcceptance: Bool = false, delivery: OutgoingMessage.Delivery = .sending, arrivalAtSend: Int = 0,
-                             hasImage: Bool = false, now: Date = Date()) -> Bool {
+                             hasImage: Bool = false, isImageOnly: Bool = false, now: Date = Date()) -> Bool {
         guard items.count < Self.limit, !items.contains(where: { $0.id == id }) else { return false }
         items.append(OutgoingMessage(id: id, content: content, delivery: delivery, createdAt: now, origin: origin,
-                                     groupID: groupID, awaitsAcceptance: awaitsAcceptance, arrivalAtSend: arrivalAtSend, hasImage: hasImage))
+                                     groupID: groupID, awaitsAcceptance: awaitsAcceptance, arrivalAtSend: arrivalAtSend,
+                                     hasImage: hasImage, isImageOnly: isImageOnly))
         return true
     }
 
