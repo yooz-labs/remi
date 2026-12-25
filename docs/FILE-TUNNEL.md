@@ -1001,8 +1001,9 @@ and hardware protected-data lock behavior) remain separate owner gates.
 `decoderWorkerEnvironment()` in `packages/daemon/src/tunnel/image-process.ts`
 no longer sets `BUN_JSC_useJIT: '0'`. The worker keeps the same private
 environment (`PATH`, `LANG`, `TMPDIR`) so no parent `BUN_JSC_*` variable,
-credential or application configuration reaches it. The 5-second decode limit,
-size and pixel limits, and lack of crash retries are unchanged.
+credential or application configuration reaches it. Size and pixel limits and
+the lack of crash retries are unchanged. The decode limit is 12 seconds, which leaves
+room for a busy computer.
 
 That setting (#1417, #1453) worked around a macOS 27.0.1 startup trap in
 `pthread_jit_write_protect_np` seen on 1 of 100 starts under Bun 1.3.11;

@@ -13,8 +13,9 @@ import {
   MAX_DECODE_MS,
   MAX_RESULT_BYTES,
   type RepeatedDecodeReady,
+  decoderWorkerEnvironment,
 } from '../../src/tunnel/image-process';
-import { createImageDecoder } from '../../src/tunnel/image-worker-command';
+import { createImageDecoder, imageWorkerCommand } from '../../src/tunnel/image-worker-command';
 
 const fixture = (name: string) =>
   fs.readFileSync(
@@ -166,13 +167,25 @@ test('real worker decodes a 4032 x 3024 JPEG within the production limit', async
   try {
     fs.chmodSync(privateCwd, 0o700);
     const decoder = createImageDecoder(privateCwd);
-    // Uses the production limit. With BUN_JSC_useJIT=0 this took 8 to 18 s of processor time (#1993).
     const decoded = await decoder.decode(photo, 'image/jpeg');
     expect(decoded.width).toBe(width);
     expect(decoded.height).toBe(height);
     expect(decoded.pixelBytes).toBe(width * height * 4);
     expect(decoded.pixelSha256).toMatch(/^[0-9a-f]{64}$/);
     exited(decoder, 0, null);
+
+    // The production limit leaves room for a busy computer. The work itself must stay below 5 s of
+    // processor time, which a busy computer does not stretch: it took 8 to 18 s without the JIT (#1993).
+    const worker = Bun.spawnSync([...imageWorkerCommand(), 'image/jpeg'], {
+      cwd: privateCwd,
+      env: decoderWorkerEnvironment(),
+      stdin: photo,
+      stderr: 'ignore',
+    });
+    expect(worker.exitCode).toBe(0);
+    const seconds = Number(worker.resourceUsage.cpuTime.total) / 1e6;
+    expect(seconds).toBeGreaterThan(0);
+    expect(seconds).toBeLessThan(5);
   } finally {
     fs.rmSync(privateCwd, { recursive: true, force: true });
   }

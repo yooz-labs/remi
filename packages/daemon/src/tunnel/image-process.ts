@@ -37,12 +37,12 @@ export class DecoderProcessError extends Error {
  * 27.0.1 trapped in `pthread_jit_write_protect_np` on 1 of 100 starts under
  * Bun 1.3.11 (100 of 100 succeeded on Bun 1.4.2; Remi moved to 1.4.2 in #1273).
  * With JIT off, a 4032 x 3024 JPEG needed 8.2 to 13.5 s of CPU time on
- * Bun 1.4.2 (8.5 to 11.6 s on 1.5.0), exceeding the 5 s decode limit (#1993).
+ * Bun 1.4.2 (8.5 to 11.6 s on 1.5.0), more than the 5 s decode limit of that time (#1993).
  * Measured on macOS 27.3 (2026-12-24) with JIT on: 250 of 250 compiled starts
  * succeeded on each of Bun 1.4.2 and 1.5.0, and the photo took 0.68 to 0.91 s
  * of CPU on 1.4.2 and 0.53 to 0.85 s on 1.5.0.
  */
-function decoderWorkerEnvironment() {
+export function decoderWorkerEnvironment() {
   return {
     PATH: process.env['PATH'] ?? '/usr/bin:/bin',
     LANG: 'en_US.UTF-8',
