@@ -85,6 +85,8 @@ const state = {
   /** The device answers each ping behind an announcement. */
   pongs: true,
   loadFailed: false,
+  /** The ordinary queue takes nothing more. */
+  full: false,
   /** Why the session takes no request. */
   away: null as 'busy' | 'unavailable' | null,
   /** How often a lane asked whether the channel is idle, and to send. */
@@ -127,6 +129,10 @@ beforeEach(async () => {
       return socket;
     },
     loadFailed: () => state.loadFailed,
+    refuse: (original) => {
+      if (!state.full) sent.push(original);
+      return !state.full;
+    },
     enqueue: (lane, original, current) => {
       state.tried += 1;
       if (state.refuse || current?.() === false) throw new Error('refused');
@@ -483,6 +489,55 @@ describe('the lane of the images', () => {
     expect(refusals()).toEqual([[load, 'busy']]);
   });
 
+  test('what the session refuses of a history load reaches the device', async () => {
+    state.idle = false;
+    const load = id();
+    const answer = (requestId: string) =>
+      ({
+        type: 'chat_media_refused',
+        ...envelope(),
+        requestId,
+        operation: 'chat_media_list_request',
+        code: 'gone',
+      }) as const;
+    give(answer(load));
+    expect(refusals()).toEqual([[load, 'gone']]);
+    // Also after a first frame, which then does not go.
+    const begun = id();
+    give(items(begun, false));
+    give(answer(begun));
+    expect(refusals().at(-1)).toEqual([begun, 'gone']);
+    // A list that was refused here has its answer already, and the late one of the session is none.
+    const late = ask(list());
+    performance.now = () => realNow.call(performance) + 16_000;
+    await until(() => refusals().at(-1)?.[0] === late.id, 'the refusal');
+    give(answer(late.id));
+    expect(refusals()).toHaveLength(3);
+    state.idle = true;
+    give(items(null));
+    await until(() => types().includes('chat_media_items'), 'what was allowed after it');
+    expect(sent.filter((text) => text.includes(begun))).toHaveLength(1);
+  });
+
+  test('a refusal waits for nothing that runs, only for a place in the queue', async () => {
+    state.idle = false;
+    state.away = 'busy';
+    const first = ask(list());
+    expect(refusals()).toEqual([[first.id, 'busy']]);
+    // Eight open requests while the queue is full: each one has its answer, in their order.
+    state.full = true;
+    const asked = Array.from({ length: 8 }, () => ask(list()));
+    expect(refusals()).toHaveLength(1);
+    state.full = false;
+    await until(() => refusals().length === 9, 'the others');
+    expect(refusals().slice(1)).toEqual(asked.map((each) => [each.id, 'busy']));
+    expect(logs).toEqual([]);
+    // A client that never waits for an answer loses some, and the log says so.
+    state.full = true;
+    for (let count = 0; count < 70; count++) ask(list());
+    expect(logs).toEqual(Array(6).fill('Relay media refusal dropped: busy'));
+  });
+
   test('a history load that failed announces nothing', async () => {
     state.loadFailed = true;
     const load = id();
@@ -554,9 +609,8 @@ describe('the lane of the images', () => {
     const asked = read(0);
     ask(asked, chunkOf(asked));
     expect(lanes.media.waiting).toBe(false);
-    // The chunk, and then its refusal.
-    expect(logs).toEqual(Array(2).fill('Relay media dropped: unavailable'));
-    expect(sent).toHaveLength(1);
+    expect(logs).toEqual(['Relay media dropped: unavailable']);
+    expect(types()).toEqual(['chat_media_fetch_accepted', 'chat_media_refused']);
   });
 });
 

@@ -280,7 +280,7 @@ describe('the size of an image', () => {
     });
     for (const [length, bytes] of [
       [33, whole.png], // The end of its IHDR chunk.
-      [20, whole.jpeg], // Its first scan.
+      [21, whole.jpeg], // Where its first scan starts.
     ] as const)
       for (let cut = 0; cut < length; cut++) expect(imageHeader(bytes.subarray(0, cut))).toBeNull();
     for (const bytes of [
@@ -318,6 +318,11 @@ describe('the size of an image', () => {
       [[0xff, 0xd0], frame(7)],
       [[0xff, 0x01], frame(7)],
       [frame(7), [0xff, 0xd9]],
+      ...[0, 1, 2, 6, 7, 9, 65535].map((length) => [
+        frame(7),
+        [0xff, 0xda, length >> 8, length & 255, 1, 1, 0, 0, 63, 0],
+      ]),
+      [frame(7), [0xff, 0xda, 0, 6, 0, 0, 63, 0]],
     ])
       expect(of(...parts)).toBeNull();
   });
@@ -377,6 +382,28 @@ describe('reading one image back', () => {
     }
     renameSync(kept, file);
     expect(media.isCurrent()).toBe(true);
+    expect(await bytesOf(media, ref)).toMatchObject({ mediaType: 'image/png' });
+  });
+
+  test('a line of the same length in the same place, with another image or hidden, is gone', async () => {
+    const history = new History();
+    const step = history.step([pngOf(png(8, 8, 400))]);
+    const { media } = await load(history.text);
+    const { ref } = only(media);
+    const [result] = (step['message'] as { content: [{ content: unknown }] }).content;
+    const { content } = result;
+    const texts = [history.text.replaceAll('"isSidechain":false', '"isSidechain":true ')];
+    result.content = [imageBlock(pngOf(png(8, 8, 400)))];
+    texts.push(history.text);
+    result.content = content;
+    for (const text of texts) {
+      expect(text).not.toBe(history.text);
+      expect(text.length).toBe(history.text.length);
+      writeFileSync(file, text);
+      expect(media.isCurrent()).toBe(true);
+      expect(await media.read(ref)).toBe('gone');
+    }
+    writeFileSync(file, history.text);
     expect(await bytesOf(media, ref)).toMatchObject({ mediaType: 'image/png' });
   });
 

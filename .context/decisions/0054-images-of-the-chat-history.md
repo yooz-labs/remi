@@ -74,7 +74,8 @@ The last chunk ends the transfer: nothing was put on a disk, so there is nothing
 
 It is 20 bytes: the id of the entry and the position of the image in it.
 There is no room for a path, and no path is made from it.
-It is looked up only in the file that a history load of the same session would read at that moment, and the line is parsed and compared again before its bytes are used.
+It is looked up only in the file that a history load of the same session would read at that moment, and only the very line that was indexed gives its image: the index keeps a digest of it, and any difference is `gone`.
+The digest is a 64-bit xxHash3 with a seed of the process. It takes 3 ms for a history of 50 MB, which is 8 percent of the time to read one, where SHA-256 takes 30 ms.
 That question is asked again after everything that waits: when the image is read, at the acceptance, at each chunk and for each live announcement.
 So a session that becomes hidden, or whose history is replaced, ends its transfers with `gone`.
 The file must be the regular file that the images were found in: a link, a pipe or a copy under the same name is `gone`.
@@ -99,6 +100,7 @@ Device grant, attachment, runtime and binding, and on the relay the enrollment, 
 A grant that was taken and given again is another grant.
 A lock that another process holds for a moment, or a store that cannot be read, is `busy`, never `unavailable`, and it never hides the capability (#1999, [ADR 0055](0055-grant-authority-checks.md)).
 On the relay a store that stays unreadable for two seconds ends the channel.
+A direct connection closes at an unreadable store with its next message, whatever that is; this rule is older than the images and stays as it is.
 A caller that has lost the session, or whose service has ended, hears `unavailable` on its own connection.
 An announcement is as open as the text of the same history, which takes no lock.
 
@@ -110,15 +112,19 @@ While a history is read for its text, `TranscriptMedia` keeps the place of each 
 `begin` reads that one line back, at most 16 MiB, takes only strict base64 with its padding, checks the first bytes against the named type, and applies the limits of image staging: 10 MiB, 8,192 pixels a side and 32 million pixels.
 A PNG needs its whole IHDR chunk, and a JPEG needs segment lengths that can be and one frame header before its first scan.
 The daemon decodes no pixel. The client does, so an interlaced PNG is served although staging refuses it, and an image with a good header and no pixels is an error of the client.
-Reading, parsing and hashing an image of 10 MiB takes the main thread 18 ms of processor time (median of 20, at most 24 ms, Bun 1.4.2 and 1.5.0, an Apple silicon Mac on 2026-12-24), so it has no thread of its own.
+Reading, parsing and hashing an image of 10 MiB takes the main thread 21 to 23 ms of processor time (medians of 20, at most 32 ms, Bun 1.5.0 and 1.4.2, an Apple silicon Mac on 2026-12-24), so it has no thread of its own.
 
 The bytes are held in memory, and only there: at most two transfers for a device, eight and 64 MiB for the process, 30 seconds without a read and five minutes in all.
 One image is read at a time.
+A begin that still waits is answered as soon as its session, its connection or the service ends, however long the file takes. It keeps its place until its read is over, so that at most eight wait.
 
 ### 7. An answer never waits for an image
 
 On the relay the hub keeps one lane for the images of a channel (`media/relay-lane.ts`), on the pattern of the terminal lane.
 A frame gets its counter only while nothing else is queued, arrives, runs or is on its way out.
+The right to an image is decided then: a chunk with a counter still leaves when the conversation changes a moment later, because a numbered frame cannot be taken back without ending the channel.
+A refusal is small and holds nothing of an image. It takes the ordinary queue at once, also while the message that caused a `busy` still waits.
+At most 64 refusals wait while half of that queue is full, and more are dropped with a log line. A client with at most eight open requests never gets there.
 A channel has one transfer at a time over all its sessions, and one chunk waits at most, because the device asks for each.
 While a message to the same session waits for its child or its authority, a request for an image is `busy`: it neither overtakes that message nor waits behind it.
 Only a message that names the session and the transfer changes it, from the socket that the transfer began on.

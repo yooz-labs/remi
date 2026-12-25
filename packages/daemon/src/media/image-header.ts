@@ -29,11 +29,14 @@ export function imageHeader(bytes: Uint8Array): ImageHeader | null {
       at += 1; // A fill byte.
       continue;
     }
-    if (marker === 0xda) return frame;
     // The markers below 0xc0, and 0xd0 to 0xd9, have no segment, and none of them belongs here.
     if (marker < 0xc0 || (marker >= 0xd0 && marker <= 0xd9)) return null;
     const length = view.getUint16(at + 2);
     if (length < 2) return null;
+    if (marker === 0xda) {
+      const components = bytes[at + 4] ?? 0;
+      return components > 0 && length === 6 + 2 * components ? frame : null;
+    }
     if (marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
       // A second frame could have another size than the one that was checked.
       if (frame || at + 10 > bytes.length) return null;

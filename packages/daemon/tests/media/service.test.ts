@@ -17,6 +17,7 @@ import {
   encodeRelayChatAuthority,
 } from '../../src/auth/relay-chat-authority.ts';
 import type { HarnessMedia } from '../../src/harness/types.ts';
+import type { ChatMediaService } from '../../src/media/service.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import {
@@ -762,6 +763,33 @@ describe('what is held in memory', () => {
   );
 
   test(
+    'a cancelled begin keeps its place until its read has ended, so eight wait at most',
+    async () => {
+      const it = await connected([big()]);
+      const clients = await devices(it, 4);
+      const held = holdReads(it.child);
+      const envelope = { timestamp: '2026-12-24T12:00:00.000Z', sessionId: it.child.sessionId };
+      const all = [...clients, ...clients];
+      for (const client of all) {
+        const [id, before] = [crypto.randomUUID() as string, openTransfers(it.child)];
+        const begin = { type: 'chat_media_fetch_begin', id, ...envelope, ref: it.ref };
+        await client.raw(JSON.stringify({ ...begin, binding: it.child.binding() }));
+        await client.until(() => openTransfers(it.child) === before + 1, 'the begin');
+        const cancel = { type: 'chat_media_fetch_cancel', id: crypto.randomUUID(), beginId: id };
+        await client.raw(JSON.stringify({ ...cancel, ...envelope }));
+        await client.until(() => openTransfers(it.child) === before, 'the cancel');
+      }
+      expect(await it.client.beginMedia(it.ref)).toEqual(refusal('busy'));
+      held.go();
+      await it.client.acceptedMedia(it.ref);
+      // Only the first one was read, and what the next reader waits for holds no image.
+      expect(held.reads).toBe(2);
+      expect(await Reflect.get(it.child.media as object, 'reading')).toBeUndefined();
+    },
+    TIMEOUT,
+  );
+
+  test(
     'the total does not grow with the reads',
     async () => {
       const { client, ref } = await connected([pngOf(png(100, 100, 600_000))]);
@@ -868,31 +896,59 @@ describe('authority that ends between two chunks', () => {
     TIMEOUT,
   );
 
+  for (const [what, end] of Object.entries({
+    'the attachment ends': async (client: ComposerClient, child: ComposerChild) => {
+      await client.send(createDetachSession(child.sessionId));
+    },
+    'the session ends': (_client: ComposerClient, child: ComposerChild) =>
+      child.media?.forgetSession(child.sessionId),
+    'the service closes': (_client: ComposerClient, child: ComposerChild) => child.media?.close(),
+  }))
+    test(
+      `${what}: who waits for an image hears it at once, although the read never returns`,
+      async () => {
+        const { client, child, items } = await connected([big(), big()]);
+        const held = holdReads(child);
+        const begun = items.map(({ ref }) => client.beginMedia(ref));
+        await client.until(() => held.reads === 1 && openTransfers(child) === 2, 'both');
+        await end(client, child);
+        expect(await Promise.all(begun)).toEqual([refusal('unavailable'), refusal('unavailable')]);
+        expect(held.reads).toBe(1);
+      },
+      TIMEOUT,
+    );
+
   test(
-    'who waits for the acceptance hears that the session or the service has ended',
+    'a connection that is lost during such a read leaves nothing that waits',
     async () => {
       const { client, child, ref } = await connected([big()]);
-      let held = holdReads(child);
-      let begun = client.beginMedia(ref);
+      const held = holdReads(child);
+      const service = child.media as ChatMediaService;
+      const handled: Array<Promise<void>> = [];
+      const handle = service.handle.bind(service);
+      service.handle = (...args) => {
+        const done = handle(...args);
+        handled.push(done);
+        return done;
+      };
+      void client.beginMedia(ref).catch(() => {});
       await client.until(() => held.reads === 1, 'the read');
-      await client.send(createDetachSession(child.sessionId));
-      await client.until(() => {
-        const [connection] = child.adapter.directConnections();
-        return !child.launched.registry.getAttachmentToken(connection?.id ?? '');
-      }, 'the detach');
-      held.go();
-      expect(await begun).toEqual(refusal('unavailable'));
+      client.close();
+      await Promise.all(handled);
+      expect(handled).toHaveLength(1);
+      expect(openTransfers(child)).toBe(0);
+    },
+    TIMEOUT,
+  );
 
-      const [connection] = child.adapter.directConnections();
-      child.launched.registry.attachConnection(child.sessionId, connection?.id ?? '');
-      await client.history();
-      held = holdReads(child);
-      begun = client.beginMedia(ref);
-      await client.until(() => held.reads === 1, 'the read');
+  test(
+    'after the service has closed, every request is unavailable, also a read of a transfer',
+    async () => {
+      const { client, child, ref } = await connected([big()]);
+      const { transferId } = await client.acceptedMedia(ref);
       child.media?.close();
-      held.go();
-      expect(await begun).toEqual(refusal('unavailable'));
-      // Also for whoever asks after that.
+      expect(await client.readMedia(transferId, 0)).toEqual(refusal('unavailable'));
+      expect(await client.beginMedia(ref)).toEqual(refusal('unavailable'));
       expect(await client.ask({ type: 'chat_media_list_request', before: ref })).toEqual(
         refusal('unavailable'),
       );

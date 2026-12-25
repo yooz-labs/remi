@@ -2,6 +2,7 @@
  * The images in one Claude transcript (ADR 0054). It keeps where each one is, and none of its bytes:
  * the entry is parsed anyway while the history is read, and `read` goes back to that one line.
  */
+import { randomBytes } from 'node:crypto';
 import { constants, type BigIntStats, lstatSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import {
@@ -105,6 +106,12 @@ function sizeOf(image: Image, only: boolean, entry: Entry) {
   return only ? known(displayWidth, displayHeight) : null;
 }
 
+/** What the clients may see of an entry. The index and the reading of one image both ask this. */
+const shownImagesOf = (entry: Entry): Image[] => {
+  const images = imagesOf(entry);
+  return images.length > 0 && isHidden(entry) ? [] : images;
+};
+
 /** Base64 with its padding, and nothing beside it. `decoded` is what the lenient decoder gave. */
 function isStrict(data: string, decoded: Uint8Array, byteLength: number): boolean {
   // The decoder skips what it does not know, which costs a byte, and it takes the URL alphabet.
@@ -116,6 +123,14 @@ function isStrict(data: string, decoded: Uint8Array, byteLength: number): boolea
   );
 }
 
+const SEED = randomBytes(8).readBigUInt64LE();
+/**
+ * What a line held. It runs over every image of a history while that loads, where SHA-256 would
+ * nearly double the time. The seed is this process's own, so nobody can prepare a line that has the
+ * digest of another one.
+ */
+const digestOf = (line: Uint8Array): bigint => Bun.hash.xxHash3(line, SEED);
+
 const isSameFile = (one: BigIntStats | null, other: BigIntStats | null): boolean =>
   one?.isFile() === true &&
   other?.isFile() === true &&
@@ -126,7 +141,12 @@ export class TranscriptMedia implements HarnessMedia {
   readonly items: ChatMediaItem[] = [];
   private readonly lines = new Map<
     string,
-    { readonly line: TranscriptLine; readonly at: number }
+    {
+      readonly start: number;
+      readonly bytes: number;
+      readonly digest: bigint;
+      readonly at: number;
+    }
   >();
   private lastShown: string | undefined;
   private lastTime = new Date(0).toISOString();
@@ -145,8 +165,8 @@ export class TranscriptMedia implements HarnessMedia {
     const time = new Date(typeof entry.timestamp === 'string' ? entry.timestamp : Number.NaN);
     const year = time.getUTCFullYear();
     if (year >= 0 && year < 10000) this.lastTime = time.toISOString();
-    const images = imagesOf(entry);
-    if (images.length === 0 || isHidden(entry)) return [];
+    const images = shownImagesOf(entry);
+    if (images.length === 0) return [];
     const added = images.map((image): ChatMediaItem => {
       const toolUseId = idOf(image.result?.['tool_use_id']);
       return {
@@ -162,8 +182,10 @@ export class TranscriptMedia implements HarnessMedia {
       };
     });
     if (this.file === undefined) this.file = this.stat();
+    const { start, bytes } = line;
+    const digest = digestOf(line.raw());
     for (const item of added) {
-      this.lines.set(item.ref, { line, at: this.items.length });
+      this.lines.set(item.ref, { start, bytes, digest, at: this.items.length });
       this.items.push(item);
     }
     return added;
@@ -186,15 +208,17 @@ export class TranscriptMedia implements HarnessMedia {
     return this.file === undefined || isSameFile(this.file, this.stat());
   }
 
-  /** The line is checked again: a file that was replaced gives `gone`, and never another image. */
+  /** Only the very line that was indexed gives an image. Any difference is `gone`. */
   async read(ref: string): Promise<HarnessMediaRead> {
     const known = this.lines.get(ref);
     if (!known) return 'gone';
-    if (known.line.bytes > MAX_MEDIA_LINE_BYTES) return 'too_large';
+    if (known.bytes > MAX_MEDIA_LINE_BYTES) return 'too_large';
     let image: Image | undefined;
     try {
-      const entry = JSON.parse(await this.lineText(known.line)) as unknown;
-      image = imagesOf(queuedCommandEntry(entry) ?? (entry as Entry)).find(
+      const line = await this.line(known.start, known.bytes);
+      if (digestOf(line) !== known.digest) return 'gone';
+      const entry = JSON.parse(line.toString('utf8')) as unknown;
+      image = shownImagesOf(queuedCommandEntry(entry) ?? (entry as Entry)).find(
         (each) => each.ref === ref,
       );
     } catch {
@@ -207,7 +231,7 @@ export class TranscriptMedia implements HarnessMedia {
     return { bytes, mediaType: image.mediaType };
   }
 
-  private async lineText({ start, bytes }: TranscriptLine): Promise<string> {
+  private async line(start: number, bytes: number): Promise<Buffer> {
     // Another file may have the name by now: a link, or a pipe that would never open.
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
     const file = await open(this.filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -221,7 +245,7 @@ export class TranscriptMedia implements HarnessMedia {
         if (bytesRead === 0) break;
         filled += bytesRead;
       }
-      return buffer.toString('utf8', 0, filled);
+      return buffer.subarray(0, filled);
     } finally {
       await file.close();
     }

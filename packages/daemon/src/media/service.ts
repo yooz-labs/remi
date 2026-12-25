@@ -89,6 +89,8 @@ interface Transfer {
   sent: number;
   /** What a request that still waits is told when the transfer has ended. Null: nothing. */
   ended: 'expired' | 'unavailable' | null;
+  /** Lets a begin that still waits for its image go on at once. */
+  readonly settle: () => void;
 }
 
 /** The newest reading of a session's history, and what its live watcher has read. */
@@ -112,8 +114,10 @@ const envelope = (sessionId: string) => ({
 export class ChatMediaService {
   private readonly histories = new Map<UUID, Histories>();
   private readonly transfers = new Set<Transfer>();
-  /** One image is read and decoded at a time. At most {@link PROCESS_TRANSFERS} wait here. */
-  private reading: Promise<unknown> = Promise.resolve();
+  /** One image is read and decoded at a time. */
+  private reading: Promise<void> = Promise.resolve();
+  /** Whose image is read, or waits for that. Each keeps its place until then, also when it ended. */
+  private readonly readers = new Set<Transfer>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
 
@@ -445,7 +449,7 @@ export class ChatMediaService {
     const { byteLength } = found.item;
     if (byteLength > CHAT_MEDIA_LIMITS.imageBytes) return 'too_large';
 
-    const open = [...this.transfers];
+    const open = [...new Set([...this.transfers, ...this.readers])];
     const held = open.reduce((sum, each) => sum + each.byteLength, 0);
     if (
       open.length >= PROCESS_TRANSFERS ||
@@ -460,6 +464,7 @@ export class ChatMediaService {
       return 'busy';
 
     const until = performance.now() + TOTAL_MS;
+    const over = Promise.withResolvers<void>();
     const transfer: Transfer = {
       beginId: request.id,
       owner,
@@ -472,19 +477,26 @@ export class ChatMediaService {
       sequence: 0,
       sent: 0,
       ended: null,
+      settle: over.resolve,
     };
     this.transfers.add(transfer);
+    this.readers.add(transfer);
     this.timer ??= setInterval(() => this.maintain(), 1000).unref();
     const { sessionId } = owner.session;
-    const read = this.reading.then(async (): Promise<HarnessMediaRead | 'busy'> => {
-      if (!this.transfers.has(transfer)) return 'gone';
-      const reads = this.reads(sessionId, found.media);
-      return reads === true ? found.media.read(request.ref) : reads;
-    });
-    this.reading = read.catch(() => {});
-    const image = await read.catch(() => 'unavailable' as const);
+    const read = this.reading
+      .then(async (): Promise<HarnessMediaRead | 'busy'> => {
+        if (!this.transfers.has(transfer)) return 'gone';
+        const reads = this.reads(sessionId, found.media);
+        return reads === true ? found.media.read(request.ref) : reads;
+      })
+      .catch(() => 'unavailable' as const)
+      .finally(() => this.readers.delete(transfer));
+    // The next reader waits for the end of this one, and holds nothing of its image.
+    this.reading = read.then(() => {});
+    // The end of the transfer comes first, however long the file takes.
+    const image = await Promise.race([read, over.promise]);
     // After a cancel nobody waits for an answer. Whoever lost the session or the service does.
-    if (!this.transfers.has(transfer)) return transfer.ended;
+    if (!image || !this.transfers.has(transfer)) return transfer.ended;
     const refusal = isCode(image) ? image : this.accept(transfer, request, image.bytes, image);
     if (refusal) this.end(transfer, null);
     return refusal;
@@ -536,7 +548,7 @@ export class ChatMediaService {
         owner.session.sessionId === request.sessionId,
     );
     if (transfer && isOver(transfer)) this.end(transfer, null);
-    if (!transfer?.bytes) return 'expired';
+    if (!transfer?.bytes) return this.closed ? 'unavailable' : 'expired';
     const { bytes, sequence, sent } = transfer;
     if (request.seq !== sequence) {
       this.end(transfer, null);
@@ -576,6 +588,7 @@ export class ChatMediaService {
     if (!this.transfers.delete(transfer)) return;
     transfer.ended = ended;
     transfer.bytes = null;
+    transfer.settle();
     if (outcome) this.host.log(`[Media] ${outcome}: ${transfer.sent} bytes`);
     if (this.transfers.size > 0) return;
     clearInterval(this.timer);

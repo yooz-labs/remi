@@ -362,6 +362,7 @@ export class TranscriptWatcher {
           this.processEntry(queuedCommandEntry(raw) ?? (raw as TranscriptEntry), liveAppend, {
             start: lineStart,
             bytes: lineBytes,
+            raw: () => buffer.subarray(start, end),
           });
         } catch {
           this.events.onError?.(

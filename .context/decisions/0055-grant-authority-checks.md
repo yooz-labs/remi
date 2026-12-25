@@ -44,6 +44,7 @@ A refused message that the child counts also ends the channel, because the child
 Answer and list receipts settle at their own deadlines, and the child writer drops requests whose original receipt has settled.
 A confirmed revocation ends the channel immediately.
 An affirmative result is valid only for the synchronous step that uses it.
+The emitter looks and calls `ws.send` in one such step: a revocation that was committed before the look stops the frame, and one at the same moment has no order with it.
 
 Effects continue to acquire the grant lock and compare the original authority before invoking the effect.
 Where order permits, wait asynchronously for at most one second and report a retryable refusal on timeout.

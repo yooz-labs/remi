@@ -14,6 +14,11 @@ export interface RelayLaneChannel {
     original: string,
     current?: () => boolean,
   ) => Promise<void> | undefined;
+  /**
+   * Puts a refusal of the images into the ordinary queue: it waits for nothing that runs. False
+   * when that queue is full.
+   */
+  readonly refuse: (original: string) => boolean;
   /** Gives a request about an image to its session. */
   readonly forwardMedia: MediaForward;
   /** Whether a part of the session's last history load did not reach the device. */
@@ -28,6 +33,7 @@ export interface RelayLaneChannel {
 export function createRelayLanes({
   idle,
   enqueue,
+  refuse,
   forwardMedia,
   loadFailed,
   log,
@@ -59,6 +65,7 @@ export function createRelayLanes({
     log,
     forwardMedia,
     loadFailed,
+    refuse,
   );
   return { terminal, media };
 }

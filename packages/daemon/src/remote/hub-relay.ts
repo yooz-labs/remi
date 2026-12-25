@@ -967,6 +967,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         lane === 'media'
           ? this.enqueueLane(peer, original, lane, childCurrent)
           : this.enqueueTerminal(peer, original, childCurrent),
+      refuse: (original) => {
+        // As `sendRaw`: the emitter asks again, and on a channel that ends nobody waits for it.
+        if (!peer.mediaAdvertised || peer.scope !== 'full' || !this.canQueue(peer)) return true;
+        // Half of the queue stays for everything else, however many requests are refused.
+        if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS / 2) return false;
+        void this.enqueue(peer, new TextEncoder().encode(original));
+        return true;
+      },
       forwardMedia: (sessionId, original) =>
         peer.proxy?.sendMedia(sessionId, original) ?? 'unavailable',
       loadFailed: (sessionId) => peer.historyOverflow || peer.historyFailed.has(sessionId),

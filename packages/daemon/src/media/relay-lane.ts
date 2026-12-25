@@ -22,7 +22,10 @@ const REQUEST_LIMIT = 8;
 const FRAME_LIMIT = 32;
 /** What a list can bring: 64 items of at most 1.6 KiB, in frames of 32 KiB. */
 const LIST_FRAMES = 4;
-/** Refusals are small, and may wait beyond the limit of the frames. */
+/**
+ * How many refusals wait while the queue of the channel is full. Over that they are dropped with a
+ * log line. A client that keeps to {@link REQUEST_LIMIT} open requests never gets there.
+ */
 const REFUSAL_LIMIT = 64;
 const ANSWER_MS = 15_000;
 /** As in the session: a transfer without progress is over. */
@@ -79,6 +82,8 @@ export class RelayMediaLane {
   /** A begin or a read that waits here belongs to `transfer`, and so does such a frame. */
   private readonly pending = new Map<string, Pending>();
   private readonly frames: Frame[] = [];
+  /** In their order. They wait only for a place in the ordinary queue. */
+  private readonly refusals: string[] = [];
   private transfer: Transfer | undefined;
   private proof: Proof | undefined;
   /** Requests that were refused here. What still comes for them is dropped. */
@@ -95,6 +100,8 @@ export class RelayMediaLane {
     private readonly forward: MediaForward,
     /** Whether a part of the session's last history load did not reach the device. */
     private readonly loadFailed: (sessionId: string) => boolean,
+    /** Puts a small frame into the ordinary queue. False: it is full, try again. */
+    private readonly sendSoon: (original: string) => boolean,
   ) {}
 
   /** Something waits for an idle channel, and for nothing else. */
@@ -191,6 +198,19 @@ export class RelayMediaLane {
     const pending = this.pending.get(message.requestId);
     const operation = pending?.correlation.operation;
     if (
+      !pending &&
+      message.type === 'chat_media_refused' &&
+      message.operation === 'chat_media_list_request'
+    ) {
+      // Nobody asked here, so it is about a history load: its batch has no images, or no end.
+      const { requestId, sessionId, operation, code } = message;
+      if (!this.refused.delete(requestId)) {
+        this.dropBatch({ requestId, sessionId, operation }, code);
+        this.refused.delete(requestId); // Nothing more comes for it.
+      }
+      return;
+    }
+    if (
       !pending ||
       pending.socket !== socket ||
       pending.correlation.sessionId !== message.sessionId ||
@@ -210,7 +230,7 @@ export class RelayMediaLane {
         (operation === 'chat_media_fetch_read' && message.code !== 'busy')
       )
         this.transfer = undefined;
-      this.push({ original });
+      this.refuse(answers, message.code);
       return;
     }
     this.pending.delete(message.requestId);
@@ -269,20 +289,30 @@ export class RelayMediaLane {
     this.push({ original, current, answers, paced: true });
   }
 
+  /** A refusal is small and holds nothing of an image, so it does not wait for an idle channel. */
   refuse(correlation: ChatMediaCorrelation, code: ChatMediaRefusalCode): void {
-    if (this.frames.length >= FRAME_LIMIT + REFUSAL_LIMIT) {
-      this.log('Relay media dropped: busy');
+    if (this.refusals.length >= REFUSAL_LIMIT) {
+      this.log('Relay media refusal dropped: busy');
       return;
     }
-    this.push({
-      original: encodeChatMediaFrame({
+    this.refusals.push(
+      encodeChatMediaFrame({
         type: 'chat_media_refused',
         id: generateId(),
         timestamp: now(),
         ...correlation,
         code,
       }),
-    });
+    );
+    this.tick();
+    this.sendRefusals();
+  }
+
+  private sendRefusals(): void {
+    for (let next = this.refusals[0]; next !== undefined; next = this.refusals[0]) {
+      if (!this.sendSoon(next)) return;
+      this.refusals.shift();
+    }
   }
 
   /** The device answered a ping. False: it was none of these. */
@@ -306,6 +336,7 @@ export class RelayMediaLane {
     this.pending.clear();
     this.refused.clear();
     this.frames.length = 0;
+    this.refusals.length = 0;
     clearInterval(this.timer);
     this.timer = undefined;
   }
@@ -415,8 +446,10 @@ export class RelayMediaLane {
     this.timer ??= setInterval(() => {
       this.expire();
       this.handCancel();
+      this.sendRefusals();
       this.advance();
-      if (this.transfer || this.pending.size > 0 || this.frames.length > 0) return;
+      if (this.transfer || this.pending.size > 0) return;
+      if (this.frames.length > 0 || this.refusals.length > 0) return;
       if (this.proof?.sent === false) return;
       clearInterval(this.timer);
       this.timer = undefined;

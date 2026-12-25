@@ -127,6 +127,8 @@ export type TranscriptEntry = UserEntry | AssistantEntry | SummaryEntry | FileHi
 export interface TranscriptLine {
   readonly start: number;
   readonly bytes: number;
+  /** Its bytes as they were read. Only while the entry is handled: they hold the whole read. */
+  readonly raw: () => Uint8Array;
 }
 
 /** Events emitted by the transcript watcher */

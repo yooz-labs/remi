@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -372,6 +373,33 @@ test(
     });
     expect(client.media).toHaveLength(1);
     expect(channel.texts.join()).not.toContain('transcript_load_complete');
+  },
+  TIMEOUT,
+);
+
+test(
+  'a load whose history is replaced before its images are announced ends with a refusal',
+  async () => {
+    const { channel, child, client } = await connected(withImage());
+    const service = child.media;
+    const file = child.transcript?.file;
+    if (!service || !file) throw new Error('No images are served');
+    const loaded = service.loaded.bind(service);
+    service.loaded = (...args) => {
+      writeFileSync(`${file}.new`, readFileSync(file));
+      renameSync(`${file}.new`, file);
+      loaded(...args);
+    };
+    const id = crypto.randomUUID();
+    await client.send({
+      type: 'transcript_load_request',
+      id,
+      timestamp: now(),
+      sessionId: child.sessionId,
+    });
+    const refused = () => client.media.find((each) => 'requestId' in each && each.requestId === id);
+    expect(await client.until(refused, 'the end of the batch')).toEqual(refusal('gone'));
+    expect(channel.texts.join()).toContain('transcript_load_complete');
   },
   TIMEOUT,
 );
@@ -749,12 +777,11 @@ describe('a permission that cannot be read for a moment', () => {
       const request = client.request('waits');
       const composed = child.requests.composer;
       void client.send(request);
-      const early = list();
-      // Its answer is here at once. It leaves behind the message, as everything of this lane does.
-      await client.until(() => peerOf(running).media.waiting, 'the answer in the lane');
+      // The answer is here while the message still waits.
+      expect(await list()).toEqual(refusal('busy'));
       expect(child.requests.composer).toBe(composed);
+      expect(client.results(request)).toEqual([]);
       resolve();
-      expect(await early).toEqual(refusal('busy'));
       expect(await client.result(request, 0)).toMatchObject({ outcome: 'accepted' });
       expect(await client.retry(list)).toMatchObject({ type: 'chat_media_items' });
       await child.launched.took(request.content);
