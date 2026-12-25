@@ -253,8 +253,8 @@ export class WebSocketAdapter implements ConnectionAdapter {
     return this.server.sendTo(connectionId, message);
   }
 
-  broadcast(message: ProtocolMessage): void {
-    this.server?.broadcast(message);
+  broadcast(message: ProtocolMessage, clientCapability?: string): void {
+    this.server?.broadcast(message, clientCapability);
   }
 
   hasConnection(connectionId: UUID): boolean {

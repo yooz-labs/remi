@@ -53,6 +53,8 @@ import type {
   NotificationHostRequest,
   ProfileGuideRequestMessage,
   PushPreferences,
+  SessionChoiceSelection,
+  SessionChoicesRequestMessage,
   SubagentControlAction,
   UUID,
 } from '@remi/shared';
@@ -63,7 +65,7 @@ import type { TerminalIngress } from '../terminal/ingress.ts';
  * What a create request asks of a harness (#1179), as it arrived: untrusted JSON, so `unknown`.
  * The handler checks both fields (`isHarnessId`, the harness's remote allowlist) before it spawns.
  */
-export interface CreateSessionExtra {
+export interface CreateSessionExtra extends SessionChoiceSelection {
   readonly profile?: unknown;
   readonly harness?: unknown;
   readonly args?: unknown;
@@ -77,12 +79,17 @@ export interface CreateSessionExtra {
  * (direct and HubRelay virtual `Connection`), so they cannot drift on which fields they forward.
  */
 export function createSessionExtra(
-  message: Pick<CreateSessionRequestMessage, 'harness' | 'args' | 'workspace' | 'profile'>,
+  message: Pick<
+    CreateSessionRequestMessage,
+    'harness' | 'args' | 'workspace' | 'profile' | 'model' | 'effort'
+  >,
 ): CreateSessionExtra | undefined {
   if (
     message.harness === undefined &&
     message.args === undefined &&
-    message.profile === undefined
+    message.profile === undefined &&
+    message.model === undefined &&
+    message.effort === undefined
   ) {
     return message.workspace === undefined ? undefined : { workspace: message.workspace };
   }
@@ -91,6 +98,8 @@ export function createSessionExtra(
     args: message.args,
     ...(message.workspace !== undefined && { workspace: message.workspace }),
     ...(message.profile !== undefined && { profile: message.profile }),
+    ...(message.model !== undefined && { model: message.model }),
+    ...(message.effort !== undefined && { effort: message.effort }),
   };
 }
 
@@ -100,6 +109,11 @@ export function createSessionExtra(
  * args added later to carry structured AskUserQuestion answers and
  * message-id echoing without breaking existing positional callers.
  */
+export interface SessionChoiceAuthority {
+  wait(): boolean | Promise<boolean>;
+  current(): boolean;
+}
+
 export interface ClientMessageEventArgs {
   onTerminalView: [ingress: TerminalIngress];
   /** ADR 0054: a strictly decoded request, or what its refusal needs; authority stays on the host. */
@@ -153,6 +167,7 @@ export interface ClientMessageEventArgs {
   /** The repositories of the machine's recent sessions (#1236 phase C). */
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
+  onSessionChoicesRequest: [request: SessionChoicesRequestMessage, allowed: SessionChoiceAuthority];
   onProfileStatusRequest: [requestId: UUID];
   onProfileCheckRequest: [requestId: UUID, profileId: string];
   onProfileSettingsRequest: [requestId: UUID, profileId: string];
@@ -171,6 +186,7 @@ export interface ClientMessageEventArgs {
     directory: string | undefined,
     requestId: UUID,
     extra?: CreateSessionExtra,
+    allowed?: SessionChoiceAuthority,
   ];
 
   /** Terminal resize from attached CLI client. */
@@ -230,6 +246,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onSessionListRequest',
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
+  'onSessionChoicesRequest',
   'onProfileStatusRequest',
   'onProfileCheckRequest',
   'onProfileSettingsRequest',
@@ -304,6 +321,8 @@ export type ClientMessageEvents = {
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
             | 'onChatMedia'
+            | 'onSessionChoicesRequest'
+            | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
 };
@@ -337,6 +356,8 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
             | 'onChatMedia'
+            | 'onSessionChoicesRequest'
+            | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
 };

@@ -68,6 +68,7 @@ const GOLDEN_KEYS = [
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
   'onProfileStatusRequest',
+  'onSessionChoicesRequest',
   'onProfileCheckRequest',
   'onProfileSettingsRequest',
   'onProfileGuideRequest',
@@ -150,9 +151,9 @@ test('the chat media semantic event crosses the actual generic pick/bind forward
 });
 
 describe('CLIENT_MESSAGE_EVENT_KEYS', () => {
-  test('has exactly 35 entries with no duplicates', () => {
-    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(35);
-    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(35);
+  test('has exactly 36 entries with no duplicates', () => {
+    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(36);
+    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(36);
   });
 
   test('is exactly the golden key set, no more, no fewer', () => {

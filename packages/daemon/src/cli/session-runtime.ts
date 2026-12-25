@@ -1,6 +1,8 @@
 import {
   type ProtocolMessage,
+  SESSION_CONTROLS_CAPABILITY,
   type SessionChatMode,
+  type SessionControls,
   type UUID,
   createQuestionSnapshot,
   errorToString,
@@ -9,6 +11,7 @@ import type { ProfileLimitWait } from '@remi/shared';
 import type { MachineDescriptor } from '@remi/shared';
 import type { ResolvedBy } from '@remi/shared';
 import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
+import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
 import { SubagentViewRegistry } from '../api/subagent-view-registry.ts';
 import type { RemiConfig } from '../config/config.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
@@ -51,6 +54,7 @@ import type { CurrentOwnedSession } from './current-session.ts';
 import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import {
+  broadcastSessionList,
   broadcastWorkspaceChange,
   pushCodexBindingCommit,
   sessionChatMode,
@@ -291,6 +295,24 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     machine: machineDescriptor,
     broadcast: (message: ProtocolMessage) => deps.registry.broadcast(message),
   });
+  function publishSessionControls(id: UUID, controls: SessionControls | undefined): void {
+    const session = sessionRegistry.getSession(id);
+    if (!session || JSON.stringify(session.controls) === JSON.stringify(controls)) return;
+    session.controls = controls;
+    try {
+      const adapter = deps.registry.getAdapter('websocket');
+      if (!(adapter instanceof WebSocketAdapter)) return;
+      remotePolicy.run(() =>
+        broadcastSessionList({
+          ...sessionListBroadcastDeps(),
+          // Old peers must not receive an extra list just because a model changed.
+          broadcast: (message) => adapter.broadcast(message, SESSION_CONTROLS_CAPABILITY),
+        }),
+      );
+    } catch (error) {
+      logError(`[SessionControls] Could not publish configured controls: ${errorToString(error)}`);
+    }
+  }
   const bindingStore = new SessionBindingStore(
     sessionStore,
     transcriptIndex,
@@ -353,6 +375,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,
                               chatMode: sessionChatModeFor,
+                              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
                               terminalUnavailable: (sid) =>
@@ -584,5 +607,6 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     },
     transcriptIndex,
     pendingCodexBindingPush,
+    publishSessionControls,
   };
 }

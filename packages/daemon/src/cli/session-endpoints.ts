@@ -57,6 +57,7 @@ import { currentProfilesStrict } from '../profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from '../profiles/in-process-resume.ts';
 import type { Profile } from '../profiles/profile-config.ts';
 import type { Profiles } from '../profiles/profile-config.ts';
+import { createSessionChoices } from '../profiles/session-choices.ts';
 import { makeResumeOwner, sessionProfileOwner } from '../profiles/session-owner.ts';
 import type { RemotePolicyScope } from '../profiles/session-owner.ts';
 import { sessionProfileRef } from '../profiles/session-profile-ref.ts';
@@ -225,6 +226,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     harnesses: () => harnessRegistry.available(),
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    controls: (sid) => deps.sessionRegistry.getSession(sid)?.controls,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
     terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
     subagentBoard: subagentBoardFor,
@@ -602,6 +604,15 @@ export function createSessionManagement(deps: CreateSessionManagementDeps) {
   const recentRepositoryStore = new RecentRepositoryStore();
   const createSessionHandlers_: CreateSessionHandlers = createCreateSessionHandlers({
     harnesses: harnessRegistry,
+    ...(serveMode && {
+      choices: createSessionChoices({
+        profiles: remotePolicy.profiles,
+        sidecar: remotePolicy.sidecar,
+        harnesses: harnessRegistry,
+        live: liveSessionsRegistry,
+        sessions: sessionStore,
+      }),
+    }),
     liveSessionsRegistry,
     spawningPorts,
     basePort: remiConfig.daemon.base_port,
@@ -889,6 +900,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         sessionStore,
         send: sendToConnection,
         log: logError,
+        onCheckChanged: createSessionHandlers_.noteChoiceProfileCheck,
       })
     : undefined;
 
@@ -1157,6 +1169,9 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
       onProfileCheckRequest: inPolicyScope(profileStatusHandlers.onProfileCheckRequest),
       onProfileSettingsRequest: inPolicyScope(profileStatusHandlers.onProfileSettingsRequest),
       onProfileGuideRequest: inPolicyScope(profileStatusHandlers.onProfileGuideRequest),
+    }),
+    ...(createSessionHandlers_.onSessionChoicesRequest && {
+      onSessionChoicesRequest: inPolicyScope(createSessionHandlers_.onSessionChoicesRequest),
     }),
     onCreateSessionRequest: inPolicyScope(createSessionHandlers_.onCreateSessionRequest),
     onResumeSessionRequest: inPolicyScope(resumeSessionHandlers.onResumeSessionRequest),

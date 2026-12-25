@@ -1,0 +1,10 @@
+{
+  "type": "create_session_request",
+  "id": "67843913-5d29-42b7-8473-351e2706e22e",
+  "timestamp": "2026-12-25T06:51:06.536Z",
+  "directory": "/Users/fixture/project",
+  "harness": "codex",
+  "profile": "work",
+  "model": "fixture-model",
+  "effort": "xhigh"
+}

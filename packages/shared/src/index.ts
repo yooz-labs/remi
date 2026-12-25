@@ -125,6 +125,8 @@ export type {
   ProfileStatusEntry,
   ProfileStatusRefusal,
   ProfileStatusRequestMessage,
+  SessionChoicesRequestMessage,
+  SessionChoicesResponseMessage,
   ProfileCheckRequestMessage,
   ProfileStatusResponseMessage,
   ProfileSettingsHarness,
@@ -221,6 +223,9 @@ export {
   createUserInputResult,
   hasUniqueRootType,
   sanitizeClientCapabilities,
+  forSessionControlsClient,
+  createSessionChoicesRequest,
+  createSessionChoicesResponse,
   MAX_CLIENT_CAPABILITIES,
   MAX_CLIENT_CAPABILITY_LENGTH,
   COMPACT_RESULT_OUTCOMES,
@@ -442,6 +447,7 @@ export {
 } from './image-staging-ingress.ts';
 export * from './structured-chat.ts';
 export * from './composer.ts';
+export * from './session-controls.ts';
 // Browser-link vocabulary; service availability is scoped to the current connection.
 export * from './browser-links.ts';
 // Structural file-download vocabulary; host admission and HTTPS/WSS release gates remain required.

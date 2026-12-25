@@ -1,0 +1,19 @@
+{
+  "type": "session_choices_response",
+  "id": "c0dbe61e-ff29-48a2-8e87-8db230863382",
+  "timestamp": "2026-12-25T06:51:06.536Z",
+  "requestId": "fixture-request-id",
+  "profileId": "work",
+  "harness": "codex",
+  "status": "listed",
+  "observedAt": "2026-01-01T00:00:00.000Z",
+  "models": [
+    {
+      "id": "fixture-model",
+      "label": "Fixture model",
+      "efforts": ["low", "xhigh"],
+      "defaultEffort": "low",
+      "isDefault": true
+    }
+  ]
+}

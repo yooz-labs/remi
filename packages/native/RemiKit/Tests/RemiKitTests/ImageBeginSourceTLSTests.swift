@@ -43,8 +43,6 @@ private struct ImageSourceUncheckedBox<Value>: @unchecked Sendable {
 
 private struct PreparedImageInstallation: @unchecked Sendable {
     let parent: URL
-    let service: String
-    let account: String
     let installation: ImageInstallationOwner
     let id: UUID
 }
@@ -775,12 +773,6 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         throw Failure.deadline
     }
 
-    private static func keychainQuery(service: String, account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
-
     private func withPreparedInstallation(payload: Data, begin: ImageUploadBegin, machineKey: Data,
                                           abandonAfter: Bool = false,
                                           _ body: @MainActor (ImageInstallationOwner, UUID) async throws -> Void) async throws {
@@ -790,7 +782,6 @@ private struct PreparedImageInstallation: @unchecked Sendable {
                 let root = parent.appendingPathComponent("images")
                 let service = "live.yooz.remi.tests.image-tls.\(UUID().uuidString)"
                 let account = UUID().uuidString
-                let query = Self.keychainQuery(service: service, account: account)
                 do {
                     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -820,9 +811,8 @@ private struct PreparedImageInstallation: @unchecked Sendable {
                         sessionID: begin.header.sessionId, binding: begin.binding, imageDigest: copy.digest)
                     try installation.journal.finishCopy(id, fingerprint: fingerprint)
                     continuation.resume(returning: PreparedImageInstallation(
-                        parent: parent, service: service, account: account, installation: installation, id: id))
+                        parent: parent, installation: installation, id: id))
                 } catch {
-                    _ = SecItemDelete(query as CFDictionary)
                     try? FileManager.default.removeItem(at: parent)
                     continuation.resume(throwing: error)
                 }
@@ -839,22 +829,19 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         }
 
         let shouldAbandon = abandonAfter && bodyError == nil
-        let cleanup: (status: OSStatus, error: (any Error)?) = await withCheckedContinuation { continuation in
+        let abandonError: (any Error)? = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 var abandonError: (any Error)?
                 if shouldAbandon {
                     do { try prepared.installation.snapshots.abandon(id: prepared.id, confirmed: true) }
                     catch { abandonError = error }
                 }
-                let query = Self.keychainQuery(service: prepared.service, account: prepared.account)
-                let status = SecItemDelete(query as CFDictionary)
                 try? FileManager.default.removeItem(at: prepared.parent)
-                continuation.resume(returning: (status, abandonError))
+                continuation.resume(returning: abandonError)
             }
         }
-        #expect(cleanup.status == errSecSuccess || cleanup.status == errSecItemNotFound)
         if let bodyError { throw bodyError }
-        if let abandonError = cleanup.error { throw abandonError }
+        if let abandonError { throw abandonError }
     }
 }
 #endif

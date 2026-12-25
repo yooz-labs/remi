@@ -31,10 +31,11 @@ extension MachineStore {
     }
 
     func assignSessionRoute(_ endpoint: MachineEndpoint, for key: MachineSessionKey) {
-        if let existing = routeBySession[key], existing != endpoint, terminalWatches[key]?.route?.endpoint == existing {
-            retireTerminalViews { $0 == key }
+        let previous = routeBySession.updateValue(endpoint, forKey: key)
+        if let previous, previous != endpoint {
+            if terminalWatches[key]?.route?.endpoint == previous { retireTerminalViews { $0 == key } }
+            chatMediaRouteChanged(key, previous: previous, current: endpoint)
         }
-        routeBySession[key] = endpoint
     }
 
     private enum RouteResult {

@@ -71,6 +71,7 @@ add a row below.
 | [0053](0053-unified-composer.md) | One composer contract for every harness: `composer_submit_request` / `composer_submit_result` under `unified_composer`, the `composer` field on rows and acks, who may send (signed Direct, relay child, loopback without auth) and what a closed connection does to a queued message, one record per staged image, images over the relay, and the rule that both ends list the capability there; no shipped session queues |
 | [0054](0054-images-of-the-chat-history.md) | The images of a chat history: the `chat_media_*` family and capability, announcements without bytes, a pull of 32 KiB chunks from the session's own history only, who gets them (signed `wss://` or loopback, relay child, local without auth), and one low-priority lane on the relay. Accepted, 2026-12-24 |
 | [0055](0055-grant-authority-checks.md) | Accepted for #1999. Full relay and direct grant looks read atomic snapshots. Notification looks keep the grant lock because an unchanged enrollment can become current again. Effects keep their grant lock. |
+| [0056](0056-session-controls.md) | Model and effort choices per profile, validated at creation and reported by the session under `session_controls`. |
 
 ## By area
 
@@ -80,6 +81,6 @@ another one closed.
 
 - **Permission decisions:** 0030 (current), 0031, 0003; historical, superseded by 0030: 0010, 0015, 0016, 0017, 0018, 0023, 0025, 0026, 0027, 0028, 0029
 - **Questions + notifications:** 0031 (current), 0002, 0004, 0019, 0020, 0021, 0022
-- **Protocol + contracts:** 0035, 0036, 0037, 0038, 0039, 0041, 0043, 0044, 0045, 0047, 0052, 0053, 0054, 0012, 0013, 0014, 0006
+- **Protocol + contracts:** 0035, 0036, 0037, 0038, 0039, 0041, 0043, 0044, 0045, 0047, 0052, 0053, 0054, 0056, 0012, 0013, 0014, 0006
 - **Sessions + transport:** 0001, 0005, 0009, 0024, 0032, 0033, 0034, 0046, 0048, 0049, 0050, 0051, 0052, 0053, 0054
 - **Process:** 0007, 0008, 0011, 0040
