@@ -289,13 +289,15 @@ function mergeWindow(
     const previous = old?.[name];
     if (next && (!previous || next.observedAt > previous.observedAt)) merged[name] = next;
   }
-  // A later reset starts a new period, and an older percentage is about the one before (#1790).
+  // A later reset starts a new period (#1790). A percentage from before it is about the period before,
+  // also when a late read brings it after it was dropped.
+  const { usedPercent, resetsAt } = merged;
   if (
+    usedPercent &&
+    resetsAt &&
     old?.resetsAt &&
-    merged.resetsAt &&
-    merged.resetsAt.value > old.resetsAt.value &&
-    merged.usedPercent &&
-    merged.usedPercent.observedAt < merged.resetsAt.observedAt
+    usedPercent.observedAt < resetsAt.observedAt &&
+    (resetsAt.value > old.resetsAt.value || !old.usedPercent)
   )
     // biome-ignore lint/performance/noDelete: the snapshot has no undefined fields
     delete merged.usedPercent;

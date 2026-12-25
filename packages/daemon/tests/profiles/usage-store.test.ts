@@ -103,6 +103,14 @@ describe('profile usage transactions', () => {
     expect(read()?.usedPercent?.value).toBe(96);
     store.mergeCodexUpdate('work', 0, { primary: { resetsAt: { value: 200, observedAt: 12 } } });
     expect(read()).toEqual({ resetsAt: { value: 200, observedAt: 12 } });
+    // A read that began before the reset ends after it.
+    store.mergeCodexRead('work', 0, 11, 'a'.repeat(64), {
+      primary: {
+        usedPercent: { value: 96, observedAt: 11 },
+        resetsAt: { value: 100, observedAt: 11 },
+      },
+    });
+    expect(read()).toEqual({ resetsAt: { value: 200, observedAt: 12 } });
     store.mergeCodexUpdate('work', 0, {
       primary: {
         usedPercent: { value: 3, observedAt: 13 },
