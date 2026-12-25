@@ -199,7 +199,8 @@ struct SessionScreen: View {
                                 project: session.project,
                                 harness: session.harness,
                                 status: session.status,
-                                profile: session.profileBadge
+                                profile: session.profileBadge,
+                                controls: session.controls
                             )
 
                             subagentHeader
@@ -854,6 +855,8 @@ private struct SessionIdentityHeader: View {
     let status: RemiSessionStatus
     /// The session's profile (#1788); nil when its machine lacks `session_profiles`.
     var profile: RemiSessionProfileBadge?
+    /// Configured model and optional effort reported by the session (ADR 0056).
+    var controls: SessionControls?
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -871,6 +874,8 @@ private struct SessionIdentityHeader: View {
                     RemiSessionProfileHeader(badge: profile)
                         .foregroundStyle(.secondary)
                 }
+                RemiSessionModelHeader(controls: controls)
+                    .foregroundStyle(.secondary)
             }
             .layoutPriority(1)
 

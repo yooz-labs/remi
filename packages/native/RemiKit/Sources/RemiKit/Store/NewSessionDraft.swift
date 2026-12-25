@@ -43,6 +43,7 @@ public final class NewSessionDraft {
             guard oldValue != machineID else { return }
             selectDefaultsForCurrentMachine(replaceRepository: true)
             profileFlowMachineID = nil
+            controlsFlowMachineID = nil
             profileUsageRequestedRoute = nil
             hasSubmittedLegacyCreate = false
             lastObservedRoute = liveAdmittedRoute
@@ -109,6 +110,11 @@ public final class NewSessionDraft {
     /// Keeps the person's chosen profile across a connection drop on the same machine and folder
     /// so reconnect keeps it if still offered, and asks them to pick again if it is gone (C-2).
     var retainedProfileID: String?
+    /// Display label of the profile chosen before disconnect, kept visible while offline.
+    public internal(set) var retainedProfileLabel: String?
+    /// The machine this sheet saw `session_controls` on, so a temporary disconnect keeps the
+    /// calm Model row instead of flipping to the legacy text field.
+    var controlsFlowMachineID: String?
     var profileSignInGuideKey: String?
     var pendingSignInGuideID: String?
     /// The machine this sheet started a profile choice on; its create never falls back to legacy.
@@ -529,12 +535,15 @@ extension NewSessionDraft {
                 return
             }
             let priorProfile = selectedProfileID ?? retainedProfileID
+            let priorLabel = selectedProfile?.label ?? retainedProfileLabel
             let priorDirectory = committedDirectory ?? ticket.directory ?? trimmedRepository
             let downgradedToLegacy: Bool
             if case .incapable = profileSupport { downgradedToLegacy = true } else { downgradedToLegacy = false }
+            if case .incapable = sessionControlsSupport { controlsFlowMachineID = nil }
             resetProfile(clearRetained: downgradedToLegacy)
             if !downgradedToLegacy {
                 retainedProfileID = priorProfile
+                retainedProfileLabel = priorLabel
                 committedDirectory = priorDirectory.isEmpty ? nil : priorDirectory
             }
             if current != nil {
@@ -764,7 +773,10 @@ extension NewSessionDraft {
         committedDirectory = nil
         choicesByKey = [:]
         choiceSelection = .defaultChoice
-        if clearRetained { retainedProfileID = nil }
+        if clearRetained {
+            retainedProfileID = nil
+            retainedProfileLabel = nil
+        }
         profileSignInGuideSteps = []
         profileSignInGuideFailed = false
         profileSignInGuideKey = nil
@@ -838,9 +850,10 @@ extension NewSessionDraft {
     /// True on a hub without `session_controls`, or when the agent returned `not_offered`:
     /// today's "Model (optional)" text field stays as it is.
     public var showsLegacyModelField: Bool {
-        if !supportsSessionControls { return true }
         if currentChoices == .notOffered { return true }
-        return false
+        if supportsSessionControls { return false }
+        if isConnectionLost, controlsFlowMachineID == machineID { return false }
+        return true
     }
 
     public var listedModels: [SessionModelChoice] {
@@ -911,6 +924,16 @@ extension NewSessionDraft {
         return profileReason
     }
 
+    /// True when the machine's last-known status marks `profileID` as signed out for the selected agent.
+    public func isProfileKnownSignedOut(_ profileID: String) -> Bool {
+        guard let store,
+              let entry = store.lastKnownProfileStatus(machineID: machineID)?.profiles.first(where: { $0.id == profileID }),
+              let target = entry.harnesses.first(where: { WireGuards.same($0.harness, harness) }),
+              case .signedOut = target.signIn
+        else { return false }
+        return true
+    }
+
     /// One-line usage brief for `profileID` and the currently selected agent, if known and unexpired.
     public func usageBrief(
         forProfileID profileID: String,
@@ -934,6 +957,7 @@ extension NewSessionDraft {
     /// Sends at most one `session_choices_request` per `(route, harness, profileID)` while the form is open.
     func requestSessionChoicesIfNeeded() {
         guard let key = activeChoicesKey, choicesByKey[key] == nil, let store else { return }
+        controlsFlowMachineID = machineID
         let gate = AccountProfileReplyGate<SessionChoicesOutcome>()
         guard let ticket = store.requestSessionChoices(
             machineID: machineID,

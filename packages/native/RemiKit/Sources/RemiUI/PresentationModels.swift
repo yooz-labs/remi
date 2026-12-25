@@ -192,6 +192,8 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let resumeError: String?
     /// The session's profile as its machine evidences it (#1788); nil hides all profile UI.
     public let profileBadge: RemiSessionProfileBadge?
+    /// Configured model and optional effort reported by the session (ADR 0056); nil shows "Model not reported" in details.
+    public let controls: SessionControls?
     /// Whether the native store can send chat for this session on its current route.
     public let acceptsTypedChat: Bool
     /// The message box of a session reached through the composer contract (ADR 0053). Nil for an older
@@ -211,8 +213,9 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     /// A live session with a text field: the Board's composer keys and focus order.
     public var hasComposer: Bool { isLive && (composer?.showsField ?? acceptsTypedChat) }
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, composer: ComposerPresentation? = nil, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, composerTransportID: UUID? = nil, imageHoldsText: Bool = false, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, controls: SessionControls? = nil, acceptsTypedChat: Bool = true, composer: ComposerPresentation? = nil, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, composerTransportID: UUID? = nil, imageHoldsText: Bool = false, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
         self.profileBadge = profileBadge
+        self.controls = controls
         self.subagent = subagent
         self.subagentAttention = subagentAttention
         self.acceptsTypedChat = acceptsTypedChat

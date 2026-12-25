@@ -897,6 +897,8 @@ private struct MacSessionToolbarHeader: View {
                 RemiSessionProfileHeader(badge: profile)
                     .foregroundStyle(.secondary)
             }
+            RemiSessionModelHeader(controls: session.controls)
+                .foregroundStyle(.secondary)
         }
         .layoutPriority(1)
     }

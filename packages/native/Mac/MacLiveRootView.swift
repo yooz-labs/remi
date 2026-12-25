@@ -1256,6 +1256,7 @@ struct MacLiveRootView: View {
                 )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
+                    controls: store.sessionControls(machineID: machine.id, sessionID: session.sessionId),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,
                     chatMode: session.chatMode,
@@ -2626,13 +2627,9 @@ private struct MacMachineAccessNotice: View {
 
 private struct MacLiveNewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    let machines: [MachineState]
-    let recentRepositories: [String: [RecentRepository]]
     let onCreate: (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
 
     @State private var draft: NewSessionDraft
-    @FocusState private var repositoryFocused: Bool
 
     init(
         machines: [MachineState],
@@ -2642,245 +2639,22 @@ private struct MacLiveNewSessionSheet: View {
         store: MachineStore? = nil,
         onCreate: @escaping (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
     ) {
-        self.machines = machines
-        self.recentRepositories = recentRepositories
         self.onCreate = onCreate
-        let initialDraft = NewSessionDraft(
+        _draft = State(initialValue: NewSessionDraft(
             machines: machines,
             recentRepositoriesByMachine: recentRepositories,
             preferredMachineID: preferredMachineID,
             preferredRepository: preferredRepository,
             store: store
-        )
-        _draft = State(initialValue: initialDraft)
+        ))
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            MacNewSessionHeader()
-                .padding(.horizontal, RemiTheme.Spacing.l)
-                .padding(.top, RemiTheme.Spacing.l)
-                .padding(.bottom, RemiTheme.Spacing.m)
-
-            Form {
-                Section {
-                    if machines.count == 1 {
-                        LabeledContent(
-                            "Machine",
-                            value: draft.selectedMachine?.displayName ?? "Unavailable"
-                        )
-                    } else {
-                        Picker("Machine", selection: $draft.machineID) {
-                            ForEach(machines) { machine in
-                                Text(machine.displayName).tag(machine.id)
-                            }
-                        }
-                    }
-
-                    if !draft.recentRepositories.isEmpty {
-                        Picker("Recent repository", selection: recentRepositorySelection) {
-                            Text("Choose a repository").tag("")
-                            ForEach(draft.recentRepositories) { item in
-                                Text("\(item.name) — \(item.repository)").tag(item.repository)
-                            }
-                        }
-                    }
-
-                    TextField(draft.workspaceCapable ? "Repository" : "Existing directory", text: $draft.repository)
-                        .focused($repositoryFocused)
-                        .onSubmit { draft.commitDestination() }
-                } header: {
-                    Label("Location", systemImage: "desktopcomputer")
-                }
-
-                Section {
-                    if draft.workspaceCapable {
-                        Toggle("Create a new branch and worktree", isOn: $draft.createsWorktree)
-                        if draft.createsWorktree {
-                            TextField("Branch", text: $draft.branch)
-                            TextField("Base branch (optional)", text: $draft.base)
-                        }
-                    } else {
-                        Label("Existing directory", systemImage: "folder")
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Label("Workspace", systemImage: "arrow.triangle.branch")
-                } footer: {
-                    Text(helperText)
-                }
-
-                Section {
-                    Picker("Harness", selection: $draft.harness) {
-                        ForEach(draft.availableHarnesses, id: \.self) { value in
-                            Text(NewSessionDraft.harnessName(value)).tag(value)
-                        }
-                    }
-                    if draft.usesProfiles {
-                        RemiNewSessionProfileRows(draft: draft)
-                    }
-                    TextField("Model (optional)", text: $draft.model)
-                } header: {
-                    Label("Agent", systemImage: "sparkles")
-                }
-            }
-            .formStyle(.grouped)
-            .disabled(draft.isCreatingInProfile)
-            .onChange(of: repositoryFocused) { _, focused in
-                if !focused { draft.commitDestination() }
-            }
-            .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
-            .onChange(of: draft.profileCreated) { _, created in
-                if created { dismiss() }
-            }
-            .onDisappear { draft.closeProfileFlow() }
-            .onChange(of: draft.profileCreateResultRevision) { _, _ in RemiProfileCreateResult.announce(draft) }
-
-            Divider()
-
-            // Beside Create, so a refusal is in view where the person acted.
-            if draft.profileCreateMessage != nil {
-                RemiProfileCreateResult(draft: draft)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, RemiTheme.Spacing.m)
-                    .padding(.top, RemiTheme.Spacing.s)
-            }
-
-            // Cancel and Create stay side by side; the summary gives way (it truncates) before
-            // they do. At accessibility sizes the summary takes its own line above them.
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
-                        launchSummary
-                        actionButtons
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                } else {
-                    HStack(spacing: RemiTheme.Spacing.m) {
-                        launchSummary
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        actionButtons
-                    }
-                }
-            }
-            .padding(RemiTheme.Spacing.m)
-        }
-        .frame(
-            minWidth: 520,
-            idealWidth: dynamicTypeSize.isAccessibilitySize ? 720 : 620,
-            maxWidth: 760,
-            minHeight: dynamicTypeSize.isAccessibilitySize ? 620 : 500,
-            idealHeight: dynamicTypeSize.isAccessibilitySize ? 700 : 560,
-            maxHeight: 760
+        RemiNewSessionSheet(
+            draft: draft,
+            onCreate: onCreate,
+            onDismiss: { dismiss() }
         )
-    }
-
-    private var launchSummary: some View {
-        HStack(spacing: RemiTheme.Spacing.xs) {
-            Image(systemName: draft.canCreate ? "checkmark.circle.fill" : "circle.dashed")
-                .foregroundStyle(draft.canCreate ? RemiTheme.Color.accentText : Color.secondary)
-
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                if draft.canCreate {
-                    Text("Ready to create")
-                        .font(.subheadline.weight(.semibold))
-                } else {
-                    Text("Complete the required fields")
-                        .font(.subheadline.weight(.semibold))
-                }
-                Text(verbatim: summaryText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .truncationMode(.middle)
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var summaryText: String {
-        var parts = [
-            draft.selectedMachine?.displayName ?? String(localized: "Unavailable"),
-            draft.destinationSummary,
-            NewSessionDraft.harnessName(draft.harness),
-        ]
-        if draft.usesProfiles {
-            parts.append(draft.selectedProfile.map { "Profile " + RemiSessionProfileBadge.oneLine($0.label) }
-                ?? "Profile not chosen")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    /// A recent repository is a committed destination: it is looked up at once.
-    private var recentRepositorySelection: Binding<String> {
-        Binding(get: { draft.repository }, set: {
-            draft.repository = $0
-            draft.commitDestination()
-        })
-    }
-
-    private var actionButtons: some View {
-        HStack(spacing: RemiTheme.Spacing.s) {
-            Button("Cancel", role: .cancel) { dismiss() }
-            createButton
-        }
-        .fixedSize()
-    }
-
-    private var createButton: some View {
-        Button(draft.isCreatingInProfile ? "Creating…" : "Create") {
-            // A capable machine's sheet stays open until the matching result; a refusal keeps the draft.
-            if draft.usesProfiles {
-                draft.createInProfile()
-                return
-            }
-            guard let submission = draft.submission else { return }
-            onCreate(
-                submission.endpoint,
-                submission.directory,
-                submission.harness,
-                submission.arguments,
-                submission.workspace
-            )
-            dismiss()
-        }
-        .buttonStyle(.glassProminent)
-        .tint(RemiTheme.Color.accentFill)
-        .disabled(!draft.canCreate)
-        .keyboardShortcut(.defaultAction)
-        .accessibilityHint("Starts the session using the launch summary")
-    }
-
-    private var helperText: LocalizedStringResource {
-        if !draft.workspaceCapable {
-            return "This machine does not support workspaces yet. Remi will start in the existing directory."
-        }
-        return draft.createsWorktree
-            ? "The machine creates a worktree next to the repository. Remi does not delete it when the session ends."
-            : "The session starts in the repository’s main worktree."
-    }
-
-}
-
-private struct MacNewSessionHeader: View {
-    var body: some View {
-        HStack(spacing: RemiTheme.Spacing.m) {
-            Image(systemName: "plus.bubble")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: RemiTheme.Size.minimumTapTarget, height: RemiTheme.Size.minimumTapTarget)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
-
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                Text("New session")
-                    .font(.title2.weight(.semibold))
-                Text("Choose where the agent works and how it starts.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-        }
     }
 }
 
