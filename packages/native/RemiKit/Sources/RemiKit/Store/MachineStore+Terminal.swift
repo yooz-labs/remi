@@ -683,13 +683,9 @@ extension MachineStore {
         let now = terminalClock(), date = Date(), wasActive = controller.isActive
         let actions = controller.handle(.message(message), now: now, date: date)
         setTerminalView(key, controller)
-        if controller.isActive, let screen = controller.screen {
-            switch message {
-            case .snapshot, .unchanged:
-                terminalWatches[key]?.picture = TerminalPicture(
-                    screen: screen, binding: opened.binding, answeredAt: now, date: date)
-            default: break
-            }
+        if controller.tookReadAnswer, let screen = controller.screen {
+            terminalWatches[key]?.picture = TerminalPicture(
+                screen: screen, binding: opened.binding, answeredAt: now, date: date)
         }
         sendTerminal(actions, for: key)
         if wasActive, !controller.isActive { settleTerminalView(key, controller) }

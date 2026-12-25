@@ -18,8 +18,8 @@ import Foundation
 ///   that works goes on for as long as someone looks; a lease that ends without one, or a reopen that
 ///   is itself refused, gives up as `.expired`. The person's own `open` starts afresh;
 /// - leaving closes the view, and a Close is followed until the host has answered it: it goes out again
-///   when the host was busy or said nothing, four times in all. A host that has another view by then, or
-///   none, is done as well. After the last try `closeIsUnconfirmed` says so;
+///   when the host was busy, could not pass it on or said nothing, four times in all. Only `closed`, or a
+///   refusal that names how the view ended, confirms it. After the last try `closeIsUnconfirmed` says so;
 /// - nobody waits for an open that the person left. A view that opens for a request that is no longer
 ///   the present one is closed when it arrives, however late that is;
 /// - a live view is also closed, best effort, when the response timeout ends it, when the client
@@ -109,6 +109,8 @@ public struct TerminalViewController: Sendable, Equatable {
     private var closing: Closing?
     /// The host did not confirm a Close, so it may keep the view for as long as its connection or lease.
     private(set) var closeIsUnconfirmed = false
+    /// The event handled last was the answer to this view's read, so `screen` is what the host shows now.
+    private(set) var tookReadAnswer = false
 
     /// `now` below is seconds on any monotonic scale for cadence; `date` is the wall clock used
     /// only against `expiresAt`.
@@ -143,6 +145,7 @@ public struct TerminalViewController: Sendable, Equatable {
 
     /// `now`: monotonic seconds, for cadence and response timeouts. `date`: the wall clock, for the lease.
     public mutating func handle(_ event: Event, now: TimeInterval, date: Date) -> [Action] {
+        tookReadAnswer = false
         switch event {
         case .open:
             guard !isActive else { return [] }
@@ -297,8 +300,9 @@ public struct TerminalViewController: Sendable, Equatable {
         case .opened(let opened):
             guard WireGuards.same(opened.header.sessionId, sessionId) else { return [] }
             guard state == .opening, answers(opened.requestId, .open) else {
-                // Nobody waits for this one any more. Beside an Open on its way or a view, the host has
-                // ended it already, and only the Close itself is owed.
+                // Nobody waits for this one any more. Beside an Open on its way or a view, this Close is not
+                // followed: `closing` holds up the reads and the host has normally replaced the old view by
+                // then, so following it would take a second tracker; if it has not, the lease ends the view.
                 if case .open(let viewId, _) = state, WireGuards.same(viewId, opened.viewId) { return [] }
                 if isActive { return [.close(requestId: makeRequestId(), viewId: opened.viewId)] }
                 return close(opened.viewId, now: now)
@@ -347,13 +351,14 @@ public struct TerminalViewController: Sendable, Equatable {
 
     private mutating func refusal(_ refused: SessionTerminalRefused, now: TimeInterval) -> [Action] {
         if refused.operation == .close, let closing, WireGuards.same(refused.requestId, closing.id) {
-            // Any other refusal says that the host has no such view.
-            if refused.code == .busy {
+            switch refused.code {
+            case .expired, .bindingChanged, .unsupportedScreen:
+                self.closing = nil  // how the host ended the view
+            case .busy, .unavailable, .malformed:
+                // `unavailable` also comes from the hub, when it could not pass the Close on.
                 guard !closing.isRefused else { return [] }
                 self.closing?.isRefused = true
                 self.closing?.againAt = now + Self.busyDelays[min(closing.tries, Self.busyDelays.count - 1)]
-            } else {
-                self.closing = nil
             }
             return []
         }
@@ -385,6 +390,7 @@ public struct TerminalViewController: Sendable, Equatable {
 
     /// A picture came, so this lease works: the next one may be asked for when it ends.
     private mutating func answered(now: TimeInterval) {
+        tookReadAnswer = true
         pending = nil
         busyTries = 0
         reopensLeft = 1

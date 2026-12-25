@@ -571,6 +571,31 @@ struct TerminalStoreTests {
         }
     }
 
+    /// The lease is over before any tick saw it, so the controller drops the late answer and opens again.
+    /// The old screen it still holds gets no new age from that.
+    @Test func anAnswerThatTheViewDropsBringsNoOldPictureBack() throws {
+        try with(home()) { home in
+            try home.show()
+            let screen = try #require(home.store.terminalWatches[home.key]?.picture?.screen), start = home.clock.now
+            var view = TerminalViewController(sessionId: Self.session)
+            guard case .open(let open)? = view.handle(.open, now: start, date: .distantPast).first else { Issue.record("no open"); return }
+            _ = view.handle(.message(.opened(SessionTerminalOpened(
+                header: Self.header(), requestId: open, viewId: Self.view, expiresAt: "2026-01-01T00:00:00.000Z"))), now: start, date: .distantPast)
+            guard case .read(let first, _, _)? = view.handle(.tick, now: start, date: .distantPast).first else { Issue.record("no read"); return }
+            _ = view.handle(.message(.snapshot(SessionTerminalSnapshot(
+                header: Self.header(), requestId: first, viewId: Self.view, revision: screen.revision, columns: screen.columns, rows: screen.rows,
+                lines: screen.lines, cursor: nil))), now: start, date: .distantPast)
+            guard case .read(let late, _, _)? = view.handle(.tick, now: start + 1, date: .distantPast).first else { Issue.record("no second read"); return }
+            home.store.terminalViews[home.key] = view
+
+            home.clock.now += 10.2
+            try #require(home.link).deliver(.terminalView(.unchanged(SessionTerminalUnchanged(
+                header: Self.header(), requestId: late, viewId: Self.view, revision: screen.revision))))
+            #expect(home.store.terminalViews[home.key]?.state == .opening, "The view opens again")
+            #expect(home.picture == nil, "\(home.pane)")
+        }
+    }
+
     // MARK: Leaving
 
     @Test func leavingDuringTheOpenHoldsUpNoLaterVisit() throws {

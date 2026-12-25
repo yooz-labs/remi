@@ -119,8 +119,10 @@ struct TerminalViewControllerTests {
         #expect(c.screen == nil)
     }
 
-    private static func busy(_ operation: TerminalViewOperation) throws -> TerminalViewMessage {
-        try frame("session_terminal_refused", ["session_terminal_read": operation.rawValue, "\"unavailable\"": "\"busy\""])
+    private static func busy(_ operation: TerminalViewOperation) throws -> TerminalViewMessage { try refusal(operation, .busy) }
+
+    private static func refusal(_ operation: TerminalViewOperation, _ code: TerminalViewRefusalCode) throws -> TerminalViewMessage {
+        try frame("session_terminal_refused", ["session_terminal_read": operation.rawValue, "\"unavailable\"": "\"\(code.rawValue)\""])
     }
 
     @Test func aViewThatWorksGoesOnPastEveryLease() throws {
@@ -281,11 +283,12 @@ struct TerminalViewControllerTests {
         #expect(c.isSettled && !c.closeIsUnconfirmed)
     }
 
-    /// A host that is busy, says nothing, or both in turn: four times in all, and then it is said.
-    @Test(arguments: [true, false]) func aCloseHasABoundAndSaysWhenItWasNeverConfirmed(_ busy: Bool) throws {
+    /// A host that is busy, a hub that cannot pass it on, or no word at all: four times in all, and then it is said.
+    @Test(arguments: [TerminalViewRefusalCode.busy, .unavailable, nil])
+    func aCloseHasABoundAndSaysWhenItWasNeverConfirmed(_ answer: TerminalViewRefusalCode?) throws {
         var c = try Self.opened(), now = 3.0, sent = c.handle(.leave, now: now, date: Self.beforeLease).count
         while !c.isSettled, now < 60 {
-            if busy { _ = c.handle(.message(try Self.busy(.close)), now: now, date: Self.beforeLease) }
+            if let answer { _ = c.handle(.message(try Self.refusal(.close, answer)), now: now, date: Self.beforeLease) }
             now += 0.1
             sent += c.handle(.tick, now: now, date: Self.beforeLease).count
         }
@@ -293,10 +296,11 @@ struct TerminalViewControllerTests {
         #expect(now - 3 < 13, "\(now)")
     }
 
-    @Test func aHostWithoutTheViewIsDoneWithItsClose() throws {
+    @Test(arguments: [TerminalViewRefusalCode.expired, .bindingChanged, .unsupportedScreen])
+    func aHostThatSaysHowTheViewEndedIsDoneWithItsClose(_ code: TerminalViewRefusalCode) throws {
         var c = try Self.opened()
         _ = c.handle(.leave, now: 3, date: Self.beforeLease)
-        _ = c.handle(.message(try Self.frame("session_terminal_refused", ["session_terminal_read": "session_terminal_close"])), now: 3, date: Self.beforeLease)
+        _ = c.handle(.message(try Self.refusal(.close, code)), now: 3, date: Self.beforeLease)
         #expect(c.isSettled && !c.closeIsUnconfirmed)
     }
 
