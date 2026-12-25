@@ -262,49 +262,47 @@ struct SessionChoicesSourceTests {
             }
             let relayRoute = try #require(s.sessionControlsSupport(machineID: machineID).route)
             let relayConnection = try #require(s.connections[relayEndpoint])
+            let relayOrigin = try #require(await relayConnection.chatOrigin())
+            defer { Task { await relayConnection.stop() } }
 
             // Pause the create_session_request write right inside deliver's relay send queue.
             final class WriteGate: @unchecked Sendable {
                 private let lock = NSLock()
-                private var enteredCont: CheckedContinuation<Void, Never>?
+                private var entered = false
+                private var released = false
                 private var releaseCont: CheckedContinuation<Void, Never>?
-                private var hasEntered = false
-                private var isReleased = false
 
-                func pause() async {
-                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                        lock.lock()
-                        hasEntered = true
-                        let waiter = enteredCont
-                        enteredCont = nil
-                        if isReleased {
-                            lock.unlock()
-                            waiter?.resume()
-                            cont.resume()
-                        } else {
-                            releaseCont = cont
-                            lock.unlock()
-                            waiter?.resume()
-                        }
-                    }
+                private func markEntered() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    entered = true
+                    return released
                 }
 
-                func waitUntilEntered() async {
+                private func storeContinuation(_ cont: CheckedContinuation<Void, Never>) -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if released { return true }
+                    releaseCont = cont
+                    return false
+                }
+
+                var hasEntered: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return entered
+                }
+
+                func pause() async {
+                    if markEntered() { return }
                     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                        lock.lock()
-                        if hasEntered {
-                            lock.unlock()
-                            cont.resume()
-                        } else {
-                            enteredCont = cont
-                            lock.unlock()
-                        }
+                        if storeContinuation(cont) { cont.resume() }
                     }
                 }
 
                 func release() {
                     lock.lock()
-                    isReleased = true
+                    released = true
                     let cont = releaseCont
                     releaseCont = nil
                     lock.unlock()
@@ -313,6 +311,7 @@ struct SessionChoicesSourceTests {
             }
 
             let gate = WriteGate()
+            defer { gate.release() }
             await relayConnection.ownedSetBeforeRelayWrite { data in
                 if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    obj["type"] as? String == "create_session_request" {
@@ -335,18 +334,26 @@ struct SessionChoicesSourceTests {
             }
             #expect(requestID != nil)
 
-            // Wait until the relay write is paused inside deliver, then switch Automatic to Direct
-            // while the old relay socket is still open (revoking the relay admission synchronously).
-            await gate.waitUntilEntered()
+            // Wait (bounded) until the relay write is paused inside deliver, then switch Automatic
+            // to Direct while keeping the old relay socket open and admitted so only the atomic
+            // revocable admission lock prevents sealing and writing on the retired relay socket.
+            try await wait("relay write pauses in deliver", seconds: 15) { gate.hasEntered }
+            // Keep relayConnection alive and open during routeDidConnect (simulating the window
+            // before async connection.stop() executes on the relay actor).
+            _ = s.connections.removeValue(forKey: relayEndpoint)
             s.machines[0].addRoute(directEndpoint)
             s.routeDidConnect(directEndpoint, machineIndex: 0)
             #expect(!relayRoute.admissionToken.isActive)
+            #expect(await relayConnection.chatOrigin() == relayOrigin, "Old relay socket must still be open")
 
-            // Unpause the relay write; validateChatOrigin must reject before seal/socket.send.
+            // Unpause the relay write; withActiveLock must reject before seal/socket.send even
+            // though the old relay socket is still open and admitted.
             gate.release()
-            try await wait("queued relay create settles without sending") { createOutcome != nil }
+            try await wait("queued relay create settles without sending", seconds: 15) { createOutcome != nil }
             #expect(createOutcome == .routeChanged)
             #expect(!s.profileCreateIsUncertain(machineID: machineID))
+            #expect(await relayConnection.chatOrigin() == relayOrigin, "Rejection must come from revoked admission, not socket close")
+            await relayConnection.stop()
         } catch {
             store?.stop()
             _ = await stop()

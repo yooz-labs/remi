@@ -1243,11 +1243,7 @@ public actor RemiConnection {
         }
         if let gate = attempt.profileGate {
             guard gate.admissionToken.isActive else { throw RelayFailure.closed }
-            if gate.requiresSessionControls {
-                guard let hello = admittedHello,
-                      HubSupport.check(HubSupportAck(hello), needs: [HubCapability.sessionControls]).isSupported
-                else { throw RelayFailure.closed }
-            }
+            try validateProfileCapability(gate)
         }
         if let session = attempt.legacySession, knownCodexSessions.contains(session) { throw RelayFailure.closed }
         if let permit = attempt.imageSendPermit {
@@ -1658,6 +1654,13 @@ public actor RemiConnection {
         }
     }
 
+    private func validateProfileCapability(_ gate: ProfileSendGate) throws {
+        guard gate.requiresSessionControls else { return }
+        guard let hello = admittedHello,
+              HubSupport.check(HubSupportAck(hello), needs: [HubCapability.sessionControls]).isSupported
+        else { throw RelayFailure.closed }
+    }
+
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
                          chatAttempt: ChatAttempt? = nil, imageAttempt: ImageBeginAttempt? = nil,
                          panePolicy: PaneTransportPolicy = .current,
@@ -1699,25 +1702,60 @@ public actor RemiConnection {
                 // before sealing consumes its sequence, outside the transport-failure catch.
                 try validateChatOrigin(chatAttempt)
                 try enterImageAttempt(imageAttempt)
-                let frame: Data
-                do { frame = try channel.seal(data) }
-                catch {
-                    if channel.closed {
-                        retireChatOrigin()
-                        socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation, reason: Data("closed".utf8))
+                if let gate = chatAttempt?.profileGate {
+                    do {
+                        // Hold the revocable admission lock across capability check, relay seal,
+                        // invocation mark, and non-blocking socket enqueue so a main-actor route
+                        // switch cannot revoke the admission between check and send.
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            do {
+                                try gate.admissionToken.withActiveLock {
+                                    try self.validateProfileCapability(gate)
+                                    let frame = try channel.seal(data)
+                                    chatAttempt?.invoked = true
+                                    socket.send(.data(frame)) { error in
+                                        if let error { continuation.resume(throwing: error) }
+                                        else { continuation.resume() }
+                                    }
+                                }
+                            } catch {
+                                continuation.resume(throwing: error)
+                            }
+                        }
+                    } catch {
+                        if chatAttempt?.invoked == true {
+                            channel.fail()
+                            retireChatOrigin()
+                            socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
+                                reason: Data("closed".utf8))
+                        } else if channel.closed {
+                            retireChatOrigin()
+                            socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
+                                reason: Data("closed".utf8))
+                        }
+                        throw error
                     }
-                    throw error
-                }
-                do {
-                    // No await separates the queue-time origin check, seal and invocation.
-                    chatAttempt?.invoked = true
-                    try await socket.send(.data(frame))
-                } catch {
-                    channel.fail()
-                    retireChatOrigin()
-                    socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
-                        reason: Data("closed".utf8))
-                    throw error
+                } else {
+                    let frame: Data
+                    do { frame = try channel.seal(data) }
+                    catch {
+                        if channel.closed {
+                            retireChatOrigin()
+                            socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation, reason: Data("closed".utf8))
+                        }
+                        throw error
+                    }
+                    do {
+                        // No await separates the queue-time origin check, seal and invocation.
+                        chatAttempt?.invoked = true
+                        try await socket.send(.data(frame))
+                    } catch {
+                        channel.fail()
+                        retireChatOrigin()
+                        socket.cancel(with: .init(rawValue: 4400) ?? .policyViolation,
+                            reason: Data("closed".utf8))
+                        throw error
+                    }
                 }
             }
             sendTail = Task { _ = try? await job.value }
@@ -1734,8 +1772,25 @@ public actor RemiConnection {
             // The actor rechecks the concrete socket, key, binding and ticket at the last
             // synchronous boundary. A cancellation after entry is an uncertain effect.
             try enterImageAttempt(imageAttempt)
-            chatAttempt?.invoked = true
-            try await socket.send(.data(data))
+            if let gate = chatAttempt?.profileGate {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    do {
+                        try gate.admissionToken.withActiveLock {
+                            try self.validateProfileCapability(gate)
+                            chatAttempt?.invoked = true
+                            socket.send(.data(data)) { error in
+                                if let error { continuation.resume(throwing: error) }
+                                else { continuation.resume() }
+                            }
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            } else {
+                chatAttempt?.invoked = true
+                try await socket.send(.data(data))
+            }
         }
     }
 

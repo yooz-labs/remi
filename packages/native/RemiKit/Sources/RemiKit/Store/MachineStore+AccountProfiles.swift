@@ -20,6 +20,16 @@ final class ProfileRouteAdmissionToken: @unchecked Sendable {
         revoked = true
         lock.unlock()
     }
+
+    /// Runs `body` while holding the admission lock if and only if this admission has not been
+    /// revoked, preventing a concurrent `revoke()` on the main actor from racing between the
+    /// active check, relay sealing, and socket enqueue.
+    func withActiveLock<R>(_ body: () throws -> R) throws -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !revoked else { throw RelayFailure.closed }
+        return try body()
+    }
 }
 
 /// One admission of a route: a reconnect on the same connection is a new admission.
