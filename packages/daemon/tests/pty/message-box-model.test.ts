@@ -13,7 +13,8 @@
  *
  * A prompt that no signal announces is the known gap (ADR 0053): its hook comes late, or its signal
  * ended by its age. From the first key or write that meets one, a sequence is `blind`, and what breaks
- * then is counted apart and printed.
+ * then is counted apart and printed. The same holds after a report of the same text as one that was typed
+ * for an Enter which the transcript swallowed (`takeExactEnter`).
  *
  * Run by hand: `MODEL_SEEDS=1:500000 bun test packages/daemon/tests/pty/message-box-model.test.ts`.
  *
@@ -52,6 +53,9 @@ class Program {
   running = false;
   /** A `!` at the start of the box switched it on. Only a Backspace in the empty box ends it. */
   shell = false;
+  /** What was typed for each Enter that the transcript swallowed. */
+  readonly swallowed = new Set<string>();
+  private typed = '';
   /** The last thing that Ctrl-O opened over the box. */
   transcript = false;
   exited = false;
@@ -71,6 +75,10 @@ class Program {
   key(key: string, who: Who = 'person'): void {
     const before = this.lastKey;
     this.lastKey = key;
+    if (key === 'enter') {
+      if (this.transcript) this.swallowed.add(this.typed);
+      this.typed = '';
+    } else if (!(key in BYTES)) this.typed += key;
     if (this.transcript) {
       if (key === 'ctrl-c' || key === 'escape' || key === 'ctrl-o') this.transcript = false;
       this.lastKey = '';
@@ -499,7 +507,8 @@ class Remi {
       }
       case 'textless-hook':
         this.settle();
-        this.hook(true);
+        // Claude's hook always has the text.
+        this.hook(this.modelProgram === 'agy');
         return;
       case 'hook':
         this.settle();
@@ -614,6 +623,8 @@ class Remi {
     switch (late?.kind) {
       case 'report':
         this.signals.clear();
+        // The known limit of `takeExactEnter`: a report of the same text counts for a swallowed Enter.
+        if (late.text !== undefined && program.swallowed.has(late.text)) this.blind = true;
         input.noteHarnessSubmit(textless ? undefined : late.text);
         this.unreported = Math.max(0, this.unreported - 1);
         this.turn = 'running';
