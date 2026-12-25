@@ -437,17 +437,36 @@ public struct RemiMachineUsageView: View {
                 #else
                 .frame(maxWidth: RemiTheme.Size.readableContentWidth)
                 #endif
+            } else {
+                // A tap on a warning can open this before the machine answers, or while it is away.
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+                    machineTitle
+                    if store.machine(withIdentifier: machineID)?.status == .connected {
+                        Label("This machine reports no profile usage.", systemImage: "info.circle")
+                    } else {
+                        Label("Offline. Connect to see profile usage.", systemImage: "wifi.slash")
+                    }
+                }
+                .foregroundStyle(RemiTheme.Color.answerDetail)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(RemiTheme.Spacing.m)
             }
         }
     }
 
+    private var machineTitle: some View {
+        let name = HubText.oneLine(store.machine(withIdentifier: machineID)?.displayName ?? "Machine", limit: 80)
+        return Text(verbatim: ProfileLabelPrivacy.isEmailShaped(name) ? "Machine" : name)
+            .font(.title2.weight(.semibold))
+            .foregroundStyle(Color.primary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
     private func content(now: Date) -> some View {
-        let machineName = HubText.oneLine(store.machine(withIdentifier: machineID)?.displayName ?? "Machine", limit: 80)
-        return VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
             if profileID == nil {
-                Text(verbatim: ProfileLabelPrivacy.isEmailShaped(machineName) ? "Machine" : machineName)
-                    .font(.title2.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
+                machineTitle
                 Text("Usage is per machine, even for the same account.")
                     .foregroundStyle(RemiTheme.Color.answerDetail)
             }
