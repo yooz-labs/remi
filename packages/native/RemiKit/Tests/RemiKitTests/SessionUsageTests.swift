@@ -569,6 +569,55 @@ struct SessionUsageTests {
         try dual.list([nil], on: 1, harness: "claude", wait: Self.wait)
         #expect(try dual.signal(on: 0)?.text == "Weekly 91%", "Inactive socket must not inject a wait or replace profile")
         #expect(try dual.signal(on: 0)?.isWait == false)
+
+        // 3. After parent epoch resets (before next hello), a direct child's evidence stops
+        // qualifying and a late direct-child list is rejected before merging.
+        let hub = try SessionUsageMachines()
+        defer { hub.close() }
+        let parent = hub.endpoints[0]
+        let hubEpoch = try #require(hub.store.ownedParentEpoch(parent))
+        try hub.admit(0, name: "Studio", callbackEpoch: hubEpoch)
+        let parentGen = try #require(hub.store.connectionGenerations[parent])
+        let parentList = try JSONDecoder().decode(SessionListResponse.self, from: FixtureConformanceTests.edited(
+            "session_list_response_limit_wait", ["sessions": [], "daemonPorts": [28101]]))
+        hub.store.receive(.sessions(parentList), from: parent, generation: parentGen, callbackEpoch: hubEpoch)
+
+        let child = parent.sessionChild(port: 28101)
+        let childGen = try #require(hub.store.connectionGenerations[child])
+        let key = Data(repeating: 1, count: 32)
+        let childHello = try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited(
+            "hello_ack_profile", ["profile": nil, "sessionId": "session-0", "capabilities": [], "machine": nil]))
+        hub.store.receive(.hello(childHello, authorityPublicKey: key), from: child, generation: childGen)
+
+        func childList(wait: [String: Any]?) throws {
+            let base = try #require(JSONSerialization.jsonObject(
+                with: FixtureConformanceTests.fixture("session_list_response_limit_wait")) as? [String: Any])
+            var row = try #require((base["sessions"] as? [[String: Any]])?.first)
+            row["sessionId"] = "session-0"
+            row["harness"] = "claude"
+            row["limitWait"] = wait
+            let list = try JSONDecoder().decode(SessionListResponse.self, from: FixtureConformanceTests.edited(
+                "session_list_response_limit_wait", ["sessions": [row]]))
+            hub.store.receive(.sessions(list), from: child, generation: childGen)
+        }
+
+        let t1 = (hub.now.timeIntervalSince1970 + 1_800) * 1_000
+        let t2 = (hub.now.timeIntervalSince1970 + 3_600) * 1_000
+        try childList(wait: ["since": 1_767_225_600_000, "continuesAt": t1])
+        #expect(try hub.signal()?.isWait == true)
+        #expect(hub.store.nextUsageSignalReset != nil)
+
+        // Reset parent epoch without sending the next parent hello yet.
+        hub.store.ownedResetParentHello(parent)
+        #expect(try hub.signal() == nil, "Direct-child evidence must not qualify after parent epoch reset")
+        #expect(hub.store.nextUsageSignalReset == nil, "Reset timer must ignore direct-child wait after parent epoch reset")
+
+        // Deliver a late direct-child list before the next parent hello.
+        try childList(wait: ["since": 1_767_225_600_000, "continuesAt": t2])
+        #expect(hub.store.machines[0].sessions.first?.limitWait?.continuesAt == t1,
+                "Late direct-child list after parent epoch reset must be rejected before merging")
+        #expect(try hub.signal() == nil, "Late direct-child list must not revive the wait")
+        #expect(hub.store.nextUsageSignalReset == nil)
     }
 
     /// Regression for A->B->A usage isolation: snapshots and pending replies belong to each live

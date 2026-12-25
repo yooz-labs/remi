@@ -71,10 +71,10 @@ extension MachineStore {
     /// The wait or the marker of a session, on the machine's clock. Both need evidence of now: the latest
     /// list over the socket of its route names the session, and the usage came over this socket too.
     public func sessionUsageSignal(machineID: String, session: DiscoverableSession) -> SessionUsageSignal? {
-        guard let machine = machine(withIdentifier: machineID), session.source == "daemon",
-              let route = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)],
-              parentByConnection[route]?.id == machine.endpoint.id,
-              let listed = helloAcksByEndpoint[route]?.socket.listedSessions[session.sessionId]
+        guard let machine = machine(withIdentifier: machineID),
+              let machineIndex = machines.firstIndex(where: { $0.id == machine.id }),
+              session.source == "daemon",
+              let listed = currentListedSession(machineIndex: machineIndex, sessionID: session.sessionId)
         else { return nil }
         let now = usageSignalNow(machineID: machine.id)
         var usage: ProfileUsageRow?
@@ -143,13 +143,12 @@ extension MachineStore {
     /// When the first marker, notice or time of a wait that shows now is over, on this device's clock; nil
     /// while none shows.
     public var nextUsageSignalReset: Date? {
-        machines.flatMap { machine -> [Date] in
+        machines.indices.flatMap { machineIndex -> [Date] in
+            let machine = machines[machineIndex]
             let now = usageSignalNow(machineID: machine.id).timeIntervalSince1970
             let waits = machine.sessions.compactMap { session -> Double? in
                 guard session.source == "daemon",
-                      let route = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: session.sessionId)],
-                      parentByConnection[route]?.id == machine.endpoint.id,
-                      let continuesAt = helloAcksByEndpoint[route]?.socket.listedSessions[session.sessionId]?.limitWait?.continuesAt
+                      let continuesAt = currentListedSession(machineIndex: machineIndex, sessionID: session.sessionId)?.limitWait?.continuesAt
                 else { return nil }
                 return continuesAt / 1_000
             }.filter { $0 > now }
@@ -157,6 +156,16 @@ extension MachineStore {
                 Date(timeIntervalSince1970: $0 - profileUsageClockOffset(machineID: machine.id))
             }
         }.min()
+    }
+
+    private func currentListedSession(machineIndex: Int, sessionID: String) -> SocketFacts.ListedSession? {
+        let machine = machines[machineIndex]
+        guard let route = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: sessionID)],
+              parentByConnection[route]?.id == machine.endpoint.id,
+              route == machine.endpoint || machine.endpoint.relayPin != nil
+                  || childOwnedByCurrentParent(route, parent: machine.endpoint, index: machineIndex)
+        else { return nil }
+        return helloAcksByEndpoint[route]?.socket.listedSessions[sessionID]
     }
 
     public func tickUsageSignals() { usageSignalTick += 1 }

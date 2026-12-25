@@ -1224,6 +1224,8 @@ public final class MachineStore {
             requestSessions(from: endpoint)
         case .sessions(let response):
             guard currentParentSocket else { return }
+            if endpoint != parent, parent.relayPin == nil,
+               !childOwnedByCurrentParent(endpoint, parent: parent, index: index) { return }
             #if DEBUG
             if ownedSessionListReceipts.count < 128 { ownedSessionListReceipts.insert(response.requestId) }
             #endif
