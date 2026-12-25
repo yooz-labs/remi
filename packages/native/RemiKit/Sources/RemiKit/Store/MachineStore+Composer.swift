@@ -12,16 +12,28 @@ extension MachineStore {
         let binding: ComposerBinding
     }
 
-    struct ComposerClearState: Equatable {
-        let id = UUID()
-        let target: ComposerClearTarget
-        var phase: ComposerClearPresentation.Phase
-        /// Keeps the uncertain sentence visible when a clear in flight lost its socket, while
-        /// preventing any later action from sending on a new socket.
-        var settledByDisconnect = false
+    enum ComposerClearState: Equatable {
+        case attached(id: UUID = UUID(), target: ComposerClearTarget, phase: ComposerClearPresentation.Phase)
+        case disconnectedUncertain(id: UUID = UUID())
+
+        var id: UUID {
+            switch self {
+            case .attached(let id, _, _), .disconnectedUncertain(let id): id
+            }
+        }
+
+        var isWaiting: Bool {
+            if case .attached(_, _, .waiting) = self { return true }
+            return false
+        }
 
         var presentation: ComposerClearPresentation {
-            ComposerClearPresentation(id: id, phase: phase)
+            switch self {
+            case .attached(let id, _, let phase):
+                ComposerClearPresentation(id: id, phase: phase)
+            case .disconnectedUncertain(let id):
+                ComposerClearPresentation(id: id, phase: .finished(.uncertain), allowsRetry: false)
+            }
         }
     }
 
@@ -95,6 +107,10 @@ extension MachineStore {
 
     /// Whether Send is on for this session, whichever way it is reached.
     public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
+        if let machine = machine(withIdentifier: machineID),
+           isClearOpenOnSocket(for: sessionKey(machineID: machineID, sessionID: session.sessionId), machine: machine) {
+            return false
+        }
         if let box = composerPresentation(machineID: machineID, session: session) { return box.state == .ready }
         return composerReadiness(machineID: machineID, session: session).isReady
     }
@@ -120,6 +136,9 @@ extension MachineStore {
             return route.unreachable.contains(key.sessionID) ? .unavailable : .connecting
         }
         guard attachment.sendBinding != nil else { return .unavailable }
+        if route.controller.isClearing {
+            return composerClearStates[key]?.isWaiting == true ? .ready : .sendingElsewhere
+        }
         if let pending = route.controller.pendingSessionID { return pending == key.sessionID ? .sending : .sendingElsewhere }
         return .ready
     }
@@ -131,7 +150,10 @@ extension MachineStore {
         guard let connection = connectionGenerations[endpoint] else { return }
         loseComposerTransport(endpoint)
         composerClearStates = composerClearStates.filter { _, state in
-            state.target.endpoint != endpoint || state.target.socket == socket || state.settledByDisconnect
+            switch state {
+            case .disconnectedUncertain: true
+            case .attached(_, let target, _): target.endpoint != endpoint || target.socket == socket
+            }
         }
         composerRoutes[endpoint] = ComposerRoute(
             lifetime: machine.pairingLifetime, connection: connection, controller: .init(socket: socket),
@@ -146,7 +168,8 @@ extension MachineStore {
     func updateComposerAttachment(_ sessionID: String, _ attachment: ComposerAttachment?, on endpoint: MachineEndpoint,
                                   socket: UUID, machineID: String) {
         guard composerRoutes[endpoint]?.controller.socket == socket else { return }
-        if attachment == nil {
+        let previousAttachmentID = composerRoutes[endpoint]?.attachments[sessionID]?.id
+        if attachment == nil || (previousAttachmentID != nil && attachment?.id != previousAttachmentID) {
             composerRoutes[endpoint]?.controller.disconnectClear(sessionID: sessionID)
         }
         composerRoutes[endpoint]?.attachments[sessionID] = attachment
@@ -172,7 +195,10 @@ extension MachineStore {
         if let reason = route.controller.block { composerBlocks[endpoint] = (route.lifetime, reason) }
         composerNotices = composerNotices.filter { routeBySession[$0.key] != endpoint }
         composerClearStates = composerClearStates.filter { _, state in
-            state.target.endpoint != endpoint || state.settledByDisconnect
+            switch state {
+            case .disconnectedUncertain: true
+            case .attached(_, let target, _): target.endpoint != endpoint
+            }
         }
     }
 
@@ -252,7 +278,6 @@ extension MachineStore {
 
     /// One explicit send. It returns with the first result, so a refused message never leaves the draft.
     func sendComposer(_ intent: SessionSendIntent) async -> Bool {
-        if isClearingComposer(for: intent.key) { return refuseToSend(intent, .clearing) }
         composerNotices[intent.key] = nil
         composerClearStates[intent.key] = nil
         let image: ClaimedComposerImage?
@@ -362,7 +387,7 @@ extension MachineStore {
             self.takeBack(intent, to: draft, leftAt: left, image: image, refusal, row: (group, requestID, origin))
             if refusal == .refused(.tuiBusy), let clearTarget,
                self.currentComposerClearTarget(for: key) == clearTarget {
-                self.composerClearStates[key] = ComposerClearState(target: clearTarget, phase: .offer)
+                self.composerClearStates[key] = .attached(target: clearTarget, phase: .offer)
             }
             // The list names the conversation of now, for the next explicit send.
             if refusal == .refused(.bindingChanged) { self.requestSessions(from: endpoint) }
@@ -392,10 +417,9 @@ extension MachineStore {
         return composerClearTarget(for: key.sessionID, on: endpoint, route: route)
     }
 
-    private func isClearingComposer(for key: MachineSessionKey) -> Bool {
-        if composerClearStates[key]?.phase == .waiting { return true }
-        guard let machine = machine(withIdentifier: key.machineID),
-              let endpoint = composerEndpoint(for: key, machine: machine),
+    func isClearOpenOnSocket(for key: MachineSessionKey, machine: MachineState) -> Bool {
+        if composerClearStates[key]?.isWaiting == true { return true }
+        guard let endpoint = composerEndpoint(for: key, machine: machine),
               let route = currentComposerRoute(endpoint, machine: machine) else { return false }
         return route.controller.isClearing
     }
@@ -404,94 +428,72 @@ extension MachineStore {
         for key: MachineSessionKey, endpoint: MachineEndpoint?, machine: MachineState
     ) -> ComposerClearPresentation? {
         guard let state = composerClearStates[key] else { return nil }
-        if state.settledByDisconnect { return state.presentation }
-        guard let endpoint, let route = currentComposerRoute(endpoint, machine: machine),
-              composerClearTarget(for: key.sessionID, on: endpoint, route: route) == state.target else { return nil }
-        return state.presentation
+        switch state {
+        case .disconnectedUncertain:
+            return state.presentation
+        case .attached(_, let target, _):
+            guard let endpoint, let route = currentComposerRoute(endpoint, machine: machine),
+                  composerClearTarget(for: key.sessionID, on: endpoint, route: route) == target else { return nil }
+            return state.presentation
+        }
     }
 
     private func reconcileClearState(
         for key: MachineSessionKey, endpoint: MachineEndpoint, attachment: ComposerAttachment?
     ) {
-        guard let state = composerClearStates[key], state.target.endpoint == endpoint else { return }
-        if state.settledByDisconnect {
-            if let binding = attachment?.binding, binding != state.target.binding {
-                composerClearStates[key] = nil
-            }
-            return
-        }
-        guard currentComposerClearTarget(for: key) != state.target else { return }
-        composerClearStates[key] = nil
-        if composerNotices[key] == .refused(.tuiBusy) { composerNotices[key] = nil }
-    }
-
-    /// Opens the inline confirmation question in place of the offer or retryable outcome.
-    public func askClearComputerDraft(machineID: String, sessionID: String) {
-        let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var state = composerClearStates[key], state.presentation.canRetry else { return }
-        if !state.settledByDisconnect, currentComposerClearTarget(for: key) != state.target {
+        guard let state = composerClearStates[key] else { return }
+        switch state {
+        case .disconnectedUncertain:
+            if attachment != nil { composerClearStates[key] = nil }
+        case .attached(_, let target, _):
+            guard target.endpoint == endpoint, currentComposerClearTarget(for: key) != target else { return }
             composerClearStates[key] = nil
-            return
+            if composerNotices[key] == .refused(.tuiBusy) { composerNotices[key] = nil }
         }
-        state.phase = .confirm
-        composerClearStates[key] = state
-    }
-
-    /// Closes the confirmation question and keeps the draft at the computer untouched.
-    public func keepComputerDraft(machineID: String, sessionID: String) {
-        let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var state = composerClearStates[key], state.phase == .confirm else { return }
-        if !state.settledByDisconnect, currentComposerClearTarget(for: key) != state.target {
-            composerClearStates[key] = nil
-            return
-        }
-        state.phase = state.settledByDisconnect ? .finished(.uncertain) : .offer
-        composerClearStates[key] = state
     }
 
     /// Dismisses the clear notice and the `tui_busy` refusal that raised it.
-    public func closeClearComputerDraft(machineID: String, sessionID: String) {
+    public func closeClearComputerDraft(machineID: String, sessionID: String, noticeID: UUID) {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard composerClearStates[key]?.phase != .waiting else { return }
+        guard let state = composerClearStates[key], state.id == noticeID, !state.isWaiting else { return }
         composerClearStates[key] = nil
         if composerNotices[key] == .refused(.tuiBusy) { composerNotices[key] = nil }
     }
 
-    /// Sends one `composer_clear_request` for the confirmed offer, leaving the local draft and image untouched.
-    public func confirmClearComputerDraft(machineID: String, sessionID: String) {
+    /// Sends one `composer_clear_request` for the confirmed notice, leaving the local draft and image untouched.
+    public func confirmClearComputerDraft(machineID: String, sessionID: String, noticeID: UUID) {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var state = composerClearStates[key], state.phase == .confirm else { return }
-        guard !state.settledByDisconnect,
-              let machine = machine(withIdentifier: key.machineID),
+        guard case .attached(let id, let target, _) = composerClearStates[key],
+              id == noticeID,
+              composerClearStates[key]?.presentation.canRetry == true else { return }
+        guard let machine = machine(withIdentifier: key.machineID),
               let endpoint = composerEndpoint(for: key, machine: machine),
               let connection = connections[endpoint],
               let route = currentComposerRoute(endpoint, machine: machine),
-              composerClearTarget(for: key.sessionID, on: endpoint, route: route) == state.target
+              composerClearTarget(for: key.sessionID, on: endpoint, route: route) == target
         else {
-            state.phase = .finished(.refused(.unavailable))
-            composerClearStates[key] = state
+            composerClearStates[key] = nil
             return
         }
-        let stateID = state.id, socket = route.controller.socket
-        state.phase = .waiting
-        composerClearStates[key] = state
+        let waitingID = UUID(), socket = route.controller.socket
+        composerClearStates[key] = .attached(id: waitingID, target: target, phase: .waiting)
         if let immediate = route.controller.clear(
-            sessionID: key.sessionID, binding: state.target.binding, timeout: composerTimeout,
+            sessionID: key.sessionID, attachmentID: target.attachmentID, binding: target.binding, timeout: composerTimeout,
             send: { submission in await connection.sendComposerClear(submission, socket: socket) },
             settled: { [weak self] outcome, disconnected in
-                guard let self, var current = self.composerClearStates[key], current.id == stateID else { return }
+                guard let self, case .attached(let currentID, let currentTarget, .waiting) = self.composerClearStates[key],
+                      currentID == waitingID else { return }
                 if outcome == .cleared {
                     self.composerClearStates[key] = nil
                     if self.composerNotices[key] == .refused(.tuiBusy) { self.composerNotices[key] = nil }
+                } else if disconnected {
+                    self.composerClearStates[key] = .disconnectedUncertain()
                 } else {
-                    current.phase = .finished(outcome)
-                    if disconnected { current.settledByDisconnect = true }
-                    self.composerClearStates[key] = current
+                    self.composerClearStates[key] = .attached(target: currentTarget, phase: .finished(outcome))
                 }
             }
         ) {
-            state.phase = .finished(immediate)
-            composerClearStates[key] = state
+            composerClearStates[key] = .attached(target: target, phase: .finished(immediate))
         }
     }
 
