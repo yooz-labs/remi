@@ -220,6 +220,7 @@ export class PTYSession {
       promptUp: config.promptUp,
       atRest: config.atRest,
       interruptClears: config.interruptClears,
+      boxLive: () => this.modes.bracketedPaste,
       columns: () => this.columns,
     });
     this.events = events;
@@ -453,7 +454,8 @@ export class PTYSession {
    */
   private termWrite(data: string | Uint8Array): void {
     ptyCapture.in(data);
-    this.process?.terminal?.write(data);
+    const bytes = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
+    if (this.process?.terminal?.write(data) !== bytes) throw new Error('Incomplete PTY write');
   }
 
   /**
@@ -491,7 +493,9 @@ export class PTYSession {
       let entered = false;
       try {
         // Write the text first. A write that fails may have left a part of it.
-        this.termWrite(target === 'message' ? this.input.beforeText + text : text);
+        const before = target === 'message' ? this.input.beforeText : '';
+        this.termWrite(before + text);
+        if (before !== '') this.input.noteShellReset();
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -534,10 +538,12 @@ export class PTYSession {
     if (UNSAFE_IN_PASTE.test(body)) return 'refused';
     return this.enqueueWrite(async () => {
       const wasEmpty = this.input.state === 'clean';
-      const bracketed = `${this.input.beforeText}\x1b[200~${body}\x1b[201~`;
+      const before = this.input.beforeText;
+      const bracketed = `${before}\x1b[200~${body}\x1b[201~`;
       const paste = this.commitWrite('text', bracketed, commit);
       if (paste === 'not-called') return 'refused';
       if (paste === 'written') {
+        if (before !== '') this.input.noteShellReset();
         let waited = true;
         try {
           await this.submitDelay();

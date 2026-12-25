@@ -1364,7 +1364,7 @@ export function setupHookBridge(
     autoApproveGate.cancelStale('UserPromptSubmit', { mainOnly: true });
     // U1a: Claude took a message, so the oldest Enter that waits for this is no draft any more.
     try {
-      sessionRegistry.getSession(sessionId)?.terminal?.input.noteHarnessSubmit(input.prompt);
+      sessionRegistry.getSession(sessionId)?.terminal?.input.noteHarnessSubmit(input.prompt, true);
     } catch (err) {
       logError(`[Hooks] input state update failed for ${sessionId}: ${errorToString(err)}`);
     }

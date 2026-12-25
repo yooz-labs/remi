@@ -32,6 +32,8 @@
  *   can report a worker fenced only once it is.
  */
 
+import { startsWithShellCommand } from '@remi/shared';
+
 export type InboxSender =
   | { readonly kind: 'agent'; readonly parentSessionId: string }
   | { readonly kind: 'human' };
@@ -105,7 +107,7 @@ export function agentTextRefusal(text: unknown): string | null {
     return 'the message must be one line of plain text';
   }
   const first = text.trimStart()[0];
-  if (first === '/' || first === '!' || first === '#' || first === '&') {
+  if (startsWithShellCommand(text) || first === '/' || first === '#' || first === '&') {
     return 'the message must not start with a command character';
   }
   return null;
