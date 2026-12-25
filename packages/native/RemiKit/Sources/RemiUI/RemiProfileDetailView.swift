@@ -36,13 +36,10 @@ public struct RemiProfileSettingsView: View {
                 } else {
                     VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                         Text("Arguments").font(.caption).foregroundStyle(RemiTheme.Color.answerDetail)
-                        ScrollView(.horizontal) {
-                            Text(verbatim: presentation.arguments.joined(separator: " "))
-                                .font(.system(.callout, design: .monospaced))
-                                .textSelection(.enabled)
-                                .fixedSize()
-                        }
-                        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                        Text(verbatim: presentation.arguments.joined(separator: " "))
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 field("Environment", value: presentation.environmentText)
@@ -187,6 +184,7 @@ struct RemiProfileDetailHost: View {
 public struct RemiProfileDetailView: View {
     @Bindable private var model: RemiProfileManagerModel
     @Environment(\.remiProfileTouchTargetFloor) private var enforceTouchTarget
+    @Environment(\.dynamicTypeSize) private var typeSize
     private let entry: ProfileStatusEntry
     private let sessions: [RemiSessionSummary]
     private let onOpenSession: ((RemiSessionSummary) -> Void)?
@@ -301,12 +299,20 @@ public struct RemiProfileDetailView: View {
         }
     }
 
+    /// Side by side, and one below the other at the accessibility text sizes, where words would break.
+    private func line(spacing: CGFloat) -> AnyLayout {
+        typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: RemiTheme.Spacing.xs))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: spacing))
+    }
+
     private var signInSection: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
             // Design point (d): "Check" stands beside "Sign-in", not under it.
-            HStack(alignment: .center, spacing: RemiTheme.Spacing.s) {
+            let layout = line(spacing: RemiTheme.Spacing.s)
+            layout {
                 Text("Sign-in").font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: RemiTheme.Spacing.xs)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: RemiTheme.Spacing.xs) }
                 if !isBuiltInDefault, model.capability == .supported {
                     checkControl
                 }
@@ -495,7 +501,8 @@ public struct RemiProfileDetailView: View {
     private var manageSection: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
             Text("Manage").font(.headline).accessibilityAddTraits(.isHeader)
-            HStack(spacing: RemiTheme.Spacing.m) {
+            let layout = line(spacing: RemiTheme.Spacing.m)
+            layout {
                 manageButton("Sign in") {
                     model.activeGuide = .signIn(id: entry.id, label: entry.label)
                 }
