@@ -49,7 +49,7 @@ describe('claude: its own cases', () => {
     await it.took('from the terminal');
     expect(await it.send('more')).toEqual(accepted('pty_submitted'));
     expect(await it.send('and more')).toEqual(accepted('pty_submitted'));
-    expect(await written(it)).toEqual([`${paste('more')}\r${paste('and more')}\r`]);
+    expect(await written(it)).toEqual([`${paste('more', false)}\r${paste('and more', false)}\r`]);
   });
 
   test('4. a claimed turn that no hook reported is busy', async () => {
@@ -86,7 +86,7 @@ describe('claude: its own cases', () => {
     await it.took('from the terminal');
     it.beforeEnter(() => it.prompt());
     expect(await it.send('more')).toEqual(uncertain('partial_input'));
-    expect(await written(it)).toEqual([`${paste('more')}\x03\x03${paste('more')}`]);
+    expect(await written(it)).toEqual([`${paste('more', false)}\x03\x03${paste('more', false)}`]);
   });
 
   test('a turn that a subagent reports is not the main one', async () => {

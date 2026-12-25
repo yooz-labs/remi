@@ -136,7 +136,7 @@ import Testing
     }
 
     @Test func theOwnersSentencesAreExact() {
-        #expect(ComposerCopy.sentence(.tuiBusy) == "There is unsent text in the terminal. Send or clear it there first. Your message was not sent.")
+        #expect(ComposerCopy.sentence(.tuiBusy) == "There may be unsent text in the terminal. Clear it there, or send a short message there. Your message was not sent.")
         #expect(ComposerCopy.sentence(.busy) == "The agent is working. Your message was not sent.")
         #expect(ComposerCopy.sentence(.shellText) == "A message that starts with ! would run as a shell command. Your message was not sent.")
         #expect(ComposerCopy.sentence(.promptUp) == "Answer the waiting prompt first. Your message was not sent.")

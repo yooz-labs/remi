@@ -52,7 +52,7 @@ afterEach(async () => {
 
 // A Ctrl-C drops the line that was typed, as it clears a message box, and ends nothing.
 const RECORDER =
-  'trap "" INT; stty -echo; while IFS= read -r line; do printf "%s\\n" "$line" >> "$OUT"; done';
+  'trap "" INT; stty -echo; printf "\\033[?2004h"; while IFS= read -r line; do printf "%s\\n" "$line" >> "$OUT"; done';
 
 interface ClaudeRig {
   pty: PTYSession;
@@ -89,7 +89,7 @@ async function claudeRig(
     },
   );
   await pty.start();
-  await sleep(150); // let the shell reach `read`
+  await until(() => pty.modes.bracketedPaste, 'the recorder to enable bracketed paste');
   const decisions: DecisionChannel = {
     answerValidity: () => ({ kind: 'closed' }) as ReturnType<DecisionChannel['answerValidity']>,
     answerHeld: () => 'unknown' as never,

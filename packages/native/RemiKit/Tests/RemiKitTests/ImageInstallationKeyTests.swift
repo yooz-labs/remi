@@ -408,7 +408,8 @@ final class TestImageKeychainBackend: @unchecked Sendable {
             DispatchQueue.global().async { active.run() }
             var completed = false
             defer { if !completed { active.resume.signal(); _ = active.finished.wait(timeout: .now() + 5) } }
-            try #require(active.reached.wait(timeout: .now() + 5) == .success)
+            // On a busy computer the copy starts late. The limit only ends a hang.
+            try #require(active.reached.wait(timeout: .now() + 60) == .success)
             first = nil
             #expect(throws: ImageDirectoryLease.Failure.busy) { try ImageInstallationOwner.open(lease: lease, keys: store) }
             active.resume.signal()

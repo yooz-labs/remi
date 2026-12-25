@@ -211,3 +211,8 @@ export function composerPath(
     ? 'unified'
     : 'legacy';
 }
+
+/** Whether the first visible character activates a managed PTY shell box. */
+export function startsWithShellCommand(text: string): boolean {
+  return /^[\s\p{Cf}]*!/u.test(text);
+}

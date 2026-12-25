@@ -5,6 +5,7 @@ import { type ProgramSignals, WrapperInputArbitrator } from '../../src/pty/input
 const noPrompt: ProgramSignals = {
   promptUp: () => false,
   atRest: () => true,
+  boxLive: () => true,
   columns: () => 120,
 };
 /** The same, with a prompt while `up` says so. */
@@ -88,8 +89,8 @@ describe('WrapperInputArbitrator', () => {
     for (const key of ['\x1b[128512u', '\x1b[128512;1:1u', '\x1b[983040u', '\x1b[1114111u']) {
       expect([key, typed(key).state]).toEqual([key, 'draft']);
     }
-    // Media and modifier keys at both ends of the range, and numbers that are no code point.
-    for (const key of ['\x1b[57344u', '\x1b[57441;2u', '\x1b[63743u', '\x1b[1114112u']) {
+    // Media and modifier keys at both ends of the range type nothing.
+    for (const key of ['\x1b[57344u', '\x1b[57441;2u', '\x1b[63743u']) {
       expect([key, typed(key).state]).toEqual([key, 'clean']);
     }
   });
@@ -126,7 +127,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('an editing key without a draft is none, and with one keeps it', () => {
-    for (const key of ['\x1b[B', '\x1b[1;5D', '\x1bOB', '\x1b[Z', '\x1b[3~', '\x01', '\x1bb']) {
+    for (const key of ['\x1b[B', '\x1b[1;5D', '\x1bOB', '\x1b[Z', '\x1b[3~', '\x01']) {
       expect(typed(key).state).toBe('clean');
       expect(typed('a', key).state).toBe('draft');
     }
@@ -349,11 +350,11 @@ describe('WrapperInputArbitrator', () => {
     }
   });
 
-  test('Alt keys alone are no draft, and do not hide the key after them', () => {
+  test('an undecided Alt key blocks writes until its meaning is known', () => {
     for (const alt of ['\x1b]', '\x1bP', '\x1b[', '\x1b_']) {
-      expect(typed(alt).state).toBe('clean');
-      expect(typed(alt, 'h', BACKSPACE).state).toBe('clean');
-      expect(typed('a', alt, '\x03').state).toBe('clean');
+      expect(typed(alt).state).toBe('draft');
+      expect(typed(alt, 'h', BACKSPACE).state).toBe(alt === '\x1bP' ? 'draft' : 'clean');
+      expect(typed('a', alt, '\x03').state).toBe(alt === '\x1bP' ? 'draft' : 'clean');
       let escapes = 0;
       const input = typed(alt);
       input.onBareEscape(() => escapes++);
@@ -686,5 +687,264 @@ describe('WrapperInputArbitrator', () => {
     const back = new WrapperInputArbitrator(noPrompt);
     back.setMayComeBack(true);
     expect(may(back)).toEqual([false, true, false]);
+  });
+});
+
+describe('shell mode', () => {
+  test.each(['\x03', '\x15'])('a cleared shell line needs Backspace (%j)', (clear) => {
+    const input = typed('!ab');
+    expect(may(input)).toEqual(NOBODY);
+    expect(input.beforeText).toBe('');
+    input.observeWrite(clear, 'local');
+    expect(input.beforeText).toBe(BACKSPACE);
+    expect(may(input)).toEqual([true, true, true]);
+    input.observeWrite('mine', 'local');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test.each(['!', '\x1b[200~!ab\x1b[201~', '\x1b[A', '\x16', '\x19'])(
+    'older chat refuses a draft that may be in shell mode (%j)',
+    (key) => {
+      const input = typed(key);
+      expect(may(input)).toEqual(NOBODY);
+      input.observeWrite('\x03', 'local');
+      input.observeWrite(BACKSPACE, 'local');
+      input.observeWrite('mine', 'attach');
+      expect(may(input)).toEqual([false, true, false]);
+      expect(input.beforeText).toBe('');
+    },
+  );
+
+  test.each(['\x1b', '\x17'])('an ambiguous clear does not let older chat append (%j)', (clear) => {
+    const input = typed('!ab', clear);
+    expect(may(input)).toEqual(NOBODY);
+    expect(input.beforeText).toBe('');
+  });
+
+  test('a draft that may return makes Backspace unsafe', () => {
+    const input = typed('!ab', '\x15');
+    input.setMayComeBack(true);
+    expect(input.beforeText).toBe('');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('an insertion whose write is uncertain does not prove the shell box was reset', () => {
+    const input = typed('!ab', '\x15');
+    input.noteUnsent(' @"/a" ', 'insertion');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('agy Ctrl-C preserves a shell draft', () => {
+    const input = new WrapperInputArbitrator({ ...noPrompt, interruptClears: false });
+    for (const key of ['!ab', '\x03', '\x03']) input.observeWrite(key, 'local');
+    expect(input.state).toBe('draft');
+    expect(input.beforeText).toBe('');
+    expect(input.clears).toBe(0);
+    expect(may(input)).toEqual(NOBODY);
+  });
+});
+
+describe('shell-mode review regressions', () => {
+  test.each([
+    ['shifted alternate', ['\x1b[49:33;2u']],
+    ['shifted without text', ['\x1b[49;2u']],
+    ['split', ['\x1b[', '33u']],
+    ['completion', ['\t']],
+    ['unknown code', ['\x1b[1114112u']],
+    ['Alt shortcut with associated text', ['\x1b[112;3;112u']],
+  ] as const)('%s input may put the box in shell mode', (_name, keys) => {
+    expect(typed(...keys).mayWrite('appended')).toBe(false);
+  });
+
+  test('the incomplete key blocks older chat until known to be a terminal reply', () => {
+    const input = typed('\x1b[');
+    expect(input.mayWrite('appended')).toBe(false);
+    input.observeWrite('12;40R', 'local');
+    expect(input.mayWrite('appended')).toBe(true);
+  });
+
+  test.each([false, true])(
+    'an older message starting with ! leaves shell mode possible (%j)',
+    (partial) => {
+      const input = typed();
+      if (partial) {
+        input.noteUnsent('!ls', 'message');
+        input.observeWrite('\x03', 'local');
+      } else input.noteEnter('!ls');
+      input.observeWrite('mine', 'local');
+      expect(input.mayWrite('appended')).toBe(false);
+    },
+  );
+
+  test.each(['\x1bp', '\x1b[112;3u', '\x1b[C', '\x1b[F', '\x1b[4~', '\x05'])(
+    'a shortcut can fill or cover an empty box (%j)',
+    (key) => expect(typed(key).mayWrite('message')).toBe(false),
+  );
+
+  test('two bare Escapes at rest may open a picker', () => {
+    const input = typed('\x1b');
+    expect(input.mayWrite('message')).toBe(true);
+    input.observeWrite('\x1b[27u', 'local');
+    expect(input.mayWrite('message')).toBe(false);
+  });
+
+  test('a Kitty key release does not separate two Escapes', () => {
+    const input = typed('\x1b[27u', '\x1b[27;1:3u', '\x1b[27u');
+    expect(input.mayWrite('message')).toBe(false);
+  });
+
+  test('Shift-Backspace does not prove shell mode ended', () => {
+    const input = typed('!ls', '\x15', '\x1b[127;2u', 'mine');
+    expect(input.mayWrite('appended')).toBe(false);
+  });
+
+  test('a running turn only needs the prefix if shell mode is possible', () => {
+    let resting = true;
+    const input = new WrapperInputArbitrator({ ...noPrompt, atRest: () => resting });
+    expect(input.beforeText).toBe(BACKSPACE);
+    resting = false;
+    expect(input.beforeText).toBe('');
+    resting = true;
+    for (const key of ['!ls', '\x15']) input.observeWrite(key, 'local');
+    resting = false;
+    expect(input.beforeText).toBe(BACKSPACE);
+  });
+
+  test('before bracketed paste is enabled Ctrl-C proves nothing', () => {
+    let live = false;
+    const input = new WrapperInputArbitrator({ ...noPrompt, boxLive: () => live });
+    input.observeWrite('mine\x03', 'local');
+    expect(input.state).toBe('draft');
+    live = true;
+    input.observeWrite('\x03', 'local');
+    expect(input.state).toBe('clean');
+  });
+
+  test('agy keeps a simple draft on Ctrl-C and frees it on Ctrl-U', () => {
+    const input = new WrapperInputArbitrator({ ...noPrompt, interruptClears: false });
+    input.observeWrite('!ls\x03', 'local');
+    expect(input.state).toBe('draft');
+    input.observeWrite('\x15', 'local');
+    expect(input.beforeText).toBe(BACKSPACE);
+  });
+
+  test.each(['/model\r', '/model choice\r', '!ls\r'])(
+    'exactly reported terminal text can retire preceding input (%j)',
+    (before) => {
+      const input = typed(before, 'next\r');
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit('next');
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test('a report of exactly what was typed ends a search and an Enter before it', () => {
+    const input = typed('\x12\r', 'next\r');
+    input.noteHarnessSubmit('next');
+    expect(input.state).toBe('clean');
+  });
+
+  test('it ends a pasted Enter that nobody reported', () => {
+    const input = typed('\x1b[200~!ls\x1b[201~\r', 'next\r');
+    input.noteHarnessSubmit('next');
+    expect(input.state).toBe('clean');
+  });
+  test('text that was left in the box is part of the report, so nothing ends', () => {
+    const input = typed('left', '\x0f', '\r', 'next\r');
+    input.noteHarnessSubmit('leftnext');
+    expect(input.state).toBe('draft');
+  });
+  test('what was typed after that Enter stays', () => {
+    const input = typed('/model\r', 'next\r', 'more');
+    input.noteHarnessSubmit('next');
+    expect(input.state).toBe('draft');
+  });
+  test('the same short message works twice', () => {
+    const input = typed('yes\r');
+    input.noteHarnessSubmit('yes');
+    for (const key of ['/model\r', 'yes\r']) input.observeWrite(key, 'local');
+    input.noteHarnessSubmit('yes');
+    expect(input.state).toBe('clean');
+  });
+
+  test('known limit: a second report of the same text counts for a swallowed Enter', () => {
+    const input = typed('same\r');
+    input.noteHarnessSubmit('same');
+    for (const key of ['\x0f', '\r', 'same\r']) input.observeWrite(key, 'local');
+    input.noteHarnessSubmit('same');
+    expect(input.state).toBe('clean');
+  });
+
+  test('reports do not erase a later overlay or a later write', () => {
+    const input = typed('one\r', 'two\r', '\x0f');
+    input.noteHarnessSubmit('one');
+    expect(input.state).toBe('draft');
+    input.noteUnsent('new Remi text', 'message');
+    input.noteHarnessSubmit('two');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('equal reports confirm the oldest Enter one at a time', () => {
+    const input = typed('same\r', 'same\r', 'newer');
+    input.noteHarnessSubmit('same');
+    input.observeWrite('\x15', 'local');
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit('same');
+    expect(input.state).toBe('clean');
+  });
+
+  test('an old report cannot retire a later draft behind a transcript', () => {
+    const input = typed(' !hello\r', 'draft', '\x0f', '\r');
+    input.noteHarnessSubmit('!hello');
+    expect(input.state).toBe('draft');
+  });
+
+  test('a report without text cannot prove an insertion reached an Enter', () => {
+    let prompt = true;
+    const input = new WrapperInputArbitrator(at(() => prompt));
+    input.observeWrite('a\r', 'local');
+    prompt = false;
+    input.noteUnsent('image', 'insertion');
+    input.observeWrite('\x0f\r', 'local');
+    input.noteHarnessSubmit();
+    expect(input.mayWrite('exit')).toBe(false);
+    expect(input.state).toBe('draft');
+  });
+
+  test.each(['\x1b\x1b', '\x1b[27u\x1b[27u'])('coalesced Escapes open a menu (%j)', (keys) => {
+    const input = typed(keys, '\x1b[I');
+    expect(input.state).toBe('draft');
+    const running = new WrapperInputArbitrator({ ...noPrompt, atRest: () => false });
+    running.observeWrite(keys, 'local');
+    expect(running.state).toBe('clean');
+  });
+
+  test.each([
+    '\x1b[57418u',
+    '\x1b[57419u',
+    '\x1b[57424u',
+    '\x1b[33;9u',
+    '\x1b[33;17u',
+    '\x1b[33;33u',
+    '\x06',
+  ])('key %j can leave unknown text in the box', (key) => expect(typed(key).state).toBe('draft'));
+
+  test.each(['\x15', BACKSPACE])('a dead box does not clear with %j', (key) => {
+    const input = new WrapperInputArbitrator({
+      ...noPrompt,
+      boxLive: () => {
+        throw new Error('unavailable');
+      },
+    });
+    input.observeWrite(`a${key}`, 'local');
+    expect(input.state).toBe('draft');
+  });
+
+  test('rest alone does not allow Backspace after an unreported message', () => {
+    const input = typed();
+    input.noteEnter('queued');
+    expect(input.beforeText).toBe('');
+    input.noteHarnessSubmit('queued');
+    expect(input.beforeText).toBe(BACKSPACE);
   });
 });

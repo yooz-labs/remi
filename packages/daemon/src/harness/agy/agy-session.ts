@@ -499,6 +499,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       cleanup: deps.cleanup,
       promptUp: () => isPromptUp(decisions),
       atRest: () => input.turn() === 'idle',
+      // agy 1.6.4 leaves the text and warns: "press ctrl+c again to exit".
+      interruptClears: false,
       ...(deps.observeLocalPtyOutput !== undefined && {
         observeLocalPtyOutput: deps.observeLocalPtyOutput,
       }),
