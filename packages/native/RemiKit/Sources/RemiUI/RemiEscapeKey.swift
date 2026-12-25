@@ -174,20 +174,11 @@ private struct RemiEscapeKey: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         var isVisibleInWindow: Bool {
-            guard let window, !isHiddenOrHasHiddenAncestor else { return false }
-            let clipped = bounds.intersection(visibleRect)
-            guard !clipped.isEmpty else { return false }
-            var visible = convert(clipped, to: nil)
+            guard window != nil, !isHiddenOrHasHiddenAncestor, !bounds.intersection(visibleRect).isEmpty else { return false }
             var current: NSView? = self
             while let ancestor = current {
                 if ancestor.alphaValue <= 0 || ancestor.layer?.isHidden == true || (ancestor.layer?.opacity ?? 1) <= 0 {
                     return false
-                }
-                if ancestor === window.contentView || ancestor.clipsToBounds
-                    || ancestor.layer?.masksToBounds == true
-                    || ancestor is NSClipView || ancestor is NSScrollView {
-                    visible = visible.intersection(ancestor.convert(ancestor.bounds, to: nil))
-                    if visible.isEmpty { return false }
                 }
                 current = ancestor.superview
             }
