@@ -8,13 +8,18 @@ import type {
   ChatSubmitOutcome,
   ChatSubmitRequest,
   ChatSubmitResult,
+  ComposerClearOutcome,
+  ComposerClearRequest,
+  ComposerClearResult,
   ComposerSubmitOutcome,
   ComposerSubmitRequest,
   ComposerSubmitResult,
 } from '@remi/shared';
 import {
+  decodeComposerClearFrame,
   decodeComposerFrame,
   decodeStructuredChatFrame,
+  encodeComposerClearFrame,
   encodeComposerFrame,
   encodeStructuredChatFrame,
 } from '@remi/shared';
@@ -321,6 +326,56 @@ export class ComposerSequence extends RequestSequence<
       },
       result: composerResult,
       queued: { outcome: 'accepted', delivery: 'queued' },
+      refusesKnownId: true,
+    });
+  }
+}
+
+export function composerClearResult(
+  request: Pick<ComposerClearRequest, 'id' | 'sessionId' | 'seq'>,
+  outcome: ComposerClearOutcome,
+): ComposerClearResult {
+  const message = Object.freeze(response('composer_clear_result', request, outcome));
+  encodeComposerClearFrame(message);
+  return message;
+}
+
+export class ComposerClearSequence extends RequestSequence<
+  ComposerClearRequest,
+  ComposerClearOutcome,
+  ComposerClearResult
+> {
+  constructor() {
+    super({
+      capture(request) {
+        const decoded = decodeComposerClearFrame(encodeComposerClearFrame(request));
+        if (decoded?.type !== 'composer_clear_request')
+          throw new Error('Invalid composer clear request');
+        const { type, id, timestamp, sessionId, seq, binding } = decoded;
+        return Object.freeze({
+          type,
+          id,
+          timestamp,
+          sessionId,
+          seq,
+          binding: Object.freeze({
+            harness: binding.harness,
+            harnessSessionId: binding.harnessSessionId,
+          }),
+        });
+      },
+      result(request, outcome) {
+        if (outcome.outcome === 'uncertain')
+          return composerClearResult(request, { outcome: 'uncertain' });
+        if (outcome.outcome === 'refused') {
+          const code =
+            outcome.code === 'conflict' || outcome.code === 'sequence'
+              ? 'unavailable'
+              : outcome.code;
+          return composerClearResult(request, { outcome: 'refused', code });
+        }
+        return composerClearResult(request, outcome);
+      },
       refusesKnownId: true,
     });
   }

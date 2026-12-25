@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  COMPOSER_CLEAR_CAPABILITY,
   COMPOSER_DELIVERIES,
   COMPOSER_REFUSAL_CODES,
   COMPOSER_UNCERTAIN_CODES,
@@ -24,6 +25,7 @@ import {
 import { createSessionRotated, createUserInput } from '@remi/shared/protocol.ts';
 import { DAEMON_CAPABILITIES } from '../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../daemon/src/remote/hub-relay.ts';
+import { paste, report } from '../../../daemon/tests/composer/fixture.ts';
 import { JPEG, PNG, newDevice } from '../../../daemon/tests/helpers/composer-client.ts';
 import {
   type ComposerChild,
@@ -37,7 +39,7 @@ import vectors from '../../../shared/tests/fixtures/composer/vectors.json';
 import { draftKeyOf, registerDraftBox } from '../../src/lib/composer-draft';
 import { projectComposerReadiness } from '../../src/lib/composer-readiness';
 import { ComposerRoutes } from '../../src/lib/composer-routes';
-import { IMAGE_EXPIRED, composerOutcomeText } from '../../src/lib/unified-composer';
+import { COMPUTER_DRAFT, IMAGE_EXPIRED, clearOutcomeText, composerOutcomeText } from '../../src/lib/unified-composer';
 import type { ConnectionId, UIMessage } from '../../src/types';
 import { type AppClient, startAppClient } from '../helpers/app-client';
 import {
@@ -57,6 +59,110 @@ afterEach(async () => {
 
 type Route = 'direct' | 'relay';
 const ROUTES: Route[] = ['direct', 'relay'];
+
+describe('clearing the computer draft', () => {
+  for (const mode of ROUTES) {
+    test(`preserves the browser draft and waits for Send over ${mode}`, async () => {
+      const { fixture, app } = await start({ mode, harnesses: ['claude'] });
+      const child = fixture.child('claude');
+      await open(app, fixture, child);
+      await app.ready();
+      await child.launched.print(report('idle'));
+      await child.launched.type('computer draft');
+      await Bun.sleep(1_000);
+      expect(app.send('browser draft')).toBe(true);
+      const clear = await app.until(() => app.now().state.sendRefusal?.clear, 'the clear action');
+      expect(app.refusal).toBe(COMPUTER_DRAFT);
+      expect(app.draft).toBe('browser draft');
+      const beforeRefresh = app.connections[0]?.composerRoutes?.find((route) => route.sessionId === child.sessionId);
+      const [connection] = child.adapter.directConnections();
+      if (!beforeRefresh || !connection) throw new Error('No attached route');
+      child.adapter.sendRaw(connection.id, createHelloAck('1.0.0', child.sessionId, {
+        attachState: 'attached',
+        binding: { identity: child.binding(), transcriptPath: null },
+        capabilities: ['unified_composer', COMPOSER_CLEAR_CAPABILITY],
+        composer: { input: true, attachments: true },
+      }));
+      await app.until(() => app.connections[0]?.composerRoutes?.some(
+        (route) => route.sessionId === child.sessionId && route !== beforeRefresh,
+      ), 'a refreshed hello');
+      expect(await clear()).toMatchObject({ outcome: 'cleared' });
+      expect(await child.written()).toBe('computer draft\x03');
+      expect(app.draft).toBe('browser draft');
+      expect(child.requests.composer).toBe(1);
+      expect(app.send(app.draft)).toBe(true);
+      await app.until(() => child.launched.bytes().endsWith('browser draft\x1b[201~\r'), 'the second Send');
+      await child.launched.took('browser draft');
+      await app.until(() => outcomeOf(app) === 'accepted', 'the browser message to be accepted');
+    }, TIMEOUT);
+  }
+
+  test('still offers Clear when the user edited the browser draft before the refusal', async () => {
+    let admitted = false;
+    let allow: () => void = () => {};
+    const boundary = new Promise<void>((resolve) => { allow = resolve; });
+    const { fixture, app } = await start({
+      mode: 'direct', harnesses: ['claude'],
+      beforeClear: () => { admitted = true; return boundary; },
+    });
+    const child = fixture.child('claude');
+    try {
+      await open(app, fixture, child);
+      await app.ready();
+      await child.launched.type('computer draft');
+      expect(app.send('first text')).toBe(true);
+      await app.until(() => admitted, 'the submitted message at the write lane');
+      app.type('new browser draft');
+    } finally {
+      allow();
+    }
+    await app.until(() => app.now().state.sendRefusal?.clear, 'Clear for the refused message');
+    expect(app.draft).toBe('new browser draft');
+    expect(app.rows).toMatchObject([{ state: 'failed', unsent: { text: 'first text' } }]);
+  }, TIMEOUT);
+
+  for (const older of ['hub', 'session'] as const) {
+    test(`a relay with an older ${older} keeps the original draft notice`, async () => {
+      const { fixture, app } = await start({
+        mode: 'relay', harnesses: ['claude'],
+        ...(older === 'hub' && { hub: { relay: HubRelay, capabilities: DAEMON_CAPABILITIES } }),
+      });
+      const child = fixture.child('claude');
+      if (older === 'session') {
+        const send = child.adapter.sendRaw.bind(child.adapter);
+        child.adapter.sendRaw = (id, message) => send(id, message.type === 'hello_ack'
+          ? { ...message, capabilities: (message.capabilities ?? []).filter((cap) => cap !== COMPOSER_CLEAR_CAPABILITY) }
+          : message);
+      }
+      await open(app, fixture, child);
+      await app.ready();
+      await child.launched.type('computer draft');
+      expect(app.send('browser draft')).toBe(true);
+      await app.until(() => app.refusal, 'the refused draft');
+      expect(app.refusal).toBe(composerOutcomeText({ outcome: 'refused', code: 'tui_busy' }));
+      expect(app.now().state.sendRefusal?.clear).toBeUndefined();
+      expect(app.draft).toBe('browser draft');
+      expect(await child.written()).toBe('computer draft');
+    }, TIMEOUT);
+  }
+
+  test('clear outcomes have one plain sentence or dismiss the notice', () => {
+    const refused = {
+      busy: 'Wait until the agent is idle before clearing its message box.',
+      prompt_up: 'Answer the waiting prompt before clearing the message box.',
+      too_soon: 'Wait five seconds after Ctrl-C before trying again.',
+      not_needed: 'The message box at the computer is already empty.',
+      unsupported: 'This agent does not support clearing its message box remotely.',
+      unavailable: 'The message box at the computer is unavailable.',
+    } as const;
+    for (const code of Object.keys(refused) as Array<keyof typeof refused>)
+      expect(clearOutcomeText({ outcome: 'refused', code })).toBe(refused[code]);
+    expect(clearOutcomeText({ outcome: 'uncertain' })).toBe(
+      'Check the computer to see whether its message box cleared.',
+    );
+    expect(clearOutcomeText({ outcome: 'cleared' })).toBeNull();
+  });
+});
 
 async function client(device: UnlockedIdentity | null, autoReconnect = false): Promise<AppClient> {
   const app = await startAppClient(device, autoReconnect);
@@ -312,7 +418,7 @@ describe('during a turn', () => {
       // Only the person sends it.
       app.send(app.draft);
       await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
-      expect(count(await child.written(), 'wait')).toBe(1);
+      expect(await child.written()).toBe(`${paste('wait')}\r`);
     },
     TIMEOUT,
   );
@@ -345,10 +451,11 @@ test(
     app.now().state.setReplyContexts(
       new Map([[child.sessionId, { messageId: child.sessionId, content: 'quoted' }]]),
     );
-    await app.until(() => app.now().chat.sessionReplyContext !== null, 'the reply');
+    // A tap comes after React's effects, one of which gives the reply to Send.
+    await app.until(() => app.now().state.replyContextsRef.current.size > 0, 'the reply');
     await refusedAs(
       'two',
-      'There is unsent text in the terminal. Send or clear it there first. Your message was not sent.',
+      COMPUTER_DRAFT,
     );
     expect(app.now().chat.sessionReplyContext?.content).toBe('quoted');
     expect(await child.written()).toBe('x');
@@ -973,7 +1080,8 @@ describe('a late refusal of a message with a reply and an image', () => {
     await child.command('busy');
     await app.add('older.png', PNG);
     app.now().chat.handleReply(quoted('the older quote'));
-    await app.until(() => app.now().chat.sessionReplyContext !== null, 'the reply');
+    // A tap comes after React's effects, one of which gives the reply to Send.
+    await app.until(() => app.now().state.replyContextsRef.current.size > 0, 'the reply');
     expect(app.send('older')).toBe(true);
     await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
     expect(draftOf(app)).toEqual(EMPTY);
@@ -1550,8 +1658,11 @@ test(
           capabilities: [...COMPOSER_CAPABILITIES],
         }),
       );
-    for (let n = 2; n <= 64; n++) hello(n);
-    await app.until(() => routes().length === 64, 'a full table');
+    // In small groups: the hub drops what does not fit into its send queue of 64.
+    for (let n = 2; n <= 64; n++) {
+      hello(n);
+      if (n % 16 === 0) await app.until(() => routes().length === n, 'a full table');
+    }
     // What the hub sends when a session's own connection closes.
     hub.tell?.(
       createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {

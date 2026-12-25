@@ -193,15 +193,22 @@ async function startSession(harness: HarnessId): Promise<{ sessionId: string; po
   if (answer?.type !== 'create_session_response' || !answer.success || !answer.port || !answer.sessionId)
     throw new Error(`${harness} did not start: ${JSON.stringify(answer)}`);
   sessions.push(answer.sessionId);
-  await trustFolder(answer.sessionId, answer.port);
+  await trustFolder(answer.sessionId, answer.port, `work-${harness}`);
   return { sessionId: answer.sessionId, port: answer.port };
 }
 
+/** The marked answer of the last list on the screen. */
+const marked = (screen: string) =>
+  [...screen.matchAll(/^\s*[❯›>]\s+(?:\d\.\s*)?(\S.*)$/gmu)].at(-1)?.[1] ?? '';
+
 /**
- * Confirm the program's question about the new folder, as a person would in the terminal. The test
- * reads the screen for that. Remi never does. Any other question is left alone, and the test fails.
+ * Answer the program's question about the new folder with yes, and leave an offered update out, as a
+ * person would in the terminal. The test reads the screen for that. Remi never does. What is marked at
+ * first differs between programs and versions: "No, exit" in Claude Code 2.1.358, "Update now" in
+ * Codex. So Enter goes only to a marked yes, and only about the test's own folder. Any other question
+ * is left alone, and the test fails.
  */
-async function trustFolder(sessionId: string, port: number): Promise<void> {
+async function trustFolder(sessionId: string, port: number, folder: string): Promise<void> {
   const client = await connectDirect({ ca: undefined }, sessionAt(port, sessionId), {
     device: await unlockIdentity(identity),
   });
@@ -212,15 +219,29 @@ async function trustFolder(sessionId: string, port: number): Promise<void> {
       .map((each) => (each.type === 'raw_pty_output' ? Buffer.from(each.data, 'base64') : ''))
       .join('')
       // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal sequences
+      .replace(/\x1b\[[0-9;]*H|\x1b\[\d*[BE]|\r/g, '\n')
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal sequences
       .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, ' ');
+  const press = (key: string) => client.send(createUserInput(sessionId as never, key, true));
   try {
-    const quietUntil = () => Date.now() + 8_000;
-    for (let end = quietUntil(); Date.now() < end; await Bun.sleep(250)) {
-      if (!/\btrust\b/i.test(screen())) continue;
-      await Bun.sleep(500);
-      from = client.received.length;
-      await client.send(createUserInput(sessionId as never, '\r', true));
-      end = quietUntil();
+    const start = Date.now();
+    let quiet = start;
+    let keys = 0;
+    while (Date.now() - quiet < 12_000) {
+      await Bun.sleep(750);
+      // One look decides, and the key follows at once.
+      const now = screen();
+      const update = /\bUpdate now\b/i.test(now);
+      // The terminal may break the path anywhere.
+      const ours = /\btrust\b/i.test(now) && now.replace(/\s/g, '').includes(`/${folder}`);
+      if (!update && !ours) continue;
+      if (++keys > 8 || Date.now() - start > 60_000)
+        throw new Error(`The questions of the program do not end: ${now.slice(-600)}`);
+      quiet = Date.now();
+      const yes = !update && /^(Yes|Trust)\b/i.test(marked(now));
+      // After an answer only what comes next counts. After a move the question still stands.
+      if (update || yes) from = client.received.length;
+      await press(update ? '\x1b' : yes ? '\r' : '\x1b[B');
     }
   } finally {
     client.close();

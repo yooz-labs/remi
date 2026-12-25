@@ -13,7 +13,7 @@ import {
 } from '@remi/shared';
 import { ChatMediaClient, type ChatMediaFetched } from '../../src/lib/chat-media-client';
 import { ChatMediaStore } from '../../src/lib/chat-media-store';
-import { ImageMemoryBudget, decodedPreviewBytes } from '../../src/lib/image-memory-budget';
+import { ImageMemoryBudget } from '../../src/lib/image-memory-budget';
 import { SentImages } from '../../src/lib/sent-images';
 import type { ConnectionId } from '../../src/types';
 import {
@@ -295,9 +295,28 @@ describe('ChatMediaStore', () => {
     unsubBad();
   });
 
+  test('large screenshots on one screen all load: the budget counts files, not pixels', async () => {
+    const size = { width: 5120, height: 2880 };
+    const sample = taggedPng('screen', size);
+    const { store } = makeRig({ budget: new ImageMemoryBudget() });
+    const refs = ['w1', 'w2', 'w3', 'w4'];
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: generateId(),
+      items: refs.map((ref) => item(ref, { byteLength: sample.length, ...size })),
+      final: true,
+      more: false,
+    });
+    for (const ref of refs) {
+      store.setVisible(SESSION, ref, true);
+      await store.applyFetched(CONN, SESSION, fetchedOf(ref, new Uint8Array(sample), size));
+    }
+    expect(refs.map((ref) => store.getItem(SESSION, ref)?.phase)).toEqual(refs.map(() => 'ready'));
+  });
+
   test('one shared 64 MB budget covers history previews, SentImages, running transfers, and decoding files', async () => {
     const sample = taggedPng('a', { width: 20, height: 20 });
-    const perPreview = decodedPreviewBytes(sample.length, 20, 20);
+    const perPreview = sample.length;
     const limit = perPreview * 2;
     const budget = new ImageMemoryBudget(limit);
 

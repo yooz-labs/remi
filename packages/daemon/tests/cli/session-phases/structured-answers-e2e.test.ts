@@ -43,6 +43,7 @@ import type { HookBridgeHandle } from '../../../src/cli/session-phases/hook-brid
 import { setupHookBridge } from '../../../src/cli/session-phases/hook-bridge-setup.ts';
 import { HookServer } from '../../../src/hooks/hook-server.ts';
 import { pushCategoryFor } from '../../../src/notifications/notification-dispatcher.ts';
+import { WrapperInputArbitrator } from '../../../src/pty/input-arbitrator';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { WebSocketServer } from '../../../src/server/websocket-server.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
@@ -168,6 +169,7 @@ describe('AskUserQuestion and ExitPlanMode through held hooks, end to end (#1127
         write: async (d: string) => {
           ptyWrites.push(`write:${d}`);
         },
+        input: new WrapperInputArbitrator(),
         submitInput: async (d: string) => {
           ptyWrites.push(d);
         },

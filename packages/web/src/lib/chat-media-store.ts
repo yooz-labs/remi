@@ -2,7 +2,7 @@
  * In-memory store for chat history images (ADR 0054).
  *
  * Shares one 64 MB `ImageMemoryBudget` with `SentImages` and running `ChatMediaClient` transfers
- * (counting shown history previews by encoded file size + decoded RGBA pixels, sent previews,
+ * (counting shown history previews by encoded file size, sent previews,
  * in-flight transfer buffers, and files currently being pixel-verified). Separates structural
  * session updates from per-ref phase/URL notifications so `MessageList` never re-renders while a
  * single image loads, decodes, completes, or fails. Never writes to storage or logs. No React imports.
@@ -18,7 +18,6 @@ import type {
 import {
   ImageMemoryBudget,
   KEPT_BYTES,
-  decodedPreviewBytes,
 } from './image-memory-budget';
 
 const DEFAULT_LEAVE_GRACE_MS = 300;
@@ -461,23 +460,16 @@ export class ChatMediaStore {
       return;
     }
 
-    const previewBytes = decodedPreviewBytes(
-      fetched.byteLength,
-      fetched.width,
-      fetched.height,
-      this.budget.limit,
-    );
-    const decodeReserve = Math.max(fetched.byteLength, previewBytes);
     this.revokeEntry(sessionId, fetched.ref, entry);
 
-    if (!this.budget.tryReserve(bKey, decodeReserve, { kind: 'decoding', pinned: true })) {
+    if (!this.budget.tryReserve(bKey, fetched.byteLength, { kind: 'decoding', pinned: true })) {
       // Everything currently held is pinned on screen -> wait until room frees up.
       entry.phase = 'idle';
       entry.loadingSince = null;
       entry.view = buildView(fetched.ref, entry);
       this.notifyItem(sessionId, fetched.ref);
       if (session.visible.has(fetched.ref) && this._eager) {
-        this.requestIfIdle(session, fetched.ref, false, decodeReserve);
+        this.requestIfIdle(session, fetched.ref, false, fetched.byteLength);
       }
       return;
     }
@@ -513,14 +505,8 @@ export class ChatMediaStore {
     }
 
     const url = URL.createObjectURL(file);
-    const finalBytes = decodedPreviewBytes(
-      file.size,
-      fetched.width,
-      fetched.height,
-      this.budget.limit,
-    );
     const pinned = currentSession.visible.has(fetched.ref);
-    const reserved = this.budget.tryReserve(bKey, finalBytes, {
+    const reserved = this.budget.tryReserve(bKey, file.size, {
       kind: 'preview',
       pinned,
       onEvict: () => this.evictFromBudget(sessionId, fetched.ref, url),
@@ -836,15 +822,7 @@ export class ChatMediaStore {
   }
 
   private estimatedBytesFor(entry: Entry): number {
-    return Math.max(
-      entry.item.byteLength,
-      decodedPreviewBytes(
-        entry.item.byteLength,
-        entry.item.width ?? 0,
-        entry.item.height ?? 0,
-        this.budget.limit,
-      ),
-    );
+    return entry.item.byteLength;
   }
 
   private scheduleVisible(session: SessionState): void {

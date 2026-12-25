@@ -32,7 +32,12 @@ import {
 } from '@/lib/question-collection';
 import { type ReplyContext, formatReplyMessage } from '@/lib/reply-format';
 import { chatSubmissionLabel } from '@/lib/structured-chat';
-import { type ComposerOutcome, composerOutcomeText } from '@/lib/unified-composer';
+import {
+  COMPUTER_DRAFT,
+  type ClearComputerDraft,
+  type ComposerOutcome,
+  composerOutcomeText,
+} from '@/lib/unified-composer';
 import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { generateId } from '@remi/shared/protocol.ts';
 import type { UUID } from '@remi/shared/types.ts';
@@ -44,7 +49,9 @@ export function useChatState() {
   // Claude Code receives the quoted context (#401).
   const [replyContexts, setReplyContexts] = useState<Map<UUID, ReplyContext>>(new Map());
 
-  const [sendRefusal, setSendRefusal] = useState<CodexSendRefusal | null>(null);
+  const [sendRefusal, setSendRefusal] = useState<
+    (CodexSendRefusal & { readonly clear?: ClearComputerDraft }) | null
+  >(null);
 
   /** The card this client most recently answered, per session (#1126): a
    *  `STALE_ANSWER` naming no question restores only this one. */
@@ -164,6 +171,7 @@ export function useChatActions({
     | 'takeImageDraftForSend'
     | 'sendInput'
     | 'submitComposer'
+    | 'clearComputerDraft'
     | 'routeComposerImages'
     | 'composerImages'
     | 'forgetSentImages'
@@ -211,6 +219,7 @@ export function useChatActions({
     takeImageDraftForSend,
     sendInput,
     submitComposer,
+    clearComputerDraft,
     routeComposerImages,
     composerImages,
     forgetSentImages,
@@ -604,6 +613,13 @@ export function useChatActions({
   const sendUnified = useCallback(
     (session: UISession, content: string): boolean => {
       const sessionId = session.id;
+      const clearAtComputer = clearComputerDraft(session.connectionId, sessionId);
+      const clear: ClearComputerDraft | undefined = clearAtComputer && (async () => {
+        const result = await clearAtComputer();
+        if (result.outcome === 'cleared')
+          setSendRefusal((current) => current?.clear === clear ? null : current);
+        return result;
+      });
       const reply = replyContextsRef.current.get(sessionId);
       const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
       const id = generateId();
@@ -658,13 +674,16 @@ export function useChatActions({
           settle(() => [], true);
           setSendRefusal({
             sessionId,
-            message: label,
+            message: outcome.code === 'tui_busy' && clear ? COMPUTER_DRAFT : label,
             kind: 'local',
             sendAgain: outcome.code === 'busy',
+            ...(outcome.code === 'tui_busy' && clear && { clear }),
           });
           return;
         }
         patch({ ...failed, unsent }, true);
+        if (outcome.code === 'tui_busy' && clear)
+          setSendRefusal({ sessionId, message: COMPUTER_DRAFT, kind: 'local', clear });
       };
       const handoff = submitComposer(session.connectionId, session, wireContent, id, report);
       if (!handoff.started) {
@@ -700,7 +719,7 @@ export function useChatActions({
         });
       return true;
     },
-    [submitComposer, putBack, canPutBack],
+    [submitComposer, clearComputerDraft, putBack, canPutBack],
   );
 
   /** A person asks for a refused message back. Offered, and done, only while the draft is empty. */

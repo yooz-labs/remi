@@ -136,6 +136,7 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
         onBrowserLinkMessage: (msg) => { received.push(msg); },
         onStructuredChatResult: (msg) => { received.push(msg); },
         onComposerResult: (msg) => { received.push(msg); },
+        onComposerClearResult: (msg) => { received.push(msg); },
         onImageStagingMessage: (msg) => {
           received.push(msg);
         },

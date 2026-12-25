@@ -12,14 +12,18 @@ import {
   type ChatMediaResponse,
   type ChatSubmitRequest,
   type ChatSubmitResult,
+  type ComposerClearRequest,
+  type ComposerClearResult,
   type ComposerSubmitRequest,
   type ComposerSubmitResult,
   decodeBrowserLinkFrame,
   decodeChatMediaFrame,
+  decodeComposerClearFrame,
   decodeComposerFrame,
   decodeStructuredChatFrame,
   encodeBrowserLinkFrame,
   encodeChatMediaFrame,
+  encodeComposerClearFrame,
   encodeComposerFrame,
   encodeStructuredChatFrame,
   isBrowserLinkCandidate,
@@ -37,6 +41,7 @@ import {
 } from '../../../shared/src/image-insertion.ts';
 import {
   isComposerCandidate,
+  isComposerClearCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
   isStructuredChatCandidate,
@@ -107,6 +112,7 @@ export interface WebSocketClientEvents {
   onComposerResult?: (message: ComposerSubmitResult) => void;
   /** Called only for strictly decoded chat media responses (ADR 0054). */
   onChatMedia?: (message: ChatMediaResponse) => void;
+  onComposerClearResult?: (message: ComposerClearResult) => void;
   /** Called when connection status changes */
   onStatusChange?: (status: ConnectionStatus) => void;
   /** Called when a message is received */
@@ -473,6 +479,13 @@ export class WebSocketClient {
     }
   }
 
+  sendComposerClear(request: ComposerClearRequest): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.status !== 'connected') return false;
+    try { ws.send(encodeComposerClearFrame(request)); return true; }
+    catch { this.handleError(new Error('Unable to send the clear request')); return false; }
+  }
+
   /** Handle WebSocket open */
   private handleOpen(source: WebSocket): void {
     if (this.ws !== source) return;
@@ -595,6 +608,16 @@ export class WebSocketClient {
         }
         try { this.events.onComposerResult?.(message); }
         catch { this.handleError(new Error('Composer result handler failed')); }
+        return;
+      }
+      if (raw !== null && isComposerClearCandidate(raw)) {
+        const message = decodeComposerClearFrame(raw);
+        if (message?.type !== 'composer_clear_result') {
+          this.handleError(new Error('Invalid composer clear result'));
+          source.close(1002, 'Invalid composer clear result'); return;
+        }
+        try { this.events.onComposerClearResult?.(message); }
+        catch { this.handleError(new Error('Composer clear result handler failed')); }
         return;
       }
       if (raw !== null && isStructuredChatCandidate(raw)) {

@@ -48,6 +48,7 @@ import {
   usesStructuredChat,
 } from '@/lib/legacy-composer';
 import {
+  type ClearComputerDraft,
   type ComposerHandoff,
   type ComposerImage,
   ComposerImages,
@@ -403,15 +404,18 @@ function createComposer(
   mc: ManagedConnection,
   alive: () => boolean,
   send: ConstructorParameters<typeof UnifiedComposerController>[0]['send'],
+  sendClear: NonNullable<ConstructorParameters<typeof UnifiedComposerController>[0]['sendClear']>,
 ): UnifiedComposerController {
   return new UnifiedComposerController({
     send: (request) => alive() && send(request),
+    sendClear: (request) => alive() && sendClear(request),
     target: (sessionId) => {
       const route = mc.composerRoutes.get(sessionId);
       const generation = liveGeneration(mc);
+      const attachment = route?.clear ? mc.composerRoutes.attachment(sessionId) : undefined;
       return alive() && generation && mc.status === 'connected' && route?.path === 'unified' &&
         route.attachState === 'attached' && route.composer?.input
-        ? { generation, binding: route.binding } : null;
+        ? { generation, binding: route.binding, ...(attachment && { clearAttachment: attachment }) } : null;
     },
   });
 }
@@ -579,6 +583,7 @@ export interface UseConnectionManagerReturn {
     id: UUID,
     report: (outcome: ComposerOutcome, images: TakenImages) => void,
   ) => ComposerHandoff;
+  clearComputerDraft: (connectionId: ConnectionId, sessionId: string) => ClearComputerDraft | undefined;
   /** Validate resolved chatMode and readiness on the live connection before starting a structured send. */
   submitStructuredChat: (
     connectionId: ConnectionId,
@@ -1594,6 +1599,9 @@ export function useConnectionManager(
           if (connectionsMapRef.current.get(connectionId) !== mc) return;
           mc.chatMedia?.receive(message);
         },
+        onComposerClearResult: (message) => {
+          if (connectionsMapRef.current.get(connectionId) === mc) mc.composer?.receiveClear(message);
+        },
         onImageInsertionMessage: (message) => {
           if (connectionsMapRef.current.get(connectionId) !== mc) return;
           mc.imageUploadController?.receiveInsertion(message);
@@ -1676,6 +1684,7 @@ export function useConnectionManager(
         mc,
         () => connectionsMapRef.current.get(connectionId) === mc,
         (request) => client.sendComposer(request),
+        (request) => client.sendComposerClear(request),
       );
       mc.chatMedia = createChatMedia(
         mc,
@@ -1804,6 +1813,10 @@ export function useConnectionManager(
           mc.composer?.receive(message);
           return;
         }
+        if (message.type === 'composer_clear_result') {
+          mc.composer?.receiveClear(message);
+          return;
+        }
         if (message.type === 'image_upload_accepted' || message.type === 'image_upload_chunk_ack' ||
           message.type === 'image_upload_result' || message.type === 'image_upload_cancel_result' ||
           message.type === 'image_upload_refused') {
@@ -1878,7 +1891,7 @@ export function useConnectionManager(
         return {generation,sessionId,threadId};
       },
     });
-    mc.composer = createComposer(mc, alive, (request) => mc.client.send(request));
+    mc.composer = createComposer(mc, alive, (request) => mc.client.send(request), (request) => mc.client.send(request));
     mc.chatMedia = createChatMedia(mc, alive, mediaStore);
     mc.relayBrowserLinks = new RelayBrowserLinks({
       context: () => {
@@ -2254,6 +2267,9 @@ export function useConnectionManager(
     syncState();
     return handoff;
   }, [images, sendToConnection, syncState]);
+
+  const clearComputerDraft = useCallback((id: ConnectionId, sessionId: string) =>
+    connectionsMapRef.current.get(id)?.composer?.clearAction(sessionId), []);
 
   const requestBulletExpand = useCallback(
     (connectionId: ConnectionId, sessionId: UUID, bulletId: number): boolean => {
@@ -2696,6 +2712,7 @@ export function useConnectionManager(
     clearChatMediaMessages,
     forgetChatMediaSession,
     submitComposer,
+    clearComputerDraft,
     requestBulletExpand,
     requestSessionList,
     requestTranscriptLoad,

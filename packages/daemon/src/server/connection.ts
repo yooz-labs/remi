@@ -32,6 +32,7 @@ import {
   createSecurePushUnregisterResponse,
   createSubagentControlResult,
   decodeChatMediaIngress,
+  decodeComposerClearFrame,
   decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageInsertionIngress,
@@ -44,6 +45,7 @@ import {
   generateId,
   isChatMediaCandidate,
   isComposerCandidate,
+  isComposerClearCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -99,7 +101,7 @@ import {
   encodeFileDownloadFrame,
 } from '@remi/shared';
 import type { Authenticator } from '../auth/authenticator.ts';
-import { composerResult } from '../harness/submission-sequence.ts';
+import { composerClearResult, composerResult } from '../harness/submission-sequence.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import { terminalIngress } from '../terminal/ingress.ts';
 import type { NativeTerminalTransport } from '../terminal/send-slot.ts';
@@ -435,6 +437,10 @@ export class Connection {
       this.handleComposerFrame(data);
       return;
     }
+    if (isComposerClearCandidate(data)) {
+      this.handleComposerClearFrame(data);
+      return;
+    }
     if (isImageInsertionCandidate(data)) {
       this.handleImageInsertionFrame(data);
       return;
@@ -530,6 +536,7 @@ export class Connection {
         browser_link_receiver_request: () => this.close('Invalid browser link route'),
         chat_submit_request: () => this.close('Invalid structured chat route'),
         composer_submit_request: () => this.close('Invalid composer route'),
+        composer_clear_request: () => this.close('Invalid composer clear route'),
         image_insert_request: () => this.close('Invalid image insertion route'),
         // Dedicated raw ingress above owns these, before ordinary deduplication.
         image_upload_begin: () => this.close('Invalid image staging route'),
@@ -938,6 +945,34 @@ export class Connection {
     try {
       if (!this.events.onComposerSubmit) reply({ outcome: 'refused', code: 'unavailable' });
       else void Promise.resolve(this.events.onComposerSubmit(request)).catch(failed);
+    } catch {
+      failed();
+    }
+  }
+
+  handleComposerClearFrame(data: string | Uint8Array): void {
+    if (!this.checkAuthorization()) return;
+    if (this.state === 'authenticating') {
+      this.sendError('AUTH_REQUIRED', 'Authentication required before other messages');
+      return;
+    }
+    const request = decodeComposerClearFrame(data);
+    if (request?.type !== 'composer_clear_request' || !this.isConnected) {
+      this.close('Invalid composer clear frame');
+      return;
+    }
+    this.missedPongs = 0;
+    const reply = (outcome: import('@remi/shared').ComposerClearOutcome) => {
+      try {
+        this.send(composerClearResult(request, outcome));
+      } catch {
+        this.close('Composer unavailable');
+      }
+    };
+    const failed = () => reply({ outcome: 'uncertain' });
+    try {
+      if (!this.events.onComposerClear) reply({ outcome: 'refused', code: 'unavailable' });
+      else void Promise.resolve(this.events.onComposerClear(request)).catch(failed);
     } catch {
       failed();
     }

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   type DiscoverableSession,
   type ProtocolMessage,
+  type UUID,
   createHelloAck,
   createSessionListResponse,
   generateId,
@@ -60,6 +61,7 @@ const sessions = codexCensus
 const worker = await startWorker();
 lifecycle.addCleanup(() => Promise.race([worker.stop(), Bun.sleep(10000)]));
 let admissions = 0;
+const olderSession = generateId();
 const inputs: string[] = [];
 const relay = new HubRelay(
   {
@@ -91,6 +93,19 @@ const observable = relay as unknown as {
 const route = observable.route.bind(relay);
 observable.route = async (peer, message) => {
   if (message.type === 'user_input') inputs.push(message.id);
+  if (message.type === 'hello' && message.resumeSessionId === olderSession) {
+    // The greeting of a session of an older version: it names no way to the composer.
+    const { cid } = peer as { cid: UUID };
+    relay.sendRaw(
+      cid,
+      createHelloAck('owned-older-session', olderSession, {
+        harness: 'claude',
+        attachState: 'attached',
+        capabilities: [],
+      }),
+    );
+    return;
+  }
   await route(peer, message);
 };
 async function admitted(after: number) {
@@ -102,6 +117,7 @@ try {
   await admitted(0);
   out({
     kind: 'ready',
+    olderSession,
     relayURL: worker.wsUrl,
     machinePublicKey: relayV2.b64u(new Uint8Array(Buffer.from(identity.publicKeyRaw, 'base64'))),
   });

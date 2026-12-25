@@ -1,24 +1,13 @@
 /**
  * Shared 64 MB in-memory budget for every image the web chat holds (ADR 0054).
  *
- * One accounting pool covers:
- * - Shown history image previews in `ChatMediaStore` (encoded file blob + decoded RGBA pixel
- *   estimate `width * height * 4`).
- * - A person's own staged/ready previews in `SentImages` (staged file size while waiting, or
- *   encoded preview blob + decoded RGBA pixel estimate `width * height * 4` once ready).
- * - Running `chat_media` transfer buffers (`byteLength` reserved before `chat_media_fetch_begin`
- *   and updated on `chat_media_fetch_accepted`).
- * - Files currently being decoded or pixel-verified asynchronously (`createImageBitmap`).
+ * It counts the files, by their encoded size: shown history images, a person's own previews and
+ * staged files, running transfers (reserved before `chat_media_fetch_begin`), and files that are
+ * being checked.
  *
- * What is NOT counted here (not directly observable from JavaScript):
- * - Browser GPU/compositor texture copies, mipmaps, and raster tiles.
- * - Transient scratch buffers inside the browser's native PNG/JPEG decoder during `createImageBitmap`.
- * - JavaScript engine object/string heap overhead and WebSocket/crypto frame buffers.
- *
- * For a single valid image whose encoded file fits within the limit (`encoded <= limit`) but whose
- * uncompressed RGBA buffer exceeds the limit (for example, an 8000x4000 32 MP PNG), the preview
- * estimate is capped at `limit` so that one valid image can still display by itself after evicting
- * every other unpinned image instead of deadlocking permanently.
+ * It does not count the pixels that the browser decodes from them, nor its scratch and graphics
+ * buffers. The browser drops and rebuilds those by itself. One screenshot of a 5K display is 59 MB of
+ * pixels: counted here, the second one on the same screen would never load.
  */
 
 export const KEPT_BYTES = 64 * 1024 * 1024;
@@ -37,24 +26,6 @@ interface BudgetEntry {
   kind: ImageBudgetKind;
   pinned: boolean;
   onEvict?: (() => void) | undefined;
-}
-
-/**
- * Estimate bytes kept by the browser for a decoded image preview: the encoded Blob/File backing
- * its object URL plus the uncompressed RGBA bitmap (`width * height * 4`).
- */
-export function decodedPreviewBytes(
-  encodedBytes: number,
-  width: number,
-  height: number,
-  limit = KEPT_BYTES,
-): number {
-  const safeEncoded = Math.max(0, encodedBytes);
-  const rgba = width > 0 && height > 0 ? width * height * 4 : 0;
-  if (safeEncoded <= limit) {
-    return Math.min(limit, safeEncoded + rgba);
-  }
-  return safeEncoded + rgba;
 }
 
 export class ImageMemoryBudget {

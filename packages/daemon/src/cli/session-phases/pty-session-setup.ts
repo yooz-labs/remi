@@ -112,6 +112,8 @@ export interface PtySessionSetupDeps {
   promptUp?: () => boolean;
   /** Whether nothing runs in the program (`PTYSessionConfig.atRest`). */
   atRest?: () => boolean;
+  /** `PTYSessionConfig.interruptClears`. */
+  interruptClears?: boolean;
 }
 
 export interface PtySessionSetupArgs {
@@ -246,6 +248,7 @@ export function createPtySessionForSession(
     onLocalWriteDetach,
     promptUp,
     atRest,
+    interruptClears,
   } = deps;
   const { sessionId, workingDirectory, extraArgs, passThrough, reservedRows = 0, launch } = args;
 
@@ -285,6 +288,7 @@ export function createPtySessionForSession(
       hasLocalTerminal: () => localTerminalFd() !== null,
       ...(promptUp !== undefined && { promptUp }),
       ...(atRest !== undefined && { atRest }),
+      ...(interruptClears !== undefined && { interruptClears }),
     },
     {
       onRawData: (data: Uint8Array) => {

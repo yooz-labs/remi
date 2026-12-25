@@ -10,7 +10,6 @@ import type { ConnectionId } from '@/types';
 import {
   type ImageMemoryBudget,
   KEPT_BYTES,
-  decodedPreviewBytes,
 } from './image-memory-budget';
 
 export { KEPT_BYTES };
@@ -178,9 +177,7 @@ export class SentImages {
     if (this.entries.get(id) !== entry || entry.view.phase !== 'waiting') return;
     if (preview) {
       entry.source = null;
-      const previewBytes = this.budget
-        ? decodedPreviewBytes(preview.blob.size, preview.width, preview.height, this.budget.limit)
-        : preview.blob.size;
+      const previewBytes = preview.blob.size;
       if (this.budget) {
         const ok = this.budget.reserveEvicting(this.budgetKey(id), previewBytes, {
           kind: 'preview',

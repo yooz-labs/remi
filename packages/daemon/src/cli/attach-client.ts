@@ -399,6 +399,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       chat_submit_result: 'ignore',
       composer_submit_request: 'ignore',
       composer_submit_result: 'ignore',
+      composer_clear_request: 'ignore',
+      composer_clear_result: 'ignore',
       image_insert_result: 'ignore',
       image_upload_begin: 'ignore',
       image_upload_accepted: 'ignore',

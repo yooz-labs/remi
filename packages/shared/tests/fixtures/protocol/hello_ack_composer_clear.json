@@ -1,0 +1,18 @@
+{
+  "type": "hello_ack",
+  "id": "eb7332fb-e910-4c65-beba-0b32eb669323",
+  "timestamp": "2026-12-24T22:00:47.082Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": "fixture-session-id",
+  "claudeSessionId": null,
+  "harness": "claude",
+  "harnessSessionId": null,
+  "transcriptPath": null,
+  "chatMode": "pty_guarded",
+  "composer": {
+    "input": true,
+    "attachments": false
+  },
+  "capabilities": ["workspaces", "unified_composer", "composer_clear"]
+}
