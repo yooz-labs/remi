@@ -25,6 +25,7 @@ let package = Package(
             dependencies: ["RemiKit"],
             resources: [.process("Resources")]
         ),
-        .testTarget(name: "RemiKitTests", dependencies: ["RemiKit", "RemiUI", "RemiPush"]),
+        .target(name: "TestProcessSetup", path: "Tests/TestProcessSetup"),
+        .testTarget(name: "RemiKitTests", dependencies: ["RemiKit", "RemiUI", "RemiPush", "TestProcessSetup"]),
     ]
 )
