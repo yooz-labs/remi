@@ -107,6 +107,7 @@ import {
   type SessionControls,
   type SessionModelChoice,
   choiceRecord,
+  isSessionChoiceEffort,
   isSessionChoiceText,
   isSessionControls,
   isSessionModelChoice,
@@ -1812,7 +1813,7 @@ export interface CreateSessionRequestMessage {
 
 /** Response after creating a new session */
 export interface CreateSessionResponseMessage {
-  readonly code?: 'CHOICE_UNAVAILABLE' | undefined;
+  readonly code?: string | undefined;
   /** Visible configured profile of the created session, if any. */
   readonly profile?: SessionProfileRef | undefined;
   readonly type: 'create_session_response';
@@ -2288,21 +2289,28 @@ export function deserialize(data: string): ProtocolMessage | null {
     }
     const record = choiceRecord(parsed);
     if (
-      record &&
-      (record['type'] === 'session_choices_request' ||
-        record['type'] === 'session_choices_response' ||
-        (record['type'] === 'create_session_request' &&
-          (record['model'] !== undefined || record['effort'] !== undefined)) ||
-        (record['type'] === 'create_session_response' && record['code'] !== undefined) ||
-        (record['type'] === 'hello_ack' && record['controls'] !== undefined) ||
-        (record['type'] === 'session_list_response' &&
-          Array.isArray(record['sessions']) &&
-          record['sessions'].some((row) => choiceRecord(row)?.['controls'] !== undefined)))
+      record?.['type'] === 'session_choices_request' ||
+      record?.['type'] === 'session_choices_response'
     ) {
       parseStrictJson(data, 1024 * 1024, 32768);
     }
+    if (
+      record?.['type'] === 'create_session_request' &&
+      !hasUniqueRootKeys(data, ['model', 'effort'])
+    )
+      return null;
+    if (record?.['type'] === 'create_session_response' && !hasUniqueRootKeys(data, ['code']))
+      return null;
+    if (record?.['type'] === 'hello_ack' && !hasUniqueRootKeys(data, ['controls'])) return null;
     if (!isValidMessage(parsed)) {
       return null;
+    }
+    if (parsed.type === 'session_list_response' && Array.isArray(parsed.sessions)) {
+      for (const entry of parsed.sessions) {
+        const row = choiceRecord(entry);
+        if (row?.['controls'] !== undefined && !isSessionControls(row['controls']))
+          Reflect.deleteProperty(row, 'controls');
+      }
     }
     if (
       parsed.type === 'profile_usage_request' ||
@@ -2320,9 +2328,13 @@ export function deserialize(data: string): ProtocolMessage | null {
 /** Grammar was validated by JSON.parse; scan only root member names, iteratively.
  * Native size/depth limits must not restrict legacy transcripts (#1201). */
 export function hasUniqueRootType(data: string): boolean {
+  return hasUniqueRootKeys(data, ['type']);
+}
+
+function hasUniqueRootKeys(data: string, keys: readonly string[]): boolean {
   let depth = 0;
   let rootKey = false;
-  let typeSeen = false;
+  const seen = new Set<string>();
   for (let i = 0; i < data.length; i++) {
     const character = data[i];
     if (character === '"') {
@@ -2332,9 +2344,10 @@ export function hasUniqueRootType(data: string): boolean {
         else if (data[i] === '"') break;
       }
       if (depth === 1 && rootKey) {
-        if (JSON.parse(data.slice(start, i + 1)) === 'type') {
-          if (typeSeen) return false;
-          typeSeen = true;
+        const key = JSON.parse(data.slice(start, i + 1));
+        if (keys.includes(key)) {
+          if (seen.has(key)) return false;
+          seen.add(key);
         }
         rootKey = false;
       }
@@ -2533,12 +2546,6 @@ function decodeProfileUsage(value: ProfileUsageMessage): ProfileUsageMessage | n
   };
 }
 
-function isChoiceTime(value: unknown): boolean {
-  if (typeof value !== 'string' || value.length !== 24) return false;
-  const parsed = new Date(value);
-  return Number.isFinite(parsed.valueOf()) && parsed.toISOString() === value;
-}
-
 const VALID_TYPES: ReadonlySet<string> = new Set(Object.keys(MESSAGE_DIRECTION));
 
 /** A non-empty identifier of at most 128 characters (session, request and event ids, M2). */
@@ -2571,7 +2578,6 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   if (obj['type'] === 'session_choices_request' || obj['type'] === 'session_choices_response') {
     if (
       !isSessionChoiceText(obj['id']) ||
-      !isChoiceTime(obj['timestamp']) ||
       typeof obj['profileId'] !== 'string' ||
       !/^[a-z0-9][a-z0-9-]{0,31}$/.test(obj['profileId']) ||
       !isHarnessId(obj['harness'])
@@ -2580,9 +2586,8 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
     if (obj['type'] === 'session_choices_request') return Object.keys(obj).length === 5;
     const models: unknown = obj['models'];
     return (
-      Object.keys(obj).length === 9 &&
       isSessionChoiceText(obj['requestId']) &&
-      isChoiceTime(obj['observedAt']) &&
+      typeof obj['observedAt'] === 'string' &&
       Array.isArray(models) &&
       models.length <= SESSION_CHOICE_MODELS_MAX &&
       models.every(isSessionModelChoice) &&
@@ -2598,13 +2603,13 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   if (
     obj['type'] === 'create_session_request' &&
     ((obj['model'] !== undefined && !isSessionChoiceText(obj['model'])) ||
-      (obj['effort'] !== undefined && !isSessionChoiceText(obj['effort'])))
+      (obj['effort'] !== undefined && !isSessionChoiceEffort(obj['effort'])))
   )
     return false;
   if (
     obj['type'] === 'create_session_response' &&
     obj['code'] !== undefined &&
-    (obj['code'] !== 'CHOICE_UNAVAILABLE' || obj['success'] !== false)
+    typeof obj['code'] !== 'string'
   )
     return false;
   if (
@@ -2613,16 +2618,6 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
     (!isWireId(obj['sessionId']) || !isSessionControls(obj['controls']))
   )
     return false;
-  if (
-    obj['type'] === 'session_list_response' &&
-    Array.isArray(obj['sessions']) &&
-    obj['sessions'].some((row) => {
-      const controls = choiceRecord(row)?.['controls'];
-      return controls !== undefined && !isSessionControls(controls);
-    })
-  )
-    return false;
-
   if (obj['type'].startsWith('session_terminal_')) {
     try {
       encodeTerminalViewFrame(obj as unknown as TerminalViewMessage);

@@ -18,12 +18,17 @@ describe('session controls decoding', () => {
       { profileId: '' },
       { profileId: 'work\u2028profile' },
       { harness: 'unknown' },
-      { timestamp: 'yesterday' },
+      { timestamp: null },
       { selector: 'work' },
     ])
       expect(deserialize(JSON.stringify({ ...request, ...edits }))).toBeNull();
     const create = FIXTURE_VARIANTS['create_session_request_controls']?.build();
-    for (const edits of [{ model: null }, { effort: 1 }, { effort: 'a'.repeat(129) }])
+    for (const edits of [
+      { model: null },
+      { effort: 1 },
+      { effort: 'a'.repeat(129) },
+      { effort: '-high' },
+    ])
       expect(deserialize(JSON.stringify({ ...create, ...edits }))).toBeNull();
     expect(
       deserialize(JSON.stringify(create).replace('"model":', '"model":"other","model":')),
@@ -35,15 +40,14 @@ describe('session controls decoding', () => {
       { status: 'unsupported' },
       { status: 'signed_out' },
       { requestId: null },
-      { observedAt: 'never' },
-      { models: Array(65).fill(model) },
+      { observedAt: null },
+      { models: Array.from({ length: 65 }, (_, n) => ({ ...model, id: `model-${n}` })) },
       { models: [model, model] },
       { models: [{ ...model, efforts: Array.from({ length: 17 }, (_, i) => `effort-${i}`) }] },
       { models: [{ ...model, defaultEffort: 'unknown' }] },
       { models: [{ ...model, id: 'a'.repeat(129) }] },
       { models: [{ ...model, label: 'line\nline' }] },
       { models: [{ ...model, id: 'model\u202Efoo' }] },
-      { models: [{ ...model, hidden: true }] },
     ])
       expect(deserialize(JSON.stringify({ ...listed, ...edits }))).toBeNull();
     const duplicate = serialize(listed).replace('"label":', '"label":"duplicate","label":');
@@ -53,8 +57,57 @@ describe('session controls decoding', () => {
     expect(deserialize(JSON.stringify({ ...hello, sessionId: null }))).toBeNull();
     const list = FIXTURE_VARIANTS['session_list_response_controls']?.build();
     if (list?.type !== 'session_list_response') throw new Error('Expected a list fixture');
-    const sessions = list.sessions.map((row) => ({ ...row, controls: { effort: 'high' } }));
-    expect(deserialize(JSON.stringify({ ...list, sessions }))).toBeNull();
+    const [row] = list.sessions;
+    if (!row) throw new Error('Expected a row fixture');
+    const sessions = [
+      { ...row, controls: { effort: 'high' } },
+      { ...row, sessionId: 'usable', controls: { model: { id: 'selected' }, serviceTier: 'fast' } },
+      ...Array.from({ length: 1800 }, (_, n) => ({
+        ...row,
+        sessionId: `session-${n}`,
+        description: 'a'.repeat(700),
+        controls: undefined,
+      })),
+    ];
+    const decoded = deserialize(JSON.stringify({ ...list, sessions }));
+    expect(decoded?.type).toBe('session_list_response');
+    if (decoded?.type !== 'session_list_response') return;
+    expect(decoded.sessions).toHaveLength(sessions.length);
+    expect(decoded.sessions[0]?.sessionId).toBe(row.sessionId);
+    expect(decoded.sessions[0]).not.toHaveProperty('controls');
+    expect(decoded.sessions[1]?.controls?.model.id).toBe('selected');
+  });
+
+  test('additive fields, open refusal codes and ordinary timestamps are reader-compatible', () => {
+    const timestamp = '2026-12-25T06:51:06Z';
+    expect(
+      deserialize(
+        JSON.stringify({
+          ...listed,
+          timestamp,
+          observedAt: timestamp,
+          models: [{ ...model, modalities: ['text'] }],
+          implementation: 'future',
+        }),
+      ),
+    ).toHaveProperty('status', 'listed');
+    const hello = FIXTURE_VARIANTS['hello_ack_controls']?.build();
+    expect(
+      deserialize(
+        JSON.stringify({
+          ...hello,
+          controls: {
+            model: { id: 'selected', provider: 'future' },
+            serviceTier: 'fast',
+          },
+        }),
+      ),
+    ).toHaveProperty('controls.model.id', 'selected');
+    const refusal = FIXTURE_VARIANTS['create_session_response_choice_unavailable']?.build();
+    expect(deserialize(JSON.stringify({ ...refusal, code: 'FUTURE_REFUSAL' }))).toHaveProperty(
+      'code',
+      'FUTURE_REFUSAL',
+    );
   });
 
   test('old peers get the original envelopes', () => {

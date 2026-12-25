@@ -16,25 +16,38 @@ The response includes the observation time.
 The list carries the reported ids, labels, effort order, default effort, and default model indication.
 One response carries up to 64 visible models and 16 efforts per model, with single-line text of up to 128 characters.
 
-Codex reads all pages of `model/list` through the app-server of a running session on the same profile when available.
-Otherwise it starts a stdio app-server for the query and shuts it down when the query finishes.
-A listing has ten seconds, and concurrent requests share the same in-flight work for a profile.
-The hub keeps observations in memory for ten minutes.
+Codex reads up to 20 pages of `model/list` through the app-server of a running session on the same profile when available.
+An incomplete catalog is unavailable. At the wire limits, the reported default model and effort replace the last entry if needed.
+When the socket is absent, Codex runs a stdio app-server in its own process group.
+A missing profile directory reports `signed_out` before spawn.
+A listing has ten seconds, and concurrent requests share the same work for a profile.
+At most two listings run at once. Each connection can submit eight choice requests or choice-bearing launches per 15 seconds.
+The hub ends the temporary process group and waits up to one second for exit.
+It caches listed observations for ten minutes and other outcomes for 15 seconds on a monotonic clock.
+A changed profile check clears that profile's observations.
 The catalog's default can differ from the configured model, as observed in S0.
 
 Before reserving a port or creating a worktree, the hub validates a requested choice against the profile's list.
 It refuses an unavailable choice with `CHOICE_UNAVAILABLE`.
+The daemon checks the caller's authority again after the wait, before reserving a port, creating a worktree, or spawning.
+It also checks before returning a waited reply. A connection that has lost authority receives no reply.
 The Codex harness supplies the validated model through `--model` and sets effort through `thread/settings/update` on the bound thread.
 Approval policy and sandbox come from the ordinary launch.
-The first admitted message waits up to two seconds for the effort operation.
+The first admitted remote message waits up to two seconds for the bound thread's effort operation.
+An effort choice belongs to that thread. Rotation releases the old wait and suppresses its result.
+If binding occurs offline, the daemon checks for a prior turn on reconnect before applying the effort.
+A person who submits a message at the terminal before the update goes first. The daemon never delays terminal input.
 A rejection leaves the default effort in use and produces one session notice.
 If a reply is lost, the notice says the update could not be confirmed. A later report is authoritative.
 An effort selection names a model because the catalog's default can differ from the configured one.
 
-The session row and the session's `hello_ack` carry `controls` only when the harness reports a model.
+The session row carries the live `controls` value for new and resumed sessions.
+The session's `hello_ack` carries the snapshot at attachment. A settings change triggers a row update without another acknowledgment.
 For Codex the source is `thread/read` and subsequent `thread/settings/updated` reports, including changes made in the terminal.
 These fields describe the thread's configured values. A provider can use different values for an individual turn.
 An absent field means the agent did not report that value.
+A lost app-server connection clears the row's report.
+A malformed controls field is omitted without discarding the row or limiting the rest of the list.
 The relay carries the same contract for supporting clients.
 
 A later control for a running session takes effect with its next message.
@@ -56,3 +69,6 @@ A fresh attachment's `hello_ack` reported the same controls.
 The comparison initialized Codex's TUI onboarding settings before launch.
 An earlier baseline launch wrote its own onboarding fields.
 The complete comparison left the initialized throwaway `config.toml` byte-for-byte identical.
+
+The review probe also listed 12 models through the private socket with a session running.
+It issued two socket requests and started no stdio process.

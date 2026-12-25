@@ -36,6 +36,10 @@ export function isSessionChoiceText(value: unknown): value is string {
   );
 }
 
+export function isSessionChoiceEffort(value: unknown): value is string {
+  return isSessionChoiceText(value) && !value.startsWith('-');
+}
+
 export function sessionChoiceLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const clean = value.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]+/gu, ' ').trim();
@@ -55,17 +59,15 @@ export function isSessionControls(value: unknown): value is SessionControls {
   return (
     controls !== undefined &&
     model !== undefined &&
-    Object.keys(controls).every((key) => key === 'model' || key === 'effort') &&
-    Object.keys(model).every((key) => key === 'id' || key === 'label') &&
     isSessionChoiceText(model['id']) &&
     (model['label'] === undefined || isSessionChoiceText(model['label'])) &&
-    (controls['effort'] === undefined || isSessionChoiceText(controls['effort']))
+    (controls['effort'] === undefined || isSessionChoiceEffort(controls['effort']))
   );
 }
 
 export function isSessionModelChoice(value: unknown): value is SessionModelChoice {
   const model = choiceRecord(value);
-  if (model === undefined || Object.keys(model).length !== 5) return false;
+  if (model === undefined) return false;
   const efforts: unknown = model['efforts'];
   return (
     isSessionChoiceText(model['id']) &&
@@ -73,7 +75,7 @@ export function isSessionModelChoice(value: unknown): value is SessionModelChoic
     typeof model['isDefault'] === 'boolean' &&
     Array.isArray(efforts) &&
     efforts.length <= SESSION_CHOICE_EFFORTS_MAX &&
-    efforts.every(isSessionChoiceText) &&
+    efforts.every(isSessionChoiceEffort) &&
     new Set(efforts).size === efforts.length &&
     (model['defaultEffort'] === null ||
       (isSessionChoiceText(model['defaultEffort']) && efforts.includes(model['defaultEffort'])))
