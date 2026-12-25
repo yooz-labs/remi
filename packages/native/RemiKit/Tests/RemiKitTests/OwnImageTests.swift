@@ -75,6 +75,40 @@ private enum OwnImageTestArtwork {
         return out as Data
     }
 
+    static func rotatedJPEG(
+        red: CGFloat,
+        green: CGFloat,
+        blue: CGFloat,
+        width: Int,
+        height: Int,
+        exifOrientation: Int = 6
+    ) throws -> Data {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { throw OwnImageTestError.renderFailed }
+        ctx.setFillColor(red: red, green: green, blue: blue, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = ctx.makeImage() else { throw OwnImageTestError.renderFailed }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw OwnImageTestError.renderFailed
+        }
+        let props: [CFString: Any] = [
+            kCGImagePropertyOrientation: exifOrientation,
+            kCGImageDestinationLossyCompressionQuality: 0.9,
+        ]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { throw OwnImageTestError.renderFailed }
+        return out as Data
+    }
+
     /// Reads the top-left corner pixel (away from the center stripe) in sRGB [0, 1].
     static func cornerRGB(of image: CGImage) throws -> (r: CGFloat, g: CGFloat, b: CGFloat) {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -97,6 +131,26 @@ private enum OwnImageTestArtwork {
         ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         return (CGFloat(pixel[0]) / 255, CGFloat(pixel[1]) / 255, CGFloat(pixel[2]) / 255)
     }
+
+    /// Samples the sRGB color near the top-left inset of a screen-space element frame inside `view`.
+    @MainActor
+    static func sampledRGB(
+        in view: RenderedView,
+        screenFrame: CGRect,
+        insetX: CGFloat = 10,
+        insetY: CGFloat = 10
+    ) throws -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        let picture = try view.bitmap()
+        let srgb = try #require(picture.converting(to: .sRGB, renderingIntent: .default))
+        let scale = CGFloat(srgb.pixelsWide) / view.size.width
+        let windowOrigin = view.onScreen(CGRect(origin: .zero, size: view.size))
+        let localLeft = screenFrame.minX - windowOrigin.minX
+        let localTop = windowOrigin.maxY - screenFrame.maxY
+        let px = Int(max(0, min(view.size.width - 1, localLeft + insetX)) * scale)
+        let py = Int(max(0, min(view.size.height - 1, localTop + insetY)) * scale)
+        let color = try #require(srgb.colorAt(x: px, y: py))
+        return (color.redComponent, color.greenComponent, color.blueComponent)
+    }
 }
 
 private enum OwnImageTestError: Error {
@@ -106,14 +160,14 @@ private enum OwnImageTestError: Error {
 
 /// Async gate used by tests to hold and release off-actor decode jobs deterministically.
 private actor DecodeGate {
-    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var startedWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var startedCount = 0
     private var released = false
 
     func arrive() async {
         startedCount += 1
-        let waiters = startedWaiters
+        let waiters = startedWaiters.values
         startedWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
         if released { return }
@@ -122,12 +176,32 @@ private actor DecodeGate {
         }
     }
 
-    func waitUntilStarted(count: Int = 1) async {
+    func waitUntilStarted(count: Int = 1, timeout: Duration = .seconds(5)) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
         while startedCount < count {
-            await withCheckedContinuation { continuation in
-                startedWaiters.append(continuation)
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else {
+                throw OwnImageTestError.deadline("DecodeGate did not reach count \(count) (got \(startedCount))")
+            }
+            let waiterID = UUID()
+            let timer = Task {
+                try await Task.sleep(for: remaining)
+                self.timeoutWaiter(waiterID, expected: count)
+            }
+            defer { timer.cancel() }
+            try await withCheckedThrowingContinuation { continuation in
+                if startedCount >= count {
+                    continuation.resume()
+                } else {
+                    startedWaiters[waiterID] = continuation
+                }
             }
         }
+    }
+
+    private func timeoutWaiter(_ id: UUID, expected: Int) {
+        guard let waiter = startedWaiters.removeValue(forKey: id) else { return }
+        waiter.resume(throwing: OwnImageTestError.deadline("DecodeGate did not reach count \(expected) (got \(startedCount))"))
     }
 
     func releaseAll() {
@@ -300,6 +374,24 @@ struct OwnImageSourceTests {
             try await view.settle()
             #expect(!view.shows("[Image]"))
             #expect(store.ownImage(presentationID: row2.presentationID, session: key)?.phase == .ready)
+
+            // Drive a real second pick replacing an earlier staged image before sending:
+            // the sent row must render only the replacement (green), never the discarded first pick (red).
+            try await runner.until("chip clears after image-only send") { fixture.box(harness)?.image == ComposerImage.none }
+            try await fixture.run(harness, "idle")
+            await fixture.stage(redPNG, .png, on: harness)
+            try #require(fixture.box(harness)?.image == .ready)
+            let greenPNG = try OwnImageTestArtwork.solidPNG(red: 0.14, green: 0.78, blue: 0.24, width: 600, height: 450)
+            await fixture.stage(greenPNG, .png, on: harness)
+            try #require(fixture.box(harness)?.image == .ready)
+            #expect(await fixture.send("after replacing draft image", to: harness))
+            let row3 = try #require(fixture.rows(harness).last)
+            try await runner.until("replacement image preview ready") {
+                store.ownImage(presentationID: row3.presentationID, session: key)?.phase == .ready
+            }
+            let preview3 = try #require(store.ownImagePreview(presentationID: row3.presentationID, session: key))
+            let rgb3 = try OwnImageTestArtwork.cornerRGB(of: preview3)
+            #expect(rgb3.g > 0.65 && rgb3.r < 0.3 && rgb3.b < 0.35, "Replacement send must show the second pick")
         }
     }
 
@@ -395,9 +487,18 @@ struct OwnImageSourceTests {
             #expect(fixture.rows(claude).isEmpty)
             #expect(store.ownImage(presentationID: refusedRow.presentationID, session: claudeKey) == nil)
             #expect(store.ownImageMemoryStats.previewBytes == 0)
-            let beforeResend = try await fixture.arrived(claude).messages.count
 
-            // 3. Uncertain with no automatic replay: image stays on the uncertain row.
+            @MainActor func submitRequestIDs() async throws -> [String] {
+                let rawFrames = try #require(try await fixture.run(claude, "frames")["session"] as? [[String: Any]])
+                return rawFrames.compactMap { frame in
+                    guard frame["type"] as? String == "composer_submit_request" else { return nil }
+                    return frame["id"] as? String
+                }
+            }
+            let submitIDsBeforeUncertain = try await submitRequestIDs()
+
+            // 3. Uncertain with no automatic replay: image stays on the uncertain row,
+            // and reattaching explicitly sends zero duplicate submit requests.
             try await fixture.run(claude, "release")
             try await fixture.run(claude, "idle")
             try await fixture.run(claude, "hold-results")
@@ -427,9 +528,14 @@ struct OwnImageSourceTests {
             try await claudeView.settle()
             #expect(claudeView.element("Your image") != nil)
             #expect(claudeView.shows("Delivery uncertain"))
-            // No automatic replay occurred after connection loss.
-            try await Task.sleep(for: .milliseconds(250))
-            #expect(try await fixture.arrived(claude).messages.count == beforeResend + 1)
+            let submitIDsAtUncertain = try await submitRequestIDs()
+            #expect(submitIDsAtUncertain.count == submitIDsBeforeUncertain.count + 1)
+
+            // Explicitly reattach after uncertain delivery: received submit IDs must stay identical (zero replay).
+            try await fixture.run(claude, "release-results")
+            store.reconnectComposer(machineID: fixture.machineID, sessionID: claudeKey.sessionID)
+            try await runner.ready(fixture, claude)
+            #expect(try await submitRequestIDs() == submitIDsAtUncertain)
         }
     }
 
@@ -455,82 +561,32 @@ struct OwnImageSourceTests {
             #expect(await fixture.send("must not wait for preview", to: harness))
             let row1 = try #require(fixture.rows(harness).last)
             #expect(row1.delivery.isAccepted)
-            await gate.waitUntilStarted(count: 1)
+            try await gate.waitUntilStarted(count: 1)
             // Preview is still waiting while send already completed!
             #expect(store.ownImage(presentationID: row1.presentationID, session: key)?.phase == .waiting)
 
-            // Simulate a held question and answer "No" while preview job is still blocked.
+            // Have the real daemon/hub fixture push a held question over wss:// or relay, and resolve
+            // it ONLY when an `answer` frame with matching questionId and answer == "no" arrives.
             let machineIndex = try #require(store.machines.firstIndex { $0.id == fixture.machineID })
-            let questionID = "q-held-no-\(UUID().uuidString.lowercased())"
-            let questionJSON = """
-            {
-              "type": "question",
-              "id": "\(UUID().uuidString.lowercased())",
-              "timestamp": "\(WireTimestamp.string())",
-              "sessionId": "\(key.sessionID)",
-              "question": {
-                "id": "\(questionID)",
-                "text": "Allow command?",
-                "allowsFreeText": false,
-                "isAnswered": false,
-                "held": true,
-                "answerPath": "structured",
-                "options": [
-                  { "label": "Yes", "value": "yes", "isRecommended": true, "isYes": true, "isNo": false },
-                  { "label": "No", "value": "no", "isRecommended": false, "isYes": false, "isNo": true }
-                ]
-              }
+            let askReply = try await fixture.run(harness, "ask-no")
+            let questionID = try #require(askReply["questionId"] as? String)
+            try await runner.until("real held question arrives from fixture") {
+                store.machines[machineIndex].questions.contains { $0.question.id == questionID }
             }
-            """
-            let heldQuestion = try JSONDecoder().decode(QuestionMessage.self, from: Data(questionJSON.utf8))
-            let route = try #require(store.routeBySession[key])
-            let gen = try #require(store.connectionGenerations[route])
-            store.receive(.question(heldQuestion), from: route, generation: gen)
-            #expect(store.machines[machineIndex].questions.contains { $0.question.id == questionID })
             store.answer(machineID: fixture.machineID, sessionId: key.sessionID, questionId: questionID, answer: "no")
-            // Prove the real "No" answer frame reaches the session over wss:// or relay while preview is STILL held.
-            let answerDeadline = ContinuousClock.now.advanced(by: .seconds(10))
-            var sawAnswer = false
-            while !sawAnswer, ContinuousClock.now < answerDeadline {
-                if try await fixture.arrived(harness).others.contains("answer") {
-                    sawAnswer = true
-                } else {
-                    try await Task.sleep(for: .milliseconds(25))
-                }
+            // Fixture resolves ONLY upon receiving the matching "no" answer over the wire while preview is STILL held.
+            try await runner.until("fixture resolves held No while preview is blocked") {
+                !store.machines[machineIndex].questions.contains { $0.question.id == questionID }
+                    && store.pendingAnswers.isEmpty
             }
-            #expect(sawAnswer, "Held No answer must reach the session while preview decode is blocked")
-            if let pendingID = store.pendingAnswers.keys.first {
-                store.receive(
-                    .answerResult(AnswerResultMessage(
-                        type: "answer_result",
-                        id: UUID().uuidString.lowercased(),
-                        timestamp: WireTimestamp.string(),
-                        requestId: pendingID,
-                        sessionId: key.sessionID,
-                        questionId: questionID,
-                        outcome: "answered"
-                    )),
-                    from: route,
-                    generation: gen
-                )
+            let sessionFrames = try #require(try await fixture.run(harness, "frames")["session"] as? [[String: Any]])
+            let matchingNo = sessionFrames.first { frame in
+                frame["type"] as? String == "answer"
+                    && frame["questionId"] as? String == questionID
+                    && frame["answer"] as? String == "no"
+                    && frame["sessionId"] as? String == key.sessionID
             }
-            let resolvedJSON = """
-            {
-              "type": "question_resolved",
-              "id": "\(UUID().uuidString.lowercased())",
-              "timestamp": "\(WireTimestamp.string())",
-              "sessionId": "\(key.sessionID)",
-              "questionId": "\(questionID)",
-              "reason": "answered",
-              "resolvedBy": "phone"
-            }
-            """
-            store.receive(
-                .questionResolved(try JSONDecoder().decode(QuestionResolvedMessage.self, from: Data(resolvedJSON.utf8))),
-                from: route,
-                generation: gen
-            )
-            #expect(!store.machines[machineIndex].questions.contains { $0.question.id == questionID })
+            #expect(matchingNo != nil, "Held No answer with exact questionId and value must arrive while preview is blocked")
             #expect(store.ownImage(presentationID: row1.presentationID, session: key)?.phase == .waiting)
 
             // Release the held preview -> completes cleanly afterward.
@@ -858,19 +914,40 @@ struct OwnImageViewAndMemoryTests {
         }
         #expect(buttonsAfterTextOnly.count == 1)
 
-        // Now history media arrives for exact entryUuid "entry-1" -> I2c2 renders ONE strip on entry-1,
-        // and msg2 keeps its own red preview. Total "Your image" buttons == 2 (one per row, one strip only).
-        h.announceHistoryPersonImage(ref: "hist-ref-1", entryUuid: "entry-1", artwork: preview1)
-        try await view.settle()
-        let buttonsAfterHistory = view.elements.filter {
-            $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue
-        }
-        #expect(buttonsAfterHistory.count == 2)
-
-        // Second transcript entry arrives -> retires msg2 and releases all local bytes.
+        // Second equal-text transcript entry arrives -> retires msg2 and releases all local bytes.
+        // Both equal-text history rows are now visible with zero images before history media arrives.
         h.receiveUserTranscript(uuid: "entry-2", text: "Look here")
+        try await view.settle()
         #expect(h.store.ownImage(presentationID: msg2.presentationID, session: h.key) == nil)
         #expect(h.store.ownImageMemoryStats.totalBytes == 0)
+        #expect(view.elements.filter { $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue }.isEmpty)
+
+        // Announce history media in REVERSE order: entry-2 (red) first, then entry-1 (blue).
+        h.announceHistoryPersonImage(ref: "hist-ref-2", entryUuid: "entry-2", artwork: preview2)
+        h.announceHistoryPersonImage(ref: "hist-ref-1", entryUuid: "entry-1", artwork: preview1)
+        try await view.settle()
+
+        // Verify exact entryUuid placement (one strip per row, zero cross-wiring).
+        let placement = h.store.placeChatMedia(
+            machineID: h.key.machineID,
+            sessionID: h.key.sessionID,
+            rows: [
+                ChatMediaPlacementRow(entryUUIDs: ["entry-1"], userEntryUUID: "entry-1"),
+                ChatMediaPlacementRow(entryUUIDs: ["entry-2"], userEntryUUID: "entry-2"),
+            ]
+        )
+        #expect(placement.byUserEntryUUID["entry-1"]?.map(\.ref) == ["hist-ref-1"])
+        #expect(placement.byUserEntryUUID["entry-2"]?.map(\.ref) == ["hist-ref-2"])
+
+        // Verify rendered buttons top-to-bottom: top row (entry-1) is blue, bottom row (entry-2) is red.
+        let renderedButtons = view.elements
+            .filter { $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue }
+            .sorted { $0.frame.maxY > $1.frame.maxY }
+        #expect(renderedButtons.count == 2)
+        let topRGB = try OwnImageTestArtwork.sampledRGB(in: view, screenFrame: renderedButtons[0].frame)
+        let bottomRGB = try OwnImageTestArtwork.sampledRGB(in: view, screenFrame: renderedButtons[1].frame)
+        #expect(topRGB.b > 0.6 && topRGB.r < 0.35, "Top row (entry-1) must render blue hist-ref-1, got \(topRGB)")
+        #expect(bottomRGB.r > 0.6 && bottomRGB.b < 0.35, "Bottom row (entry-2) must render red hist-ref-2, got \(bottomRGB)")
     }
 
     @Test func replacingSelectionReopeningRepairAndChangedBindingRejectStaleBytes() async throws {
@@ -987,11 +1064,16 @@ struct OwnImageViewAndMemoryTests {
         let newest = try #require(messages.last)
         let newestState = try #require(h.store.ownImage(presentationID: newest.presentationID, session: h.key))
         let token = try #require(newestState.openToken)
-        let viewerImage = try #require(await h.store.loadOwnImageForViewer(
+        let viewerResult = await h.store.loadOwnImageForViewer(
+            selectionID: UUID(),
             presentationID: newest.presentationID,
             token: token,
             session: h.key
-        ))
+        )
+        guard case .loaded(let viewerImage) = viewerResult else {
+            Issue.record("Expected loaded viewer image, got \(viewerResult)")
+            return
+        }
         #expect(max(viewerImage.width, viewerImage.height) <= 2_048)
         let newestPreview = try #require(h.store.ownImagePreview(presentationID: newest.presentationID, session: h.key))
         #expect(max(newestPreview.width, newestPreview.height) <= 640)
@@ -1026,7 +1108,7 @@ struct OwnImageViewAndMemoryTests {
         #expect(h.store.ownImageMemoryStats.viewerBytes == 0)
 
         // Part B: Verify budget is charged BEFORE allocation while preview and viewer decodes are in flight.
-        let tight = StoreHarness(maxBytes: 24 * 1024 * 1024)
+        let tight = StoreHarness(maxBytes: 40 * 1024 * 1024)
         defer { tight.cleanup() }
         let viewerGate = DecodeGate()
         tight.store.ownImages.viewerDecoder = { data, maxSide in
@@ -1037,21 +1119,63 @@ struct OwnImageViewAndMemoryTests {
         let msgA = try tight.trackSent(text: "In flight check", png: pngA)
         let tokA = try #require(tight.store.ownImage(presentationID: msgA.presentationID, session: tight.key)?.openToken)
         let loadTask = Task {
-            await tight.store.loadOwnImageForViewer(presentationID: msgA.presentationID, token: tokA, session: tight.key)
+            await tight.store.loadOwnImageForViewer(
+                selectionID: UUID(),
+                presentationID: msgA.presentationID,
+                token: tokA,
+                session: tight.key
+            )
         }
-        await viewerGate.waitUntilStarted(count: 1)
+        try await viewerGate.waitUntilStarted(count: 1)
         let inFlightStats = tight.store.ownImageMemoryStats
         #expect(inFlightStats.inFlightBytes > 0, "Viewer surface estimate must be charged before allocation completes")
         #expect(inFlightStats.totalBytes <= tight.store.ownImages.maxBytes)
         await viewerGate.releaseAll()
-        let decoded = await loadTask.value
-        #expect(decoded != nil)
+        let loadOutcome = await loadTask.value
+        if case .loaded = loadOutcome {} else {
+            Issue.record("Expected loaded viewer image, got \(loadOutcome)")
+        }
         #expect(tight.store.ownImageMemoryStats.inFlightBytes == 0)
         #expect(tight.store.ownImageMemoryStats.peakBytes <= tight.store.ownImages.maxBytes)
     }
 
+    @Test func decodeReservationAccountsForExifRotationAndWorkspaceAndDeclinesWhenOverBudget() async throws {
+        // EXIF orientation 6 (90-degree CW rotation) on a 1600x400 image swaps width and height after transform.
+        let rotatedJPEG = try OwnImageTestArtwork.rotatedJPEG(
+            red: 0.3, green: 0.5, blue: 0.8, width: 1600, height: 400, exifOrientation: 6
+        )
+        let naiveUnrotated = 1600 * 400 * 4
+        let reservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: rotatedJPEG,
+            width: 1600,
+            height: 400,
+            maxSide: OwnSentImageDecoder.viewerMaxPixelSize
+        )
+        #expect(reservation > naiveUnrotated, "Reservation must exceed naive unrotated 4bpp output to cover transform + ImageIO scratch")
+
+        // Budget larger than naive unrotated output + encoded bytes, but smaller than the conservative reservation,
+        // must decline viewer decode cleanly instead of overshooting the budget.
+        let tightBudget = rotatedJPEG.count + naiveUnrotated + 16_384
+        try #require(rotatedJPEG.count + reservation > tightBudget)
+        let h = StoreHarness(maxBytes: tightBudget)
+        defer { h.cleanup() }
+        let msg = try h.trackSent(text: "EXIF rotated tight budget", png: try OwnImageTestArtwork.solidPNG(red: 0.3, green: 0.5, blue: 0.8, width: 1600, height: 400))
+        let tok = try #require(h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.openToken)
+        let outcome = await h.store.loadOwnImageForViewer(
+            selectionID: UUID(),
+            presentationID: msg.presentationID,
+            token: tok,
+            session: h.key
+        )
+        if case .budgetRefused = outcome {} else {
+            Issue.record("Expected .budgetRefused when conservative reservation exceeds cap, got \(outcome)")
+        }
+        #expect(h.store.ownImageMemoryStats.peakBytes <= tightBudget)
+    }
+
     @Test func dismissSessionMachineAndSignOutDuringPendingJobsReleaseBytesAndBlockLateRepublish() async throws {
         let png = try OwnImageTestArtwork.solidPNG(red: 0.7, green: 0.3, blue: 0.2, width: 800, height: 600)
+        let normalizedByteCount = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png).data.count
 
         for action in ["dismiss", "session", "machine", "signout"] {
             let h = StoreHarness()
@@ -1072,10 +1196,15 @@ struct OwnImageViewAndMemoryTests {
             let token = try #require(h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.openToken)
             h.store.requestOwnImagePreview(presentationID: msg.presentationID, session: h.key)
             let viewerTask = Task {
-                await h.store.loadOwnImageForViewer(presentationID: msg.presentationID, token: token, session: h.key)
+                await h.store.loadOwnImageForViewer(
+                    selectionID: UUID(),
+                    presentationID: msg.presentationID,
+                    token: token,
+                    session: h.key
+                )
             }
-            await previewGate.waitUntilStarted(count: 1)
-            await viewerGate.waitUntilStarted(count: 1)
+            try await previewGate.waitUntilStarted(count: 1)
+            try await viewerGate.waitUntilStarted(count: 1)
 
             switch action {
             case "dismiss":
@@ -1106,11 +1235,18 @@ struct OwnImageViewAndMemoryTests {
             #expect(h.store.ownImage(presentationID: msg.presentationID, session: h.key) == nil)
             #expect(h.store.ownImagePreview(presentationID: msg.presentationID, session: h.key) == nil)
 
-            // Release both late jobs -> neither may republish preview or viewer, and all bytes drop to 0.
-            await previewGate.releaseAll()
+            // Release viewer FIRST while strip preview worker is STILL holding the encoded buffer:
+            // budget MUST still charge the encoded bytes for the live strip worker!
             await viewerGate.releaseAll()
             let lateViewer = await viewerTask.value
-            #expect(lateViewer == nil, "Late viewer completion must be discarded after \(action)")
+            if case .cancelled = lateViewer {} else {
+                Issue.record("Late viewer completion must be cancelled after \(action), got \(lateViewer)")
+            }
+            #expect(h.store.ownImageMemoryStats.inFlightBytes >= normalizedByteCount,
+                    "Encoded bytes must remain charged while strip worker is still running after \(action)")
+
+            // Now release the strip worker -> all bytes drop to 0 and nothing republishes.
+            await previewGate.releaseAll()
             try await until { h.store.ownImageMemoryStats.inFlightBytes == 0 }
 
             let finalStats = h.store.ownImageMemoryStats
@@ -1125,6 +1261,287 @@ struct OwnImageViewAndMemoryTests {
             #expect(!FileManager.default.fileExists(atPath: h.diskCacheDir.path))
             #expect(h.recordedLogs.allSatisfy { !$0.contains("cache_stored") && !$0.contains("bytes=") && !$0.contains("own") })
         }
+    }
+
+    @Test func putBackAndDraftReplacementKeepInFlightBufferChargedUntilStripWorkerExits() async throws {
+        let h = StoreHarness()
+        defer { h.cleanup() }
+
+        let png1 = try OwnImageTestArtwork.solidPNG(red: 0.85, green: 0.2, blue: 0.2, width: 800, height: 600)
+        let norm1 = try RemiImageNormalizer.normalize(data: png1, sourceContentType: .png)
+        let png2 = try OwnImageTestArtwork.solidPNG(red: 0.2, green: 0.75, blue: 0.3, width: 640, height: 480)
+        let norm2 = try RemiImageNormalizer.normalize(data: png2, sourceContentType: .png)
+
+        let previewGate = DecodeGate()
+        h.store.ownImages.previewDecoder = { data, maxSide in
+            await previewGate.arrive()
+            return OwnSentImageDecoder.decode(data: data, maxPixelSize: maxSide)
+        }
+
+        let upload1 = UUID(), upload2 = UUID()
+        h.store.offerStagedOwnImage(uploadID: upload1, key: h.key, binding: h.binding, normalized: norm1)
+        let reqID = UUID().uuidString.lowercased()
+        try #require(h.store.trackOutgoing(
+            key: h.key, id: reqID, content: "put-back while decoding", origin: h.origin, scope: h.scope,
+            relayAwaitsAcceptance: false, delivery: .composer(.refused(.promptUp)), hasImage: true, isImageOnly: false
+        ))
+        let msg = try #require(h.store.outgoingByGroup[h.groupID]?.message(id: reqID, origin: h.origin))
+        try #require(h.store.bindOwnImage(
+            uploadID: upload1, groupID: h.groupID, requestID: reqID, presentationID: msg.presentationID,
+            key: h.key, binding: h.binding, isImageOnly: false
+        ))
+        h.store.requestOwnImagePreview(presentationID: msg.presentationID, session: h.key)
+        try await previewGate.waitUntilStarted(count: 1)
+
+        // Put back the row to staged, then replace the staged draft with a brand new image while strip worker is still blocked.
+        h.store.returnOwnImageToStaged(uploadID: upload1, groupID: h.groupID, requestID: reqID)
+        h.store.discardStagedOwnImage(uploadID: upload1)
+        h.store.offerStagedOwnImage(uploadID: upload2, key: h.key, binding: h.binding, normalized: norm2)
+
+        // Buffer 1 is no longer owned by any row or draft, yet it MUST stay charged in inFlightBytes until the worker exits!
+        let midStats = h.store.ownImageMemoryStats
+        #expect(midStats.encodedBytes == norm2.data.count)
+        #expect(midStats.inFlightBytes >= norm1.data.count,
+                "Replaced buffer must remain charged while canceled strip decode still holds it")
+
+        await previewGate.releaseAll()
+        try await until { h.store.ownImageMemoryStats.inFlightBytes == 0 }
+        #expect(h.store.ownImageMemoryStats.encodedBytes == norm2.data.count)
+        #expect(h.store.ownImageMemoryStats.previewBytes == 0)
+        #expect(h.store.ownImage(presentationID: msg.presentationID, session: h.key) == nil)
+    }
+
+    @Test func switchingSideViewerBetweenTwoOwnImagesKeepsSecondOpenAndRendered() async throws {
+        let h = StoreHarness()
+        defer { h.cleanup() }
+        let bluePNG = try OwnImageTestArtwork.solidPNG(red: 0.1, green: 0.25, blue: 0.88, width: 640, height: 480)
+        let redPNG = try OwnImageTestArtwork.solidPNG(red: 0.88, green: 0.14, blue: 0.14, width: 640, height: 480)
+        let msgA = try h.trackSent(text: "First row", png: bluePNG)
+        let msgB = try h.trackSent(text: "Second row", png: redPNG)
+
+        let wideView = RenderedView(
+            LiveOwnImageChat(store: h.store, key: h.key, allowsSideViewer: true),
+            size: CGSize(width: 1020, height: 600)
+        )
+        defer { wideView.close() }
+        try await until {
+            h.store.ownImage(presentationID: msgA.presentationID, session: h.key)?.phase == .ready
+                && h.store.ownImage(presentationID: msgB.presentationID, session: h.key)?.phase == .ready
+        }
+        try await wideView.settle()
+
+        let triggers = wideView.elements
+            .filter { $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue }
+            .sorted { $0.frame.maxY > $1.frame.maxY }
+        try #require(triggers.count == 2)
+
+        // Open Row A (blue) in side viewer.
+        triggers[0].press()
+        try await wideView.settle()
+        try await until { h.store.ownImageMemoryStats.viewerBytes > 0 }
+        try await wideView.settle()
+        #expect(wideView.element("Close") != nil)
+        #expect(wideView.shows("First row") && wideView.shows("Second row"))
+        let viewerA = try #require(wideView.elements.first {
+            $0.text == "Your image" && $0.role == NSAccessibility.Role.image.rawValue
+        })
+        let viewerARGB = try OwnImageTestArtwork.sampledRGB(
+            in: wideView,
+            screenFrame: viewerA.frame,
+            insetX: viewerA.frame.width * 0.5,
+            insetY: viewerA.frame.height * 0.30
+        )
+        #expect(viewerARGB.b > 0.55 && viewerARGB.r < 0.35, "Side viewer should show Row A (blue), got \(viewerARGB)")
+
+        // While side viewer is open, tap Row B (red): Row A's onDisappear must NOT close or clear Row B!
+        let triggersWhileOpen = wideView.elements
+            .filter { $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue }
+            .sorted { $0.frame.maxY > $1.frame.maxY }
+        try #require(triggersWhileOpen.count == 2)
+        triggersWhileOpen[1].press()
+        try await wideView.settle()
+        try await until { h.store.ownImageMemoryStats.viewerBytes > 0 }
+        try await wideView.settle()
+        #expect(wideView.element("Close") != nil, "Switching to Row B must keep side viewer open")
+        let viewerB = try #require(wideView.elements.first {
+            $0.text == "Your image" && $0.role == NSAccessibility.Role.image.rawValue
+        })
+        let viewerBRGB = try OwnImageTestArtwork.sampledRGB(
+            in: wideView,
+            screenFrame: viewerB.frame,
+            insetX: viewerB.frame.width * 0.5,
+            insetY: viewerB.frame.height * 0.30
+        )
+        #expect(viewerBRGB.r > 0.55 && viewerBRGB.b < 0.35, "Side viewer must switch to Row B (red), got \(viewerBRGB)")
+
+        try await wideView.press("Close")
+        #expect(wideView.element("Close") == nil)
+        #expect(h.store.ownImageMemoryStats.viewerBytes == 0)
+    }
+
+    @Test func oneLineViewerFailureAndBudgetRefusalShowTerminalUnavailableStateWithoutSpinning() async throws {
+        // 1. Failing viewer decoder in One line mode shows terminal unavailable message (no permanent spinner)
+        // and falls back to count-only row with no viewer button.
+        let h = StoreHarness()
+        defer { h.cleanup() }
+        h.store.ownImages.viewerDecoder = { _, _ in nil }
+        let png = try OwnImageTestArtwork.solidPNG(red: 0.4, green: 0.3, blue: 0.7, width: 640, height: 480)
+        let msg = try h.trackSent(text: "One line failing viewer", png: png)
+
+        let view = RenderedView(
+            LiveOwnImageChat(store: h.store, key: h.key, oneLineOverride: true),
+            size: size
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.element("1 image") != nil)
+        #expect(h.store.ownImages.viewerDecodeStartCount == 0)
+
+        try await view.press("1 image")
+        try await until { h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.phase == .failed }
+        try await view.settle()
+        #expect(view.element("Close") != nil)
+        #expect(view.shows("Could not open this image."))
+        #expect(!view.shows("Loading image"), "Terminal decode failure must not leave a permanent spinner")
+        #expect(h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.canOpen == false)
+        #expect(h.store.ownImageMemoryStats.totalBytes == 0)
+
+        try await view.press("Close")
+        #expect(view.element("Close") == nil)
+        #expect(view.shows("1 image"))
+        #expect(view.element("1 image", role: .button) == nil)
+
+        // 2. Budget-refused One line viewer shows unavailable state without spinning.
+        let norm = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png)
+        let tinyCap = norm.data.count + 4096
+        let tight = StoreHarness(maxBytes: tinyCap)
+        defer { tight.cleanup() }
+        _ = try tight.trackSent(text: "One line over budget", png: png)
+
+        let tightView = RenderedView(
+            LiveOwnImageChat(store: tight.store, key: tight.key, oneLineOverride: true),
+            size: size
+        )
+        defer { tightView.close() }
+        try await tightView.settle()
+        try await tightView.press("1 image")
+        try await tightView.settle()
+        #expect(tightView.element("Close") != nil)
+        #expect(tightView.shows("Not enough memory to open this image right now."))
+        #expect(!tightView.shows("Loading image"), "Budget refusal must not leave a permanent spinner")
+        try await tightView.press("Close")
+    }
+
+    @Test func backgroundConcealmentCancelsPendingStripDecodeAndRequestsFreshPreviewOnActive() async throws {
+        let h = StoreHarness()
+        defer { h.cleanup() }
+        let png = try OwnImageTestArtwork.solidPNG(red: 0.2, green: 0.45, blue: 0.85, width: 800, height: 600)
+        let normBytes = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png).data.count
+
+        let firstGate = DecodeGate()
+        let attemptCounter = AttemptCounter()
+        h.store.ownImages.previewDecoder = { data, maxSide in
+            let attempt = await attemptCounter.next()
+            if attempt == 1 {
+                await firstGate.arrive()
+            }
+            return OwnSentImageDecoder.decode(data: data, maxPixelSize: maxSide)
+        }
+
+        let msg = try h.trackSent(text: "Conceal during strip decode", png: png)
+        let phaseBox = OwnImageScenePhaseBox()
+        let view = RenderedView(OwnImagePhaseChat(store: h.store, key: h.key, box: phaseBox), size: size)
+        defer { view.close() }
+
+        try await firstGate.waitUntilStarted(count: 1)
+        phaseBox.phase = .background
+        try await view.settle()
+        #expect(h.store.ownImageMemoryStats.inFlightBytes >= normBytes,
+                "Cancelled strip decode must keep its buffer charged until the worker exits")
+
+        // Release worker 1 while still backgrounded -> must NOT publish decoded surface!
+        await firstGate.releaseAll()
+        try await until { h.store.ownImageMemoryStats.inFlightBytes == 0 }
+        #expect(h.store.ownImagePreview(presentationID: msg.presentationID, session: h.key) == nil)
+        #expect(h.store.ownImageMemoryStats.previewBytes == 0)
+        #expect(h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.phase == .waiting)
+
+        // Returning to active requests a fresh strip decode and publishes the preview.
+        phaseBox.phase = .active
+        try await view.settle()
+        try await until { h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.phase == .ready }
+        #expect(await attemptCounter.count == 2)
+        #expect(h.store.ownImageMemoryStats.previewBytes > 0)
+    }
+
+    @Test func staleSessionRotationDoesNotClearCurrentBindingOwnImages() async throws {
+        let h = StoreHarness()
+        defer { h.cleanup() }
+        let bluePNG = try OwnImageTestArtwork.solidPNG(red: 0.1, green: 0.3, blue: 0.85)
+        let redPNG = try OwnImageTestArtwork.solidPNG(red: 0.85, green: 0.2, blue: 0.2)
+
+        let msgConv1 = try h.trackSent(text: "on conv-1", png: bluePNG)
+
+        // 1. Rotation from a non-owning route/endpoint must be ignored.
+        let otherEndpoint = MachineEndpoint(host: "127.0.0.1", port: 19952, secure: true)
+        let otherGen = UUID()
+        h.store.connectionGenerations[otherEndpoint] = otherGen
+        h.store.parentByConnection[otherEndpoint] = h.endpoint
+        h.store.receive(
+            .sessionRotated(SessionRotatedMessage(
+                type: "session_rotated",
+                id: UUID().uuidString.lowercased(),
+                timestamp: WireTimestamp.string(),
+                sessionId: h.key.sessionID,
+                oldClaudeSessionId: "conv-1",
+                newClaudeSessionId: "conv-2",
+                reason: "clear"
+            )),
+            from: otherEndpoint,
+            generation: otherGen
+        )
+        #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) != nil,
+                "Rotation from a stale non-owning route must not clear current own images")
+
+        // 2. Rotation with mismatched oldClaudeSessionId must be ignored.
+        h.store.receive(
+            .sessionRotated(SessionRotatedMessage(
+                type: "session_rotated",
+                id: UUID().uuidString.lowercased(),
+                timestamp: WireTimestamp.string(),
+                sessionId: h.key.sessionID,
+                oldClaudeSessionId: "conv-0",
+                newClaudeSessionId: "conv-2",
+                reason: "clear"
+            )),
+            from: h.endpoint,
+            generation: h.generation
+        )
+        #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) != nil,
+                "Rotation with mismatched old binding must not clear current own images")
+
+        // 3. Matching rotation clears conv-1 entries while preserving any entry already bound to newClaudeSessionId.
+        let msgConv2 = try h.trackSent(
+            text: "already on conv-2",
+            png: redPNG,
+            binding: AttachedBinding(harness: .claude, harnessSessionId: "conv-2")
+        )
+        h.store.receive(
+            .sessionRotated(SessionRotatedMessage(
+                type: "session_rotated",
+                id: UUID().uuidString.lowercased(),
+                timestamp: WireTimestamp.string(),
+                sessionId: h.key.sessionID,
+                oldClaudeSessionId: "conv-1",
+                newClaudeSessionId: "conv-2",
+                reason: "clear"
+            )),
+            from: h.endpoint,
+            generation: h.generation
+        )
+        #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) == nil)
+        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) != nil,
+                "Entries bound to the new conversation must survive rotation cleanup")
     }
 
     @Test func oneLineSettingRestoredPerformsZeroDisplayDecodesBeforeTap() async throws {
@@ -1146,6 +1563,7 @@ struct OwnImageViewAndMemoryTests {
 
         let view = RenderedView(
             LiveOwnImageChat(store: h.store, key: h.key, oneLineOverride: nil)
+                .environment(\.controlActiveState, .key)
                 .defaultAppStorage(defaults),
             size: size
         )
@@ -1163,14 +1581,16 @@ struct OwnImageViewAndMemoryTests {
         // Tap "1 image" -> opens viewer and decodes on demand.
         try await view.press("1 image")
         try await until { h.store.ownImageMemoryStats.viewerBytes > 0 }
+        try await view.settle()
         #expect(h.store.ownImages.viewerDecodeStartCount == 1)
         #expect(h.store.ownImages.stripDecodeStartCount == 0)
-        #expect(view.element("Close") != nil)
+        #expect(view.element("Close")?.isFocused == true)
         #expect(view.shows("Your image"))
 
         // Close viewer -> releases viewer bytes and returns focus to "1 image".
         try await view.press("Close")
         #expect(view.element("Close") == nil)
+        #expect(view.element("1 image")?.isFocused == true, "Closing One line viewer must return focus to 1 image")
         #expect(h.store.ownImageMemoryStats.viewerBytes == 0)
         #expect(h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.phase == .waiting)
     }
@@ -1366,6 +1786,14 @@ struct OwnImageViewAndMemoryTests {
                 try pngData.write(to: dir.appendingPathComponent("mac-\(spec.name)-\(modeSuffix).png"))
             }
         }
+    }
+}
+
+private actor AttemptCounter {
+    private(set) var count = 0
+    func next() -> Int {
+        count += 1
+        return count
     }
 }
 
