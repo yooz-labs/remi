@@ -1242,7 +1242,6 @@ public actor RemiConnection {
             throw RelayFailure.closed
         }
         if let gate = attempt.profileGate {
-            guard gate.admissionToken.isActive else { throw RelayFailure.closed }
             try validateProfileCapability(gate)
         }
         if let session = attempt.legacySession, knownCodexSessions.contains(session) { throw RelayFailure.closed }

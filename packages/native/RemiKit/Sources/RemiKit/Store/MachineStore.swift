@@ -1218,7 +1218,6 @@ public final class MachineStore {
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
                 failProfileStatusRequests { $0.machineID == admittedMachine }
-                failProfileUsageRequests { $0.machineID == admittedMachine }
                 failSessionChoicesRequests { $0.machineID == admittedMachine }
                 dropProfileStatusOfAnotherKey(machineIndex: index)
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
