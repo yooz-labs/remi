@@ -11,6 +11,7 @@ struct MacWorkspaceActions {
     let previousNeedsYou: () -> Void
     let moveMachine: (Int) -> Void
     let reconnect: () -> Void
+    let showProfiles: () -> Void
     let canCreateSession: Bool
     let newSession: () -> Void
     let addMachine: () -> Void
@@ -125,6 +126,12 @@ struct MacCommands: Commands {
             Button("Reconnect") { workspace?.reconnect() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(workspace?.availability.reconnect != true)
+
+            Divider()
+
+            Button("Show Profiles and Usage") { workspace?.showProfiles() }
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(workspace?.availability.showProfiles != true)
         }
 
         CommandGroup(after: .textEditing) {

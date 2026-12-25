@@ -63,6 +63,7 @@ struct RemiMacApp: App {
             Group {
                 if let store = notifications.store {
                     MacPreferencesView(store: store, localDiscovery: localDiscovery)
+                        .task { store.restoreProfileStatus(from: .shared) }
                 } else {
                     VStack(spacing: 16) {
                         identityUnavailableView

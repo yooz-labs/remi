@@ -257,6 +257,9 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         sessionActivity[session.sessionId]?.status ?? session.status
     }
     public var hasLoadedSessions: Bool
+    /// The session list came after the latest greeting. Greetings repeat on one connection, so what is
+    /// on screen follows `hasLoadedSessions`; only a conclusion from a missing profile waits for this.
+    public var hasCurrentSessionList = false
     /// Questions are unique by (`sessionId`, `question.id`); different sessions may reuse an id (#1732).
     public var questions: [QuestionMessage]
     /// Active generation for every socket endpoint, including endpoints with no questions yet.
