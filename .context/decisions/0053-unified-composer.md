@@ -124,24 +124,53 @@ The hub opens a child socket with one `hello`, perhaps before the device's own. 
 
 ### 7. What the older frames keep
 
-`user_input` and `chat_submit_request` keep their bytes, codes, timing and capability rules, and are never queued.
+`user_input` and `chat_submit_request` keep their codes, timing and capability rules, and are never queued.
 One refusal is new: while text that Remi left without an Enter may be in the terminal's message box, `user_input` is refused as `INPUT_NOT_DELIVERED`, because its Enter would send both.
 It still goes out together with a person's own draft or an inserted image, as before.
 A typed card answer, `/compact` and a parent agent's message ask for the whole state of the box: they are refused while it may hold any unsent text, also a person's. The parent agent gets `prompt_up`. An owner's hand-back does not empty the box, so it does not change that.
 `acceptsTypedChat` and `chatMode` keep their values, so an older client still sees agy as read-only.
 
+Shell mode can survive clearing the text in Claude Code and Antigravity.
+Remi prefixes a message or an image reference with one Backspace in the same write when the box is known to be empty, the program is idle, and no Enter is awaiting a report.
+During work or an unknown turn state, it uses Backspace only when shell mode is possible.
+An older client's text is refused if a draft may be in shell mode.
+A failed image write does not establish that shell mode ended.
+Antigravity's Ctrl-C is never counted as clearing the draft.
+
 ## Consequences
 
 - **What a pasted message cannot guarantee (Claude and agy).** The check and the Enter are one step in Remi, but not in the terminal program. A dialog that opens after the last byte that Remi read can take the Enter. `pty_submitted` says only that the text and its Enter were written.
-- **Text without its Enter, and Stop.** Stop types `/exit` and an Enter only into a box that holds nothing that Remi left there and no draft, checked at the write itself. Otherwise it closes the session without typing. Only the program's own report shows that the text is gone, and only together with an Enter that this terminal wrote or saw after the text while no prompt was up. Without it, every Stop of that session is such a close. This stays so after a person edited the text and sent it, and after an Enter that arrived although writing it failed. That is accepted: the session was to end, and a close types nothing. After an Enter that was written, Stop types `/exit`, also when nothing reported the message yet.
-- **Text without its Enter, and everything else.** For every other sender the box is free again when the program reports the message, or when a person clears the box with Ctrl-C. Without anyone at the terminal, the way out is to stop the session and resume it. A way for the phone to clear the box after a clear question is tracked.
-- **What Ctrl-C proves.** [Claude Code's documentation](https://code.claude.com/docs/en/interactive-mode) says of it: "Interrupts a running operation. If nothing is running, the first press clears the prompt input and a second press exits Claude Code." So one press is enough only when Claude is known to rest and no Enter waits for its report. Otherwise Remi counts one more press, in a row, for a running turn, for each such Enter, and for a history search or transcript that may be open over the box. In a box that is already empty the second press can exit Claude, so a person waits between two presses until Claude no longer says that the next one exits. That is the price of never sending text that is still there. An Enter that is never reported, such as that of `/model`, costs such a press. For agy the same is assumed and was not checked in its own documentation.
+- **Text without its Enter, and Stop.** Stop types `/exit` only after the terminal accounts for the draft and every earlier write.
+  An edited submission can provide that proof if a later turn report exactly matches a fully tracked Enter after the draft.
+  Otherwise Stop closes the session without typing.
+- **Proof from a terminal Enter.** A turn report with the complete text of a pending Enter can confirm that Enter and the input before it.
+  If several Enters have the same text, the oldest one is used.
+  Text that was left in the box would be part of the report, so an exact match proves that the box held nothing else.
+  Known limit: two messages of the same text, where something swallowed the second Enter while the report of the first was late.
+  Newer typing, writes, and editor keys keep their own state.
+  Without an exact match, the existing rules still apply.
+- **When a send stays refused.** Clear the terminal’s normal message box and type and send one short, fresh message there.
+  Remi can recover when the report identifies the complete text of that Enter.
+  The first one can follow a text that Remi does not know. Then the second one frees the box.
+  Claude Code can also clear an ordinary draft with Ctrl-C once bracketed paste is on.
+  In the Antigravity capture, Ctrl-C left the draft and displayed `press ctrl+c again to exit`.
+- **What Ctrl-C proves.** Claude Code clears the input on the first press when idle and can exit on a second press. [Claude Code documentation](https://code.claude.com/docs/en/interactive-mode)
+  Remi counts one press only when Claude is known to be idle and no Enter waits for a report.
+  Remi counts another press for a running turn, each unreported Enter, and a possibly open history search or transcript.
+  Before pressing again, wait until Claude no longer warns that the next press exits.
+  An Enter that is never reported, such as for `/model`, costs an extra press.
 - **What Ctrl-U proves.** The same page says "Delete from cursor to line start". So it empties the box only for a draft that was plainly typed, on one line shorter than the terminal by a margin, with no cursor key since. It never clears text that Remi left.
 - **Keys while a prompt counts as up.** One function says so for a program (`promptUpFor`), and the message box, the reading of a person's keys, chat, `/compact`, a parent agent's message and Stop all use it. It includes the program's own report that it is blocked, and for agy a hidden cursor. A key of that time never empties the box: Ctrl-C, Ctrl-U or a cursor key makes its text unknown. The signal can outlast its prompt, because a No in the terminal is reported by nothing until the next message. An Enter of that time counts when the program then reports exactly what the person typed. Where that cannot be compared (a paste, a recalled message, an edit with the cursor keys, a command that is never reported) the draft stays and the apps get `tui_busy`. A number key is no draft if it was the first and the last key at Claude's prompt and the call of exactly that prompt then ran or failed. When only the turn ended, it stays one.
-- **How this was checked.** `message-box-model.test.ts` runs random sequences of keys, prompts, late hooks and writes against a small independent model of the program. It finds no text that is taken for gone while it is there. It also prints what this costs: after a random sequence that ends with an empty box, a message is still refused in about half of them. The ordinary sequences that the test names leave the box free.
+- **How this was checked.** `message-box-model.test.ts` runs fixed and randomized sequences against independent Claude Code and Antigravity models.
+  No box that is really empty may stay refused after two short messages at the terminal, for either program.
 - **The known gap.** A prompt that no signal announces, because its hook is late or its signal ended by its age, can take keys and text of Remi. The model counts these apart.
-- **A report has no sender.** Another window that resumed the same conversation reports to the same session. If a person presses Enter after the left text, and that Enter does not send it, a report from the other window that holds the same words is taken for the proof.
-- **`shell_text`.** Text whose first visible character is `!` runs as a shell command in Claude's and agy's boxes, without a permission check. The composer refuses it there. Codex takes it as text. Typed chat from older clients is not changed.
+  Claude Code Vim mode can change what Escape, Backspace, and Ctrl-U do, and this guard assumes the normal editor.
+- **A report has no sender.** Another window that resumed the same conversation reports to the same session.
+  Its report can be mistaken for the oldest possible Enter in this terminal.
+- **`shell_text`.** Text whose first visible character is `!` runs as a shell command in Claude or agy without a permission check.
+  The composer refuses it for both harnesses.
+  Codex takes it as text.
+  Typed chat from older clients still allows a leading `!` as the person's explicit choice.
 - **agy.** Only while it waits for a message. Some of its starts report nothing that Remi may count, and then it stays `starting` until its next `idle` report (see [the driver notes](../../docs/agent-reference/harnesses-and-codex.md)).
 - **What was measured.** Only PNG was sent to the real command-line programs, one per program. JPEG was tested up to the program's input.
 - Relay images were tested with the Worker from source. They were not tested with a deployed Worker, from a phone, or from a signed app.

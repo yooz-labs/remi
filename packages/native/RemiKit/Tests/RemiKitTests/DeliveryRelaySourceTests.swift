@@ -9,10 +9,14 @@ private final class DeliveryRelayProbe {
     var helloCount = 0
     var lists = 0
     var errorSessions: Set<String> = []
+    var attached: Set<String> = []
+    var generations: [UUID] = []
     func receive(_ event: RemiInboundEvent) {
         switch event {
         case .hello: helloCount += 1
         case .sessions: lists += 1
+        case .structuredChatAdmission(let generation, _): generations.append(generation)
+        case .composerAttachment(let session, let attachment, _): if attachment != nil { attached.insert(session) }
         case .error(let error, _):
             if case .string(let session)? = error.details?["sessionId"] { errorSessions.insert(session) }
         default: break
@@ -147,12 +151,17 @@ struct DeliveryRelaySourceTests {
             try await until("replacement relay hello") { probe.helloCount == 2 }
             let replacement = try #require(await active.chatOrigin())
             #expect(replacement != oldOrigin)
+            // An older session, whose own greeting lets the app send to it, so that only the origin differs.
+            let sessionID = try #require(ready["olderSession"] as? String)
+            try await until("the replacement's admission") { probe.generations.count == 2 }
+            #expect(await active.attachRelayStructuredChat(sessionID: sessionID, generation: probe.generations[1]))
+            try await until("the older session's greeting") { probe.attached.contains(sessionID) }
             let stale = UserInputMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
-                sessionId: UUID().uuidString.lowercased(), content: "must never reach relay ingress", claudeSessionId: nil)
+                sessionId: sessionID, content: "must never reach relay ingress", claudeSessionId: nil)
             #expect(await active.sendChat(stale, origin: oldOrigin) == .notInvoked)
             #expect(await active.chatOrigin() == replacement)
             let current = UserInputMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
-                sessionId: UUID().uuidString.lowercased(), content: "owned inert input to an absent session", claudeSessionId: nil)
+                sessionId: sessionID, content: "owned inert input to an absent session", claudeSessionId: nil)
             #expect(await active.sendChat(current, origin: replacement) == .handedOff)
             // The real hub refuses its absent child after admitting the frame. The replacement
             // must still decrypt the response and a later census, with no sequence gap or reset.
@@ -163,7 +172,6 @@ struct DeliveryRelaySourceTests {
             try await until("replacement relay remains usable") { probe.lists > beforeLists }
             #expect(await active.chatOrigin() == replacement)
             #expect(probe.helloCount == 2)
-            #expect(!probe.errorSessions.contains(stale.sessionId))
             try await process.writeLine("stats")
             let stats = try await line()
             #expect(stats["inputs"] as? [String] == [current.id])

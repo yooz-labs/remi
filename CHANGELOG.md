@@ -18,6 +18,8 @@ All notable changes to Remi are documented here.
   A longer fault ends the connection, and the phone can reconnect after the store recovers.
   Taking a device's permission away still ends its connection at once.
 - **Readable in dark (Mac, iPhone and iPad):** "Yes" and Submit on a question card are dark text on solid lime, where they were near black on dark olive. A permission that lasts longer than one time is now neutral, like "No". The question count in the Mac session list has its lime capsule. Checkmarks, the working mark and warning marks have colors that can be seen in light and in dark, and dark surfaces are lighter. What each answer sends is unchanged.
+- **Claude Code and Antigravity shell mode:** Remi now resets an empty shell box before sending text.
+  Claude Code was also affected in 0.9.7, where an empty box still in shell mode could run an incoming message as a command without asking.
 - **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
   - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
   - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.
@@ -33,6 +35,7 @@ All notable changes to Remi are documented here.
   The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
   The log names the kind of failure and the time it took.
 - **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
+- **Image check speed (for `#1993`):** Removed `BUN_JSC_useJIT: '0'` from the disposable image-decoder worker environment in `packages/daemon/src/tunnel/image-process.ts`. The setting dated from a Bun 1.3.11 macOS startup trap (`#1417`, `#1453`) that did not reproduce on Bun 1.4.2 or 1.5.0, and it forced a 4032 x 3024 JPEG to spend more than 8 s of CPU time against the 5 s decode limit. The worker environment stays private (`PATH`, `LANG`, `TMPDIR`), and limits and crash handling are unchanged.
 
 ## [0.9.8] - 2026-12-23
 

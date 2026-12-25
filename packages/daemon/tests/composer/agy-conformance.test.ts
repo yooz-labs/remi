@@ -96,6 +96,11 @@ describe('agy: a message only while it waits for one', () => {
       await it.type('\x03');
       expected += `${paste('hello')}\x03`;
       expect(await written(it)).toEqual([expected]);
+      expect(await it.send('next')).toEqual(refused('tui_busy'));
+      await it.type('\r');
+      await it.took('hello');
+      await it.ended();
+      expected += '\r';
     }
   });
 
