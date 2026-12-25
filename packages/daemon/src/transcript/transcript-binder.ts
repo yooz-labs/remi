@@ -43,7 +43,10 @@ import type { MessageAPI } from '../api/message-api.ts';
 import { log, logError } from '../cli/logger.ts';
 import { normalizeProjectPath } from '../cli/path-resolver.ts';
 import { startTranscriptFallback } from '../cli/transcript-fallback.ts';
-import { startTranscriptWatcher } from '../cli/transcript-watcher-setup.ts';
+import {
+  type TranscriptMediaSink,
+  startTranscriptWatcher,
+} from '../cli/transcript-watcher-setup.ts';
 import { classifySessionEvent } from '../hooks/session-lock-classifier.ts';
 import type { SessionEventClass } from '../hooks/session-lock-classifier.ts';
 import { claudeChildLooksAlive, couldBeClaudeEntry } from '../session/index.ts';
@@ -111,6 +114,7 @@ export interface TranscriptBinderDeps {
   liveSessionsRegistry: SessionRegistryFile;
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
   onQueuedCommand?: (sessionId: UUID, prompt: string, timestamp: unknown, uuid: string) => void;
+  onMedia?: TranscriptMediaSink;
   transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>>;
   transcriptDiscovery: TranscriptDiscovery;
   messageApi: MessageAPI;
@@ -651,6 +655,7 @@ export class TranscriptBinder {
       {
         transcriptWatchers: this.deps.transcriptWatchers,
         ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
+        ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
       },
       this.sessionId,
       transcriptPath,
@@ -685,6 +690,7 @@ export class TranscriptBinder {
         {
           transcriptWatchers: this.deps.transcriptWatchers,
           ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
+          ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
         },
         this.sessionId,
         transcriptPath,
@@ -965,6 +971,7 @@ export class TranscriptBinder {
         transcriptWatchers: this.deps.transcriptWatchers,
         transcriptFallbackTimers: this.deps.transcriptFallbackTimers,
         ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
+        ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
       },
       this.sessionId,
       this.workingDirectory,

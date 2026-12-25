@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
+  CHAT_MEDIA_CAPABILITY,
   type ComposerSubmitResult,
   type HarnessId,
   type ProtocolMessage,
@@ -28,10 +29,11 @@ import { startWorker } from '../../../signaling/tests/e2e/harness.ts';
 import { AdapterRegistry } from '../../src/adapters/adapter-registry.ts';
 import type { AdapterEvents } from '../../src/adapters/connection-adapter.ts';
 import { WebSocketAdapter } from '../../src/adapters/websocket-adapter.ts';
+import { SubagentViewRegistry } from '../../src/api/subagent-view-registry.ts';
 import { Authenticator } from '../../src/auth/authenticator.ts';
 import { loadOrCreateCapabilityToken } from '../../src/auth/capability-token.ts';
 import { DuplicateKeyError, IdentityStore } from '../../src/auth/identity-store.ts';
-import { DAEMON_CAPABILITIES } from '../../src/cli/capabilities.ts';
+import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from '../../src/cli/capabilities.ts';
 import { SessionComposerService } from '../../src/cli/handlers/composer-events.ts';
 import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
 import { createImageInsertionHandlers } from '../../src/cli/handlers/image-insertion-events.ts';
@@ -47,12 +49,18 @@ import {
   sessionHasChatWriter,
 } from '../../src/cli/handlers/session-list-entries.ts';
 import { StructuredChatService } from '../../src/cli/handlers/structured-chat-events.ts';
+import {
+  createHistoryReader,
+  createTranscriptHandlers,
+} from '../../src/cli/handlers/transcript-events.ts';
 import { createConnectionWiring } from '../../src/cli/session-endpoints.ts';
 import type { RemiStatus } from '../../src/cli/status-writer.ts';
 import { composerOf } from '../../src/composer/index.ts';
 import type { QueuedSend, SessionComposer } from '../../src/composer/index.ts';
+import { ClaudeHarness } from '../../src/harness/index.ts';
 import { HarnessRegistry } from '../../src/harness/registry.ts';
 import type { InputOutcome, RegisteredHarnessSession } from '../../src/harness/types.ts';
+import { ChatMediaService } from '../../src/media/service.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { HubRelay } from '../../src/remote/hub-relay.ts';
 import { NotificationDeviceStore } from '../../src/remote/notification-device-store.ts';
@@ -60,6 +68,7 @@ import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
+import { TranscriptIndex } from '../../src/session/transcript-index.ts';
 import { ImageInsertionCoordinator } from '../../src/tunnel/image-insertion-coordinator.ts';
 import { ImageStagingService } from '../../src/tunnel/image-staging-service.ts';
 import { Fixtures, type HarnessName, type Launched } from '../composer/fixture.ts';
@@ -100,6 +109,10 @@ export interface ComposerFixtureOptions {
   readonly driverless?: boolean;
   /** Record every frame between the Worker and its peers. */
   readonly tapWorker?: boolean;
+  /** Send what a session's live transcript brings to its clients, as the daemon does. */
+  readonly liveHistory?: boolean;
+  /** The images of Claude's history, as the daemon wires them (ADR 0054). */
+  readonly chatMedia?: boolean;
   /** Test seam: let another harness's composer queue as well. */
   readonly queues?: (harness: ComposerHarness) => boolean;
 }
@@ -127,11 +140,24 @@ function portOf(adapter: WebSocketAdapter): number {
 
 async function startChild(machine: Machine, harness: ComposerHarness) {
   const { options, state, trust, authority, live, programs, authenticator, tls } = machine;
+  let media: ChatMediaService | undefined;
+  let attached: () => Iterable<UUID> = () => [];
   const authEnabled = options.mode !== 'no-auth';
   const program: HarnessName = harness === 'opencode' ? 'claude' : harness;
-  const launched: Launched = await programs.launch(program);
+  const launched: Launched = await programs.launch(
+    program,
+    options.liveHistory
+      ? {
+          sendMessage: (_id, message) => {
+            for (const id of attached()) adapter.sendRaw(id, message);
+          },
+          onMedia: (...news) => media?.live(...news),
+        }
+      : {},
+  );
   await launched.start();
   const { sessionId, registry } = launched;
+  attached = () => [...(registry.getSession(sessionId)?.attachedConnections ?? [])];
   const session: RegisteredHarnessSession = options.driverless
     ? { ...launched.registered, input: undefined }
     : launched.registered;
@@ -228,6 +254,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
             ? ['image_staging', 'image_insertion']
             : []),
           ...(structured?.isAvailable(id) ? ['structured_chat'] : []),
+          ...(media?.isAvailable(id) ? [CHAT_MEDIA_CAPABILITY] : []),
         ],
         harnesses: () => [],
         remiVersion: 'fixture',
@@ -262,6 +289,40 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       },
       false,
     ).own.map((row) => ({ ...row, wsPort: portOf(adapter) }));
+  // The daemon's own handler of a history load, and the service that serves its images.
+  const mediaLog: string[] = [];
+  const hidden = { value: false };
+  const { transcript } = launched;
+  const sources = transcript && {
+    isHiddenOwner: () => hidden.value,
+    transcriptDiscovery: transcript.discovery,
+    harness: new ClaudeHarness(transcript.discovery),
+    transcriptWatchers: transcript.watchers,
+    bindingStore: bindings,
+    transcriptIndex: new TranscriptIndex(join(state, 'transcript-index.json')),
+    subagentViews: new SubagentViewRegistry(),
+  };
+  if (options.chatMedia && sources) {
+    const readsHistory = createHistoryReader(sources);
+    media = new ChatMediaService({
+      authEnabled,
+      identityStore: trust,
+      relayAuthority: authority,
+      sessions: registry,
+      bindings,
+      directAdapter: adapterOf,
+      reads: (id, { filePath }) => readsHistory(id, filePath),
+      log: (line) => void mediaLog.push(line),
+    });
+  }
+  const loads =
+    sources &&
+    createTranscriptHandlers({
+      ...sources,
+      currentOwnedSession: () => null,
+      onHistoryLoaded: (...history) => media?.loaded(...history),
+      send: (id, message) => adapter.sendRaw(id, message),
+    });
   /** Requests of each family that reached this session, before any decision about them. */
   const results: ComposerSubmitResult[] = [];
   const requests = { composer: 0, structured: 0, typed: 0, uploads: 0, inserts: 0 };
@@ -335,6 +396,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     waitForBrowserStartup: async () => true,
     endpoints: {
       browserLinkService: undefined,
+      chatMediaService: media,
       composerService: service,
       fileDownloadSessionHost: undefined,
       imageInsertionCoordinator: insertion,
@@ -361,6 +423,10 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       },
       onDisconnect: (id, reason) => void connectionHandlers.onDisconnect(id, reason),
       onDetachSession: (id) => registry.detachConnection(id),
+      ...(media && {
+        onChatMedia: (id, ingress) => media?.handle(id, ingress),
+      }),
+      onTranscriptLoadRequest: (...request) => loads?.onTranscriptLoadRequest(...request),
       onSessionListRequest: (id, request) => {
         send(id, createSessionListResponse(rows(), request));
       },
@@ -429,6 +495,10 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     /** Every composer result this session sent, also into a socket that nobody reads any more. */
     results,
     settled,
+    media,
+    mediaLog,
+    hidden,
+    transcript,
     /** Run `effect` once, in the step in which the next send starts to wait. */
     onceWaiting: (effect: () => unknown) => {
       waiting.next = effect;
@@ -462,6 +532,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       }
     },
     async stop() {
+      media?.close();
       service.close();
       structured?.close();
       insertion?.close();
@@ -555,7 +626,10 @@ export async function startComposerFixture(options: ComposerFixtureOptions) {
           createConnectionHello(
             {
               harnesses: () => [],
-              capabilities: options.hub?.capabilities ?? DAEMON_CAPABILITIES,
+              capabilities: options.hub?.capabilities ?? [
+                ...DAEMON_CAPABILITIES,
+                ...(options.chatMedia ? HUB_CAPABILITIES : []),
+              ],
               remiVersion: 'fixture',
             },
             id,

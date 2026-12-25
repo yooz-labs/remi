@@ -4,6 +4,10 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Images from the chat history, for clients to come:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
+  The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
+  They come only from the session's own history, never from a path, and are never in a push notification or a log.
+  No app asks for them yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
   Remi reads the phone's permission while other sessions use the file.
   If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.

@@ -44,6 +44,7 @@ A refused message that the child counts also ends the channel, because the child
 Answer and list receipts settle at their own deadlines, and the child writer drops requests whose original receipt has settled.
 A confirmed revocation ends the channel immediately.
 An affirmative result is valid only for the synchronous step that uses it.
+The emitter looks and calls `ws.send` in one such step: a revocation that was committed before the look stops the frame, and one at the same moment has no order with it.
 
 Effects continue to acquire the grant lock and compare the original authority before invoking the effect.
 Where order permits, wait asynchronously for at most one second and report a retryable refusal on timeout.
@@ -83,10 +84,11 @@ An effect writes, reserves, invokes, or sends inside the callback.
 | `RelayDeviceStore` | `captureEnrollmentEpoch` reads the grant and row. `list` and `isEnrolled` already read without owning the lock. | `captureEnrollmentEpoch` can migrate grant/enrollment and latch activation. `change`, called by `add` and `remove`, writes enrollments. |
 | `SecurePushStore` | `checkAuthority` and the `isCurrentAuthorityInsideLock` predicate. `SecurePushTransport.guard` uses `withCurrentSubscription` to check eligibility, but that wrapper can normalize the store. | `captureAuthority` can migrate and activate. `register`, `unregister`, `renew`, `subscriptionState`, `listCurrent` and `withCurrentSubscription` can write registration, lease or normalization state. `withCurrentSubscription` also wraps the final send in `SecurePushTransport` and `LocalPushForwardService` and the native answer ledger's claim and commit. |
 | `withLegacyPushEligibility` | `spawnRemiDaemon` asks whether to keep the legacy push secret in the child's environment. | The helper can activate the latch. `PushClient` invokes the legacy network request inside it. |
-| `HubRelay` | `readAuthority`, via `SecurePushStore.checkAuthority`, is used by READY checks including the emitter. Notification enrollment and revoke also compare grant captures. | The terminal lane's `enqueueTerminal` path acquires the original grant to assign an ordered send counter. Pairing and revoke call the store writers above. |
+| `HubRelay` | `readAuthority`, via `SecurePushStore.checkAuthority`, is used by READY checks including the emitter. Notification enrollment and revoke also compare grant captures. | The terminal and media lanes' `enqueueLane` acquires the original grant to assign an ordered send counter. Pairing and revoke call the store writers above. |
 | `StructuredChatEvents` and `session-launcher` | Chat capture and capability checks can migrate a legacy grant. Chat `own` with empty callback and adapter `current` only recheck. Readiness captures an original grant and recomputes sibling capabilities at publication. | Chat `decisionCommit` protects answers, and `own` protects the driver send and result. The deferred readiness hello is built and published inside the original grant lock. |
 | `SessionComposerService` and `SubagentControlService` | Composer and subagent capture compare the original connection and session and can migrate the grant. | Composer `locked` also protects submission and delivery. Subagent `own` protects inbox control and result delivery. |
 | `TerminalViewService.grant` | `isAvailable` (with legacy migration) and `maintain` check authority. | `handle` admits or updates views and can send replies. Scheduling borrows the view and delivers a frame. |
+| `ChatMediaService` ([ADR 0054](0054-images-of-the-chat-history.md)) | `list` sends metadata that is as open as the text of the same history, so it looks without a lock. The first check of `begin` is such a look too. `isAvailable` reads no store. | `accept` (the acceptance, with size and digest) and `read` (each chunk) compare the original owner and send their frame in one nonwaiting attempt. A busy lock or an unreadable store is `busy`: after `accept` the client begins again, and after `read` the transfer waits for the same read. |
 | Browser link session host and service | Session startup checks before and after the await, with migration on the initial capture. `isAvailable` can also migrate. | `withGrant` guards receiver reservation, changes and replies. `guard` protects selected URL delivery, results and ended notices. |
 | File download service | `capture` can migrate. `owner` with an empty callback in delivery recovery and maintenance checks current ownership. | `grant` and `owner` protect disclosure, file opens, copy effects, transfer state, quotas, terminal results and frame delivery. |
 | Image staging service | `currentAuthority` can migrate. `owner` with an empty callback and insertion lease `assertCurrent` and `referencePath` are looks. | `owner` also protects transfer effects, receipts and delivery. The insertion lease's lock protects reservation and artifact retirement. |
@@ -105,7 +107,9 @@ Structured chat and composer drivers call the final write guard synchronously.
 A contention refusal from that guard can become `busy` when the driver confirms that the write was refused.
 The held-answer and subagent commit contracts are synchronous and have no distinct busy result.
 A failed commit leaves the held answer unapplied. Subagent control reports a refusal or an uncertain outcome according to its existing receipt contract.
-The terminal relay lane retries temporary contention before counter assignment and keeps its existing receipt deadline.
+The terminal and media relay lanes retry temporary contention before counter assignment and keep their existing deadlines.
+The media lane also retries an unreadable store at that point, and the look that it starts ends the channel after two seconds.
+A chat media request goes neither ahead of a message that still waits for its authority or its child nor behind it: it is `busy`, and the client asks again.
 Check authority before assigning a send counter and again at emission.
 An unknown result preserves ordered work while recovery is possible.
 During an orderly shutdown, already numbered data can drain only while its captured authority is current.

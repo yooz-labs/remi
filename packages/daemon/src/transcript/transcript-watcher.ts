@@ -19,6 +19,7 @@ import type {
   ContentBlock,
   TextBlock,
   TranscriptEntry,
+  TranscriptLine,
   TranscriptWatcherConfig,
   TranscriptWatcherEvents,
   UserEntry,
@@ -358,7 +359,11 @@ export class TranscriptWatcher {
           continue;
         }
         try {
-          this.processEntry(queuedCommandEntry(raw) ?? (raw as TranscriptEntry), liveAppend);
+          this.processEntry(queuedCommandEntry(raw) ?? (raw as TranscriptEntry), liveAppend, {
+            start: lineStart,
+            bytes: lineBytes,
+            raw: () => buffer.subarray(start, end),
+          });
         } catch {
           this.events.onError?.(
             new Error(`Failed to handle transcript line at byte ${lineStart} (${lineBytes} bytes)`),
@@ -381,7 +386,7 @@ export class TranscriptWatcher {
   /**
    * Process a single parsed transcript entry.
    */
-  private processEntry(entry: TranscriptEntry, liveAppend: boolean): void {
+  private processEntry(entry: TranscriptEntry, liveAppend: boolean, line: TranscriptLine): void {
     // Check for duplicate (by UUID for user/assistant entries)
     const uuid = entry.type === 'user' || entry.type === 'assistant' ? entry.uuid : undefined;
     if (uuid) {
@@ -396,10 +401,10 @@ export class TranscriptWatcher {
     // Emit appropriate event
     switch (entry.type) {
       case 'user':
-        this.events.onUserMessage?.(entry, liveAppend);
+        this.events.onUserMessage?.(entry, liveAppend, line);
         break;
       case 'assistant':
-        this.events.onAssistantMessage?.(entry);
+        this.events.onAssistantMessage?.(entry, line);
         break;
       case 'summary':
         this.events.onSummary?.(entry);

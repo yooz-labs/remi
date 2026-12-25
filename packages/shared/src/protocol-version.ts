@@ -108,6 +108,11 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
   terminal_view_relay: 'route terminal views through Relay',
+  /**
+   * ADR 0054: announce and serve the images of the attached session's history. A session lists it
+   * where it serves them, and a hub because it routes them; over the relay a client needs both.
+   */
+  chat_media: 'show the images of the attached session',
   session_compaction: 'compact the attached session on its current account',
   native_image_ingress: 'attach an image from the native app to the attached Claude session',
   subagent_board: 'show delegated workers, or take over and hand back a worker',

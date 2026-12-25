@@ -123,13 +123,21 @@ export interface FileHistoryEntry {
 /** Union of all transcript entry types */
 export type TranscriptEntry = UserEntry | AssistantEntry | SummaryEntry | FileHistoryEntry;
 
+/** Where an entry's line is in its file, in bytes and without its newline. */
+export interface TranscriptLine {
+  readonly start: number;
+  readonly bytes: number;
+  /** Its bytes as they were read. Only while the entry is handled: they hold the whole read. */
+  readonly raw: () => Uint8Array;
+}
+
 /** Events emitted by the transcript watcher */
 export interface TranscriptWatcherEvents {
   /** New user message entry */
-  onUserMessage?: (entry: UserEntry, liveAppend: boolean) => void;
+  onUserMessage?: (entry: UserEntry, liveAppend: boolean, line: TranscriptLine) => void;
 
   /** New assistant message entry */
-  onAssistantMessage?: (entry: AssistantEntry) => void;
+  onAssistantMessage?: (entry: AssistantEntry, line: TranscriptLine) => void;
 
   /** New summary entry */
   onSummary?: (entry: SummaryEntry) => void;
