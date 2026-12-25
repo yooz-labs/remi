@@ -192,7 +192,7 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let resumeError: String?
     /// The session's profile as its machine evidences it (#1788); nil hides all profile UI.
     public let profileBadge: RemiSessionProfileBadge?
-    /// Configured model and optional effort reported by the session (ADR 0056); nil shows "Model not reported" in details.
+    /// Model and optional effort reported by the session (ADR 0056); nil shows "Model unreported" in details.
     public let controls: SessionControls?
     /// The session's wait for a usage reset, or its profile near the limit (#1790); nil says nothing.
     public let usage: SessionUsageSignal?

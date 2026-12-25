@@ -254,7 +254,7 @@ public final class MachineStore {
     /// or from its create result or attach until a census lists it. Never from a guess.
     public internal(set) var sessionProfileRecords: [MachineSessionKey: SessionProfileRecord] = [:]
     /// The latest model and effort reported for each session (ADR 0056), from its `hello_ack`
-    /// or live daemon row. Absent means "Model not reported".
+    /// or live daemon row. Absent means "Model unreported".
     public internal(set) var sessionControlsBySession: [MachineSessionKey: SessionControls] = [:]
     /// The `controls` carried by the first admitted session-bearing `hello_ack` per session
     /// (distinct from `session_list_response` rows).

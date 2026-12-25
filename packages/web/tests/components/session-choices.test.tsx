@@ -13,14 +13,14 @@ import {
 import { launchChoice, reportedControlsLabel } from '../../src/lib/session-choices';
 import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '../../src/lib/session-list-state';
 import type { ConnectionId } from '../../src/types';
-import { answerChoices, catalog, connectionId, directory, readyChoiceSheet, startChoices } from '../helpers/session-choices-sheet';
+import { agyCatalog, answerChoices, catalog, claudeCatalog, connectionId, directory, readyChoiceSheet, startChoices } from '../helpers/session-choices-sheet';
 
 function render(state: ProfileSheetState, modelChoicesEnabled = true) {
   return renderToStaticMarkup(
     <NewSessionModal
       open={state.open}
       directories={[]}
-      harnesses={['claude', 'codex']}
+      harnesses={['claude', 'codex', 'agy']}
       onClose={() => {}}
       profilesEnabled
       modelChoicesEnabled={modelChoicesEnabled}
@@ -167,7 +167,7 @@ test('a correlated choice refusal preserves the form, clears the rejected choice
 test('a live session row replaces or clears the attached model and effort report', () => {
   const id = generateId();
   const connection = connectionId as ConnectionId;
-  const ack = { ...createHelloAck('fixture', id), controls: { model: { id: 'luna', label: 'GPT-6 Luna' }, effort: 'high' } };
+  const ack = { ...createHelloAck('fixture', id), capabilities: ['session_controls'], controls: { model: { id: 'luna', label: 'GPT-6 Luna' }, effort: 'high' } };
   const attached = applyHelloAckSession([], {
     connectionId: connection, sessionId: id, relayConnection: true, profileDisplay: 'header',
     claudeSessionId: undefined, transcriptPath: undefined, message: ack,
@@ -176,7 +176,13 @@ test('a live session row replaces or clears the attached model and effort report
   if (!session) throw Error('Missing attached session');
   expect(renderToStaticMarkup(<ChatHeader session={session} />)).toContain('GPT-6 Luna · High');
   expect(renderToStaticMarkup(<ChatHeader session={{ ...session, controls: undefined }} />))
-    .not.toContain('Model not reported');
+    .toContain('Model unreported');
+  const legacy = applyHelloAckSession(attached, {
+    connectionId: connection, sessionId: id, relayConnection: true, profileDisplay: 'header',
+    claudeSessionId: undefined, transcriptPath: undefined, message: createHelloAck('legacy', id),
+  })[0];
+  if (!legacy) throw Error('Missing legacy session');
+  expect(renderToStaticMarkup(<ChatHeader session={legacy} />)).not.toContain('Model unreported');
   expect(renderToStaticMarkup(<ChatHeader session={{ ...session, connectionStatus: 'disconnected' }} />))
     .not.toContain('GPT-6 Luna');
   const offline = renderToStaticMarkup(<ChatHeader session={{ ...session, connectionStatus: 'unreachable' }} />);
@@ -199,8 +205,24 @@ test('a live session row replaces or clears the attached model and effort report
   if (!changed || !cleared) throw Error('Missing updated session');
   expect(renderToStaticMarkup(<ChatHeader session={changed} />)).toContain('sol · Medium');
   expect(cleared.controls).toBeUndefined();
+  expect(renderToStaticMarkup(<ChatHeader session={cleared} />)).toContain('Model unreported');
   expect(renderToStaticMarkup(<ChatHeader session={cleared} />)).not.toContain('GPT-6 Luna');
   expect(reportedControlsLabel({ model: { id: 's\u202eol\n' } })).toBe('s\\u202Eol\\u000A');
   expect(reportedControlsLabel({ model: { id: 's'.repeat(200) } })).toHaveLength(128);
   expect(reportedControlsLabel({ model: { id: 's'.repeat(125) + '\tmore' } })).toBe('s'.repeat(125) + '…');
+});
+
+
+test('Claude offers a separate effort and Antigravity offers atomic model ids', () => {
+  const claudePending = startChoices(readyChoiceSheet('claude'));
+  const claude = answerChoices(claudePending, 'listed', claudeCatalog);
+  expect(render(claude)).toContain('Claude Sonnet');
+  expect(launchChoice(claude.choices[claudePending.key], { model: 'sonnet', effort: 'high' })).toEqual({ model: 'sonnet', effort: 'high' });
+  const agyPending = startChoices(readyChoiceSheet('agy'));
+  const agy = answerChoices(agyPending, 'listed', agyCatalog);
+  const choice = { model: 'gemini-4-neon-high' };
+  const selected = profileSheetReducer(agy, { type: 'choice-selected', selection: choice });
+  expect(render(selected)).toContain('Gemini Neon (High)');
+  expect(render(selected)).not.toContain('>Effort</legend>');
+  expect(launchChoice(agy.choices[agyPending.key], choice)).toEqual(choice);
 });

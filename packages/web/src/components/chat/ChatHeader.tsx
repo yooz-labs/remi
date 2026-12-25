@@ -159,9 +159,9 @@ export function ChatHeader({
             <ProfileBadge profile={session.profile} showChangedTitle />
           )}
         </div>
-        {session.controls && (session.connectionStatus === 'connected' || state === 'offline') && (
+        {(session.controls || session.reportsModel) && (session.connectionStatus === 'connected' || state === 'offline') && (
           <p className="mt-0.5 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
-            {reportedControlsLabel(session.controls)}
+            {session.controls ? reportedControlsLabel(session.controls) : 'Model unreported'}
           </p>
         )}
         {delegation && (

@@ -8,7 +8,7 @@ import { cleanPreviewText } from '@/lib/message-filter';
 import { dedupSessions } from '@/lib/session-dedup';
 import { delegationFrom, withDelegation } from '@/lib/subagent-board';
 import type { ConnectionId, UISession } from '@/types';
-import { type HelloAckMessage, type SessionChatMode, isSessionChatMode } from '@remi/shared';
+import { type HelloAckMessage, type SessionChatMode, hubSupport, isSessionChatMode } from '@remi/shared';
 import type { DiscoverableSession, UUID } from '@remi/shared/types.ts';
 
 /** Map DiscoverableSession status to UISession agent status */
@@ -44,6 +44,8 @@ export interface HelloAckSessionUpdate {
   readonly profileDisplay: UISession['profileDisplay'];
   readonly message: Pick<
     HelloAckMessage,
+    | 'capabilities'
+    | 'protocolVersion'
     | 'harness'
     | 'harnessSessionId'
     | 'acceptsTypedChat'
@@ -62,6 +64,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
   const { connectionId, sessionId, relayConnection, message, profileDisplay } = update;
   const ackClaudeSessionId = update.claudeSessionId;
   const ackTranscriptPath = update.transcriptPath;
+  const reportsModel = hubSupport(message, ['session_controls']).supported;
   const ackChatMode = validChatMode(message.chatMode);
   // A session-bearing ack is a current snapshot of its session's delegation (M2): absent fields
   // mean an ordinary session, which clears what a previous socket showed.
@@ -89,6 +92,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
             ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
             profile: message.profile,
             controls: message.controls,
+            reportsModel,
             profileDisplay,
             // #662/#663: refresh on EVERY hello_ack, not just the
             // first -- this also fires when a queued connection is
@@ -120,6 +124,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
       ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
       profile: message.profile,
       controls: message.controls,
+      reportsModel,
       profileDisplay,
       ...(message.attachState !== undefined && { attachState: message.attachState }),
       ...(delegation !== undefined && { delegation }),
@@ -256,7 +261,11 @@ export function mergeSessionList(prev: UISession[], merge: SessionListMerge): UI
       ? { ...session, acceptsTypedChat: previous.acceptsTypedChat } : session;
     const kept = keptAccepts.chatMode === undefined && previous?.chatMode !== undefined
       ? { ...keptAccepts, chatMode: previous.chatMode } : keptAccepts;
-    return previous?.attachState ? { ...kept, attachState: previous.attachState } : kept;
+    return {
+      ...kept,
+      ...(previous?.attachState && { attachState: previous.attachState }),
+      ...(previous?.reportsModel !== undefined && { reportsModel: previous.reportsModel }),
+    };
   }));
   // Ensure the hello_ack session is always marked connected
   if (helloAckSessionId) {
