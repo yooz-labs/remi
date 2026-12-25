@@ -4,7 +4,6 @@
  * Main application component wired to real daemon data.
  */
 
-import { usageConnectionLabel } from '@/lib/profile-usage';
 import { ChatView } from '@/components/chat';
 import { chatReconnectAvailable, chatUnavailableReason } from '@/components/chat/ChatView';
 import { AppLayout } from '@/components/layout';
@@ -51,6 +50,7 @@ import {
 } from '@/lib/native-identity';
 import { enableNativeSecurePush } from '@/lib/native-push-registration';
 import { forgetNativeRelayPin } from '@/lib/native-push-trust';
+import { usageConnectionLabel } from '@/lib/profile-usage';
 import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
@@ -176,12 +176,11 @@ function App() {
   });
   const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub } =
     useProfilePanelState({ manager, profile });
-  const { usageMachines, profileStatusMachines } = useProfileSettingsViews({
+  const { usageMachines, profileStatusMachines, formUsage: hubUsage } = useProfileSettingsViews({
     profile,
     manager,
     usageConnectionId: profileSheetState.open ? choicesHub?.connectionId : undefined,
   });
-  const hubUsage = usageRef.current?.all().find((view) => view.connectionId === choicesHub?.connectionId);
 
   // Get active session. Derive connectionStatus from live connection state
   // at render time to avoid stale status from session_list_response merge timing.
@@ -237,7 +236,6 @@ function App() {
     handleBulletExpand,
     handleResumeSession,
     handleOpenNewSession,
-    handleRequestSessionProfiles,
     handleStartSessionInDir,
     handleKillSession,
     handleEndSession,
@@ -652,19 +650,16 @@ function App() {
         onClose={() => dispatchProfileSheet({ type: 'close' })}
         directories={recentDirectories}
         harnesses={newSessionHarnesses}
-        selectedHarness={profileSheetState.selectedHarness}
-        onSelectHarness={(harness) => dispatchProfileSheet({ type: 'harness-selected', harness })}
         profilesEnabled={newSessionProfilesEnabled}
         profileState={profileSheetState}
         profileStatusMachine={newSessionProfileStatus}
         modelChoicesEnabled={choicesHub !== undefined}
-        machineLabel={hubUsage?.label ?? newSessionProfileStatus?.label ??
+        machineLabel={hubUsage?.label ??
           (choicesHub && usageConnectionLabel(choicesHub.mode, choicesHub.url, choicesHub.connectionId))}
         profileUsage={hubUsage?.subscribed
           ? hubUsage.profiles.find((row) => row.id === profileSheetState.selectedProfile)
           : undefined}
         onProfileAction={dispatchProfileSheet}
-        onRequestProfiles={handleRequestSessionProfiles}
         onStartSession={handleStartSessionInDir}
       />
     </>

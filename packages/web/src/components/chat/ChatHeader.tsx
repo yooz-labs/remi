@@ -1,4 +1,3 @@
-import { reportedControlsLabel } from '@/lib/session-choices';
 /**
  * ChatHeader component.
  *
@@ -11,6 +10,7 @@ import { StatusPill } from '@/components/StatusPill';
 import { ProfileBadge } from '@/components/session/ProfileBadge';
 import { SubagentControl } from '@/components/session/SubagentControl';
 import { harnessLabel, sessionPillState, splitSessionName } from '@/lib/session-display';
+import { reportedControlsLabel } from '@/lib/session-choices';
 import type { SubagentControlView } from '@/lib/subagent-board';
 import type { UISession } from '@/types';
 import type { SubagentControlAction } from '@remi/shared';
@@ -159,9 +159,11 @@ export function ChatHeader({
             <ProfileBadge profile={session.profile} showChangedTitle />
           )}
         </div>
-        <p className="mt-0.5 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
-          {reportedControlsLabel(session.controls)}
-        </p>
+        {session.controls && (session.connectionStatus === 'connected' || state === 'offline') && (
+          <p className="mt-0.5 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+            {reportedControlsLabel(session.controls)}
+          </p>
+        )}
         {delegation && (
           <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2">
             <span

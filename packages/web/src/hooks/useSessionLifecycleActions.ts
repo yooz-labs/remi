@@ -21,12 +21,13 @@ import { nativeHubUrlToConnect } from '@/lib/native-host';
 import {
   PROFILE_CONNECTION_CLOSED,
   PROFILE_LOOKUP_FAILURE,
-  runProfileCreateIfAllowed,
+  activeChoicesKey,
+  canStartCreate,
 } from '@/lib/profile-sheet-state';
 import { legacyPushPreferences } from '@/lib/push-preferences';
 import { type PendingFollow } from '@/lib/resume-follow';
 import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
-import type { HarnessId, SessionChoiceSelection } from '@remi/shared';
+import { launchChoice } from '@/lib/session-choices';
 import {
   createDetachSession,
   createKillSessionRequest,
@@ -327,6 +328,7 @@ export function useSessionLifecycleActions({
     | 'setRecentDirectories'
     | 'historyTimeoutRef'
     | 'setHistoryLoading'
+    | 'profileSheetRef'
     | 'profileSheetState'
   >;
   protocol: Pick<ReturnType<typeof useProtocolRefs>, 'connectionsRef'>;
@@ -372,6 +374,7 @@ export function useSessionLifecycleActions({
     setRecentDirectories,
     historyTimeoutRef,
     setHistoryLoading,
+    profileSheetRef,
     profileSheetState,
   } = profile;
   const { connectionsRef } = protocol;
@@ -645,8 +648,11 @@ export function useSessionLifecycleActions({
     const conn = connections.find((c) => c.status === 'connected');
     if (!conn) return;
     const advertised = connectionHarnesses[conn.connectionId] ?? [];
-    const defaultHarness = advertised.includes('claude') ? 'claude' : (advertised[0] ?? 'claude');
-    dispatchProfileSheet({ type: 'open', defaultHarness });
+    dispatchProfileSheet({
+      type: 'open',
+      connectionId: conn.connectionId,
+      defaultHarness: advertised.includes('claude') ? 'claude' : (advertised[0] ?? 'claude'),
+    });
     setRecentDirectories([]);
     if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
     const sent = requestSessionHistory(conn.connectionId);
@@ -663,7 +669,11 @@ export function useSessionLifecycleActions({
 
   const handleRequestSessionProfiles = useCallback(
     (directory: string) => {
-      const conn = connections.find((c) => c.status === 'connected');
+      const state = profileSheetRef.current;
+      if (state.lookup.status !== 'idle' || state.selectedDirectory !== directory) return;
+      const conn = connections.find(
+        (c) => c.connectionId === profileSheetRef.current.connectionId && c.status === 'connected',
+      );
       if (!conn) {
         dispatchProfileSheet({
           type: 'lookup-failed',
@@ -691,77 +701,51 @@ export function useSessionLifecycleActions({
     [connections, requestSessionProfiles],
   );
 
-  // Start a session in the chosen directory. RecentProjects passes '' for the
-  // home/cwd default; map that to undefined so the daemon uses its own default.
-  // Close the sheet only when the request was actually sent.
+  useEffect(() => {
+    if (profileSheetState.lookup.status === 'idle' && profileSheetState.selectedDirectory !== null) {
+      handleRequestSessionProfiles(profileSheetState.selectedDirectory);
+    }
+  }, [profileSheetState.lookup, profileSheetState.selectedDirectory, handleRequestSessionProfiles]);
+
   const handleStartSessionInDir = useCallback(
-    (directory: string, profileId?: string, harness?: HarnessId, choice?: SessionChoiceSelection) => {
-      let conn: ConnectionState | null = null;
-      let requestId: UUID | null = null;
-      const chosenHarness = harness ?? profileSheetState.selectedHarness;
-      if (profileId !== undefined) {
-        const profileStart = runProfileCreateIfAllowed(
-          profileSheetState,
-          directory,
-          profileId,
-          () => {
-            const profileLookupConnectionId =
-              profileSheetState.lookup.status === 'ready'
-                ? profileSheetState.lookup.connectionId
-                : null;
-            conn = profileLookupConnectionId
-              ? (connections.find(
-                  (connection) =>
-                    connection.connectionId === profileLookupConnectionId &&
-                    connection.status === 'connected',
-                ) ?? null)
-              : null;
-            if (!conn) {
-              dispatchProfileSheet({
-                type: 'lookup-failed',
-                directory,
-                message: PROFILE_CONNECTION_CLOSED,
-              });
-              return null;
-            }
-            return requestNewSession(conn.connectionId, directory.trim() || undefined, {
-              profile: profileId,
-              harness: chosenHarness,
-              ...choice,
-            });
-          },
-          chosenHarness,
-        );
-        if (!profileStart.allowed) {
-          dispatchProfileSheet({ type: 'create-start-rejected' });
-          return;
-        }
-        requestId = profileStart.result;
-      } else {
-        conn = connections.find((connection) => connection.status === 'connected') ?? null;
-        if (!conn) return;
-        requestId = requestNewSession(conn.connectionId, directory.trim() || undefined, {
-          harness: chosenHarness,
-        });
+    (directory: string, profileId?: string) => {
+      const state = profileSheetRef.current;
+      if (state !== profileSheetState || !state.open || state.create.status === 'pending') return;
+      if (profileId !== undefined && !canStartCreate(state, directory, profileId)) {
+        dispatchProfileSheet({ type: 'create-start-rejected' });
+        return;
       }
-      if (!conn) return;
+      const conn = connections.find(
+        (c) => c.connectionId === state.connectionId && c.status === 'connected',
+      );
+      if (!conn) {
+        dispatchProfileSheet({
+          type: 'lookup-failed',
+          directory,
+          message: PROFILE_CONNECTION_CLOSED,
+        });
+        return;
+      }
+      const key = activeChoicesKey(state);
+      const choice = launchChoice(key === undefined ? undefined : state.choices[key], state.selection);
+      const requestId = requestNewSession(conn.connectionId, directory.trim() || undefined, {
+        profile: profileId,
+        harness: state.selectedHarness,
+        ...choice,
+      });
       if (!requestId) return;
+      dispatchProfileSheet({
+        type: 'create-started',
+        requestId,
+        directory,
+        profileId,
+        connectionId: conn.connectionId,
+      });
       pendingCreateRequestsRef.current = trackPendingCreateRequest(
         pendingCreateRequestsRef.current,
         requestId,
         conn.connectionId,
       );
-      if (profileId !== undefined) {
-        dispatchProfileSheet({
-          type: 'create-started',
-          directory,
-          profileId,
-          requestId,
-          connectionId: conn.connectionId,
-        });
-      } else {
-        dispatchProfileSheet({ type: 'close' });
-      }
     },
     [connections, profileSheetState, requestNewSession],
   );
@@ -912,7 +896,6 @@ export function useSessionLifecycleActions({
     handleBulletExpand,
     handleResumeSession,
     handleOpenNewSession,
-    handleRequestSessionProfiles,
     handleStartSessionInDir,
     handleKillSession,
     handleEndSession,

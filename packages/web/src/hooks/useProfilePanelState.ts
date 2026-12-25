@@ -5,6 +5,7 @@ import {
   activeChoicesKey,
   createInitialProfileSheetState,
   profileSheetReducer,
+  type ProfileSheetAction,
 } from '@/lib/profile-sheet-state';
 import { ProfileStatusState } from '@/lib/profile-status';
 import { ProfileUsageState } from '@/lib/profile-usage';
@@ -12,13 +13,22 @@ import { CHOICE_TIMEOUT_MS, supportsSessionChoices } from '@/lib/session-choices
 import type { ConnectionId } from '@/types';
 import { type HarnessId, createSessionChoicesRequest, hubSupport } from '@remi/shared';
 import type { ProtocolMessage, RecentDirectory } from '@remi/shared/protocol.ts';
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export function useProfilePanelModel() {
   // New-session sheet (#638): recent project directories from the daemon.
-  const [profileSheetState, dispatchProfileSheet] = useReducer(profileSheetReducer, undefined, () =>
-    createInitialProfileSheetState(),
-  );
+  const [profileSheetState, publishProfileSheet] = useState(createInitialProfileSheetState);
+  const profileSheetRef = useRef(profileSheetState);
+  const choicesRequestsRef = useRef(new Map<string, ConnectionId>());
+  // Request ownership is recorded before another click, frame, or effect can run.
+  const dispatchProfileSheet = useCallback((action: ProfileSheetAction): boolean => {
+    const previous = profileSheetRef.current;
+    const next = profileSheetReducer(previous, action);
+    if (next === previous) return false;
+    profileSheetRef.current = next;
+    publishProfileSheet(next);
+    return true;
+  }, []);
   const [connectionHarnesses, setConnectionHarnesses] = useState<
     Readonly<Record<string, readonly HarnessId[]>>
   >({});
@@ -51,9 +61,15 @@ export function useProfilePanelModel() {
   // Fallback timer so the new-session sheet leaves its loading state even if the
   // daemon never answers session_history_request (#638 review).
   const historyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    clearTimeout(historyTimeoutRef.current ?? undefined);
+    historyTimeoutRef.current = null;
+  }, []);
 
   return {
     profileSheetState,
+    profileSheetRef,
+    choicesRequestsRef,
     dispatchProfileSheet,
     connectionHarnesses,
     setConnectionHarnesses,
@@ -111,8 +127,8 @@ export function useProfileSettingsViews({
   usageSendRef.current = (id, message) => cmSendMessage(id as ConnectionId, message);
   useEffect(() => {
     usageRef.current?.setOpen(
-      showSettings || usageConnectionId !== undefined,
-      showSettings ? undefined : usageConnectionId,
+      showSettings,
+      usageConnectionId,
     );
   }, [showSettings, usageConnectionId]);
   useEffect(() => {
@@ -144,7 +160,11 @@ export function useProfileSettingsViews({
     [profileStatusRevision],
   );
 
-  return { usageMachines, profileStatusMachines };
+  const formUsage = useMemo(
+    () => usageRef.current?.all().find((view) => view.connectionId === usageConnectionId),
+    [usageConnectionId, usageRevision],
+  );
+  return { usageMachines, profileStatusMachines, formUsage };
 }
 
 export function useProfilePanelState({
@@ -158,6 +178,8 @@ export function useProfilePanelState({
     | 'profileStatusRef'
     | 'profileStatusRevision'
     | 'profileSheetState'
+    | 'profileSheetRef'
+    | 'choicesRequestsRef'
     | 'connectionProtocolVersionsRef'
     | 'setConnectionHarnesses'
     | 'profileCapabilitiesRef'
@@ -172,6 +194,8 @@ export function useProfilePanelState({
     profileStatusRef,
     profileStatusRevision,
     profileSheetState,
+    profileSheetRef,
+    choicesRequestsRef,
     connectionProtocolVersionsRef,
     setConnectionHarnesses,
     profileCapabilitiesRef,
@@ -180,7 +204,9 @@ export function useProfilePanelState({
     dispatchProfileSheet,
   } = profile;
 
-  const newSessionConnection = connections.find((connection) => connection.status === 'connected');
+  const newSessionConnection = connections.find(
+    (connection) => connection.connectionId === profileSheetState.connectionId,
+  );
   const newSessionProfilesEnabled = newSessionConnection
     ? hubSupport(newSessionConnection, ['session_profiles']).supported
     : false;
@@ -238,7 +264,7 @@ export function useProfilePanelState({
 
   useEffect(() => {
     const pendingConnectionId =
-      profileSheetState.lookup.status === 'loading' || profileSheetState.lookup.status === 'ready'
+      profileSheetState.lookup.status === 'loading'
         ? profileSheetState.lookup.connectionId
         : profileSheetState.create.status === 'pending'
           ? profileSheetState.create.connectionId
@@ -255,17 +281,13 @@ export function useProfilePanelState({
     dispatchProfileSheet({ type: 'connection-lost', connectionId: pendingConnectionId });
   }, [connections, profileSheetState.create, profileSheetState.lookup]);
 
-  const lookup = profileSheetState.lookup;
-  const choicesHub = lookup.status === 'ready'
-    ? connections.find((connection) =>
-        connection.connectionId === lookup.connectionId &&
-        connection.status === 'connected' &&
-        connection.sessionId === null &&
-        supportsSessionChoices({
-          protocolVersion: connectionProtocolVersionsRef.current.get(connection.connectionId),
-          capabilities: connection.capabilities ?? [],
-        }),
-      )
+  const choicesHub = newSessionConnection?.status === 'connected' &&
+    newSessionConnection.sessionId === null &&
+    supportsSessionChoices({
+      protocolVersion: connectionProtocolVersionsRef.current.get(newSessionConnection.connectionId),
+      capabilities: newSessionConnection.capabilities ?? [],
+    })
+    ? newSessionConnection
     : undefined;
   const choicesConnectionId = choicesHub?.connectionId;
   const key = choicesConnectionId === undefined ? undefined : activeChoicesKey(profileSheetState);
@@ -274,20 +296,29 @@ export function useProfilePanelState({
   const { sendMessage } = manager;
   useEffect(() => {
     if (
+      profileSheetRef.current !== profileSheetState ||
       choicesConnectionId === undefined ||
       key === undefined ||
       choices ||
       selectedProfile === null
     ) return;
     const request = createSessionChoicesRequest(selectedProfile, selectedHarness);
-    dispatchProfileSheet({
+    if (!dispatchProfileSheet({
       type: 'choices-started',
       key,
-      choices: sendMessage(choicesConnectionId, request)
-        ? { status: 'loading', requestId: request.id, deadline: performance.now() + CHOICE_TIMEOUT_MS }
-        : { status: 'unavailable' },
-    });
-  }, [choicesConnectionId, key, choices, selectedProfile, selectedHarness, sendMessage, dispatchProfileSheet]);
+      choices: { status: 'loading', requestId: request.id, deadline: performance.now() + CHOICE_TIMEOUT_MS },
+    })) return;
+    if (sendMessage(choicesConnectionId, request)) {
+      const requests = choicesRequestsRef.current;
+      requests.set(request.id, choicesConnectionId);
+      if (requests.size > 128) {
+        const oldest = requests.keys().next().value;
+        if (oldest !== undefined) requests.delete(oldest);
+      }
+    } else {
+      dispatchProfileSheet({ type: 'choices-expired', key, requestId: request.id });
+    }
+  }, [profileSheetState, choicesConnectionId, key, choices, selectedProfile, selectedHarness, sendMessage, dispatchProfileSheet]);
 
   useEffect(() => {
     if (key === undefined || choices?.status !== 'loading') return;

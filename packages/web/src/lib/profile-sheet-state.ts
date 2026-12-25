@@ -26,12 +26,13 @@ export type ProfileCreateState =
       readonly status: 'pending';
       readonly requestId: UUID;
       readonly directory: string;
-      readonly profileId: string;
+      readonly profileId?: string | undefined;
       readonly connectionId: string;
     };
 
 export interface ProfileSheetState {
   readonly open: boolean;
+  readonly connectionId?: string | undefined;
   readonly selectedHarness: HarnessId;
   readonly selectedDirectory: string | null;
   readonly selectedProfile: string | null;
@@ -43,8 +44,10 @@ export interface ProfileSheetState {
 }
 
 export type ProfileSheetAction =
-  | { readonly type: 'open'; readonly defaultHarness?: HarnessId | undefined }
+  | { readonly type: 'open'; readonly defaultHarness?: HarnessId | undefined; readonly connectionId?: string }
   | { readonly type: 'close' }
+  | { readonly type: 'connection-admitted'; readonly connectionId: string; readonly harnesses: readonly HarnessId[] }
+  | { readonly type: 'request-error'; readonly connectionId: string; readonly requestId: string; readonly message: string }
   | { readonly type: 'harness-selected'; readonly harness: HarnessId }
   | { readonly type: 'directory-selected'; readonly directory: string }
   | { readonly type: 'path-edited' }
@@ -55,12 +58,12 @@ export type ProfileSheetAction =
       readonly connectionId: string;
     }
   | { readonly type: 'lookup-failed'; readonly directory: string; readonly message: string }
-  | { readonly type: 'lookup-response'; readonly response: SessionProfilesResponseMessage }
+  | { readonly type: 'lookup-response'; readonly response: SessionProfilesResponseMessage; readonly connectionId?: string }
   | { readonly type: 'profile-selected'; readonly profileId: string }
   | {
       readonly type: 'create-started';
       readonly directory: string;
-      readonly profileId: string;
+      readonly profileId?: string | undefined;
       readonly requestId: UUID;
       readonly connectionId: string;
     }
@@ -175,9 +178,40 @@ export function profileSheetReducer(
 ): ProfileSheetState {
   switch (action.type) {
     case 'open':
-      return createInitialProfileSheetState(true, action.defaultHarness ?? 'claude');
+      return { ...createInitialProfileSheetState(true, action.defaultHarness), connectionId: action.connectionId };
     case 'close':
       return createInitialProfileSheetState();
+    case 'connection-admitted': {
+      if (state.connectionId !== action.connectionId) return state;
+      const harness = action.harnesses.length && !action.harnesses.includes(state.selectedHarness)
+        ? (action.harnesses[0] ?? state.selectedHarness)
+        : state.selectedHarness;
+      const next = harness === state.selectedHarness ? state :
+        profileSheetReducer({ ...state, create: { status: 'idle' } }, { type: 'harness-selected', harness });
+      return {
+        ...next,
+        choices: {},
+        selection: {},
+        lookup: next.lookup.status === 'loading' ||
+          (next.lookup.status === 'failed' && next.lookup.message === PROFILE_CONNECTION_CLOSED)
+          ? { status: 'idle' }
+          : next.lookup,
+        create: { status: 'idle' },
+        createError: state.create.status === 'pending' ? PROFILE_CONNECTION_CLOSED : next.createError,
+      };
+    }
+    case 'request-error': {
+      if (state.connectionId !== action.connectionId) return state;
+      if (state.create.status === 'pending' && state.create.requestId === action.requestId) {
+        return { ...state, create: { status: 'idle' }, createError: action.message || PROFILE_CREATE_FAILURE };
+      }
+      const key = Object.keys(state.choices).find((id) => {
+        const choice = state.choices[id];
+        return choice?.status === 'loading' && choice.requestId === action.requestId;
+      });
+      return key === undefined ? state :
+        profileSheetReducer(state, { type: 'choices-expired', key, requestId: action.requestId });
+    }
     case 'harness-selected': {
       if (state.create.status === 'pending') return state;
       let nextSelectedProfile = state.selectedProfile;
@@ -244,6 +278,7 @@ export function profileSheetReducer(
       if (
         state.lookup.status !== 'loading' ||
         state.lookup.requestId !== action.response.requestId ||
+        (action.connectionId !== undefined && state.lookup.connectionId !== action.connectionId) ||
         state.selectedDirectory !== state.lookup.directory
       ) {
         return state;
@@ -257,7 +292,7 @@ export function profileSheetReducer(
       };
     }
     case 'profile-selected':
-      if (state.lookup.status !== 'ready') return state;
+      if (state.create.status === 'pending' || state.lookup.status !== 'ready') return state;
       if (
         action.profileId !== '' &&
         !selectableProfileIds(state.lookup.response, state.selectedHarness).includes(
@@ -292,7 +327,8 @@ export function profileSheetReducer(
       if (state.create.status === 'pending') return state;
       return { ...state, selection: action.selection, createError: null };
     case 'create-started':
-      if (!canStartCreate(state, action.directory, action.profileId, state.selectedHarness))
+      if (!state.open || state.create.status === 'pending') return state;
+      if (action.profileId !== undefined && !canStartCreate(state, action.directory, action.profileId))
         return state;
       return {
         ...state,

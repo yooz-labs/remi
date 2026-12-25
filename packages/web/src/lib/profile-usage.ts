@@ -42,8 +42,8 @@ type Send = (
 /** Tracks only the current connection epoch; responses from earlier epochs cannot update the view. */
 export class ProfileUsageState {
   private readonly entries = new Map<string, Entry>();
-  private open = false;
-  private connectionId: string | undefined;
+  private settingsOpen = false;
+  private formConnectionId: string | undefined;
   private readonly send: Send;
   private readonly changed: () => void;
   private readonly deadlineMs: number;
@@ -69,17 +69,23 @@ export class ProfileUsageState {
     for (const timer of entry.timers.values()) clearTimeout(timer);
     entry.timers.clear();
   }
-  setOpen(open: boolean, connectionId?: string): void {
-    if (this.open === open && this.connectionId === connectionId) return;
-    this.open = open;
-    this.connectionId = connectionId;
+  setOpen(settingsOpen: boolean, formConnectionId?: string): void {
+    if (this.settingsOpen === settingsOpen && this.formConnectionId === formConnectionId) return;
+    const previousSettingsOpen = this.settingsOpen;
+    const previousFormConnectionId = this.formConnectionId;
+    this.settingsOpen = settingsOpen;
+    this.formConnectionId = formConnectionId;
     for (const entry of this.entries.values()) {
+      const id = entry.view.connectionId;
+      const wasOpen = previousSettingsOpen || previousFormConnectionId === id;
+      const isOpen = this.isOpenFor(id);
+      if (wasOpen === isOpen) continue;
       this.clearTimers(entry);
       entry.refresh.clear();
       entry.listId = null;
       entry.subscribed = false;
       entry.view = { ...entry.view, pending: {}, outcomes: {}, subscribed: false };
-      if (this.isOpenFor(entry.view.connectionId) && entry.view.connected && entry.view.supported) this.subscribe(entry);
+      if (isOpen && entry.view.connected && entry.view.supported) this.subscribe(entry);
     }
     this.changed();
   }
@@ -115,7 +121,7 @@ export class ProfileUsageState {
     this.changed();
   }
   private isOpenFor(connectionId: string): boolean {
-    return this.open && (this.connectionId === undefined || this.connectionId === connectionId);
+    return this.settingsOpen || this.formConnectionId === connectionId;
   }
   private subscribe(entry: Entry): void {
     const request = createProfileUsageRequest();

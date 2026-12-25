@@ -23,22 +23,26 @@ export function ModelPicker({ choices, machineLabel, selection, disabled, onSele
   const model = selectedModel(choices, selection);
   const effort = selection.effort ?? model?.defaultEffort;
   const searchable = models.length > 8;
-  const visibleModels = searchable
-    ? models.filter(({ label }) => label.toLowerCase().includes(search.trim().toLowerCase()))
+  const query = search.trim().toLowerCase();
+  const matches = searchable
+    ? models.filter(({ label }) => label.toLowerCase().includes(query))
     : models;
+  const visibleModels = searchable && model
+    ? [model, ...matches.filter(({ id }) => id !== model.id)]
+    : matches;
   const status = choices?.status ?? 'loading';
   const message = {
     loading: 'Asking for the models...',
     signed_out: `This profile is signed out. Sign in on ${choiceText(machineLabel)}.`,
     unavailable: 'The models could not be read. You can start with the default.',
-    listed: null,
+    listed: searchable && matches.length === 0 ? 'No matching models.' : null,
   }[status];
 
   return (
-    <div className="mt-3 space-y-2">
+    <div className="session-model-picker mt-3 space-y-2">
       <fieldset disabled={disabled} className="min-w-0">
         <legend className={LABEL}>Model</legend>
-        {message && <p role="status" className="mt-1.5 text-sm [overflow-wrap:anywhere]">{message}</p>}
+        <p role="status" className="text-sm empty:sr-only [overflow-wrap:anywhere]">{message}</p>
         {searchable && (
           <input
             type="search"
@@ -46,34 +50,49 @@ export function ModelPicker({ choices, machineLabel, selection, disabled, onSele
             placeholder="Search models"
             value={search}
             onChange={(event) => setSearch(event.currentTarget.value)}
-            className={`${PANEL} mt-1.5 min-h-11 w-full bg-[var(--color-surface)] px-3 py-2 text-sm`}
+            className={`${PANEL} session-model-search mt-1.5 min-h-11 w-full bg-[var(--color-surface)] px-3 py-2 text-sm`}
           />
         )}
         <div className={`${PANEL} mt-1.5`}>
           <label className={ROW}>
-            <input className={RADIO} type="radio" name={name} checked={!model} onChange={() => onSelect({})} />
+            <input
+              className={RADIO}
+              type="radio"
+              name={name}
+              aria-label="Default"
+              aria-describedby={`${name}-default`}
+              checked={!model}
+              onChange={() => onSelect({})}
+            />
             <span>
               Default
-              <span className="block text-xs text-[var(--color-text-muted)]">
+              <span id={`${name}-default`} className="block text-xs text-[var(--color-text-muted)]">
                 The model this profile starts with
               </span>
             </span>
           </label>
           <div className={searchable ? 'max-h-44 overflow-y-auto' : undefined}>
-            {visibleModels.map((item) => (
+            {visibleModels.map((item, index) => (
               <label key={item.id} className={`${ROW} border-t border-[var(--color-border)]`}>
                 <input
                   className={RADIO}
                   type="radio"
                   name={name}
+                  aria-label={choiceText(item.label)}
+                  aria-describedby={item.isDefault ? `${name}-default-model-${index}` : undefined}
                   checked={model?.id === item.id}
                   onChange={() => onSelect({ model: item.id })}
                 />
-                <span className="min-w-0 flex-1">{choiceText(item.label)}</span>
-                {item.isDefault && <span className="text-xs text-[var(--color-text-muted)]">Default model</span>}
+                <span className="min-w-0 flex-1">
+                  {choiceText(item.label)}
+                  {item.isDefault && (
+                    <span id={`${name}-default-model-${index}`} className="block text-xs text-[var(--color-text-muted)]">
+                      Default model
+                    </span>
+                  )}
+                </span>
               </label>
             ))}
-            {searchable && visibleModels.length === 0 && <p className="px-3 py-2 text-sm">No matching models.</p>}
           </div>
         </div>
       </fieldset>

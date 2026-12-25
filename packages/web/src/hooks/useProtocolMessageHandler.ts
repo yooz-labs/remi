@@ -14,6 +14,7 @@ import {
 import {
   clearTransientCodexNoticesOnBind,
   consumePendingCreateRequest,
+  dropPendingCreateRequestsForConnection,
   evictCodexNoticesForSessions,
   isKnownCodexSession,
   isKnownCodexSessionBound,
@@ -295,6 +296,7 @@ export function useProtocolMessageHandler({
     | 'setHistoryLoading'
     | 'setRecentDirectories'
     | 'dispatchProfileSheet'
+    | 'choicesRequestsRef'
   >;
   push: Pick<ReturnType<typeof usePushState>, 'deviceTokenRef' | 'pushPrefsRef' | 'ackWaitersRef'>;
   chat: Pick<ReturnType<typeof useChatState>, 'pendingSendsRef' | 'lastAnsweredIdRef'>;
@@ -348,6 +350,7 @@ export function useProtocolMessageHandler({
     setHistoryLoading,
     setRecentDirectories,
     dispatchProfileSheet,
+    choicesRequestsRef,
   } = profile;
   const { deviceTokenRef, pushPrefsRef, ackWaitersRef } = push;
   const { pendingSendsRef, lastAnsweredIdRef } = chat;
@@ -501,6 +504,14 @@ export function useProtocolMessageHandler({
           const nextHarnesses = Array.isArray(message.harnesses)
             ? message.harnesses.filter((h): h is HarnessId => isHarnessId(h))
             : [];
+          for (const [requestId, owner] of choicesRequestsRef.current) {
+            if (owner === connectionId) choicesRequestsRef.current.delete(requestId);
+          }
+          dispatchProfileSheet({ type: 'connection-admitted', connectionId, harnesses: nextHarnesses });
+          pendingCreateRequestsRef.current = dropPendingCreateRequestsForConnection(
+            pendingCreateRequestsRef.current,
+            connectionId,
+          );
           setConnectionHarnesses((prev) => {
             const existing = prev[connectionId];
             if (
@@ -1308,14 +1319,30 @@ export function useProtocolMessageHandler({
       }
 
       case 'error': {
-        if (typeof message.details?.['requestId'] === 'string') {
+        const requestId = message.details?.['requestId'];
+        if (typeof requestId === 'string') {
+          const pendingCreate = consumePendingCreateRequest(
+            pendingCreateRequestsRef.current,
+            requestId,
+            connectionId,
+          );
+          pendingCreateRequestsRef.current = pendingCreate.store;
+          const formError = dispatchProfileSheet({
+            type: 'request-error',
+            connectionId,
+            requestId,
+            message: message.message,
+          });
+          const choiceError = choicesRequestsRef.current.get(requestId) === connectionId;
+          if (choiceError) choicesRequestsRef.current.delete(requestId);
+          if (formError || pendingCreate.matched || choiceError) break;
           if (message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') {
-            usageRef.current?.refuse(connectionId, message.details['requestId'], message.code);
+            usageRef.current?.refuse(connectionId, requestId, message.code);
           }
           if (
             profileStatusRef.current?.refuse(
               connectionId,
-              message.details['requestId'],
+              requestId,
               message.message,
             )
           ) {
@@ -1913,6 +1940,9 @@ export function useProtocolMessageHandler({
         break;
 
       case 'session_choices_response':
+        if (choicesRequestsRef.current.get(message.requestId) === connectionId) {
+          choicesRequestsRef.current.delete(message.requestId);
+        }
         dispatchProfileSheet({
           type: 'choices-response',
           connectionId,
@@ -1922,8 +1952,6 @@ export function useProtocolMessageHandler({
         break;
 
       case 'session_profiles_request':
-      case 'session_choices_request':
-      case 'session_choices_response':
       case 'profile_status_request':
       case 'profile_check_request':
       case 'profile_settings_request':
@@ -1958,7 +1986,7 @@ export function useProtocolMessageHandler({
               : session,
           ),
         );
-        dispatchProfileSheet({ type: 'lookup-response', response: message });
+        dispatchProfileSheet({ type: 'lookup-response', connectionId, response: message });
         break;
       }
 

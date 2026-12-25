@@ -1,4 +1,3 @@
-import type { NewSessionOptions } from '@/lib/profile-requests';
 /**
  * Multi-daemon connection manager hook.
  *
@@ -8,6 +7,7 @@ import type { NewSessionOptions } from '@/lib/profile-requests';
  * Connections are keyed by host:port; connecting to the same endpoint replaces any existing connection.
  */
 
+import type { NewSessionOptions } from '@/lib/profile-requests';
 import {
   checkKnownHost,
   ensureIdentity,

@@ -4,7 +4,7 @@ import {
   type SessionChoiceSelection,
   type SessionControls,
   type SessionModelChoice,
-  boundedEscape,
+  escapeUnsafeText,
   hubSupport,
 } from '@remi/shared';
 import type { SessionChoicesResponseMessage } from '@remi/shared/protocol.ts';
@@ -53,7 +53,20 @@ export function launchChoice(
 }
 
 export function choiceText(text: string): string {
-  return boundedEscape(text.replace(/\n/g, '\\u000A').replace(/\t/g, '\\u0009'), 128);
+  const limit = 128;
+  const escaped: string[] = [];
+  let length = 0;
+  for (const character of text) {
+    const piece = character === '\n' ? '\\u000A' : character === '\t' ? '\\u0009' :
+      escapeUnsafeText(character);
+    if (length + piece.length > limit) {
+      if (length === limit) escaped.pop();
+      return `${escaped.join('')}…`;
+    }
+    escaped.push(piece);
+    length += piece.length;
+  }
+  return escaped.join('');
 }
 
 export function effortLabel(effort: string): string {
@@ -61,8 +74,7 @@ export function effortLabel(effort: string): string {
   return text.replace(/^[a-z]/, (letter) => letter.toUpperCase());
 }
 
-export function reportedControlsLabel(controls: SessionControls | undefined): string {
-  if (!controls) return 'Model not reported';
+export function reportedControlsLabel(controls: SessionControls): string {
   const model = choiceText(controls.model.label || controls.model.id);
   return controls.effort ? `${model} · ${effortLabel(controls.effort)}` : model;
 }

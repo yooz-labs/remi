@@ -1,4 +1,3 @@
-import type { SessionControls } from '@remi/shared';
 /**
  * Frontend types for Remi web app.
  *
@@ -6,6 +5,7 @@ import type { SessionControls } from '@remi/shared';
  */
 
 import type { ImageUploadState } from '@/components/chat/ImageUpload';
+import type { SessionControls } from '@remi/shared';
 import type { HarnessId, SessionChatMode, SessionProfileRef } from '@remi/shared';
 import type { QuestionResolvedMessage } from '@remi/shared/protocol.ts';
 import type { AgentStatus, MessageState, Timestamp, UUID } from '@remi/shared/types.ts';
