@@ -1101,7 +1101,8 @@ import UniformTypeIdentifiers
             try FileManager.default.createDirectory(at: relaunchProfileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let ca = try OwnedRelayCA(path: fixture.certPath)
             let relaunchSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
-            defer { relaunchSession.invalidateAndCancel() }
+            // Never invalidated: after a failed step the store may still reconnect on it, and a new task in
+            // an invalidated session ends the whole test process.
             let relaunchedStore = MachineStore(
                 profiles: [],
                 identity: identity,
@@ -1265,7 +1266,8 @@ import UniformTypeIdentifiers
             try FileManager.default.createDirectory(at: relaunchProfileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let ca = try OwnedRelayCA(path: fixture.certPath)
             let relaunchSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
-            defer { relaunchSession.invalidateAndCancel() }
+            // Never invalidated: after a failed step the store may still reconnect on it, and a new task in
+            // an invalidated session ends the whole test process.
             let relaunchedStore = MachineStore(
                 profiles: [],
                 identity: identity,
