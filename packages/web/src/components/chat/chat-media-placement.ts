@@ -6,7 +6,13 @@
  *   never by comparing text. Two equal texts with different images always stay apart.
  * - An agent or tool image stands under the entry that `afterEntryUuid` (or its own `entryUuid`)
  *   names, including inside a folded `tools` step group.
- * - `hasMore` places "Show older images" right where the oldest announced image stands.
+ * - `afterEntryUuid` omitted / null means before the first entry (`beforeAll`).
+ * - An `afterEntryUuid` that is not in the list yet stays hidden (pending) until its entry comes;
+ *   if it still did not arrive with the next complete load (`anchorSettled === true`), it falls
+ *   back under the latest entry before it in time ONLY when that entry belongs to the same
+ *   conversation (`currentConversationId`), otherwise it is not shown.
+ * - `hasMore` places "Show older images" at the oldest placed image (or `beforeAll` if none is
+ *   placed yet) so older history is always reachable.
  */
 import type { ChatMediaView, SessionChatMedia } from '@/lib/chat-media-store';
 import type { UIMessage } from '@/types';
@@ -52,6 +58,18 @@ function groupTimestamp(item: GroupedChatItem): number {
   return ts ? Date.parse(ts) : Number.NaN;
 }
 
+function groupBelongsToConversation(
+  item: GroupedChatItem,
+  conversationId: string,
+): boolean {
+  if (item.type === 'message') {
+    return item.message.source === 'transcript' && item.message.conversationId === conversationId;
+  }
+  return item.messages.some(
+    (msg) => msg.source === 'transcript' && msg.conversationId === conversationId,
+  );
+}
+
 function pushStrip(
   target: Array<{ id: string; align: 'start' | 'end'; items: ChatMediaView[] }>,
   align: 'start' | 'end',
@@ -68,6 +86,7 @@ function pushStrip(
 export function placeChatMedia(
   grouped: readonly GroupedChatItem[],
   sessionMedia: SessionChatMedia | undefined,
+  currentConversationId?: string | null,
 ): PlacedChatMedia {
   if (!sessionMedia || (sessionMedia.items.length === 0 && !sessionMedia.hasMore)) {
     return EMPTY_PLACED;
@@ -100,58 +119,88 @@ export function placeChatMedia(
   const beforeAll: Array<{ id: string; align: 'start' | 'end'; items: ChatMediaView[] }> = [];
   let oldestAnchor: OlderAnchor | null = null;
 
-  const firstGroupTime = grouped.length > 0 ? groupTimestamp(grouped[0] as GroupedChatItem) : Number.NaN;
-
   for (let i = 0; i < sessionMedia.items.length; i++) {
     const view = sessionMedia.items[i];
     if (!view) continue;
     const { item } = view;
-    const isOldest = i === 0;
 
     // 1. A person's own image goes into their message strictly by entryUuid (never by text).
     if (item.origin === 'person' && userEntryUuids.has(item.entryUuid)) {
       const bucket = byUserEntryUuid.get(item.entryUuid);
       if (bucket) bucket.push(view);
       else byUserEntryUuid.set(item.entryUuid, [view]);
-      if (isOldest) oldestAnchor = { where: 'userEntry', entryUuid: item.entryUuid };
+      oldestAnchor ??= { where: 'userEntry', entryUuid: item.entryUuid };
       continue;
     }
 
     const align: 'start' | 'end' = item.origin === 'person' ? 'end' : 'start';
 
     // 2. An agent image whose own entry is visible stands under that entry.
-    let targetGroup: number | undefined;
     if (item.origin === 'agent' && entryToGroup.has(item.entryUuid)) {
-      targetGroup = entryToGroup.get(item.entryUuid);
-    } else if (item.afterEntryUuid && entryToGroup.has(item.afterEntryUuid)) {
-      // 3. Otherwise stand under the entry named by afterEntryUuid (including folded tool groups).
-      targetGroup = entryToGroup.get(item.afterEntryUuid);
-    }
-
-    // 4. Fallback when the referenced entry is absent from the current list (e.g. before first row).
-    if (targetGroup === undefined && grouped.length > 0 && item.afterEntryUuid !== undefined) {
-      const itemTime = Date.parse(item.at);
-      if (!Number.isNaN(itemTime) && !Number.isNaN(firstGroupTime) && itemTime >= firstGroupTime) {
-        let best = 0;
-        for (let idx = 0; idx < grouped.length; idx++) {
-          const t = groupTimestamp(grouped[idx] as GroupedChatItem);
-          if (!Number.isNaN(t) && t <= itemTime) best = idx;
+      const target = entryToGroup.get(item.entryUuid);
+      if (target !== undefined) {
+        let strips = afterGroup.get(target);
+        if (!strips) {
+          strips = [];
+          afterGroup.set(target, strips);
         }
-        targetGroup = best;
+        pushStrip(strips, align, view);
+        oldestAnchor ??= { where: 'afterGroup', index: target };
+        continue;
       }
     }
 
-    if (targetGroup === undefined) {
+    // 3. `afterEntryUuid` omitted / null means before the first entry.
+    if (item.afterEntryUuid === undefined || item.afterEntryUuid === null) {
       pushStrip(beforeAll, align, view);
-      if (isOldest) oldestAnchor = { where: 'beforeAll' };
-    } else {
-      let strips = afterGroup.get(targetGroup);
+      oldestAnchor ??= { where: 'beforeAll' };
+      continue;
+    }
+
+    // 4. Named `afterEntryUuid` present in the rendered list (including folded tool groups).
+    if (entryToGroup.has(item.afterEntryUuid)) {
+      const target = entryToGroup.get(item.afterEntryUuid);
+      if (target !== undefined) {
+        let strips = afterGroup.get(target);
+        if (!strips) {
+          strips = [];
+          afterGroup.set(target, strips);
+        }
+        pushStrip(strips, align, view);
+        oldestAnchor ??= { where: 'afterGroup', index: target };
+        continue;
+      }
+    }
+
+    // 5. Unresolved `afterEntryUuid`: keep pending until its entry arrives or the next complete load.
+    if (view.anchorSettled === false) {
+      continue;
+    }
+
+    // 6. After a complete load without that entry: fall back under the latest entry before it in
+    // time ONLY when that entry belongs to the same conversation; otherwise do not show.
+    if (!currentConversationId || grouped.length === 0) {
+      continue;
+    }
+    const itemTime = Date.parse(item.at);
+    if (Number.isNaN(itemTime)) continue;
+
+    let best: number | undefined;
+    for (let idx = 0; idx < grouped.length; idx++) {
+      const row = grouped[idx];
+      if (!row || !groupBelongsToConversation(row, currentConversationId)) continue;
+      const t = groupTimestamp(row);
+      if (!Number.isNaN(t) && t <= itemTime) best = idx;
+    }
+
+    if (best !== undefined) {
+      let strips = afterGroup.get(best);
       if (!strips) {
         strips = [];
-        afterGroup.set(targetGroup, strips);
+        afterGroup.set(best, strips);
       }
       pushStrip(strips, align, view);
-      if (isOldest) oldestAnchor = { where: 'afterGroup', index: targetGroup };
+      oldestAnchor ??= { where: 'afterGroup', index: best };
     }
   }
 

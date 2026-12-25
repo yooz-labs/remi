@@ -57,7 +57,8 @@ import {
 } from '@/lib/unified-composer';
 import { type SentImage, SentImages } from '@/lib/sent-images';
 import { ChatMediaClient } from '@/lib/chat-media-client';
-import { ChatMediaStore, type SessionChatMedia } from '@/lib/chat-media-store';
+import { ChatMediaStore, type ChatMediaView, type SessionChatMedia } from '@/lib/chat-media-store';
+import { ImageMemoryBudget, KEPT_BYTES } from '@/lib/image-memory-budget';
 import { STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
@@ -430,6 +431,9 @@ function createChatMedia(
       onItems: (sessionId, update) => {
         if (alive()) mediaStore.applyItems(mc.connectionId, sessionId, update);
       },
+      onLoadRefused: (sessionId, requestId, code) => {
+        if (alive()) mediaStore.applyLoadRefused(mc.connectionId, sessionId, requestId, code);
+      },
       onListState: (sessionId, state) => {
         if (alive()) mediaStore.applyListState(mc.connectionId, sessionId, state);
       },
@@ -449,6 +453,7 @@ function createChatMedia(
         if (alive()) mediaStore.sessionReady(mc.connectionId, sessionId);
       },
     },
+    { budget: mediaStore.budget },
   );
   mediaStore.attachClient(mc.connectionId, client);
   return client;
@@ -541,16 +546,26 @@ export interface UseConnectionManagerReturn {
   forgetSentImages: (
     gone: { readonly requestId: string } | { readonly sessionId: string },
   ) => void;
-  /** Chat history images (ADR 0054) by session id. */
+  /** Chat history images (ADR 0054) by session id (updates on structure changes only). */
   chatMedia: ReadonlyMap<string, SessionChatMedia>;
+  /** Read the latest phase/URL for one history image without subscribing to whole-list updates. */
+  getChatMediaItem: (sessionId: string, ref: string) => ChatMediaView | undefined;
+  /** Subscribe to phase/URL changes for one history image without re-rendering MessageList. */
+  subscribeChatMediaItem: (sessionId: string, ref: string, listener: () => void) => () => void;
   /** Report whether a history image tile is on or near screen. */
   setChatMediaVisible: (sessionId: string, ref: string, visible: boolean) => void;
-  /** Explicitly load one history image (One line tap, dialog, or Try again). */
+  /** Explicitly load one idle history image (One line tap, opening, or dialog navigation). */
   loadChatMedia: (sessionId: string, ref: string) => void;
+  /** Explicitly retry one failed history image ("Try again"). */
+  retryChatMedia: (sessionId: string, ref: string) => void;
   /** Request one page of older history images for a session. */
   loadOlderChatMedia: (sessionId: string) => boolean;
+  /** Re-enter a previously left session so live updates and fetches resume. */
+  enterChatMediaSession: (sessionId: string) => void;
   /** Cancel active transfers and drop previews when leaving a session. */
   leaveChatMediaSession: (sessionId: string) => void;
+  /** Hide currently known history images when Clear Messages removes their rows. */
+  clearChatMediaMessages: (sessionId: string) => void;
   /** Forget all history images for a session that ended or was removed. */
   forgetChatMediaSession: (sessionId: string) => void;
   /**
@@ -728,13 +743,27 @@ export function useConnectionManager(
     new Map(),
   );
   const [sentImages, setSentImages] = useState<ReadonlyMap<string, readonly SentImage[]>>(new Map());
+  const imageBudgetRef = useRef<ImageMemoryBudget | null>(null);
+  imageBudgetRef.current ??= new ImageMemoryBudget(KEPT_BYTES);
+  const imageBudget = imageBudgetRef.current;
   const previewsRef = useRef<SentImages | null>(null);
-  previewsRef.current ??= new SentImages(() => setSentImages(previewsRef.current?.all ?? new Map()));
+  previewsRef.current ??= new SentImages(
+    () => setSentImages(previewsRef.current?.all ?? new Map()),
+    KEPT_BYTES,
+    imageBudget,
+  );
   const previews = previewsRef.current;
   const [chatMedia, setChatMedia] = useState<ReadonlyMap<string, SessionChatMedia>>(new Map());
+  const retryTranscriptLoadRef = useRef<((connectionId: ConnectionId, sessionId: string) => boolean) | null>(
+    null,
+  );
   const mediaStoreRef = useRef<ChatMediaStore | null>(null);
-  mediaStoreRef.current ??= new ChatMediaStore(() =>
-    setChatMedia(mediaStoreRef.current?.snapshot ?? new Map()),
+  mediaStoreRef.current ??= new ChatMediaStore(
+    () => setChatMedia(mediaStoreRef.current?.snapshot ?? new Map()),
+    {
+      budget: imageBudget,
+      onRetryLoad: (connId, sid) => retryTranscriptLoadRef.current?.(connId, sid) ?? false,
+    },
   );
   const mediaStore = mediaStoreRef.current;
   /** The sessions that a person asked to stop, by request. */
@@ -1203,6 +1232,9 @@ export function useConnectionManager(
         }
         if (message.type === 'answer_result') {
           releasePriority(mc, message.requestId, message.questionId);
+        }
+        if (message.type === 'transcript_load_complete') {
+          mediaStore.noteTranscriptLoadComplete(mc.connectionId, message.sessionId);
         }
 
         if (message.type === 'session_rotated') {
@@ -1993,7 +2025,7 @@ export function useConnectionManager(
     connectionsMapRef.current.clear();
     usedStaggerSlotsRef.current.clear();
     previews.clear();
-    mediaStore.clear();
+    mediaStore.detachAll();
     syncState();
   }, [previews, mediaStore, syncState]);
 
@@ -2247,6 +2279,7 @@ export function useConnectionManager(
     },
     [sendToConnection],
   );
+  retryTranscriptLoadRef.current = requestTranscriptLoad;
 
   const requestNewSession = useCallback(
     (
@@ -2406,6 +2439,15 @@ export function useConnectionManager(
         : previews.forgetSession(gone.sessionId),
     [previews],
   );
+  const getChatMediaItem = useCallback(
+    (sessionId: string, ref: string) => mediaStore.getItem(sessionId, ref),
+    [mediaStore],
+  );
+  const subscribeChatMediaItem = useCallback(
+    (sessionId: string, ref: string, listener: () => void) =>
+      mediaStore.subscribeItem(sessionId, ref, listener),
+    [mediaStore],
+  );
   const setChatMediaVisible = useCallback(
     (sessionId: string, ref: string, visible: boolean) =>
       mediaStore.setVisible(sessionId, ref, visible),
@@ -2415,12 +2457,24 @@ export function useConnectionManager(
     (sessionId: string, ref: string) => mediaStore.loadNow(sessionId, ref),
     [mediaStore],
   );
+  const retryChatMedia = useCallback(
+    (sessionId: string, ref: string) => mediaStore.loadNow(sessionId, ref, { retry: true }),
+    [mediaStore],
+  );
   const loadOlderChatMedia = useCallback(
     (sessionId: string) => mediaStore.loadOlder(sessionId),
     [mediaStore],
   );
+  const enterChatMediaSession = useCallback(
+    (sessionId: string) => mediaStore.enterSession(sessionId),
+    [mediaStore],
+  );
   const leaveChatMediaSession = useCallback(
     (sessionId: string) => mediaStore.leaveSession(sessionId),
+    [mediaStore],
+  );
+  const clearChatMediaMessages = useCallback(
+    (sessionId: string) => mediaStore.clearShownItems(sessionId),
     [mediaStore],
   );
   const forgetChatMediaSession = useCallback(
@@ -2544,7 +2598,7 @@ export function useConnectionManager(
       usedStaggerSlotsRef.current.clear();
       images.dispose();
       previews.clear();
-      mediaStore.clear();
+      mediaStore.detachAll();
     };
   }, [images, previews, mediaStore]);
 
@@ -2631,10 +2685,15 @@ export function useConnectionManager(
     loadSentImages,
     forgetSentImages,
     chatMedia,
+    getChatMediaItem,
+    subscribeChatMediaItem,
     setChatMediaVisible,
     loadChatMedia,
+    retryChatMedia,
     loadOlderChatMedia,
+    enterChatMediaSession,
     leaveChatMediaSession,
+    clearChatMediaMessages,
     forgetChatMediaSession,
     submitComposer,
     requestBulletExpand,

@@ -54,7 +54,7 @@ import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
 import { type SubagentControlAction } from '@remi/shared';
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
 function App() {
   const [deviceConnectionId, setDeviceConnectionId] = useState<ConnectionId | null>(null);
@@ -117,8 +117,11 @@ function App() {
     sentImages,
     loadSentImages,
     chatMedia,
+    getChatMediaItem,
+    subscribeChatMediaItem,
     setChatMediaVisible,
     loadChatMedia,
+    retryChatMedia,
     loadOlderChatMedia,
     canAddComposerImage,
     addComposerImage,
@@ -308,6 +311,64 @@ function App() {
     activeConnection?.mode === 'relay' ? 'relay' : 'direct',
   );
 
+  const activeSessionKey = activeSession?.id ?? null;
+  const activeConversationId = activeSession?.harnessSessionId ?? activeSession?.claudeSessionId ?? null;
+  const activeChatMediaSession = activeSessionKey ? chatMedia.get(activeSessionKey) : undefined;
+  const handleChatMediaGetItem = useCallback(
+    (ref: string) => (activeSessionKey ? getChatMediaItem(activeSessionKey, ref) : undefined),
+    [activeSessionKey, getChatMediaItem],
+  );
+  const handleChatMediaSubscribeItem = useCallback(
+    (ref: string, listener: () => void) =>
+      activeSessionKey ? subscribeChatMediaItem(activeSessionKey, ref, listener) : () => {},
+    [activeSessionKey, subscribeChatMediaItem],
+  );
+  const handleChatMediaVisible = useCallback(
+    (ref: string, visible: boolean) => {
+      if (activeSessionKey) setChatMediaVisible(activeSessionKey, ref, visible);
+    },
+    [activeSessionKey, setChatMediaVisible],
+  );
+  const handleChatMediaLoad = useCallback(
+    (ref: string) => {
+      if (activeSessionKey) loadChatMedia(activeSessionKey, ref);
+    },
+    [activeSessionKey, loadChatMedia],
+  );
+  const handleChatMediaRetry = useCallback(
+    (ref: string) => {
+      if (activeSessionKey) retryChatMedia(activeSessionKey, ref);
+    },
+    [activeSessionKey, retryChatMedia],
+  );
+  const handleChatMediaLoadOlder = useCallback(() => {
+    if (activeSessionKey) loadOlderChatMedia(activeSessionKey);
+  }, [activeSessionKey, loadOlderChatMedia]);
+  const activeChatMediaProps = useMemo(
+    () => ({
+      view: settings.imagesInChat,
+      session: activeChatMediaSession,
+      conversationId: activeConversationId,
+      getItem: handleChatMediaGetItem,
+      subscribeItem: handleChatMediaSubscribeItem,
+      onVisible: handleChatMediaVisible,
+      onLoad: handleChatMediaLoad,
+      onRetry: handleChatMediaRetry,
+      onLoadOlder: handleChatMediaLoadOlder,
+    }),
+    [
+      settings.imagesInChat,
+      activeChatMediaSession,
+      activeConversationId,
+      handleChatMediaGetItem,
+      handleChatMediaSubscribeItem,
+      handleChatMediaVisible,
+      handleChatMediaLoad,
+      handleChatMediaRetry,
+      handleChatMediaLoadOlder,
+    ],
+  );
+
   // Main content
   const main = activeSession ? (
     <ChatView
@@ -361,15 +422,7 @@ function App() {
       delegation={activeDelegation}
       showTimestamps={settings.showTimestamps}
       sentImages={{ view: settings.imagesInChat, all: sentImages, onLoad: loadSentImages }}
-      chatMedia={{
-        view: settings.imagesInChat,
-        session: chatMedia.get(activeSession.id),
-        onVisible: (ref, visible) => setChatMediaVisible(activeSession.id, ref, visible),
-        onLoad: (ref) => loadChatMedia(activeSession.id, ref),
-        onLoadOlder: () => {
-          loadOlderChatMedia(activeSession.id);
-        },
-      }}
+      chatMedia={activeChatMediaProps}
       browserLinks={{
         state:
           activeConnection?.mode === 'relay'

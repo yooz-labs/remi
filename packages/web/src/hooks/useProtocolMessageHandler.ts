@@ -641,7 +641,11 @@ export function useProtocolMessageHandler({
         const { sessionId } = message;
         // The message list and the tile preview share one attribution (M2, lib/transcript-messages).
         if (!transcriptHasContent(message)) break;
-        setMessages((prev) => applyTranscriptContent(prev, message, connectionId));
+        const owner = sessionsRef.current.find(
+          (s) => s.id === sessionId && s.connectionId === connectionId,
+        );
+        const conversationId = owner?.harnessSessionId ?? owner?.claudeSessionId ?? undefined;
+        setMessages((prev) => applyTranscriptContent(prev, message, connectionId, conversationId));
         setSessions((prev) =>
           updateSessionActivity(
             prev,

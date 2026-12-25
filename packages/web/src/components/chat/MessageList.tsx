@@ -204,7 +204,7 @@ export function MessageList({
   // In chat mode, collapse tool messages into inline summaries
   const filterTools = viewMode === 'chat';
   const grouped = groupMessages(messages, filterTools);
-  const placedMedia = placeChatMedia(grouped, chatMedia?.session);
+  const placedMedia = placeChatMedia(grouped, chatMedia?.session, chatMedia?.conversationId);
   const renderStrips = (strips: readonly PlacedMediaStrip[] | undefined) => {
     if (!chatMedia || !strips || strips.length === 0) return null;
     return strips.map((strip) => (
@@ -223,8 +223,11 @@ export function MessageList({
               ? 'Image from agent'
               : 'Images from agent'
         }
+        getItem={chatMedia.getItem}
+        subscribeItem={chatMedia.subscribeItem}
         onVisible={chatMedia.onVisible}
         onLoad={chatMedia.onLoad}
+        onRetry={chatMedia.onRetry}
       />
     ));
   };
@@ -306,8 +309,11 @@ export function MessageList({
                   sentImages={sentImages}
                   historyImages={userHistoryImages}
                   historyImagesView={chatMedia?.view}
+                  getHistoryImageItem={chatMedia?.getItem}
+                  subscribeHistoryImageItem={chatMedia?.subscribeItem}
                   onHistoryImageVisible={chatMedia?.onVisible}
                   onHistoryImageLoad={chatMedia?.onLoad}
+                  onHistoryImageRetry={chatMedia?.onRetry}
                 />
                 {olderHere && olderButton}
                 {renderStrips(afterStrips)}

@@ -25,7 +25,12 @@ import {
 import { type ReactNode, useRef, useState } from 'react';
 import type { ChatMediaView } from '@/lib/chat-media-store';
 import { ChatMessage, InlineMarkdown } from './ChatMessage';
-import { ChatMediaStrip, HistoryImageLine } from './ChatMediaStrip';
+import {
+  type ChatMediaItemReader,
+  type ChatMediaItemSubscriber,
+  ChatMediaStrip,
+  HistoryImageLine,
+} from './ChatMediaStrip';
 import {
   ImageViewer,
   MessageImageLine,
@@ -54,8 +59,11 @@ interface MessageBubbleProps {
   /** The person's own history images matched strictly by entryUuid (ADR 0054). */
   readonly historyImages?: readonly ChatMediaView[] | undefined;
   readonly historyImagesView?: 'previews' | 'line' | undefined;
+  readonly getHistoryImageItem?: ChatMediaItemReader | undefined;
+  readonly subscribeHistoryImageItem?: ChatMediaItemSubscriber | undefined;
   readonly onHistoryImageVisible?: ((ref: string, visible: boolean) => void) | undefined;
   readonly onHistoryImageLoad?: ((ref: string) => void) | undefined;
+  readonly onHistoryImageRetry?: ((ref: string) => void) | undefined;
   readonly viewMode?: ViewMode;
 }
 
@@ -300,8 +308,11 @@ export function MessageBubble({
   sentImages,
   historyImages,
   historyImagesView,
+  getHistoryImageItem,
+  subscribeHistoryImageItem,
   onHistoryImageVisible,
   onHistoryImageLoad,
+  onHistoryImageRetry,
   viewMode = 'compact',
 }: MessageBubbleProps) {
   const isUser = message.sender === 'user';
@@ -372,7 +383,10 @@ export function MessageBubble({
       items={historyImages}
       labelPrefix="Your image"
       inBubble
+      getItem={getHistoryImageItem}
+      subscribeItem={subscribeHistoryImageItem}
       onLoad={onHistoryImageLoad}
+      onRetry={onHistoryImageRetry}
     />
   ) : !useHistory && imageCount > (asPreviews ? kept : 0) ? (
     <p className="mt-1 text-xs opacity-80">{imageCountText(imageCount)}</p>
@@ -406,8 +420,11 @@ export function MessageBubble({
           align="end"
           labelPrefix="Your image"
           groupLabel={historyImages.length === 1 ? 'Image in your message' : 'Images in your message'}
+          getItem={getHistoryImageItem}
+          subscribeItem={subscribeHistoryImageItem}
           onVisible={onHistoryImageVisible}
           onLoad={onHistoryImageLoad}
+          onRetry={onHistoryImageRetry}
         />
       )}
       {opened && (

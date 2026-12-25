@@ -75,6 +75,7 @@ export function applyTranscriptContent(
   prev: UIMessage[],
   message: TranscriptContentMessage,
   connectionId: ConnectionId,
+  conversationId?: string,
 ): UIMessage[] {
   if (!transcriptHasContent(message)) return prev;
   const { sessionId, entryUuid, role, content, isUpdate } = message;
@@ -135,6 +136,7 @@ export function applyTranscriptContent(
     isEditing: structuredMsg.isEditing,
     tool: structuredMsg.tool,
     entryUuid,
+    ...(conversationId !== undefined && { conversationId }),
     source: 'transcript',
     bullets: uiBullets.length > 0 ? uiBullets : undefined,
     firstBulletId: structuredMsg.firstBulletId,

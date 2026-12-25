@@ -219,12 +219,12 @@ export function ImageViewer({
   );
   const image = images[position];
   const name = nameOf(position, total, labelPrefix);
-  useEffect(() => {
-    if (image) onSelect?.(image.id);
-  }, [image?.id, onSelect]);
   const go = (key: string) => {
     const next = images[viewerStep(key, position, images.length)];
-    if (next) setShownId(next.id);
+    if (next && next.id !== shownId) {
+      setShownId(next.id);
+      onSelect?.(next.id);
+    }
   };
   const step = (key: string, label: string, Icon: typeof ChevronLeft) => (
     <button

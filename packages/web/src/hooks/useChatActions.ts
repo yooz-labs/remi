@@ -167,6 +167,7 @@ export function useChatActions({
     | 'routeComposerImages'
     | 'composerImages'
     | 'forgetSentImages'
+    | 'enterChatMediaSession'
     | 'leaveChatMediaSession'
     | 'forgetChatMediaSession'
   >;
@@ -213,6 +214,7 @@ export function useChatActions({
     routeComposerImages,
     composerImages,
     forgetSentImages,
+    enterChatMediaSession,
     leaveChatMediaSession,
     forgetChatMediaSession,
   } = manager;
@@ -257,8 +259,17 @@ export function useChatActions({
       void cancelImageUpload(previous.connectionId, previous.sessionId).catch(() => {});
       leaveChatMediaSession(previous.sessionId);
     }
+    if (next && previous?.sessionId !== next.sessionId) {
+      enterChatMediaSession(next.sessionId);
+    }
     previousImageAttachmentRef.current = next;
-  }, [selectedImageConnectionId, selectedImageSessionId, cancelImageUpload, leaveChatMediaSession]);
+  }, [
+    selectedImageConnectionId,
+    selectedImageSessionId,
+    cancelImageUpload,
+    enterChatMediaSession,
+    leaveChatMediaSession,
+  ]);
   useEffect(() => {
     if (selectedImageConnectionId && selectedImageSessionId)
       routeComposerImages(selectedImageConnectionId, selectedImageSessionId);

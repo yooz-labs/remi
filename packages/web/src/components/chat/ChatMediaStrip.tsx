@@ -2,16 +2,27 @@
  * History image tiles, error rows, One line trigger, and "Show older images" control (ADR 0054).
  *
  * Reuses the sizing math (`message-images-layout.ts`) and modal viewer (`ImageViewer`) from I1w.
- * - One image: whole, at most 200x112, announced size holds the place so nothing jumps.
- * - Several: one row of 68px tiles ending in "+N".
+ * - One image: whole, at most 200x112; announced dimensions (or a 112px square when omitted) hold
+ *   the place and never change when the image arrives.
+ * - Several: one row of 68px tiles filling the measured chat column and ending in "+N" only for
+ *   what does not fit.
  * - Waiting: quiet tile of the right shape; no spinner before 400 ms.
  * - Refusal: one quiet line without retry for gone/unsupported/too_large; "Try again" for the rest.
- * - One line: nothing loaded until tapped.
+ * - One line: a >= 44px tappable control with an icon; nothing loads until tapped.
+ * - Per-ref `useSyncExternalStore` updates only the affected tile or open dialog, never MessageList.
  */
-import type { ChatMediaPhase, ChatMediaView } from '@/lib/chat-media-store';
+import type { ChatMediaPhase, ChatMediaView, SessionChatMedia } from '@/lib/chat-media-store';
 import { clsx } from 'clsx';
-import { AlertTriangle, ImageOff, Loader2 } from 'lucide-react';
-import { type ComponentProps, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, Image as ImageIcon, ImageOff, Loader2 } from 'lucide-react';
+import {
+  type ComponentProps,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { ImageViewer, type ViewerImage, imageCountText } from './MessageImages';
 import {
   MORE_WIDTH,
@@ -25,11 +36,18 @@ import {
 /** Delay before showing a loading spinner on a quiet waiting tile. */
 export const SPINNER_DELAY_MS = 400;
 
+export type ChatMediaItemReader = (ref: string) => ChatMediaView | undefined;
+export type ChatMediaItemSubscriber = (ref: string, listener: () => void) => () => void;
+
 export interface ChatMediaProps {
   readonly view: 'previews' | 'line';
-  readonly session: import('@/lib/chat-media-store').SessionChatMedia | undefined;
+  readonly session: SessionChatMedia | undefined;
+  readonly conversationId?: string | null;
+  readonly getItem?: ChatMediaItemReader;
+  readonly subscribeItem?: ChatMediaItemSubscriber;
   readonly onVisible: (ref: string, visible: boolean) => void;
   readonly onLoad: (ref: string) => void;
+  readonly onRetry?: (ref: string) => void;
   readonly onLoadOlder: () => void;
 }
 
@@ -78,6 +96,80 @@ function toViewerImages(items: readonly ChatMediaView[]): ViewerImage[] {
     width: view.width,
     height: view.height,
   }));
+}
+
+/** Announced size holds the tile's place; accepted dimensions fit inside without moving the chat. */
+function announcedSize(view: ChatMediaView): { readonly width: number; readonly height: number } {
+  return { width: view.item.width ?? 0, height: view.item.height ?? 0 };
+}
+
+const noopSubscribe = () => () => {};
+
+/** Subscribe to a single item's phase/URL updates without re-rendering parent components. */
+function useLiveItem(
+  initial: ChatMediaView,
+  subscribeItem?: ChatMediaItemSubscriber,
+  getItem?: ChatMediaItemReader,
+): ChatMediaView {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeItem ? subscribeItem(initial.ref, onStoreChange) : noopSubscribe(),
+    [subscribeItem, initial.ref],
+  );
+  const getSnapshot = useCallback(
+    () => (getItem ? (getItem(initial.ref) ?? initial) : initial),
+    [getItem, initial],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** Live-updating dialog wrapper so only the open dialog re-renders as its images load. */
+function LiveImageViewer({
+  items,
+  start,
+  labelPrefix,
+  returnTo,
+  subscribeItem,
+  getItem,
+  onSelect,
+  onRetry,
+  onClose,
+}: {
+  readonly items: readonly ChatMediaView[];
+  readonly start: string;
+  readonly labelPrefix: string;
+  readonly returnTo: ReadonlyArray<HTMLElement | null>;
+  readonly subscribeItem?: ChatMediaItemSubscriber;
+  readonly getItem?: ChatMediaItemReader;
+  readonly onSelect: (ref: string) => void;
+  readonly onRetry: (ref: string) => void;
+  readonly onClose: () => void;
+}) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!subscribeItem) return;
+    const unsubs = items.map((view) => subscribeItem(view.ref, () => setTick((t) => t + 1)));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [subscribeItem, items]);
+
+  const liveItems = getItem
+    ? items.map((view) => getItem(view.ref) ?? view)
+    : items;
+
+  return (
+    <ImageViewer
+      images={toViewerImages(liveItems)}
+      total={liveItems.length}
+      start={start}
+      labelPrefix={labelPrefix}
+      returnTo={returnTo}
+      onSelect={onSelect}
+      onRetry={onRetry}
+      onClose={onClose}
+    />
+  );
 }
 
 /** True only after a tile has been actively loading for at least SPINNER_DELAY_MS. */
@@ -137,10 +229,12 @@ const TILE_CLASS = clsx(
 );
 
 function HistoryTile({
-  view,
+  view: initialView,
   name,
   single,
   observe,
+  subscribeItem,
+  getItem,
   onVisible,
   onOpen,
 }: {
@@ -148,10 +242,15 @@ function HistoryTile({
   readonly name: string;
   readonly single: boolean;
   readonly observe: boolean;
+  readonly subscribeItem?: ChatMediaItemSubscriber;
+  readonly getItem?: ChatMediaItemReader;
   readonly onVisible: (ref: string, visible: boolean) => void;
   readonly onOpen: (ref: string, from: HTMLElement) => void;
 }) {
+  const view = useLiveItem(initialView, subscribeItem, getItem);
   const wrapRef = useRef<HTMLSpanElement>(null);
+  const onVisibleRef = useRef(onVisible);
+  onVisibleRef.current = onVisible;
   const showSpinner = useDelayedSpinner(view.phase === 'loading', view.loadingSince);
   const errorCopy = chatMediaErrorCopy(view.phase);
 
@@ -159,23 +258,26 @@ function HistoryTile({
     if (!observe) return;
     const el = wrapRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') return;
+    const ref = view.ref;
     const observer = new IntersectionObserver(
       (entries) => {
         const isVisible = entries.some((entry) => entry.isIntersecting);
-        onVisible(view.ref, isVisible);
+        onVisibleRef.current(ref, isVisible);
       },
       { rootMargin: '200px 0px' },
     );
     observer.observe(el);
     return () => {
       observer.disconnect();
-      onVisible(view.ref, false);
+      onVisibleRef.current(ref, false);
     };
-  }, [observe, view.ref, onVisible]);
+  }, [observe, view.ref]);
 
+  // Fixed by announced dimensions (or 112px/68px fallback when absent) so arrival never moves chat.
+  const size = announcedSize(view);
   const boxStyle = single
-    ? singleBox({ width: view.width, height: view.height })
-    : { width: tileWidth({ width: view.width, height: view.height }), height: STRIP_HEIGHT };
+    ? singleBox(size)
+    : { width: tileWidth(size), height: STRIP_HEIGHT };
 
   const ariaLabel = errorCopy ? `${name}, ${errorCopy.shortReason}` : view.url ? undefined : name;
 
@@ -268,13 +370,19 @@ export function HistoryImageLine({
   labelPrefix = 'Image',
   inBubble = false,
   align = 'start',
+  subscribeItem,
+  getItem,
   onLoad,
+  onRetry,
 }: {
   readonly items: readonly ChatMediaView[];
   readonly labelPrefix?: string;
   readonly inBubble?: boolean;
   readonly align?: 'start' | 'end';
+  readonly subscribeItem?: ChatMediaItemSubscriber;
+  readonly getItem?: ChatMediaItemReader;
   readonly onLoad: (ref: string) => void;
+  readonly onRetry?: (ref: string) => void;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [opened, setOpened] = useState<{ id: string; from: HTMLElement } | null>(null);
@@ -292,23 +400,28 @@ export function HistoryImageLine({
       onClick={(event) => open(event.currentTarget)}
       className={clsx(
         inBubble
-          ? '-mx-2 -mb-1 flex min-h-8 items-center rounded-md px-2 text-xs font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-current'
-          : 'inline-flex min-h-8 items-center rounded-md px-2 py-1 text-xs font-medium text-[var(--color-text-secondary)] underline decoration-[var(--color-border)] underline-offset-2 hover:text-[var(--color-text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-text)]',
+          ? '-mx-2 -my-1 flex min-h-11 items-center gap-1.5 rounded-md px-2 text-xs font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-current'
+          : 'inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-light)] px-3.5 py-2 text-xs font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-text)]',
       )}
     >
-      {imageCountText(items.length)}
+      <ImageIcon
+        aria-hidden="true"
+        className={clsx('shrink-0', inBubble ? 'size-3.5 opacity-80' : 'size-4 text-[var(--color-text-muted)]')}
+      />
+      <span>{imageCountText(items.length)}</span>
     </TileButton>
   );
 
   const dialog = opened && (
-    <ImageViewer
-      images={toViewerImages(items)}
-      total={items.length}
+    <LiveImageViewer
+      items={items}
       start={opened.id}
       labelPrefix={labelPrefix}
       returnTo={[opened.from, rowRef.current]}
+      subscribeItem={subscribeItem}
+      getItem={getItem}
       onSelect={onLoad}
-      onRetry={onLoad}
+      onRetry={onRetry ?? onLoad}
       onClose={() => setOpened(null)}
     />
   );
@@ -335,6 +448,88 @@ export function HistoryImageLine({
   );
 }
 
+/** Single-item wrapper so switching to SingleErrorRow only re-renders this strip, not MessageList. */
+function SingleHistoryStrip({
+  view: initialView,
+  align,
+  labelPrefix,
+  groupLabel,
+  subscribeItem,
+  getItem,
+  onVisible,
+  onLoad,
+  onRetry,
+}: {
+  readonly view: ChatMediaView;
+  readonly align: 'start' | 'end';
+  readonly labelPrefix: string;
+  readonly groupLabel: string;
+  readonly subscribeItem?: ChatMediaItemSubscriber;
+  readonly getItem?: ChatMediaItemReader;
+  readonly onVisible: (ref: string, visible: boolean) => void;
+  readonly onLoad: (ref: string) => void;
+  readonly onRetry: (ref: string) => void;
+}) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const [opened, setOpened] = useState<{ id: string; from: HTMLElement } | null>(null);
+  const view = useLiveItem(initialView, subscribeItem, getItem);
+
+  if (chatMediaErrorCopy(view.phase)) {
+    return <SingleErrorRow view={view} align={align} onRetry={onRetry} />;
+  }
+
+  const openRef = (ref: string, from: HTMLElement) => {
+    onLoad(ref);
+    setOpened({ id: ref, from });
+  };
+
+  return (
+    <div
+      data-chat-media-row
+      tabIndex={-1}
+      className={clsx(
+        'flex w-full pt-1',
+        align === 'end' ? 'justify-end' : 'justify-start',
+      )}
+    >
+      <div
+        ref={rowRef}
+        role="group"
+        aria-label={groupLabel}
+        className={clsx(
+          'flex w-full',
+          align === 'end' ? 'justify-end' : 'justify-start',
+        )}
+        style={{ gap: STRIP_GAP }}
+      >
+        <HistoryTile
+          view={view}
+          name={itemLabel(labelPrefix, 0, 1)}
+          single
+          observe
+          subscribeItem={subscribeItem}
+          getItem={getItem}
+          onVisible={onVisible}
+          onOpen={openRef}
+        />
+      </div>
+      {opened && (
+        <LiveImageViewer
+          items={[view]}
+          start={opened.id}
+          labelPrefix={labelPrefix}
+          returnTo={[opened.from, rowRef.current]}
+          subscribeItem={subscribeItem}
+          getItem={getItem}
+          onSelect={onLoad}
+          onRetry={onRetry}
+          onClose={() => setOpened(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 /** Preview strip or single preview for history images (Small previews mode, or One line mode). */
 export function ChatMediaStrip({
   items,
@@ -342,16 +537,22 @@ export function ChatMediaStrip({
   align = 'start',
   labelPrefix = 'Image',
   groupLabel,
+  subscribeItem,
+  getItem,
   onVisible,
   onLoad,
+  onRetry,
 }: {
   readonly items: readonly ChatMediaView[];
   readonly mode: 'previews' | 'line';
   readonly align?: 'start' | 'end';
   readonly labelPrefix?: string;
   readonly groupLabel?: string;
+  readonly subscribeItem?: ChatMediaItemSubscriber;
+  readonly getItem?: ChatMediaItemReader;
   readonly onVisible: (ref: string, visible: boolean) => void;
   readonly onLoad: (ref: string) => void;
+  readonly onRetry?: (ref: string) => void;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState(320);
@@ -367,9 +568,11 @@ export function ChatMediaStrip({
     const observer = new ResizeObserver(measure);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [mode]);
+  }, [mode, items.length]);
 
   if (items.length === 0) return null;
+
+  const retryFn = onRetry ?? onLoad;
 
   if (mode === 'line') {
     return (
@@ -377,32 +580,46 @@ export function ChatMediaStrip({
         items={items}
         labelPrefix={labelPrefix}
         align={align}
+        subscribeItem={subscribeItem}
+        getItem={getItem}
         onLoad={onLoad}
+        onRetry={retryFn}
       />
     );
   }
 
   const single = items.length === 1;
   const only = items[0];
-  if (single && only && chatMediaErrorCopy(only.phase)) {
-    return <SingleErrorRow view={only} align={align} onRetry={onLoad} />;
+  const resolvedGroupLabel =
+    groupLabel ?? (single ? 'Image from agent' : 'Images from agent');
+
+  if (single && only) {
+    return (
+      <SingleHistoryStrip
+        view={only}
+        align={align}
+        labelPrefix={labelPrefix}
+        groupLabel={resolvedGroupLabel}
+        subscribeItem={subscribeItem}
+        getItem={getItem}
+        onVisible={onVisible}
+        onLoad={onLoad}
+        onRetry={retryFn}
+      />
+    );
   }
 
-  const fit = single
-    ? 1
-    : tilesThatFit(
-        items.map((view) => tileWidth({ width: view.width, height: view.height })),
-        room,
-      );
+  // Fit using announced dimensions so arrival of any image never changes which tiles fit.
+  const fit = tilesThatFit(
+    items.map((view) => tileWidth(announcedSize(view))),
+    room,
+  );
   const more = items.length - fit;
 
   const openRef = (ref: string, from: HTMLElement) => {
     onLoad(ref);
     setOpened({ id: ref, from });
   };
-
-  const resolvedGroupLabel =
-    groupLabel ?? (single ? 'Image from agent' : 'Images from agent');
 
   return (
     <div
@@ -418,7 +635,7 @@ export function ChatMediaStrip({
         role="group"
         aria-label={resolvedGroupLabel}
         className={clsx(
-          'flex w-full max-w-lg',
+          'flex w-full',
           align === 'end' ? 'justify-end' : 'justify-start',
         )}
         style={{ gap: STRIP_GAP }}
@@ -428,8 +645,10 @@ export function ChatMediaStrip({
             key={view.ref}
             view={view}
             name={itemLabel(labelPrefix, position, items.length)}
-            single={single}
+            single={false}
             observe
+            subscribeItem={subscribeItem}
+            getItem={getItem}
             onVisible={onVisible}
             onOpen={openRef}
           />
@@ -453,14 +672,15 @@ export function ChatMediaStrip({
         )}
       </div>
       {opened && (
-        <ImageViewer
-          images={toViewerImages(items)}
-          total={items.length}
+        <LiveImageViewer
+          items={items}
           start={opened.id}
           labelPrefix={labelPrefix}
           returnTo={[opened.from, rowRef.current]}
+          subscribeItem={subscribeItem}
+          getItem={getItem}
           onSelect={onLoad}
-          onRetry={onLoad}
+          onRetry={retryFn}
           onClose={() => setOpened(null)}
         />
       )}
@@ -468,7 +688,7 @@ export function ChatMediaStrip({
   );
 }
 
-/** Quiet control placed where the oldest announced image stands when older images exist. */
+/** Quiet centered divider control placed above the oldest announced image when older images exist. */
 export function OlderImagesButton({
   loading,
   error,
@@ -479,30 +699,34 @@ export function OlderImagesButton({
   readonly onLoadOlder: () => void;
 }) {
   return (
-    <div className="flex items-center gap-2 py-1">
-      <button
-        type="button"
-        disabled={loading}
-        aria-busy={loading || undefined}
-        data-older-images
-        onClick={onLoadOlder}
-        className={clsx(
-          'inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-[var(--color-border)]',
-          'bg-[var(--color-surface-light)] px-3 py-1.5 text-xs font-medium text-[var(--color-text-secondary)]',
-          'hover:text-[var(--color-text)] disabled:opacity-60',
-          'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-text)]',
-        )}
-      >
-        {loading && (
-          <Loader2
-            aria-hidden="true"
-            className="size-3.5 animate-spin motion-reduce:animate-none"
-          />
-        )}
-        <span>{loading ? 'Loading older images…' : 'Show older images'}</span>
-      </button>
+    <div className="flex flex-col items-center gap-1 py-1 px-2">
+      <div className="flex w-full items-center gap-2">
+        <div className="h-px flex-1 bg-[var(--color-border)]" />
+        <button
+          type="button"
+          disabled={loading}
+          aria-busy={loading || undefined}
+          data-older-images
+          onClick={onLoadOlder}
+          className={clsx(
+            'inline-flex min-h-7 items-center gap-1.5 rounded-full border border-[var(--color-border)]',
+            'bg-[var(--color-surface-light)] px-3 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]',
+            'whitespace-nowrap hover:text-[var(--color-text)] disabled:opacity-60',
+            'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-text)]',
+          )}
+        >
+          {loading && (
+            <Loader2
+              aria-hidden="true"
+              className="size-3 animate-spin motion-reduce:animate-none"
+            />
+          )}
+          <span>{loading ? 'Loading older images…' : 'Show older images'}</span>
+        </button>
+        <div className="h-px flex-1 bg-[var(--color-border)]" />
+      </div>
       {error && !loading && (
-        <span role="status" className="text-xs text-[var(--color-text-muted)]">
+        <span role="status" className="text-[11px] text-[var(--color-text-muted)]">
           Could not load older images.
         </span>
       )}
