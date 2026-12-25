@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Model and effort on the web:** Choose a profile, model and effort when starting a session on a supporting hub, and see the agent's latest reported model and effort in the session header.
+
 - **Codex session controls:** Supporting clients can list model and effort choices for a profile, select them at creation, and read the session's configured values.
 - **Chat and Terminal in the Mac, iPhone and iPad apps:** Every live session has one switch, "Chat" and "Terminal", and "Both" where there is room.
   - **The terminal also comes over the relay.** With the relay paired, it shows while chat runs on a plain direct connection, and chat stays where it is. A picture never travels over plain `ws://`.

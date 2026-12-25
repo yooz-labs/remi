@@ -7,6 +7,7 @@
  * Connections are keyed by host:port; connecting to the same endpoint replaces any existing connection.
  */
 
+import type { NewSessionOptions } from '@/lib/profile-requests';
 import {
   checkKnownHost,
   ensureIdentity,
@@ -628,7 +629,7 @@ export interface UseConnectionManagerReturn {
   requestNewSession: (
     connectionId: ConnectionId,
     directory?: string,
-    options?: { readonly profile?: string | undefined },
+    options?: NewSessionOptions,
   ) => UUID | null;
   requestSessionProfiles: (connectionId: ConnectionId, directory?: string) => UUID | null;
   /** Request resume session via a specific connection */
@@ -2301,7 +2302,7 @@ export function useConnectionManager(
     (
       connectionId: ConnectionId,
       directory?: string,
-      options?: { readonly profile?: string | undefined },
+      options?: NewSessionOptions,
     ): UUID | null => {
       const mc = connectionsMapRef.current.get(connectionId);
       if (!mc) return null;

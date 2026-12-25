@@ -26,6 +26,7 @@
  * instead of a generic "some event fired" assertion.
  */
 
+import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -223,7 +224,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     client.connect();
     await waitFor(() => client.isConnected || client.isTransportOpen);
 
-    client.send(createHello(generateId(), '0.0.0-test', { clientCapabilities: ['session_controls'] }));
+    client.send(createHello(generateId(), '0.0.0-test', { clientCapabilities: WEB_CLIENT_CAPABILITIES }));
     await waitFor(() => connectionId !== null);
   });
 

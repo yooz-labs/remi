@@ -10,29 +10,32 @@ export function usageAge(time: number, now: number): string {
   return `${Math.floor(seconds / 86400)} days`;
 }
 const localTime = (time: number) => new Date(time).toLocaleString();
+function usageLimitName(length: number | undefined): string | undefined {
+  if (length === 300) return '5-hour';
+  if (length === 10080) return 'Weekly';
+  return length ? `${length}-minute` : undefined;
+}
+
+export function usageWindowSummary(window: ProfileUsageWindow): string {
+  const limit = usageLimitName(window.lengthMinutes);
+  const name = limit ? `${limit} limit` : 'Usage window';
+  if (window.usedPercent === undefined) return `${name}: Usage unknown`;
+  const percent = Math.floor(window.usedPercent);
+  return limit ? `${percent}% of the ${name.toLowerCase()} used` : `${name}: ${percent}% used`;
+}
+
 function WindowRow({
   window: w,
   now,
 }: { readonly window: ProfileUsageWindow; readonly now: number }) {
-  const name =
-    w.lengthMinutes === 300
-      ? '5-hour'
-      : w.lengthMinutes === 10080
-        ? 'Weekly'
-        : w.lengthMinutes
-          ? `${w.lengthMinutes}-minute`
-          : 'Usage window';
   const resetsAtMs = w.resetsAt === undefined ? undefined : w.resetsAt * 1000;
   const expired = resetsAtMs !== undefined && resetsAtMs <= now;
   return (
     <div className="min-w-0 break-words">
       <p>
-        {name}:{' '}
         {expired
-          ? `Reset at ${localTime(resetsAtMs)}; no reading since`
-          : w.usedPercent === undefined
-            ? 'Usage unknown'
-            : `${Math.round(w.usedPercent)}% used`}
+          ? `${usageLimitName(w.lengthMinutes) ?? 'Usage window'}: Reset at ${localTime(resetsAtMs)}; no reading since`
+          : usageWindowSummary(w)}
       </p>
       {!expired && w.usedPercent !== undefined && (
         <progress aria-hidden="true" max={100} value={w.usedPercent} />
