@@ -1,7 +1,9 @@
 import Network
 import RemiKit
 import SwiftUI
-#if os(iOS)
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
 import UIKit
 #endif
 
@@ -28,13 +30,34 @@ public extension View {
 }
 
 struct RemiChatMediaSelection: Equatable, Identifiable {
+    enum Source: Equatable {
+        case history(owner: UUID, refs: [String], position: Int)
+        case own(presentationID: String, token: UUID)
+    }
+
     let id = UUID()
-    let owner: UUID
-    let refs: [String]
-    let position: Int
+    let source: Source
     let trigger: String
 
-    var ref: String { refs[position] }
+    var historyOwner: UUID? {
+        if case .history(let owner, _, _) = source { return owner }
+        return nil
+    }
+
+    var isOwn: Bool {
+        if case .own = source { return true }
+        return false
+    }
+
+    var historyRefs: [String] {
+        if case .history(_, let refs, _) = source { return refs }
+        return []
+    }
+
+    var historyPosition: Int {
+        if case .history(_, _, let position) = source { return position }
+        return 0
+    }
 }
 
 @MainActor
@@ -46,6 +69,7 @@ struct RemiChatMediaContext {
     let visible: Bool
     let automatic: Bool
     let open: ([ChatMediaItemState], Int, String) -> Void
+    var openOwn: (String, String) -> Void = { _, _ in }
     let returnFocus: String?
 
     var snapshot: SessionChatMediaSnapshot? {
@@ -65,6 +89,20 @@ struct RemiChatMediaContext {
     func retry(_ ref: String) {
         guard visible, snapshot?.presentationID == owner else { return }
         store.loadChatMediaNow(machineID: key.machineID, sessionID: key.sessionID, ref: ref, retry: true)
+    }
+
+    func ownImage(_ presentationID: String) -> OwnSentImageState? {
+        store.ownImage(presentationID: presentationID, session: key)
+    }
+
+    func ownPreview(_ presentationID: String) -> CGImage? {
+        guard visible else { return nil }
+        return store.ownImagePreview(presentationID: presentationID, session: key)
+    }
+
+    func requestOwnPreview(_ presentationID: String) {
+        guard visible, !oneLine else { return }
+        store.requestOwnImagePreview(presentationID: presentationID, session: key)
     }
 }
 
@@ -92,8 +130,24 @@ struct RemiChatMediaScreen: ViewModifier {
         return store.chatMedia(machineID: session.machineID, sessionID: session.sessionID)?.presentationID
     }
 
+    private var ownViewerEpoch: UInt64 { store?.ownImageViewerEpoch ?? 0 }
+
+    private var currentOwnToken: UUID? {
+        guard let store, let session, let selection,
+              case .own(let presentationID, _) = selection.source
+        else { return nil }
+        let key = store.sessionKey(machineID: session.machineID, sessionID: session.sessionID)
+        return store.ownImage(presentationID: presentationID, session: key)?.openToken
+    }
+
     private var active: Bool { scenePhase == .active && !resigned }
-    private var viewerIsOpen: Bool { active && selection?.owner == owner && selection != nil }
+    private var viewerIsOpen: Bool {
+        guard active, let selection else { return false }
+        switch selection.source {
+        case .history(let selectionOwner, _, _): return selectionOwner == owner
+        case .own(_, let token): return currentOwnToken == token
+        }
+    }
     private var sideWidth: CGFloat? { allowsSideViewer && width >= 900 ? width * 0.48 : nil }
     private var modal: Bool { viewerIsOpen && sideWidth == nil }
 
@@ -109,7 +163,9 @@ struct RemiChatMediaScreen: ViewModifier {
                                         retry: retry, close: { close(session, restoreFocus: true) }, modal: modal)
                         .frame(width: sideWidth)
                         .overlay(alignment: .leading) {
-                            if sideWidth != nil { Divider().allowsHitTesting(false) }
+                            if sideWidth != nil {
+                                Rectangle().fill(.separator).frame(width: 1).allowsHitTesting(false)
+                            }
                         }
                 }
             }
@@ -122,15 +178,42 @@ struct RemiChatMediaScreen: ViewModifier {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 resigned = false
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                resigned = true
+                if selection?.isOwn == true { close(session, restoreFocus: false) }
+            }
+            #elseif os(macOS)
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
+                if selection?.isOwn == true { close(session, restoreFocus: false) }
+            }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in
+                if selection?.isOwn == true { close(session, restoreFocus: false) }
+            }
             #endif
             .onAppear { enter(session) }
+            .onChange(of: active) { _, isActive in
+                if !isActive, selection?.isOwn == true {
+                    close(session, restoreFocus: false)
+                }
+            }
             .onChange(of: session) { old, new in
                 leave(old)
                 enter(new)
             }
             .onChange(of: owner) { _, current in
-                if let selection, selection.owner != current {
+                if let selection, let historyOwner = selection.historyOwner, historyOwner != current {
                     self.selection = nil
+                    returnFocus = nil
+                }
+            }
+            .onChange(of: currentOwnToken) { _, current in
+                if let selection, case .own(_, let token) = selection.source, current != token {
+                    close(session, restoreFocus: false)
+                }
+            }
+            .onChange(of: ownViewerEpoch) { _, _ in
+                if selection?.isOwn == true {
+                    selection = nil
                     returnFocus = nil
                 }
             }
@@ -161,42 +244,70 @@ struct RemiChatMediaScreen: ViewModifier {
         let key = store.sessionKey(machineID: session.machineID, sessionID: session.sessionID)
         return RemiChatMediaContext(store: store, key: key, owner: owner, oneLine: oneLine, visible: active,
                                     automatic: active && !oneLine && !constrained,
-                                    open: open, returnFocus: returnFocus)
+                                    open: open, openOwn: openOwn, returnFocus: returnFocus)
     }
 
     private func open(_ items: [ChatMediaItemState], _ position: Int, _ trigger: String) {
         guard active, let owner, items.indices.contains(position) else { return }
+        if selection?.isOwn == true { store?.releaseOwnImageViewerDisplay() }
         returnFocus = nil
-        show(RemiChatMediaSelection(owner: owner, refs: items.map(\.ref), position: position, trigger: trigger))
+        show(RemiChatMediaSelection(source: .history(owner: owner, refs: items.map(\.ref), position: position),
+                                    trigger: trigger))
+    }
+
+    private func openOwn(_ presentationID: String, _ trigger: String) {
+        guard active, let store, let session else { return }
+        let key = store.sessionKey(machineID: session.machineID, sessionID: session.sessionID)
+        guard let state = store.ownImage(presentationID: presentationID, session: key),
+              let token = state.openToken
+        else { return }
+        if let previousOwner = selection?.historyOwner,
+           store.chatMedia(machineID: session.machineID, sessionID: session.sessionID)?.presentationID == previousOwner {
+            store.setChatMediaDialogOpen(machineID: session.machineID, sessionID: session.sessionID, ref: nil)
+        }
+        returnFocus = nil
+        selection = RemiChatMediaSelection(source: .own(presentationID: presentationID, token: token), trigger: trigger)
     }
 
     private func select(_ position: Int) {
-        guard let selection, selection.refs.indices.contains(position), position != selection.position else { return }
-        show(RemiChatMediaSelection(owner: selection.owner, refs: selection.refs,
-                                    position: position, trigger: selection.trigger))
+        guard let selection, case .history(let selectionOwner, let refs, let current) = selection.source,
+              refs.indices.contains(position), position != current
+        else { return }
+        show(RemiChatMediaSelection(source: .history(owner: selectionOwner, refs: refs, position: position),
+                                    trigger: selection.trigger))
     }
 
     private func retry() {
-        guard let selection, let context, owner == selection.owner else { return }
-        context.retry(selection.ref)
-        show(RemiChatMediaSelection(owner: selection.owner, refs: selection.refs,
-                                    position: selection.position, trigger: selection.trigger))
+        guard let selection, let context,
+              case .history(let selectionOwner, let refs, let position) = selection.source,
+              owner == selectionOwner
+        else { return }
+        context.retry(refs[position])
+        show(RemiChatMediaSelection(source: .history(owner: selectionOwner, refs: refs, position: position),
+                                    trigger: selection.trigger))
     }
 
     private func show(_ next: RemiChatMediaSelection) {
-        guard let store, let session, active, owner == next.owner,
-              store.chatMediaItem(machineID: session.machineID, sessionID: session.sessionID, ref: next.ref) != nil
+        guard let store, let session, active,
+              case .history(let selectionOwner, let refs, let position) = next.source,
+              owner == selectionOwner,
+              store.chatMediaItem(machineID: session.machineID, sessionID: session.sessionID, ref: refs[position]) != nil
         else { return }
         selection = next
-        store.setChatMediaDialogOpen(machineID: session.machineID, sessionID: session.sessionID, ref: next.ref)
+        store.setChatMediaDialogOpen(machineID: session.machineID, sessionID: session.sessionID, ref: refs[position])
     }
 
     private func close(_ key: MachineSessionKey?, restoreFocus: Bool) {
         guard let selection else { return }
         self.selection = nil
-        if let key, let store,
-           store.chatMedia(machineID: key.machineID, sessionID: key.sessionID)?.presentationID == selection.owner {
-            store.setChatMediaDialogOpen(machineID: key.machineID, sessionID: key.sessionID, ref: nil)
+        switch selection.source {
+        case .history(let selectionOwner, _, _):
+            if let key, let store,
+               store.chatMedia(machineID: key.machineID, sessionID: key.sessionID)?.presentationID == selectionOwner {
+                store.setChatMediaDialogOpen(machineID: key.machineID, sessionID: key.sessionID, ref: nil)
+            }
+        case .own:
+            store?.releaseOwnImageViewerDisplay()
         }
         returnFocus = restoreFocus ? selection.trigger : nil
     }

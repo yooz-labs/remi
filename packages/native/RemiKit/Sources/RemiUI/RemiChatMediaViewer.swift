@@ -28,10 +28,10 @@ struct RemiChatMediaViewer: View {
             RemiChatMediaViewerImage(context: context, selection: selection, retry: retry, move: move, close: close)
                 .id(selection.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if selection.refs.count > 1 {
+            if selection.historyRefs.count > 1 {
                 HStack {
                     arrow("Previous image", symbol: "chevron.left", delta: -1)
-                    Text("\(selection.position + 1) of \(selection.refs.count)")
+                    Text("\(selection.historyPosition + 1) of \(selection.historyRefs.count)")
                         .font(.footnote.monospacedDigit())
                     arrow("Next image", symbol: "chevron.right", delta: 1)
                 }
@@ -45,21 +45,32 @@ struct RemiChatMediaViewer: View {
         .accessibilityAddTraits(modal ? .isModal : [])
         .accessibilityAction(.escape, close)
         .onKeyPress(.escape) { close(); return .handled }
-        .onKeyPress(.leftArrow) { move(-1); return .handled }
-        .onKeyPress(.rightArrow) { move(1); return .handled }
+        .onKeyPress(.leftArrow) {
+            guard !selection.historyRefs.isEmpty else { return .ignored }
+            move(-1)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard !selection.historyRefs.isEmpty else { return .ignored }
+            move(1)
+            return .handled
+        }
         .onAppear {
             closeFocused = true
             accessibilityCloseFocused = true
         }
     }
 
-    private func move(_ delta: Int) { select(selection.position + delta) }
+    private func move(_ delta: Int) {
+        guard !selection.historyRefs.isEmpty else { return }
+        select(selection.historyPosition + delta)
+    }
 
     private func arrow(_ title: String, symbol: String, delta: Int) -> some View {
         Button(title, systemImage: symbol) { move(delta) }
             .labelStyle(.iconOnly)
             .buttonStyle(RemiSmallTouchButtonStyle(minimumSize: 44))
-            .disabled(!selection.refs.indices.contains(selection.position + delta))
+            .disabled(!selection.historyRefs.indices.contains(selection.historyPosition + delta))
     }
 }
 
@@ -76,9 +87,15 @@ private struct RemiChatMediaViewerImage: View {
     @GestureState private var drag: CGSize = .zero
 
     private var item: ChatMediaItemState? {
+        guard case .history(let selectionOwner, let refs, let position) = selection.source else { return nil }
         let snapshot = context.snapshot
-        guard snapshot?.presentationID == selection.owner else { return nil }
-        return snapshot?.items.first { $0.ref == selection.ref }
+        guard snapshot?.presentationID == selectionOwner else { return nil }
+        return snapshot?.items.first { $0.ref == refs[position] }
+    }
+
+    private var ownPresentationID: String? {
+        if case .own(let presentationID, _) = selection.source { return presentationID }
+        return nil
     }
 
     var body: some View {
@@ -99,11 +116,25 @@ private struct RemiChatMediaViewerImage: View {
                             .scaleEffect(viewport.zoom)
                             .offset(viewport.offset)
                             .accessibilityHidden(false)
-                            .accessibilityLabel(item.historyImageLabel(position: selection.position,
-                                                                        count: selection.refs.count))
+                            .accessibilityLabel(item.historyImageLabel(position: selection.historyPosition,
+                                                                        count: selection.historyRefs.count))
                             .accessibilityIdentifier("history-image-viewer")
                     } else {
                         RemiChatMediaSpinner(since: item.loadingSince)
+                    }
+                } else if let presentationID = ownPresentationID {
+                    if let displayed = image ?? context.ownPreview(presentationID) {
+                        Image(decorative: displayed, scale: 1)
+                            .resizable().scaledToFit()
+                            .frame(width: size.width, height: size.height)
+                            .scaleEffect(viewport.zoom)
+                            .offset(viewport.offset)
+                            .accessibilityHidden(false)
+                            .accessibilityLabel("Your image")
+                            .accessibilityIdentifier("own-image-viewer")
+                    } else {
+                        ProgressView().controlSize(.small).tint(.secondary)
+                            .accessibilityLabel("Loading image")
                     }
                 }
             }
@@ -134,25 +165,43 @@ private struct RemiChatMediaViewerImage: View {
                 })
         }
         .task {
-            guard let before = item, before.historyImageError == nil else { return }
-            let bytes = await context.store.loadChatMediaBytes(machineID: context.key.machineID,
-                                                                sessionID: context.key.sessionID,
-                                                                ref: selection.ref, whileOpen: true)
-            guard !Task.isCancelled, let bytes, let current = item, current.item == before.item,
-                  current.historyImageError == nil else { return }
-            let decoded = await Task.detached(priority: .userInitiated) {
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: ChatMediaLimits.imageSide,
-                    kCGImageSourceShouldCacheImmediately: true
-                ]
-                guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return nil as CGImage? }
-                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            }.value
-            guard !Task.isCancelled, let current = item, current.item == before.item,
-                  current.historyImageError == nil else { return }
-            image = decoded
+            switch selection.source {
+            case .history(_, let refs, let position):
+                let ref = refs[position]
+                guard let before = item, before.historyImageError == nil else { return }
+                let bytes = await context.store.loadChatMediaBytes(machineID: context.key.machineID,
+                                                                    sessionID: context.key.sessionID,
+                                                                    ref: ref, whileOpen: true)
+                guard !Task.isCancelled, let bytes, let current = item, current.item == before.item,
+                      current.historyImageError == nil else { return }
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: ChatMediaLimits.imageSide,
+                        kCGImageSourceShouldCacheImmediately: true
+                    ]
+                    guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return nil as CGImage? }
+                    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                }.value
+                guard !Task.isCancelled, let current = item, current.item == before.item,
+                      current.historyImageError == nil else { return }
+                image = decoded
+            case .own(let presentationID, let token):
+                let decoded = await context.store.loadOwnImageForViewer(
+                    presentationID: presentationID,
+                    token: token,
+                    session: context.key
+                )
+                guard !Task.isCancelled, let decoded else { return }
+                image = decoded
+            }
+        }
+        .onDisappear {
+            if ownPresentationID != nil {
+                image = nil
+                context.store.releaseOwnImageViewerDisplay()
+            }
         }
     }
 
