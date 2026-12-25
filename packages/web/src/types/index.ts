@@ -299,6 +299,7 @@ export interface UISession {
   readonly harness?: HarnessId;
   /** Visible configured profile associated with this session, when present. */
   readonly profile?: SessionProfileRef;
+  readonly contextUsage?: import('@remi/shared').ContextUsage | undefined;
   readonly controls?: SessionControls | undefined;
   readonly reportsModel?: boolean;
   /** Whether the profile identity belongs on the card, header, or neither. */

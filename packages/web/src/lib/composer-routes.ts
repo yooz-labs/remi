@@ -7,6 +7,9 @@
 import type { ConnectionState } from '@/types';
 import {
   COMPOSER_CLEAR_CAPABILITY,
+  HANDOFF_BRIEF_CAPABILITY,
+  SESSION_ACTIONS_RELAY_CAPABILITY,
+  SESSION_COMPACTION_CAPABILITY,
   type ComposerBinding,
   type ComposerPath,
   type ComposerSupport,
@@ -28,6 +31,9 @@ export interface ComposerRoute {
   readonly attachState: 'attached' | 'queued' | null;
   readonly binding: ComposerBinding;
   readonly clear?: boolean;
+  readonly actionScope?: object | undefined;
+  readonly compact?: boolean;
+  readonly brief?: boolean;
 }
 
 /** The path of one session. One that no ack named waits. */
@@ -123,7 +129,9 @@ export class ComposerRoutes {
       return;
     }
     const previous = this.get(sessionId);
-    const attachment = message.attachState === 'attached' ? this.attachment(sessionId) ?? {} : undefined;
+    const attachment = message.attachState === 'attached'
+      ? (previous && sameComposerBinding(previous.binding, binding) ? this.attachment(sessionId) : undefined) ?? {}
+      : undefined;
     if (!previous) this.makeRoom(owner);
     const route: ComposerRoute = {
       sessionId,
@@ -131,6 +139,7 @@ export class ComposerRoutes {
       composer: supportOf(message.composer),
       attachState: message.attachState ?? null,
       binding,
+      actionScope: attachment,
     };
     this.entries.delete(sessionId); // To the end: opened last.
     this.entries.set(sessionId, { ack, route: this.decided(ack, route), ...(attachment && { attachment }) });
@@ -155,20 +164,20 @@ export class ComposerRoutes {
     if (message.code !== 'SESSION_NOT_FOUND' || typeof id !== 'string') return;
     const entry = this.entries.get(id);
     if (entry)
-      this.entries.set(id, { ...entry, route: { ...entry.route, clear: false }, left: true });
+      this.entries.set(id, { ...entry, route: { ...entry.route, actionScope: undefined, clear: false, compact: false, brief: false }, left: true });
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {
     const entry = this.entries.get(sessionId);
     if (entry && !sameComposerBinding(entry.route.binding, binding))
-      this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding } });
+      this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding, actionScope: undefined, compact: false, brief: false } });
   }
 
   /** The session ended, or this connection left it. Its path stays until a full table forgets it. */
   detach(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
-    const route = { ...entry.route, composer: null, attachState: null, clear: false };
+    const route = { ...entry.route, composer: null, attachState: null, clear: false, compact: false, brief: false, actionScope: undefined };
     this.entries.set(sessionId, { ack: entry.ack, route, left: true });
   }
 
@@ -190,6 +199,10 @@ export class ComposerRoutes {
       hubSupport(ack, [COMPOSER_CLEAR_CAPABILITY]).supported &&
       (this.mode === 'direct' ||
         (this.hub !== null && hubSupport(this.hub, [COMPOSER_CLEAR_CAPABILITY]).supported));
-    return { ...route, path, ...(clear || route.clear !== undefined ? { clear } : {}) };
+    const actions = route.attachState === 'attached' && route.actionScope &&
+      (this.mode === 'direct' || (this.hub && hubSupport(this.hub, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported));
+    return { ...route, path,
+      compact: !!actions && hubSupport(ack, [SESSION_COMPACTION_CAPABILITY]).supported,
+      brief: !!actions && hubSupport(ack, [HANDOFF_BRIEF_CAPABILITY]).supported, ...(clear || route.clear !== undefined ? { clear } : {}) };
   }
 }

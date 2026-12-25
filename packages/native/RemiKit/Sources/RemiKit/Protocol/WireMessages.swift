@@ -137,6 +137,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     public let profile: SessionProfileRef?
     /// Configured model and effort reported by the attached session (ADR 0056). Nil when absent,
     /// unreadable, or on a sessionless ack.
+    public let contextUsage: SessionContextUsage?
     public let controls: SessionControls?
 
     /// The explicit wire chat mode when known, else the legacy fallback from harness and flag.
@@ -149,7 +150,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode, composer
         case terminalUnavailable
         case parentSessionId, humanActive, transcriptPath, isResume, replayCount, nextBulletId
-        case attachState, daemonVersion, machine, profile, controls
+        case attachState, daemonVersion, machine, profile, controls, contextUsage
     }
 
     public init(from decoder: Decoder) throws {
@@ -181,6 +182,8 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         daemonVersion = try values.decodeIfPresent(String.self, forKey: .daemonVersion)
         machine = try values.decodeIfPresent(MachineDescriptor.self, forKey: .machine)
         profile = try values.decodeIfPresent(SessionProfileRef.self, forKey: .profile)
+        contextUsage = sessionId?.isEmpty == false
+            ? try? values.decodeIfPresent(SessionContextUsage.self, forKey: .contextUsage) : nil
         let decodedControls = (try? values.decodeIfPresent(SessionControls.self, forKey: .controls)) ?? nil
         controls = (sessionId?.isEmpty == false) ? decodedControls : nil
     }

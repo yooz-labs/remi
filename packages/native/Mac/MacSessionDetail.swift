@@ -138,11 +138,21 @@ struct MacSessionDetail: View {
         }
     }
 
+    private var sessionActionState: SessionActionPresentation? {
+        guard selectedViewID.isEmpty else { return nil }
+        return chatMediaStore?.sessionActions(machineID: session.machineID, sessionID: session.id)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             MacSessionToolbarHeader(
                 session: session,
                 profileUsage: profileUsage,
+                contextUsage: chatMediaStore?.contextUsage(machineID: session.machineID, sessionID: session.id),
+                actions: sessionActionState,
+                onAction: { kind in
+                    chatMediaStore?.startSessionAction(kind, machineID: session.machineID, sessionID: session.id)
+                },
                 offeredViews: width.offered(isLive: session.isLive),
                 usesWords: width.usesWords,
                 selectedView: Binding(get: { shown }, set: { chosenView = $0 }),
@@ -155,6 +165,9 @@ struct MacSessionDetail: View {
                 onJumpToFirst: jumpToFirstActivity,
                 onJumpToLatest: jumpToLatestActivity
             )
+            if let notice = sessionActionState?.notice {
+                Text(verbatim: notice).accessibilityAddTraits(.updatesFrequently)
+            }
             subagentHeader
             if showsConversation && !views.isEmpty {
                 MacConversationPicker(views: views, selectedViewID: $selectedViewID)
@@ -198,6 +211,8 @@ struct MacSessionDetail: View {
         .remiChatMedia(store: chatMediaStore,
                        session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
                        showing: showsConversation && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
+        .remiSessionActionSheet(store: chatMediaStore, machineID: session.machineID,
+                                sessionID: session.id, conversation: selectedViewID)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
         .onChange(of: route, initial: true) { old, new in
             // A connection that comes back keeps the view; another session starts with its conversation.
@@ -855,6 +870,9 @@ private struct MacSessionToolbarHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: RemiSessionSummary
     let profileUsage: RemiSessionProfileUsage?
+    let contextUsage: SessionContextUsage?
+    let actions: SessionActionPresentation?
+    let onAction: (SessionActionKind) -> Void
     let offeredViews: [RemiSessionView]
     let usesWords: Bool
     @Binding var selectedView: RemiSessionView
@@ -915,6 +933,7 @@ private struct MacSessionToolbarHeader: View {
             }
             RemiSessionModelHeader(controls: session.controls)
                 .foregroundStyle(.secondary)
+            RemiSessionContextLabel(contextUsage)
         }
         .layoutPriority(1)
     }
@@ -938,6 +957,7 @@ private struct MacSessionToolbarHeader: View {
                 .help("Resume this session")
             }
             Menu {
+                RemiSessionActionMenu(actions: actions, start: onAction)
                 // Not toolbar buttons or Command-arrow shortcuts: those moved the text cursor in
                 // the message field.
                 Button("Jump to first activity", systemImage: "arrow.up.to.line", action: onJumpToFirst)

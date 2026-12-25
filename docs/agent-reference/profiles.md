@@ -147,3 +147,28 @@ Session daemons advertise `session_compaction` (`!serveMode && (harnessId === 'c
 Warnings name potentially relevant Anthropic profiles and managed, user or project settings without displaying values. macOS managed preferences are not inspected. Unknown expectation kinds load but their sign-in is not checked in this build.
 
 A profile id is a lowercase letter or digit followed by up to 31 lowercase letters, digits or hyphens and must contain a letter; at most 32 profiles can be configured. `[profiles] check_interval_seconds` and `check_timeout_seconds` clamp out-of-range numbers or fall back to defaults for non-finite values with notices printed at boot, while `continuation_target` remains a reserved per-profile key accepted with a notice. A bad profile table makes `remi profile` commands print the error and exit; `remi config` shows `check_interval_seconds`, `check_timeout_seconds`, and profile ids and labels or the error. Unknown expectation kinds report `unknown (not_checked)`.
+
+
+## Compact and handoff
+
+Open **Session actions** in a live session.
+**Compact now** asks the agent to compact the current conversation on its current profile.
+While compaction runs, the action reads **Compacting…**.
+Wait for a running turn to finish, resolve any prompt or approval, or wait for a usage limit to reset before compacting.
+If another compaction is running, wait for it to finish.
+If the app reports a changed conversation or missing attachment, open the current session again.
+If the terminal still contains text from an interrupted command, check it before continuing.
+**Compaction could not be confirmed** means that the app did not receive completion.
+The command may still take effect.
+A Claude Code summary appears in a read-only sheet when the agent provides one.
+
+**Handoff brief** works during a usage-limit wait.
+The brief includes the session directory, branch, changed-entry count, up to three recent user messages, and the latest final answer the app can identify.
+The sheet lists omissions and marks truncated excerpts.
+The daemon reads the bound history and Git status without asking the agent to generate a response.
+The sheet closes when you leave the conversation.
+Use **Copy** to put its text on the clipboard.
+
+Session details show **Context used** when the agent reports it.
+The value shows the active context tokens, the context window, and when the daemon observed the report.
+A profile's usage describes its separate quota and reset window.

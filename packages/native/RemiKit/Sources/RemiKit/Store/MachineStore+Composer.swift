@@ -188,6 +188,10 @@ extension MachineStore {
                 )
             }
         }
+        retireSessionActions { target, candidate in
+            candidate == key && target.endpoint == endpoint &&
+                (attachment?.id != target.attachment || attachment?.binding != target.binding || attachment?.isAttached != true)
+        }
         reconcileClearState(for: key, endpoint: endpoint, attachment: attachment)
         retireUnroutedComposerImage(key)
         terminalFactsChanged(key)
@@ -196,6 +200,8 @@ extension MachineStore {
     /// The socket ended. What was on its way is unknown, and only the person may go on after that.
     func loseComposerTransport(_ endpoint: MachineEndpoint) {
         guard let route = composerRoutes.removeValue(forKey: endpoint) else { return }
+        retireSessionActions(showUnconfirmed: true) { target, _ in target.endpoint == endpoint }
+        sessionContextReports = sessionContextReports.filter { routeBySession[$0.key] != endpoint }
         route.controller.transportLost()
         if let reason = route.controller.block { composerBlocks[endpoint] = (route.lifetime, reason) }
         composerNotices = composerNotices.filter { routeBySession[$0.key] != endpoint }

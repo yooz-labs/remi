@@ -158,6 +158,11 @@ public final class MachineStore {
     @ObservationIgnored var structuredChatTimeout: Duration = .seconds(15)
 
     /// The composer contract (ADR 0053) on each admitted socket, by endpoint.
+    var sessionActionPending: [String: SessionActionPending] = [:]
+    var sessionActionPresentations: [MachineSessionKey: (id: String, kind: SessionActionKind, target: SessionActionTarget)] = [:]
+    var sessionActionSheets: [MachineSessionKey: SessionActionSheet] = [:]
+    var sessionActionNotices: [MachineSessionKey: String] = [:]
+    var sessionContextReports: [MachineSessionKey: SessionContextUsage] = [:]
     var composerRoutes: [MachineEndpoint: ComposerRoute] = [:]
     /// Why sending waits for an explicit reconnect, after an outcome that is not known.
     var composerBlocks: [MachineEndpoint: (lifetime: UUID, reason: ComposerBlock)] = [:]
@@ -1286,6 +1291,9 @@ public final class MachineStore {
                 noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, origin: endpoint)
             }
             if endpoint == parent { resumeDeferredChildren(parent: parent, machineIndex: index) }
+            if let sessionID = acknowledgment.sessionId {
+                sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = acknowledgment.contextUsage
+            }
             requestSessions(from: endpoint)
         case .sessions(let response):
             guard currentParentSocket else { return }
@@ -1321,6 +1329,7 @@ public final class MachineStore {
                         continue
                     }
                     assignSessionRoute(endpoint, for: key)
+                    if session.source == "daemon" { sessionContextReports[key] = session.contextUsage }
                     transcriptRouteGenerations[key] = generation
                 }
             }
@@ -1527,6 +1536,10 @@ public final class MachineStore {
         case .sessionChoicesUnreadable(let requestID):
             receiveSessionChoicesUnreadable(requestID: requestID, from: endpoint, generation: generation,
                                             machineIndex: index)
+        case .sessionActionResult(let result, let socket):
+            receiveSessionAction(result, endpoint: endpoint, socket: socket)
+        case .sessionContextUsage(let sessionID, let usage):
+            sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = usage
         case .sessionControls(let sessionID, let controls):
             noteSessionControls(controls, machineIndex: index, sessionID: sessionID)
         case .profileStatus(let reply):

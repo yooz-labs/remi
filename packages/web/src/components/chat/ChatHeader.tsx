@@ -1,3 +1,4 @@
+import type { SessionActionsView } from '@/hooks/useSessionActions';
 /**
  * ChatHeader component.
  *
@@ -43,6 +44,7 @@ export interface ChatHeaderDelegation {
 }
 
 interface ChatHeaderProps {
+  readonly sessionActions?: SessionActionsView | undefined;
   readonly session: UISession;
   readonly onBack?: () => void;
   readonly onOpenSessions?: () => void;
@@ -70,15 +72,17 @@ export function ChatHeader({
   onDetach,
   onEndSession,
   delegation,
+  sessionActions,
   className,
 }: ChatHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const { host, project, branch } = splitSessionName(session);
   const state = sessionPillState(session);
   const harness = harnessLabel(session.harness);
   const hasMenuActions =
-    onCopyConversation || onClearMessages || onExportText || onDetach || onEndSession;
+    sessionActions?.compact || sessionActions?.brief || session.contextUsage || onCopyConversation || onClearMessages || onExportText || onDetach || onEndSession;
 
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
@@ -225,6 +229,7 @@ export function ChatHeader({
         <div className="relative" ref={menuRef}>
           <button
             type="button"
+            ref={menuButton}
             onClick={() => setMenuOpen(!menuOpen)}
             className="inline-flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--color-border)] bg-[var(--color-surface-light)] text-[var(--color-text)] transition-colors hover:bg-[var(--color-surface-elevated)]"
             aria-label="More options"
@@ -234,6 +239,33 @@ export function ChatHeader({
 
           {menuOpen && (
             <div className="absolute right-0 top-full z-40 mt-1 w-48 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] py-1 shadow-lg">
+              {session.contextUsage && (
+                <div className="px-3 py-2 text-sm">
+                  <div>Context used</div>
+                  <div>{session.contextUsage.usedTokens.toLocaleString()} of {session.contextUsage.windowTokens.toLocaleString()} tokens</div>
+                  <time title={new Date(session.contextUsage.observedAt).toLocaleString()}>
+                    Reported {Math.max(0, Math.floor((Date.now() - session.contextUsage.observedAt) / 60_000))} min ago
+                  </time>
+                </div>
+              )}
+              {sessionActions?.compact && (
+                <button type="button" disabled={sessionActions.compacting}
+                  className="block min-h-10 w-full px-3 text-start disabled:opacity-60"
+                  onClick={() => { menuButton.current?.focus(); closeMenu(); sessionActions.compact?.(); }}>
+                  {sessionActions.compacting ? 'Compacting…' : 'Compact now'}
+                </button>
+              )}
+              {sessionActions?.brief && (
+                <button type="button" className="block min-h-10 w-full px-3 text-start"
+                  onClick={() => { menuButton.current?.focus(); closeMenu(); sessionActions.brief?.(); }}>
+                  Handoff brief
+                </button>
+              )}
+              {(sessionActions?.compact || sessionActions?.brief) && (
+                <a className="block px-3 py-2 text-sm underline"
+                  href="https://docs.yooz.live/tools/remi/guides/profiles#compact-and-handoff"
+                  target="_blank" rel="noreferrer">Help</a>
+              )}
               {onCopyConversation && (
                 <MenuItem
                   icon={<Copy className="size-4 text-[var(--color-text-muted)]" />}

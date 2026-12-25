@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- Add Compact now, Handoff brief, and reported context usage to live session controls.
+
 - **Your own sent image in chat on iPhone, iPad and Mac:** When you send an image through the unified composer on a supporting WSS or relay connection, the chat now shows it above your words as soon as the outgoing row appears, including while sending, queued, accepted, uncertain, or kept on a refused row (and omits the `[Image]` placeholder on image-only sends).
   One tap opens the shared full-screen or 900-point side viewer with zoom, Escape or Close dismissal, and focus return.
   The existing **Images in chat** setting applies here too (**One line** performs no display decode before a tap).

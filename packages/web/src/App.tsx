@@ -1,3 +1,4 @@
+import { type SessionActionResult, useSessionActions } from '@/hooks/useSessionActions';
 /**
  * Remi App - Claude Code Session Monitor
  *
@@ -54,7 +55,7 @@ import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
 import { type SubagentControlAction } from '@remi/shared';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 
 function App() {
   const [deviceConnectionId, setDeviceConnectionId] = useState<ConnectionId | null>(null);
@@ -79,8 +80,15 @@ function App() {
   const handleRelayAnswerOutcome = useRelayAnswerOutcome({ session });
 
   const { settings, unlockedIdentity } = push;
+  const sessionActionResult = useRef<(id: string, result: SessionActionResult) => void>(() => {});
   const manager = useConnectionManager({
-    onMessage: handleMessage,
+    onMessage: (id, message) => {
+      if (message.type === 'compact_result' || message.type === 'handoff_brief_result') {
+        sessionActionResult.current(id, message);
+        return;
+      }
+      handleMessage(id, message);
+    },
     onAnswerOutcome: handleRelayAnswerOutcome,
     unlockedIdentity,
     clientId: 'remi-web',
@@ -381,10 +389,22 @@ function App() {
     ],
   );
 
+  const actionRoute = activeSession && composerRouteOf(activeConnection, activeSession.id);
+  const actionScope = activeSession && activeConnection?.status === 'connected' &&
+    actionRoute?.actionScope && (actionRoute.compact || actionRoute.brief) ? {
+      sessionId: activeSession.id, connectionId: activeSession.connectionId,
+      attachment: actionRoute.actionScope, compact: !!actionRoute.compact, brief: !!actionRoute.brief,
+    } : undefined;
+  const sessionActions = useSessionActions(actionScope, (id, attachment, message) =>
+    manager.sendSessionAction(id as ConnectionId, attachment, message), activeSession?.id);
+  sessionActionResult.current = (id, result) =>
+    sessionActions.receive(id, result, manager.sessionActionScope(id as ConnectionId, result.sessionId));
+
   // Main content
   const main = activeSession ? (
     <ChatView
       session={activeSession}
+      sessionActions={sessionActions}
       messages={sessionMessages}
       questions={sessionQuestions}
       error={chatError}

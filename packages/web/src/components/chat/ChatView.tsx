@@ -1,3 +1,5 @@
+import type { SessionActionsView } from '@/hooks/useSessionActions';
+import { SessionActionSheet } from './SessionActionSheet';
 /**
  * ChatView component.
  *
@@ -68,6 +70,7 @@ export function chatReconnectAvailable(
 }
 
 interface ChatViewProps {
+  readonly sessionActions?: SessionActionsView | undefined;
   readonly session: UISession;
   readonly messages: readonly UIMessage[];
   /** Pending prompts for this session, oldest first. Multiple can be in flight
@@ -191,6 +194,7 @@ export function ChatView({
   onDetach,
   onEndSession,
   delegation,
+  sessionActions,
   showTimestamps = true,
   imageUpload,
   composerImages,
@@ -308,7 +312,12 @@ export function ChatView({
         onDetach={onDetach}
         onEndSession={onEndSession}
         delegation={delegation}
+        sessionActions={sessionActions}
       />
+      {sessionActions && <SessionActionSheet actions={sessionActions} />}
+      {sessionActions?.notice && (
+        <div role="status" className="px-4 py-2 text-sm">{sessionActions.notice}</div>
+      )}
 
       {/* Read-only banner (#662/#663): another client holds the write lock.
           Rendered above the question stack so it's the first thing noticed. */}

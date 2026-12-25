@@ -268,6 +268,8 @@ public enum RemiInboundEvent: Sendable, Equatable {
     /// waiting request settles as unavailable without closing the socket.
     case sessionChoicesUnreadable(requestID: String)
     /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
+    case sessionActionResult(SessionActionResult, socket: UUID)
+    case sessionContextUsage(sessionID: String, usage: SessionContextUsage?)
     case sessionControls(sessionID: String, controls: SessionControls?)
     /// The answer to a profile status, check, settings or guide request (#1789).
     case profileStatus(ProfileStatusReply)
@@ -966,13 +968,15 @@ public actor RemiConnection {
         let structuredPermit: StructuredChatSendPermit?
         let composer: UnifiedComposerController.Submission?
         let composerClear: UnifiedComposerController.ClearSubmission?
+        let sessionAction: (SessionActionRequest, SessionActionKind, SessionActionTarget, StructuredChatSendPermit)?
         let profileGate: ProfileSendGate?
         var invoked = false
         init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
              legacySession: String? = nil, structuredSession: String? = nil, structuredThread: String? = nil,
              structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil,
              composerClear: UnifiedComposerController.ClearSubmission? = nil,
-             profileGate: ProfileSendGate? = nil) {
+             profileGate: ProfileSendGate? = nil,
+             sessionAction: (SessionActionRequest, SessionActionKind, SessionActionTarget, StructuredChatSendPermit)? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
             self.legacySession = legacySession
@@ -982,10 +986,22 @@ public actor RemiConnection {
             self.composer = composer
             self.composerClear = composerClear
             self.profileGate = profileGate
+            self.sessionAction = sessionAction
         }
 
         /// The session that a message of the older path goes to.
         var olderMessageSession: String? { legacySession ?? (structuredThread == nil ? nil : structuredSession) }
+    }
+
+    func sendSessionAction(
+        _ request: SessionActionRequest, kind: SessionActionKind, target: SessionActionTarget,
+        permit: StructuredChatSendPermit
+    ) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: target.socket, sessionAction: (request, kind, target, permit))
+        do {
+            try await deliver(try encoder.encode(request), validateBeforeSend: nil, chatAttempt: attempt)
+            return .handedOff
+        } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
     /// Sends once, directly to the same signed local hub that admitted the editor.
@@ -1224,6 +1240,21 @@ public actor RemiConnection {
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
         guard let attempt else { return }
         guard applicationAdmitted else { throw RelayFailure.closed }
+        if let (request, kind, target, permit) = attempt.sessionAction {
+            guard !configuration.terminalOnly, boardSocketID == target.socket,
+                  let attachment = composerAttachments[request.sessionId], attachment.isAttached,
+                  attachment.id == target.attachment, attachment.binding == target.binding,
+                  HubSupport.check(attachment.ack, needs: [kind.capability]).isSupported else { throw RelayFailure.closed }
+            if configuration.relayPin != nil {
+                guard let hub = admittedHello, hub.sessionId == nil,
+                      HubSupport.check(.init(hub), needs: ["session_actions_relay"]).isSupported else {
+                    throw RelayFailure.closed
+                }
+            }
+            try validateDeviceKey()
+            guard permit.claim() else { throw RelayFailure.closed }
+            return
+        }
         if let composer = attempt.composer {
             let session = composer.request.header.sessionId
             guard boardSocketID == attempt.origin, composerPaths?.path(for: session) == .unified,
@@ -2227,6 +2258,7 @@ public actor RemiConnection {
                 publishComposerAttachment(child.sessionID, ComposerAttachment(message))
                 publishChatMediaSession(child.sessionID, message)
                 eventHandler(.sessionControls(sessionID: child.sessionID, controls: message.controls))
+                eventHandler(.sessionContextUsage(sessionID: child.sessionID, usage: message.contextUsage))
                 return
             }
             guard acceptMachineIdentity(descriptor: message.machine) else { return }
@@ -2328,6 +2360,11 @@ public actor RemiConnection {
         case "image_upload_accepted", "image_upload_chunk_ack", "image_upload_result",
             "image_upload_cancel_result", "image_upload_refused", "image_insert_result":
             try handleImageReply(type: envelope.type, data: data)
+        case "compact_result", "handoff_brief_result":
+            if applicationAdmitted, let socket = boardSocketID,
+               let result = try? SessionActionResult.decode(data) {
+                eventHandler(.sessionActionResult(result, socket: socket))
+            }
         case "question":
             eventHandler(.question(try decoder.decode(QuestionMessage.self, from: data)))
         case "question_resolved":
@@ -2538,6 +2575,7 @@ public actor RemiConnection {
             HubCapability.chatAcceptance.rawValue,
             SubagentBoard.capability,
             HubCapability.sessionControls.rawValue,
+            "session_context_usage",
         ]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
         if advertiseChatMedia { capabilities.append(HubCapability.chatMedia.rawValue) }
