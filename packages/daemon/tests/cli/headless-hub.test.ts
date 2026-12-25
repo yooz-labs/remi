@@ -210,7 +210,7 @@ test('checked-in systemd unit matches the hardened generator', async () => {
 
 test('container recipe uses only the daemon and shared code and starts an authenticated non-root hub', async () => {
   const dockerfile = await Bun.file(join(assets, 'Dockerfile')).text();
-  expect(dockerfile).toContain('FROM oven/bun:1.4.2 AS builder');
+  expect(dockerfile).toContain('FROM oven/bun:1.5.0 AS builder');
   expect(dockerfile).toContain('bun install --frozen-lockfile --ignore-scripts');
   expect(dockerfile).toContain('packages/daemon/src/entry.ts');
   expect(dockerfile).toContain('FROM debian:bookworm-slim');

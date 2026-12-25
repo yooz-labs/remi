@@ -1,5 +1,6 @@
 /** One admitted Worker control generation. Any uncertain ACK destroys its correlation domain. */
 import { relayV2 } from '@remi/shared';
+import { closeUnanswered } from './unanswered-close.ts';
 type Signer = relayV2.Signer;
 type HostCommand = relayV2.HostCommand;
 
@@ -129,7 +130,9 @@ export class WorkerControl {
       this.pending.reject(new Error('RELAY_ACK_UNCERTAIN'));
       this.pending = undefined;
     }
-    this.socket?.close(relayV2.FAILURE_CLOSE.code, relayV2.FAILURE_CLOSE.reason);
+    // The hub reconnects from this socket's close handler, and the Worker answers no Close.
+    if (this.socket)
+      closeUnanswered(this.socket, relayV2.FAILURE_CLOSE.code, relayV2.FAILURE_CLOSE.reason, 0);
   }
   stop(): void {
     this.poison();

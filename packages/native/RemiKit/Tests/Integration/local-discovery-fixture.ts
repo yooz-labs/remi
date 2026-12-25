@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Bonjour } from '../../../../daemon/node_modules/bonjour-service';
 import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+import { requirePinnedBun } from './pinned-bun.ts';
 
-if (Bun.version !== '1.3.11') throw new Error('pinned Bun required');
+requirePinnedBun();
 
 const lifecycle = createFixtureLifecycle();
 const repository = resolve(import.meta.dir, '../../../../..');

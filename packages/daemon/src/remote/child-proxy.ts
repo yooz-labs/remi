@@ -27,6 +27,7 @@ import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import type { LiveSessionEntry, SessionRegistryFile } from '../session/session-registry-file.ts';
+import { closeUnanswered } from './unanswered-close.ts';
 
 /** At most this many distinct (child, type) pairs are ever logged per proxy. */
 const MAX_LOGGED_UNKNOWN_TYPES = 32;
@@ -345,7 +346,8 @@ export class ChildProxy {
       const ready = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
           reject(new Error('CHILD_UNVERIFIED'));
-          ws.close();
+          // A stopped child answers no Close; the next request must not find this one still listed.
+          closeUnanswered(ws, 1000, '', 0);
         }, 10000);
         ws.onopen = () => {
           if (this.closed || !this.authorized() || !matches()) {
@@ -586,7 +588,8 @@ export class ChildProxy {
     for (const list of this.lists.values()) list.reject(new Error('CHILD_UNAVAILABLE'));
     this.lists.clear();
     this.issuedLists.clear();
-    for (const child of this.children.values()) child.ws.close();
+    // A stopped child answers no Close: end its connection after a second.
+    for (const child of this.children.values()) closeUnanswered(child.ws, 1000, '', 1000);
     this.children.clear();
   }
 }

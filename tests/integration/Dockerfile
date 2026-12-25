@@ -1,6 +1,6 @@
 # Stage 1: Build remi binary
 # Same Bun as the CI and release pin (#1273); a floating tag can pass it.
-FROM oven/bun:1.4.2 AS builder
+FROM oven/bun:1.5.0 AS builder
 
 WORKDIR /build
 

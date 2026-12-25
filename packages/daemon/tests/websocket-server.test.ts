@@ -53,9 +53,7 @@ describe('WebSocketServer', () => {
     test('throws when starting twice', async () => {
       await server.start();
 
-      expect(async () => {
-        await server.start();
-      }).toThrow('Server already running');
+      await expect(server.start()).rejects.toThrow('Server already running');
     });
 
     test('stop is idempotent', async () => {
