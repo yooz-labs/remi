@@ -135,12 +135,19 @@ code; the web client reports that verdict and does not read the code. Linux R7 C
 also observed a verified BYE and `clean` stream verdict followed by 4400 on Bun
 1.3.11 (run `38023193641`, #1234). The historical authority-retirement controls accepted that
 runtime-specific close only after verifying the authenticated stream ending.
-The 1.4.2 pin requires transport 1000 as well as the authenticated clean ending (#1273).
+Since the 1.4.2 pin transport 1000 is required as well as the authenticated clean ending (#1273).
+
+Since Bun 1.4.4 a WebSocket client's `close` event waits for the peer's Close frame, and the
+Worker does not answer one: the event came 20 s after the hub's own close, with 1006. The hub
+therefore treats its own close as the end of the pipe at once, and ends the connection itself 1 s
+later, so the last frames can leave. When it gives up the Worker control it ends that connection
+at once, because its reconnect starts from the close event (`unanswered-close.ts`).
+
 Each pipe close
 is logged in a fixed form with no connection id (`Relay pipe closed by the hub (1000)`,
 or `by the far side`). The loaded client-close runs were measured on macOS against the local workerd, where
-`relay-r3-transport-close.test.ts` pins the runtime's behavior (Bun 1.4.2 closes
-gracefully). The Linux authority-retirement observation above does not cover those
+`relay-r3-transport-close.test.ts` pins the runtime's behavior (a graceful
+close since Bun 1.4.2). The Linux authority-retirement observation above does not cover those
 loaded client-close runs or the deployed Worker.
 
 ## Connection heartbeats

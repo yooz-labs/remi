@@ -1,8 +1,9 @@
 /** Hostile owned wire peer plus real Bonjour publisher; never substitutes for a source hub. */
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+import { requirePinnedBun } from './pinned-bun.ts';
 
-if (Bun.version !== '1.3.11') throw new Error('pinned Bun required');
+requirePinnedBun();
 const lifecycle = createFixtureLifecycle();
 const { MdnsPublisher } = await import('../../../../daemon/src/mdns/mdns-publisher.ts');
 

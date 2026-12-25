@@ -53,6 +53,10 @@ All notable changes to Remi are documented here.
   The log names the kind of failure and the time it took.
 - **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
 - **Image check speed (for `#1993`):** Removed `BUN_JSC_useJIT: '0'` from the disposable image-decoder worker environment in `packages/daemon/src/tunnel/image-process.ts`. The setting dated from a Bun 1.3.11 macOS startup trap (`#1417`, `#1453`) that did not reproduce on Bun 1.4.2 or 1.5.0, and it forced a 4032 x 3024 JPEG to spend more than 8 s of CPU time against the 5 s decode limit. The worker environment stays private (`PATH`, `LANG`, `TMPDIR`), and limits and crash handling are unchanged.
+- **Bun 1.5.0 (#1273):** Remi is built and tested with Bun 1.5.0 instead of 1.4.2.
+  On an Apple Silicon Mac a hub at rest used about 60% less processor time (22 ms instead of 56 ms per minute), and a hub with eight sessions at rest about 28% less.
+  The program is about twice as large (143 MB instead of 65 MB on macOS arm64, 164 MB instead of 85 MB on Linux x64), and a process uses about 10 MB more memory at rest.
+  The hub now ends a relay connection itself when the Worker does not answer its close; with the new Bun it would otherwise have reconnected 20 seconds later.
 
 ## [0.9.8] - 2026-12-23
 
