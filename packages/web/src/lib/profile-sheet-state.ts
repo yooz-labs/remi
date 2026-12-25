@@ -147,15 +147,8 @@ export function canStartCreate(
   );
 }
 
-export function runProfileCreateIfAllowed<T>(
-  state: ProfileSheetState,
-  directory: string,
-  profileId: string,
-  request: () => T,
-  harness: HarnessId = state.selectedHarness,
-): { readonly allowed: false } | { readonly allowed: true; readonly result: T } {
-  if (!canStartCreate(state, directory, profileId, harness)) return { allowed: false };
-  return { allowed: true, result: request() };
+export function defaultSessionHarness(harnesses: readonly HarnessId[]): HarnessId {
+  return harnesses.includes('claude') ? 'claude' : (harnesses[0] ?? 'claude');
 }
 
 export function activeChoicesKey(state: ProfileSheetState): string | undefined {
@@ -183,21 +176,16 @@ export function profileSheetReducer(
       return createInitialProfileSheetState();
     case 'connection-admitted': {
       if (state.connectionId !== action.connectionId) return state;
-      const harness = action.harnesses.length && !action.harnesses.includes(state.selectedHarness)
-        ? (action.harnesses[0] ?? state.selectedHarness)
-        : state.selectedHarness;
-      const next = harness === state.selectedHarness ? state :
-        profileSheetReducer({ ...state, create: { status: 'idle' } }, { type: 'harness-selected', harness });
       return {
-        ...next,
+        ...state,
+        selectedHarness: action.harnesses.length && !action.harnesses.includes(state.selectedHarness)
+          ? defaultSessionHarness(action.harnesses)
+          : state.selectedHarness,
         choices: {},
         selection: {},
-        lookup: next.lookup.status === 'loading' ||
-          (next.lookup.status === 'failed' && next.lookup.message === PROFILE_CONNECTION_CLOSED)
-          ? { status: 'idle' }
-          : next.lookup,
+        lookup: { status: 'idle' },
         create: { status: 'idle' },
-        createError: state.create.status === 'pending' ? PROFILE_CONNECTION_CLOSED : next.createError,
+        createError: state.create.status === 'pending' ? PROFILE_CONNECTION_CLOSED : state.createError,
       };
     }
     case 'request-error': {
@@ -254,7 +242,6 @@ export function profileSheetReducer(
       if (state.selectedDirectory !== action.directory) return state;
       return {
         ...state,
-        selectedProfile: null,
         selection: {},
         lookup: {
           status: 'loading',
@@ -262,7 +249,6 @@ export function profileSheetReducer(
           requestId: action.requestId,
           connectionId: action.connectionId,
         },
-        createError: null,
       };
     case 'lookup-failed':
       if (state.selectedDirectory !== action.directory) return state;
@@ -283,12 +269,17 @@ export function profileSheetReducer(
       ) {
         return state;
       }
+      // After a reconnect the chosen account stays. If it is gone, the person picks again: a
+      // session never starts under another account without a choice.
+      const { selectedProfile: chosen, selectedHarness } = state;
+      const selectedProfile = chosen === null
+        ? offeredDefaultProfileId(action.response, selectedHarness)
+        : selectableProfileIds(action.response, selectedHarness).includes(chosen) ? chosen : null;
       return {
         ...state,
-        selectedProfile: offeredDefaultProfileId(action.response, state.selectedHarness),
+        selectedProfile,
         lookup: { ...state.lookup, status: 'ready', response: action.response },
         create: { status: 'idle' },
-        createError: null,
       };
     }
     case 'profile-selected':
@@ -393,7 +384,6 @@ export function profileSheetReducer(
       }
       return {
         ...state,
-        selectedProfile: null,
         choices: {},
         selection: {},
         lookup: { status: 'failed', directory, message: PROFILE_CONNECTION_CLOSED },

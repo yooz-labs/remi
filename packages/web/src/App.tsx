@@ -50,7 +50,6 @@ import {
 } from '@/lib/native-identity';
 import { enableNativeSecurePush } from '@/lib/native-push-registration';
 import { forgetNativeRelayPin } from '@/lib/native-push-trust';
-import { usageConnectionLabel } from '@/lib/profile-usage';
 import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
@@ -174,7 +173,7 @@ function App() {
     protocol,
     push,
   });
-  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub } =
+  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub, connectionError, machineLabel } =
     useProfilePanelState({ manager, profile });
   const { usageMachines, profileStatusMachines, formUsage: hubUsage } = useProfileSettingsViews({
     profile,
@@ -654,8 +653,8 @@ function App() {
         profileState={profileSheetState}
         profileStatusMachine={newSessionProfileStatus}
         modelChoicesEnabled={choicesHub !== undefined}
-        machineLabel={hubUsage?.label ??
-          (choicesHub && usageConnectionLabel(choicesHub.mode, choicesHub.url, choicesHub.connectionId))}
+        machineLabel={machineLabel}
+        connectionError={connectionError}
         profileUsage={hubUsage?.subscribed
           ? hubUsage.profiles.find((row) => row.id === profileSheetState.selectedProfile)
           : undefined}

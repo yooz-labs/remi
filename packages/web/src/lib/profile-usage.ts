@@ -79,7 +79,10 @@ export class ProfileUsageState {
       const id = entry.view.connectionId;
       const wasOpen = previousSettingsOpen || previousFormConnectionId === id;
       const isOpen = this.isOpenFor(id);
-      if (wasOpen === isOpen) continue;
+      if (wasOpen === isOpen) {
+        if (settingsOpen && !previousSettingsOpen) entry.view = { ...entry.view, outcomes: {} };
+        continue;
+      }
       this.clearTimers(entry);
       entry.refresh.clear();
       entry.listId = null;

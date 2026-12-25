@@ -8,8 +8,8 @@ import {
   type ProfileSheetAction,
 } from '@/lib/profile-sheet-state';
 import { ProfileStatusState } from '@/lib/profile-status';
-import { ProfileUsageState } from '@/lib/profile-usage';
-import { CHOICE_TIMEOUT_MS, supportsSessionChoices } from '@/lib/session-choices';
+import { ProfileUsageState, usageConnectionLabel } from '@/lib/profile-usage';
+import { CHOICE_TIMEOUT_MS, choiceText, supportsSessionChoices } from '@/lib/session-choices';
 import type { ConnectionId } from '@/types';
 import { type HarnessId, createSessionChoicesRequest, hubSupport } from '@remi/shared';
 import type { ProtocolMessage, RecentDirectory } from '@remi/shared/protocol.ts';
@@ -180,6 +180,7 @@ export function useProfilePanelState({
     | 'profileSheetState'
     | 'profileSheetRef'
     | 'choicesRequestsRef'
+    | 'usageRef'
     | 'connectionProtocolVersionsRef'
     | 'setConnectionHarnesses'
     | 'profileCapabilitiesRef'
@@ -196,6 +197,7 @@ export function useProfilePanelState({
     profileSheetState,
     profileSheetRef,
     choicesRequestsRef,
+    usageRef,
     connectionProtocolVersionsRef,
     setConnectionHarnesses,
     profileCapabilitiesRef,
@@ -262,24 +264,24 @@ export function useProfilePanelState({
     }
   }, [connections]);
 
+  const hubId = profileSheetState.connectionId;
+  const machineLabel = hubId === undefined ? 'this machine' :
+    usageRef.current?.all().find((view) => view.connectionId === hubId)?.label ??
+    usageConnectionLabel(newSessionConnection?.mode, newSessionConnection?.url, hubId);
+  const connectionError = hubId !== undefined &&
+    (newSessionConnection?.status !== 'connected' || newSessionConnection.capabilities === undefined)
+    ? `The connection to ${choiceText(machineLabel)} was lost.`
+    : undefined;
   useEffect(() => {
-    const pendingConnectionId =
-      profileSheetState.lookup.status === 'loading'
-        ? profileSheetState.lookup.connectionId
-        : profileSheetState.create.status === 'pending'
-          ? profileSheetState.create.connectionId
-          : null;
-    if (pendingConnectionId === null) return;
-    if (
-      connections.some(
-        (connection) =>
-          connection.connectionId === pendingConnectionId && connection.status === 'connected',
-      )
-    ) {
-      return;
+    if (!connectionError || hubId === undefined) return;
+    const { create, lookup } = profileSheetRef.current;
+    // Keep a ready picker visible while offline. A new hello invalidates its lookup before reuse.
+    if (create.status === 'pending') {
+      dispatchProfileSheet({ type: 'request-error', connectionId: hubId, requestId: create.requestId, message: connectionError });
+    } else if (lookup.status === 'loading') {
+      dispatchProfileSheet({ type: 'connection-lost', connectionId: hubId });
     }
-    dispatchProfileSheet({ type: 'connection-lost', connectionId: pendingConnectionId });
-  }, [connections, profileSheetState.create, profileSheetState.lookup]);
+  }, [connectionError, hubId, profileSheetState.create, profileSheetState.lookup]);
 
   const choicesHub = newSessionConnection?.status === 'connected' &&
     newSessionConnection.sessionId === null &&
@@ -296,7 +298,6 @@ export function useProfilePanelState({
   const { sendMessage } = manager;
   useEffect(() => {
     if (
-      profileSheetRef.current !== profileSheetState ||
       choicesConnectionId === undefined ||
       key === undefined ||
       choices ||
@@ -318,7 +319,7 @@ export function useProfilePanelState({
     } else {
       dispatchProfileSheet({ type: 'choices-expired', key, requestId: request.id });
     }
-  }, [profileSheetState, choicesConnectionId, key, choices, selectedProfile, selectedHarness, sendMessage, dispatchProfileSheet]);
+  }, [choicesConnectionId, key, choices, selectedProfile, selectedHarness, sendMessage, dispatchProfileSheet]);
 
   useEffect(() => {
     if (key === undefined || choices?.status !== 'loading') return;
@@ -328,5 +329,5 @@ export function useProfilePanelState({
     return () => clearTimeout(timer);
   }, [key, choices, dispatchProfileSheet]);
 
-  return { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub };
+  return { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub, connectionError, machineLabel };
 }

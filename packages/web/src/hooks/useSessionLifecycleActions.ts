@@ -19,15 +19,16 @@ import { dedupeConnectionUrls } from '@/lib/connection-id';
 import { getIdentityRevision, loadIdentity, unlockStoredIdentity } from '@/lib/identity-client';
 import { nativeHubUrlToConnect } from '@/lib/native-host';
 import {
-  PROFILE_CONNECTION_CLOSED,
   PROFILE_LOOKUP_FAILURE,
   activeChoicesKey,
   canStartCreate,
+  defaultSessionHarness,
 } from '@/lib/profile-sheet-state';
 import { legacyPushPreferences } from '@/lib/push-preferences';
 import { type PendingFollow } from '@/lib/resume-follow';
-import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { launchChoice } from '@/lib/session-choices';
+import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
+import { hubSupport } from '@remi/shared';
 import {
   createDetachSession,
   createKillSessionRequest,
@@ -645,13 +646,13 @@ export function useSessionLifecycleActions({
   // and shows a loading state so an empty list isn't confused with "still
   // loading"; a fallback timer ends the loading state if no response arrives.
   const handleOpenNewSession = useCallback(() => {
-    const conn = connections.find((c) => c.status === 'connected');
+    const conn = connections.find((c) => c.status === 'connected' && c.capabilities !== undefined);
     if (!conn) return;
     const advertised = connectionHarnesses[conn.connectionId] ?? [];
     dispatchProfileSheet({
       type: 'open',
       connectionId: conn.connectionId,
-      defaultHarness: advertised.includes('claude') ? 'claude' : (advertised[0] ?? 'claude'),
+      defaultHarness: defaultSessionHarness(advertised),
     });
     setRecentDirectories([]);
     if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
@@ -667,65 +668,29 @@ export function useSessionLifecycleActions({
     }
   }, [connections, connectionHarnesses, requestSessionHistory]);
 
-  const handleRequestSessionProfiles = useCallback(
-    (directory: string) => {
-      const state = profileSheetRef.current;
-      if (state.lookup.status !== 'idle' || state.selectedDirectory !== directory) return;
-      const conn = connections.find(
-        (c) => c.connectionId === profileSheetRef.current.connectionId && c.status === 'connected',
-      );
-      if (!conn) {
-        dispatchProfileSheet({
-          type: 'lookup-failed',
-          directory,
-          message: PROFILE_CONNECTION_CLOSED,
-        });
-        return;
-      }
-      const requestId = requestSessionProfiles(conn.connectionId, directory.trim() || undefined);
-      if (!requestId) {
-        dispatchProfileSheet({
-          type: 'lookup-failed',
-          directory,
-          message: PROFILE_LOOKUP_FAILURE,
-        });
-        return;
-      }
-      dispatchProfileSheet({
-        type: 'lookup-started',
-        directory,
-        requestId,
-        connectionId: conn.connectionId,
-      });
-    },
-    [connections, requestSessionProfiles],
-  );
-
   useEffect(() => {
-    if (profileSheetState.lookup.status === 'idle' && profileSheetState.selectedDirectory !== null) {
-      handleRequestSessionProfiles(profileSheetState.selectedDirectory);
-    }
-  }, [profileSheetState.lookup, profileSheetState.selectedDirectory, handleRequestSessionProfiles]);
+    const { lookup, selectedDirectory: directory, connectionId } = profileSheetRef.current;
+    if (lookup.status !== 'idle' || directory === null) return;
+    const conn = connections.find((c) => c.connectionId === connectionId && c.status === 'connected');
+    if (!conn || !hubSupport(conn, ['session_profiles']).supported) return;
+    const requestId = requestSessionProfiles(conn.connectionId, directory.trim() || undefined);
+    dispatchProfileSheet(requestId
+      ? { type: 'lookup-started', directory, requestId, connectionId: conn.connectionId }
+      : { type: 'lookup-failed', directory, message: PROFILE_LOOKUP_FAILURE });
+  }, [connections, profileSheetState.lookup, profileSheetState.selectedDirectory, requestSessionProfiles]);
 
   const handleStartSessionInDir = useCallback(
     (directory: string, profileId?: string) => {
       const state = profileSheetRef.current;
-      if (state !== profileSheetState || !state.open || state.create.status === 'pending') return;
+      if (!state.open || state.create.status === 'pending') return;
       if (profileId !== undefined && !canStartCreate(state, directory, profileId)) {
         dispatchProfileSheet({ type: 'create-start-rejected' });
         return;
       }
       const conn = connections.find(
-        (c) => c.connectionId === state.connectionId && c.status === 'connected',
+        (c) => c.connectionId === state.connectionId && c.status === 'connected' && c.capabilities !== undefined,
       );
-      if (!conn) {
-        dispatchProfileSheet({
-          type: 'lookup-failed',
-          directory,
-          message: PROFILE_CONNECTION_CLOSED,
-        });
-        return;
-      }
+      if (!conn) return;
       const key = activeChoicesKey(state);
       const choice = launchChoice(key === undefined ? undefined : state.choices[key], state.selection);
       const requestId = requestNewSession(conn.connectionId, directory.trim() || undefined, {
@@ -747,7 +712,7 @@ export function useSessionLifecycleActions({
         conn.connectionId,
       );
     },
-    [connections, profileSheetState, requestNewSession],
+    [connections, requestNewSession],
   );
 
   // Surface a system message in a specific session's thread.

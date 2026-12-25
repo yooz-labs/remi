@@ -32,6 +32,7 @@ interface NewSessionModalProps {
   readonly onProfileAction?: (action: ProfileSheetAction) => void;
   readonly modelChoicesEnabled?: boolean;
   readonly machineLabel?: string;
+  readonly connectionError?: string | undefined;
   readonly profileUsage?: ProfileUsageRow | undefined;
   /** Start a session in the given directory (empty string = home/cwd). */
   readonly onStartSession: (directory: string, profileId?: string) => void;
@@ -60,6 +61,7 @@ export function NewSessionModal({
   onProfileAction = NOOP_PROFILE_ACTION,
   modelChoicesEnabled = false,
   machineLabel = 'this machine',
+  connectionError,
   profileUsage,
   onStartSession,
 }: NewSessionModalProps) {
@@ -72,8 +74,10 @@ export function NewSessionModal({
   const selectedDirectory = profileState.selectedDirectory;
   const activeHarness = profileState.selectedHarness;
 
-  const choiceKey = modelChoicesEnabled ? activeChoicesKey(profileState) : undefined;
+  const choiceKey = activeChoicesKey(profileState);
   const choices = choiceKey === undefined ? undefined : profileState.choices[choiceKey];
+  const showProfiles = connectionError ? lookup.status === 'ready' : profilesEnabled;
+  const createError = connectionError ? null : profileState.createError;
   const time = Date.now();
   const usage = profileUsage?.windows.find(
     (window) => window.source === activeHarness &&
@@ -82,7 +86,7 @@ export function NewSessionModal({
   );
 
   const chooseDirectory = (directory: string) => {
-    if (creating) return;
+    if (creating || connectionError) return;
     if (!profilesEnabled) {
       onStartSession(directory);
       return;
@@ -119,6 +123,15 @@ export function NewSessionModal({
           </button>
         </div>
 
+        {connectionError && (
+          <p role="alert" className="px-5 py-2 text-sm text-[var(--color-error)]">{connectionError}</p>
+        )}
+        {connectionError && !showProfiles && selectedDirectory !== null && (
+          <p className="px-5 pb-2 text-xs text-[var(--color-text-muted)]">
+            Directory: {selectedDirectory || 'Home folder'}
+          </p>
+        )}
+        <fieldset disabled={Boolean(connectionError)} className="min-w-0">
         <p className="px-5 pb-2 text-[13px] leading-snug text-[var(--color-text-secondary)]">
           Pick a recent project or enter a path to start {harnessOptionLabel(activeHarness)} there.
         </p>
@@ -172,25 +185,24 @@ export function NewSessionModal({
         <RecentProjects
           directories={directories}
           onStartSession={chooseDirectory}
-          profilesEnabled={profilesEnabled}
           disabled={creating}
           onPathEdit={() => onProfileAction({ type: 'path-edited' })}
         />
 
-        {profileState.createError && selectedDirectory === null && (
+        {createError && (!showProfiles || selectedDirectory === null) && (
           <p role="alert" className="px-5 py-2 text-xs text-[var(--color-error)]">
-            {profileState.createError}
+            {createError}
           </p>
         )}
 
-        {profilesEnabled && selectedDirectory !== null && (
+        {showProfiles && selectedDirectory !== null && (
           <ProfilePicker
             directory={selectedDirectory}
             harness={activeHarness}
             lookup={lookup}
             selectedProfile={profileState.selectedProfile}
             creating={creating}
-            error={profileState.createError}
+            error={createError}
             profileStatusMachine={profileStatusMachine}
             onSelectProfile={(profileId) =>
               onProfileAction({ type: 'profile-selected', profileId })
@@ -200,7 +212,7 @@ export function NewSessionModal({
                 {usageWindowSummary(usage)} · Checked {usageAge(usage.observedAt, time)} ago
               </p>
             )}
-            controls={choiceKey !== undefined && (
+            controls={(modelChoicesEnabled || Boolean(connectionError && choices)) && choiceKey !== undefined && (
               <ModelPicker
                 key={choiceKey}
                 choices={choices}
@@ -213,6 +225,7 @@ export function NewSessionModal({
             onStart={(profileId) => onStartSession(selectedDirectory, profileId)}
           />
         )}
+        </fieldset>
       </div>
     </div>
   );

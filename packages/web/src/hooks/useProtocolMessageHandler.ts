@@ -14,7 +14,6 @@ import {
 import {
   clearTransientCodexNoticesOnBind,
   consumePendingCreateRequest,
-  dropPendingCreateRequestsForConnection,
   evictCodexNoticesForSessions,
   isKnownCodexSession,
   isKnownCodexSessionBound,
@@ -504,14 +503,7 @@ export function useProtocolMessageHandler({
           const nextHarnesses = Array.isArray(message.harnesses)
             ? message.harnesses.filter((h): h is HarnessId => isHarnessId(h))
             : [];
-          for (const [requestId, owner] of choicesRequestsRef.current) {
-            if (owner === connectionId) choicesRequestsRef.current.delete(requestId);
-          }
           dispatchProfileSheet({ type: 'connection-admitted', connectionId, harnesses: nextHarnesses });
-          pendingCreateRequestsRef.current = dropPendingCreateRequestsForConnection(
-            pendingCreateRequestsRef.current,
-            connectionId,
-          );
           setConnectionHarnesses((prev) => {
             const existing = prev[connectionId];
             if (

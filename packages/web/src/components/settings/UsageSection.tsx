@@ -12,7 +12,7 @@ export function usageAge(time: number, now: number): string {
 const localTime = (time: number) => new Date(time).toLocaleString();
 function usageLimitName(length: number | undefined): string | undefined {
   if (length === 300) return '5-hour';
-  if (length === 10080) return 'weekly';
+  if (length === 10080) return 'Weekly';
   return length ? `${length}-minute` : undefined;
 }
 
@@ -21,7 +21,7 @@ export function usageWindowSummary(window: ProfileUsageWindow): string {
   const name = limit ? `${limit} limit` : 'Usage window';
   if (window.usedPercent === undefined) return `${name}: Usage unknown`;
   const percent = Math.floor(window.usedPercent);
-  return limit ? `${percent}% of the ${name} used` : `${percent}% used`;
+  return limit ? `${percent}% of the ${name.toLowerCase()} used` : `${name}: ${percent}% used`;
 }
 
 function WindowRow({
