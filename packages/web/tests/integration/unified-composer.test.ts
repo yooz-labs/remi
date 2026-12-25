@@ -24,6 +24,7 @@ import {
 import { createSessionRotated, createUserInput } from '@remi/shared/protocol.ts';
 import { DAEMON_CAPABILITIES } from '../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../daemon/src/remote/hub-relay.ts';
+import { paste } from '../../../daemon/tests/composer/fixture.ts';
 import { JPEG, PNG, newDevice } from '../../../daemon/tests/helpers/composer-client.ts';
 import {
   type ComposerChild,
@@ -312,7 +313,7 @@ describe('during a turn', () => {
       // Only the person sends it.
       app.send(app.draft);
       await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
-      expect(count(await child.written(), 'wait')).toBe(1);
+      expect(await child.written()).toBe(`${paste('wait')}\r`);
     },
     TIMEOUT,
   );
@@ -349,7 +350,7 @@ test(
     await app.until(() => app.now().state.replyContextsRef.current.size > 0, 'the reply');
     await refusedAs(
       'two',
-      'There is unsent text in the terminal. Send or clear it there first. Your message was not sent.',
+      'There may be unsent text in the terminal. Clear it there, or send a short message there. Your message was not sent.',
     );
     expect(app.now().chat.sessionReplyContext?.content).toBe('quoted');
     expect(await child.written()).toBe('x');

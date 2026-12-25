@@ -525,6 +525,7 @@ import UniformTypeIdentifiers
             #expect(afterSend["inputs"] as? Int == 1)
             #expect(afterSend["emptyInputs"] as? Int == 1)
             #expect(afterSend["containsNewline"] as? Bool == true)
+            #expect(afterSend["referenceSubmitted"] as? Bool == true)
 
             // Repeat empty and nonempty Send while `.sendRequested` must both be blocked until confirmed Clear Status.
             let sentTwice = await store.sendChat(
@@ -1100,7 +1101,8 @@ import UniformTypeIdentifiers
             try FileManager.default.createDirectory(at: relaunchProfileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let ca = try OwnedRelayCA(path: fixture.certPath)
             let relaunchSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
-            defer { relaunchSession.invalidateAndCancel() }
+            // Never invalidated: after a failed step the store may still reconnect on it, and a new task in
+            // an invalidated session ends the whole test process.
             let relaunchedStore = MachineStore(
                 profiles: [],
                 identity: identity,
@@ -1264,7 +1266,8 @@ import UniformTypeIdentifiers
             try FileManager.default.createDirectory(at: relaunchProfileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let ca = try OwnedRelayCA(path: fixture.certPath)
             let relaunchSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
-            defer { relaunchSession.invalidateAndCancel() }
+            // Never invalidated: after a failed step the store may still reconnect on it, and a new task in
+            // an invalidated session ends the whole test process.
             let relaunchedStore = MachineStore(
                 profiles: [],
                 identity: identity,

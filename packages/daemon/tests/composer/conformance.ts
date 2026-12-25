@@ -194,6 +194,12 @@ export function conformance(name: HarnessName): void {
           expect(commits.length).toBeGreaterThan(1);
           expect(await it.send('next')).toEqual(refused('tui_busy'));
           await it.type('\x03');
+          if (name === 'agy') {
+            expect(await it.send('next')).toEqual(refused('tui_busy'));
+            await it.type('\r');
+            await it.took('hello');
+            await it.ended();
+          }
         } else {
           expect(sent).toEqual(refused('unavailable'));
           expect(before).toEqual([]);
@@ -203,7 +209,7 @@ export function conformance(name: HarnessName): void {
         // The device's present grant decides about a new admission, and never revives the old one.
         expect(await it.send('old', grant.admission)).toEqual(refused('unavailable'));
         const fresh = await it.send('new', grant.admitAgain());
-        const cleared = managed ? `${paste('hello')}\x03` : '';
+        const cleared = managed ? `${paste('hello')}\x03${name === 'agy' ? '\r' : ''}` : '';
         if (again) {
           expect(fresh).toMatchObject({ outcome: 'accepted' });
           expect(await written(it)).toEqual([
