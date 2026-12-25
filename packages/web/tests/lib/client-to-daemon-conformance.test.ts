@@ -1,4 +1,3 @@
-import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
 /**
  * Two-sided conformance test for the C6 daemon inbound-dispatch unification
  * (#899): the DIRECT WEBSOCKET transport.
@@ -27,6 +26,7 @@ import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
  * instead of a generic "some event fired" assertion.
  */
 
+import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';

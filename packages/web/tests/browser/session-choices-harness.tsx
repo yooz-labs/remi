@@ -42,8 +42,6 @@ function Sheet() {
       onStartSession={() => {}}
       directories={[{ directory, lastUsed: now(), sessionCount: 1, displayName: 'atlas-web' }]}
       harnesses={['claude', 'codex']}
-      selectedHarness={state.selectedHarness}
-      onSelectHarness={(harness) => dispatch({ type: 'harness-selected', harness })}
       profilesEnabled
       profileState={state}
       onProfileAction={dispatch}

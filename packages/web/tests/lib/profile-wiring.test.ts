@@ -96,7 +96,6 @@ describe('App profile wiring', () => {
     expect(APP_SOURCE).toContain('useSessionLifecycleActions(');
     expect(PROFILE_SOURCE).toContain('removeProfileConnectionState(');
     expect(PROFILE_SOURCE).toContain('profileSharingRef.current.keys()');
-    expect(PROFILE_SOURCE).toContain("profileSheetState.lookup.status === 'ready'");
   });
 
   test('a profile lookup without session_profiles emits no frame', () => {
@@ -191,7 +190,7 @@ describe('App profile wiring', () => {
   test('App wires hello_ack.harnesses and selectedHarness into NewSessionModal', () => {
     expect(caseBlock('hello_ack')).toContain('message.harnesses');
     expect(APP_SOURCE).toContain('harnesses={newSessionHarnesses}');
-    expect(APP_SOURCE).toContain('selectedHarness={profileSheetState.selectedHarness}');
+    expect(APP_SOURCE).toContain('profileState={profileSheetState}');
   });
 
   test('the App validates a profile create before calling requestNewSession', () => {
@@ -199,9 +198,9 @@ describe('App profile wiring', () => {
       LIFECYCLE_SOURCE.indexOf('const handleStartSessionInDir = useCallback('),
       LIFECYCLE_SOURCE.indexOf('// Surface a system message in a specific session', LIFECYCLE_SOURCE.indexOf('const handleStartSessionInDir = useCallback(')),
     );
-    expect(start).toContain('runProfileCreateIfAllowed(');
+    expect(start).toContain('canStartCreate(');
     expect(start).toContain("type: 'create-start-rejected'");
-    expect(start.indexOf('runProfileCreateIfAllowed(')).toBeLessThan(
+    expect(start.indexOf('canStartCreate(')).toBeLessThan(
       start.indexOf('requestNewSession('),
     );
   });

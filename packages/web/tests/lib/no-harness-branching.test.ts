@@ -17,7 +17,6 @@ const SRC = resolve(import.meta.dir, '../../src');
 const ALLOWED: Readonly<Record<string, string>> = {
   'lib/legacy-composer.ts': 'v0.9.x daemons take another frame for each harness',
   'lib/session-display.ts': 'display labels, and which sessions show start notices',
-  'components/session/NewSessionModal.tsx': 'the harness a new session starts with',
   'components/session/ProfilePicker.tsx': 'profile settings of a new session',
   'components/settings/ProfilesSection.tsx': 'profile settings and their labels',
   'components/settings/UsageSection.tsx': 'usage settings: who reported a number',

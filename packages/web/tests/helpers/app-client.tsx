@@ -16,6 +16,10 @@ type Hooks = {
   session: ReturnType<typeof import('../../src/hooks/useSessionLifecycleActions').useSessionState>;
   manager: import('../../src/hooks').UseConnectionManagerReturn;
   settings: AppSettings;
+  profile: ReturnType<typeof import('../../src/hooks/useProfilePanelState').useProfilePanelModel>;
+  profileView: ReturnType<typeof import('../../src/hooks/useProfilePanelState').useProfilePanelState>;
+  usageView: ReturnType<typeof import('../../src/hooks/useProfilePanelState').useProfileSettingsViews>;
+  lifecycle: ReturnType<typeof import('../../src/hooks/useSessionLifecycleActions').useSessionLifecycleActions>;
 };
 
 export class MemoryStorage implements Storage {
@@ -83,21 +87,22 @@ export async function startAppClient(
   autoReconnect = false,
   /** What the browser kept from an earlier visit. */
   stored: Readonly<Record<string, string>> = {},
+  strict = false,
 ) {
   const { container, restore } = installWindow(stored);
-  const { useState } = await import('react');
+  const { StrictMode, useState } = await import('react');
   const { createRoot } = await import('react-dom/client');
   const { useConnectionManager } = await import('../../src/hooks');
   const { useChatActions, useChatRefMirrors, useChatState } = await import(
     '../../src/hooks/useChatActions'
   );
   const { useStoredDraft } = await import('../../src/hooks/useStoredDraft');
-  const { useProfilePanelModel } = await import('../../src/hooks/useProfilePanelState');
+  const { useProfilePanelModel, useProfilePanelState, useProfileSettingsViews } = await import('../../src/hooks/useProfilePanelState');
   const { useProtocolMessageHandler, useProtocolRefs, useSubagentBoardState } = await import(
     '../../src/hooks/useProtocolMessageHandler'
   );
   const { usePushState, useRelayAnswerOutcome } = await import('../../src/hooks/useSecurePushEffects');
-  const { useConnectModalState, useSessionConnectionEffects, useSessionState } = await import(
+  const { useConnectModalState, useSessionConnectionEffects, useSessionLifecycleActions, useSessionState } = await import(
     '../../src/hooks/useSessionLifecycleActions'
   );
 
@@ -134,7 +139,7 @@ export async function startAppClient(
     protocol.requestSessionListRef.current = manager.requestSessionList;
     protocol.requestTranscriptLoadRef.current = manager.requestTranscriptLoad;
     protocol.connectionsRef.current = manager.connections;
-    const { getActiveConnectionId } = useSessionConnectionEffects({ manager, session, modal });
+    const { getActiveConnectionId, connectedIds } = useSessionConnectionEffects({ manager, session, modal });
     const activeSession = session.sessions.find((each) => each.id === session.activeSessionId);
     const activeConnection = manager.connections.find(
       (each) => each.connectionId === activeSession?.connectionId,
@@ -148,13 +153,27 @@ export async function startAppClient(
       protocol,
       chat: state,
     });
-    hooks = { chat, state, session, manager, settings: push.settings };
+    const profileView = useProfilePanelState({ manager, profile });
+    const usageView = useProfileSettingsViews({ manager, profile, usageConnectionId: profileView.choicesHub?.connectionId });
+    const lifecycle = useSessionLifecycleActions({
+      connectedIds,
+      getActiveConnectionId,
+      sessionMessages: chat.sessionMessages,
+      push,
+      manager,
+      modal,
+      session,
+      profile,
+      protocol,
+      chat: state,
+    });
+    hooks = { chat, state, session, manager, settings: push.settings, profile, profileView, usageView, lifecycle };
     const [boxKey, setBoxKey] = useState<string | null>(null);
     showBox = setBoxKey;
     return boxKey ? <Box draftKey={boxKey} /> : null;
   }
   const root = createRoot(container);
-  root.render(<Client />);
+  root.render(strict ? <StrictMode><Client /></StrictMode> : <Client />);
 
   const now = (): Hooks => {
     if (!hooks) throw new Error('Nothing is rendered yet');

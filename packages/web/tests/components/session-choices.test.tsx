@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { type SessionChoiceSelection, createHelloAck, createSessionChoicesResponse, generateId, now } from '@remi/shared';
 import type { DiscoverableSession } from '@remi/shared/types.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ChatHeader } from '../../src/components/chat/ChatHeader';
 import { NewSessionModal } from '../../src/components/session/NewSessionModal';
 import { sendNewSessionRequest } from '../../src/lib/profile-requests';
 import {
@@ -171,7 +172,16 @@ test('a live session row replaces or clears the attached model and effort report
     connectionId: connection, sessionId: id, relayConnection: true, profileDisplay: 'header',
     claudeSessionId: undefined, transcriptPath: undefined, message: ack,
   });
-  expect(reportedControlsLabel(attached[0]?.controls)).toBe('GPT-6 Luna · High');
+  const session = attached[0];
+  if (!session) throw Error('Missing attached session');
+  expect(renderToStaticMarkup(<ChatHeader session={session} />)).toContain('GPT-6 Luna · High');
+  expect(renderToStaticMarkup(<ChatHeader session={{ ...session, controls: undefined }} />))
+    .not.toContain('Model not reported');
+  expect(renderToStaticMarkup(<ChatHeader session={{ ...session, connectionStatus: 'disconnected' }} />))
+    .not.toContain('GPT-6 Luna');
+  const offline = renderToStaticMarkup(<ChatHeader session={{ ...session, connectionStatus: 'unreachable' }} />);
+  expect(offline).toContain('Offline');
+  expect(offline).toContain('GPT-6 Luna · High');
   const row: DiscoverableSession = {
     sessionId: id, projectPath: directory, lastActivity: now(), status: 'idle', source: 'daemon',
     canAttach: true, canResume: false, messageCount: 0,
@@ -184,9 +194,13 @@ test('a live session row replaces or clears the attached model and effort report
       connectionId: connection, activeSessionId: id, helloAckSessionId: id, profileDisplay: 'header',
     }),
   });
-  expect(reportedControlsLabel(update({ model: { id: 'sol' }, effort: 'medium' })[0]?.controls))
-    .toBe('sol · Medium');
-  expect(reportedControlsLabel(update()[0]?.controls)).toBe('Model not reported');
+  const changed = update({ model: { id: 'sol' }, effort: 'medium' })[0];
+  const cleared = update()[0];
+  if (!changed || !cleared) throw Error('Missing updated session');
+  expect(renderToStaticMarkup(<ChatHeader session={changed} />)).toContain('sol · Medium');
+  expect(cleared.controls).toBeUndefined();
+  expect(renderToStaticMarkup(<ChatHeader session={cleared} />)).not.toContain('GPT-6 Luna');
   expect(reportedControlsLabel({ model: { id: 's\u202eol\n' } })).toBe('s\\u202Eol\\u000A');
   expect(reportedControlsLabel({ model: { id: 's'.repeat(200) } })).toHaveLength(128);
+  expect(reportedControlsLabel({ model: { id: 's'.repeat(125) + '\tmore' } })).toBe('s'.repeat(125) + '…');
 });
