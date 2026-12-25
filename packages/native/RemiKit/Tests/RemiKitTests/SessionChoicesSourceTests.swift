@@ -156,21 +156,27 @@ struct SessionChoicesSourceTests {
             #expect(RemiSessionModelHeader.displayText(for: first.sessionControls(machineID: machineID, sessionID: sessionID))
                 == "gpt-6.2-sol · Low")
 
-            // 6. A fresh client opening the session after the change shows the new model at once.
+            // 6. A fresh client opening the session through the production route receives the updated
+            //    controls on the first admitted session hello_ack (not only from the broadcast row).
             let second = try await connect(secondIdentity, label: "sc-\(mode)-second")
             let secondMachineID = second.machines[0].id
-            if mode == "relay" {
-                try await wait("second relay client lists session") {
-                    second.machines[0].sessions.contains { $0.sessionId == sessionID }
-                }
-                second.ensureTranscript(machineID: secondMachineID, sessionId: sessionID)
+            try await wait("second client lists session") {
+                second.machines[0].sessions.contains { $0.sessionId == sessionID && $0.source == "daemon" }
             }
-            try await wait("second client sees updated model at once") {
-                let controls = second.sessionControls(machineID: secondMachineID, sessionID: sessionID)
-                return controls?.model.id == "gpt-6.2-sol" && controls?.effort == "low"
+            second.prepareComposer(machineID: secondMachineID, sessionID: sessionID)
+            second.ensureTranscript(machineID: secondMachineID, sessionId: sessionID)
+            try await wait("second client admits first session hello_ack") {
+                second.firstAdmittedSessionHelloControls(machineID: secondMachineID, sessionID: sessionID) != nil
             }
-            #expect(RemiSessionModelHeader.displayText(for: second.sessionControls(machineID: secondMachineID, sessionID: sessionID))
-                == "gpt-6.2-sol · Low")
+            let firstHelloControls = try #require(
+                second.firstAdmittedSessionHelloControls(machineID: secondMachineID, sessionID: sessionID)
+            )
+            #expect(firstHelloControls?.model.id == "gpt-6.2-sol")
+            #expect(firstHelloControls?.effort == "low")
+            let liveControls = second.sessionControls(machineID: secondMachineID, sessionID: sessionID)
+            #expect(liveControls?.model.id == "gpt-6.2-sol")
+            #expect(liveControls?.effort == "low")
+            #expect(RemiSessionModelHeader.displayText(for: liveControls) == "gpt-6.2-sol · Low")
         } catch {
             stores.forEach { $0.stop() }
             _ = await stop()
@@ -187,6 +193,167 @@ struct SessionChoicesSourceTests {
     @Test(.enabled(if: Self.relayRuns))
     func relayHubListChooseStartAndTerminalChange() async throws {
         try await runEndToEnd(mode: "relay")
+    }
+
+    /// Reproduces the Automatic Relay -> Direct route switch race while a choice-bearing create is
+    /// waiting inside `RemiConnection`'s relay write queue with the old relay socket still open:
+    /// revoking the route admission must prevent any write on the retired relay socket.
+    @Test(.enabled(if: Self.relayRuns))
+    func automaticSwitchToDirectBlocksQueuedRelayCreateWrite() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-swift-session-controls-race-\(UUID())")
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let clientIdentity = ClientIdentity()
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Integration/session-controls-fixture.ts")
+        let environment = ProcessInfo.processInfo.environment
+        let process = try await OwnedFixtureProcess(
+            executablePath: "/usr/bin/env",
+            arguments: ["bun", fixture.path, "relay", clientIdentity.publicKeyBase64],
+            currentDirectoryURL: directory,
+            environment: [
+                "HOME": directory.path,
+                "TMPDIR": environment["TMPDIR"] ?? directory.deletingLastPathComponent().path,
+                "PATH": environment["PATH"] ?? "/usr/bin:/bin",
+            ],
+            ownedDirectory: directory,
+            removeDirectoryOnStop: false
+        )
+
+        func stop() async -> Int32? {
+            await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(20), termTimeout: .seconds(5))
+        }
+
+        var store: MachineStore?
+        do {
+            let ready = try await process.readJSONObject(timeout: .seconds(90))
+            let port = try #require(ready["port"] as? Int)
+            let workDir = try #require(ready["directory"] as? String)
+            let relayURL = try #require(ready["relayURL"] as? String)
+            let machineKey = try #require(ready["machinePublicKey"] as? String)
+            let relayEndpoint = MachineEndpoint(
+                host: "relay-\(port)",
+                port: port,
+                relayPin: try RelayMachinePin(relayURL: relayURL, machinePublicKey: machineKey)
+            )
+            let directEndpoint = MachineEndpoint(host: "127.0.0.1", port: port)
+
+            let s = MachineStore(
+                endpoints: [relayEndpoint],
+                identity: clientIdentity,
+                clientVersion: "owned-session-controls-race",
+                clientId: "sc-race"
+            )
+            store = s
+            s.machines[0].connectionPreference = .automatic
+            s.start()
+
+            let machineID = s.machines[0].id
+            try await wait("relay session_controls admitted") {
+                s.sessionControlsSupport(machineID: machineID).route?.endpoint == relayEndpoint
+            }
+            let relayRoute = try #require(s.sessionControlsSupport(machineID: machineID).route)
+            let relayConnection = try #require(s.connections[relayEndpoint])
+
+            // Pause the create_session_request write right inside deliver's relay send queue.
+            final class WriteGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var enteredCont: CheckedContinuation<Void, Never>?
+                private var releaseCont: CheckedContinuation<Void, Never>?
+                private var hasEntered = false
+                private var isReleased = false
+
+                func pause() async {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        lock.lock()
+                        hasEntered = true
+                        let waiter = enteredCont
+                        enteredCont = nil
+                        if isReleased {
+                            lock.unlock()
+                            waiter?.resume()
+                            cont.resume()
+                        } else {
+                            releaseCont = cont
+                            lock.unlock()
+                            waiter?.resume()
+                        }
+                    }
+                }
+
+                func waitUntilEntered() async {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        lock.lock()
+                        if hasEntered {
+                            lock.unlock()
+                            cont.resume()
+                        } else {
+                            enteredCont = cont
+                            lock.unlock()
+                        }
+                    }
+                }
+
+                func release() {
+                    lock.lock()
+                    isReleased = true
+                    let cont = releaseCont
+                    releaseCont = nil
+                    lock.unlock()
+                    cont?.resume()
+                }
+            }
+
+            let gate = WriteGate()
+            await relayConnection.ownedSetBeforeRelayWrite { data in
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   obj["type"] as? String == "create_session_request" {
+                    await gate.pause()
+                }
+            }
+
+            var createOutcome: AccountProfileCreateOutcome?
+            let submission = NewSessionDraft.Submission(
+                endpoint: relayEndpoint,
+                directory: workDir,
+                harness: "codex",
+                arguments: [],
+                workspace: nil,
+                model: "gpt-6-luna",
+                effort: "high"
+            )
+            let requestID = s.createSessionInProfile(submission, profileID: "work", route: relayRoute) { outcome in
+                createOutcome = outcome
+            }
+            #expect(requestID != nil)
+
+            // Wait until the relay write is paused inside deliver, then switch Automatic to Direct
+            // while the old relay socket is still open (revoking the relay admission synchronously).
+            await gate.waitUntilEntered()
+            s.machines[0].addRoute(directEndpoint)
+            s.routeDidConnect(directEndpoint, machineIndex: 0)
+            #expect(!relayRoute.admissionToken.isActive)
+
+            // Unpause the relay write; validateChatOrigin must reject before seal/socket.send.
+            gate.release()
+            try await wait("queued relay create settles without sending") { createOutcome != nil }
+            #expect(createOutcome == .routeChanged)
+            #expect(!s.profileCreateIsUncertain(machineID: machineID))
+        } catch {
+            store?.stop()
+            _ = await stop()
+            throw error
+        }
+        store?.stop()
+        #expect(await stop() == 0)
     }
 
     private func wait(_ label: String, seconds: Int = 35, _ condition: () -> Bool) async throws {

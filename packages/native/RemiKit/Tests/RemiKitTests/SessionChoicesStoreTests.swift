@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import RemiKit
 
@@ -394,7 +395,7 @@ struct SessionChoicesStoreTests {
         draft.selectModelChoice(.init(model: "fixture-model", effort: "xhigh"))
         #expect(draft.canCreate)
 
-        // Connection drops: form says so, keeps everything entered, Start is off.
+        // Connection drops: form says so, keeps everything entered, retains model/effort, Start is off.
         store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
         draft.profileRouteChanged()
         #expect(draft.isConnectionLost)
@@ -404,23 +405,105 @@ struct SessionChoicesStoreTests {
         #expect(draft.branch == "feature/empty-list")
         #expect(draft.base == "develop")
         #expect(draft.harness == "codex")
-        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.isReconcilingRetainedChoice)
+        #expect(draft.modelRowValue == "Fixture model · Xhigh")
         #expect(!draft.createInProfile())
 
-        // Reconnect with "lab" still offered: asks again and keeps "lab" (does NOT silently switch to "work").
+        // Reconnect with "lab" still offered: asks again and keeps "lab", keeping Start disabled
+        // until the fresh catalog confirms BOTH model and effort.
         let gen2 = try admit(store)
         draft.profileRouteChanged()
         let reconnectLookup1 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
         #expect(reconnectLookup1 != lookupID)
         try answerProfiles(store, requestID: reconnectLookup1, generation: gen2)
         #expect(draft.selectedProfileID == "lab")
-        #expect(draft.canCreate)
+        #expect(!draft.canCreate, "Start must stay off while retained model/effort is verified")
         let reconnectChoice = try #require(log.ofType("session_choices_request").last)
+        let reconnectChoiceID = try #require(reconnectChoice["id"] as? String)
         #expect(reconnectChoice["profileId"] as? String == "lab")
-        #expect(reconnectChoice["id"] as? String != choiceID)
+        #expect(reconnectChoiceID != choiceID)
+
+        // Fresh catalog confirms BOTH model and effort -> restored, Start enabled.
+        store.receive(
+            .sessionChoices(try choicesReply(requestID: reconnectChoiceID, profileID: "lab", harness: "codex")),
+            from: Self.studio,
+            generation: gen2
+        )
+        #expect(!draft.isReconcilingRetainedChoice)
+        #expect(draft.choiceSelection == .init(model: "fixture-model", effort: "xhigh"))
+        #expect(draft.choiceResetMessage == nil)
+        #expect(draft.canCreate)
+
+        // Drop again, reconnect with model still present but chosen effort ("xhigh") disappeared:
+        // resets to Default, shows reset notice, and keeps Start off until confirmed or re-chosen.
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen2)
+        draft.profileRouteChanged()
+        let gen2b = try admit(store)
+        draft.profileRouteChanged()
+        let reconnectLookupEffort = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: reconnectLookupEffort, generation: gen2b)
+        #expect(!draft.canCreate)
+        let reconnectChoiceEffortID = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(
+                requestID: reconnectChoiceEffortID,
+                profileID: "lab",
+                harness: "codex",
+                models: [[
+                    "id": "fixture-model",
+                    "label": "Fixture model",
+                    "efforts": ["low"],
+                    "defaultEffort": "low",
+                    "isDefault": true,
+                ]]
+            )),
+            from: Self.studio,
+            generation: gen2b
+        )
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.choiceResetNeedsConfirmation)
+        #expect(draft.choiceResetMessage == SessionChoicesCopy.effortReset)
+        #expect(!draft.canCreate)
+        draft.acknowledgeChoiceReset()
+        #expect(draft.canCreate)
+
+        // Choose a model, drop again, and reconnect WITHOUT that model: resets and blocks Start until acknowledged.
+        draft.selectModelChoice(.init(model: "fixture-model", effort: "low"))
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen2b)
+        draft.profileRouteChanged()
+        let gen2c = try admit(store)
+        draft.profileRouteChanged()
+        let reconnectLookupMissingModel = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: reconnectLookupMissingModel, generation: gen2c)
+        #expect(!draft.canCreate)
+        let reconnectChoiceMissingID = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(
+                requestID: reconnectChoiceMissingID,
+                profileID: "lab",
+                harness: "codex",
+                models: [[
+                    "id": "other-model",
+                    "label": "Other model",
+                    "efforts": ["low"],
+                    "defaultEffort": "low",
+                    "isDefault": true,
+                ]]
+            )),
+            from: Self.studio,
+            generation: gen2c
+        )
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.choiceResetNeedsConfirmation)
+        #expect(draft.choiceResetMessage == SessionChoicesCopy.choiceRefusal)
+        #expect(!draft.canCreate)
+        draft.selectModelChoice(.init(model: "other-model", effort: "low"))
+        #expect(!draft.choiceResetNeedsConfirmation)
+        #expect(draft.choiceResetMessage == nil)
+        #expect(draft.canCreate)
 
         // Connection drops again, then comes back WITHOUT "lab": person must pick again (never silent switch!).
-        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen2)
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen2c)
         draft.profileRouteChanged()
         let gen3 = try admit(store)
         draft.profileRouteChanged()
@@ -556,6 +639,18 @@ struct SessionChoicesStoreTests {
         let lookupID = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
         try answerProfiles(store, requestID: lookupID, generation: generation)
         #expect(draft.createInProfile())
+        #expect(!draft.createInProfile())
+        #expect(log.ofType("create_session_request").count == 1)
+
+        // Fast success before sheet dismissal must still block a queued second Start tap/Return.
+        let firstCreateID = try #require(log.ofType("create_session_request").last?["id"] as? String)
+        store.receive(
+            .createSessionResponse(try createReply(requestID: firstCreateID, success: true)),
+            from: Self.studio,
+            generation: generation
+        )
+        #expect(draft.profileCreated)
+        #expect(!draft.canCreate)
         #expect(!draft.createInProfile())
         #expect(log.ofType("create_session_request").count == 1)
 
@@ -696,5 +791,389 @@ struct SessionChoicesStoreTests {
         #expect(!codexBrief.isAtWarningThreshold)
         #expect(ProfileUsageBrief(row: row, harness: "claude", now: now) == nil, "Expired window is omitted")
         #expect(ProfileUsageBrief(row: row, harness: "agy", now: now) == nil)
+    }
+
+    @Test func legacyTypedModelClearsWhenEffectiveProfileChanges() throws {
+        let (store, log) = makeStore()
+        defer { store.stop() }
+        let generation = try admit(store)
+        let draft = NewSessionDraft(
+            machines: store.machines,
+            recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/work-repo",
+            store: store
+        )
+        draft.harness = "agy"
+        let lookup1 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(
+            store,
+            requestID: lookup1,
+            generation: generation,
+            profiles: [
+                ["id": "default", "label": "Default sign-in", "harnesses": ["claude", "codex", "agy"]],
+                ["id": "work", "label": "Work", "harnesses": ["claude", "codex", "agy"]],
+                ["id": "lab", "label": "Lab", "harnesses": ["claude", "codex", "agy"]],
+            ],
+            defaultProfile: ["id": "work", "source": "folder"]
+        )
+        let choice1 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(
+                fixture: "session_choices_response_not_offered",
+                requestID: choice1,
+                profileID: "work",
+                harness: "agy"
+            )),
+            from: Self.studio,
+            generation: generation
+        )
+        #expect(draft.showsLegacyModelField)
+        draft.model = "gemini-2.5-pro"
+
+        // Explicit profile switch clears the typed legacy model string.
+        draft.selectProfile("lab")
+        #expect(draft.model.isEmpty)
+
+        // Changing folders to a directory mapped to a different profile also clears typed legacy model.
+        let choice2 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(
+                fixture: "session_choices_response_not_offered",
+                requestID: choice2,
+                profileID: "lab",
+                harness: "agy"
+            )),
+            from: Self.studio,
+            generation: generation
+        )
+        draft.model = "gemini-2.5-flash"
+        draft.repository = "/src/default-repo"
+        draft.commitDestination()
+        let lookup2 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(
+            store,
+            requestID: lookup2,
+            generation: generation,
+            profiles: [
+                ["id": "default", "label": "Default sign-in", "harnesses": ["claude", "codex", "agy"]],
+                ["id": "work", "label": "Work", "harnesses": ["claude", "codex", "agy"]],
+                ["id": "lab", "label": "Lab", "harnesses": ["claude", "codex", "agy"]],
+            ],
+            defaultProfile: ["id": "work", "source": "folder"]
+        )
+        #expect(draft.selectedProfileID == "work")
+        #expect(draft.model.isEmpty)
+    }
+
+    @Test func folderChangeKeepsRouteChoicesCacheAndResetsSelectionOnlyIfProfileChanges() throws {
+        let (store, log) = makeStore()
+        defer { store.stop() }
+        let generation = try admit(store)
+        let draft = NewSessionDraft(
+            machines: store.machines,
+            recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/repo-a",
+            store: store
+        )
+        draft.harness = "codex"
+        let lookup1 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup1, generation: generation, defaultProfile: ["id": "work", "source": "folder"])
+        let choice1 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(requestID: choice1, profileID: "work", harness: "codex")),
+            from: Self.studio,
+            generation: generation
+        )
+        draft.selectModelChoice(.init(model: "fixture-model", effort: "xhigh"))
+        #expect(log.ofType("session_choices_request").count == 1)
+
+        // Change folder to another path resolving to the SAME profile on the SAME route:
+        // catalog cache is reused (still 1 request) and active selection stays valid.
+        draft.repository = "/src/repo-b"
+        draft.commitDestination()
+        let lookup2 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup2, generation: generation, defaultProfile: ["id": "work", "source": "folder"])
+        #expect(log.ofType("session_choices_request").count == 1)
+        #expect(draft.choiceSelection == .init(model: "fixture-model", effort: "xhigh"))
+
+        // Change folder to a path resolving to a DIFFERENT profile: active selection resets.
+        draft.repository = "/src/repo-c"
+        draft.commitDestination()
+        let lookup3 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup3, generation: generation, defaultProfile: ["id": "lab", "source": "folder"])
+        #expect(draft.selectedProfileID == "lab")
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(log.ofType("session_choices_request").count == 2)
+    }
+
+    @Test func malformedChoicesFixtureThroughRealRemiConnectionSettlesUnavailableAndKeepsSocketAlive() async throws {
+        let helloData = try FixtureConformanceTests.edited("hello_ack_profile", [
+            "profile": nil,
+            "sessionId": nil,
+            "capabilities": ["workspaces", "session_profiles", "session_controls"],
+            "harnesses": ["claude", "codex"],
+        ])
+        let peer = try OwnedChoicesPeer(hello: helloData)
+        peer.start()
+        defer { peer.stop() }
+        let port = try await peer.waitForPort()
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: Int(port))
+        let store = MachineStore(
+            endpoints: [endpoint],
+            identity: ClientIdentity(),
+            clientVersion: "owned",
+            clientId: "malformed-choices-test"
+        )
+        store.start()
+        defer { store.stop() }
+
+        try await eventually(.seconds(10)) { store.sessionControlsSupport(machineID: endpoint.id).route != nil }
+        let generationBefore = try #require(store.connectionGenerations[endpoint])
+
+        // First choices response is a malformed shared fixture (unknown status + models);
+        // second choices response on the same socket is valid.
+        peer.enqueueChoicesReply { requestID, profileID, harness in
+            try FixtureConformanceTests.edited("session_choices_response", [
+                "requestId": requestID,
+                "profileId": profileID,
+                "harness": harness,
+                "status": "future_status",
+            ])
+        }
+        peer.enqueueChoicesReply { requestID, profileID, harness in
+            try FixtureConformanceTests.edited("session_choices_response", [
+                "requestId": requestID,
+                "profileId": profileID,
+                "harness": harness,
+            ])
+        }
+
+        let draft = NewSessionDraft(
+            machines: store.machines,
+            recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi",
+            store: store
+        )
+        draft.harness = "codex"
+        try await eventually(.seconds(10)) { draft.currentChoices == .unavailable }
+        #expect(store.machines[0].status == .connected)
+        #expect(store.connectionGenerations[endpoint] == generationBefore)
+
+        // Switching to another profile uses the exact same live socket and decodes the valid fixture.
+        draft.selectProfile("lab")
+        try await eventually(.seconds(10)) {
+            if case .listed(let models) = draft.currentChoices, models.first?.id == "fixture-model" { return true }
+            return false
+        }
+        #expect(store.connectionGenerations[endpoint] == generationBefore)
+    }
+
+    @Test func revocableRouteAdmissionAndSessionControlsEnforcedAtFinalConnectionWrite() async throws {
+        // 1. Socket without session_controls refuses choice-bearing create at final write boundary.
+        let noControlsHello = try FixtureConformanceTests.edited("hello_ack_profile", [
+            "profile": nil,
+            "sessionId": nil,
+            "capabilities": ["workspaces", "session_profiles"],
+            "harnesses": ["claude", "codex"],
+        ])
+        let legacyPeer = try OwnedChoicesPeer(hello: noControlsHello)
+        legacyPeer.start()
+        defer { legacyPeer.stop() }
+        let legacyPort = try await legacyPeer.waitForPort()
+        let legacyEndpoint = MachineEndpoint(host: "127.0.0.1", port: Int(legacyPort))
+        let legacyStore = MachineStore(
+            endpoints: [legacyEndpoint],
+            identity: ClientIdentity(),
+            clientVersion: "owned",
+            clientId: "controls-gate-test"
+        )
+        legacyStore.start()
+        defer { legacyStore.stop() }
+        try await eventually(.seconds(10)) { legacyStore.accountProfileSupport(machineID: legacyEndpoint.id).route != nil }
+        let legacyConnection = try #require(legacyStore.connections[legacyEndpoint])
+        let legacyOrigin = try #require(await legacyConnection.chatOrigin())
+        let activeToken = try #require(legacyStore.profileAdmissions[legacyEndpoint]?.token)
+        let choiceCreate = CreateSessionRequestMessage(
+            id: UUID().uuidString.lowercased(),
+            timestamp: Date().ISO8601Format(),
+            directory: "/src/remi",
+            harness: "codex",
+            profile: "work",
+            model: "gpt-6-luna",
+            effort: "high"
+        )
+        let controlsRequiredGate = RemiConnection.ProfileSendGate(
+            admissionToken: activeToken,
+            requiresSessionControls: true
+        )
+        #expect(await legacyConnection.sendOnce(choiceCreate, origin: legacyOrigin, profileGate: controlsRequiredGate) == .notInvoked)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(legacyPeer.receivedCreateCount() == 0)
+
+        // 2. Revoked admission token refuses write on an open, otherwise-valid session_controls socket
+        //    (e.g., when Automatic switches routes while the old socket is still open).
+        let controlsHello = try FixtureConformanceTests.edited("hello_ack_profile", [
+            "profile": nil,
+            "sessionId": nil,
+            "capabilities": ["workspaces", "session_profiles", "session_controls"],
+            "harnesses": ["claude", "codex"],
+        ])
+        let peer = try OwnedChoicesPeer(hello: controlsHello)
+        peer.start()
+        defer { peer.stop() }
+        let port = try await peer.waitForPort()
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: Int(port))
+        let store = MachineStore(
+            endpoints: [endpoint],
+            identity: ClientIdentity(),
+            clientVersion: "owned",
+            clientId: "revoked-admission-test"
+        )
+        store.start()
+        defer { store.stop() }
+        try await eventually(.seconds(10)) { store.sessionControlsSupport(machineID: endpoint.id).route != nil }
+        let connection = try #require(store.connections[endpoint])
+        let origin = try #require(await connection.chatOrigin())
+        let token = try #require(store.profileAdmissions[endpoint]?.token)
+        let gate = RemiConnection.ProfileSendGate(admissionToken: token, requiresSessionControls: true)
+
+        // Revoke the admission (as routeDidConnect / disconnect / re-admission does) while the socket stays open.
+        store.profileAdmissions[endpoint] = nil
+        #expect(!token.isActive)
+        #expect(await connection.sendOnce(choiceCreate, origin: origin, profileGate: gate) == .notInvoked)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(peer.receivedCreateCount() == 0)
+    }
+
+    private func eventually(_ limit: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: limit)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try #require(condition(), "Condition did not settle within \(limit)")
+    }
+}
+
+/// Owned loopback WebSocket peer for `RemiConnection` session-controls tests.
+private final class OwnedChoicesPeer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "owned-choices-peer")
+    private let listener: NWListener
+    private let hello: Data
+    private let lock = NSLock()
+    private var port: UInt16?
+    private var connections: [NWConnection] = []
+    private var choicesQueue: [(String, String, String) throws -> Data] = []
+    private var createCount = 0
+
+    init(hello: Data) throws {
+        self.hello = hello
+        let websocket = NWProtocolWebSocket.Options()
+        websocket.setClientRequestHandler(queue) { _, _ in NWProtocolWebSocket.Response(status: .accept, subprotocol: nil) }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        parameters.defaultProtocolStack.applicationProtocols.insert(websocket, at: 0)
+        listener = try NWListener(using: parameters)
+    }
+
+    func enqueueChoicesReply(_ builder: @escaping (String, String, String) throws -> Data) {
+        lock.lock()
+        choicesQueue.append(builder)
+        lock.unlock()
+    }
+
+    func receivedCreateCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return createCount
+    }
+
+    func start() {
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self, case .ready = state else { return }
+            self.lock.lock(); self.port = self.listener.port?.rawValue; self.lock.unlock()
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            self.lock.lock(); self.connections.append(connection); self.lock.unlock()
+            connection.start(queue: self.queue)
+            self.receive(on: connection)
+        }
+        listener.start(queue: queue)
+    }
+
+    private func currentPort() -> UInt16? {
+        lock.lock()
+        defer { lock.unlock() }
+        return port
+    }
+
+    func waitForPort() async throws -> UInt16 {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while ContinuousClock.now < deadline {
+            if let p = currentPort() { return p }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw CancellationError()
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.lock(); let open = connections; connections = []; lock.unlock()
+        for connection in open { connection.cancel() }
+    }
+
+    private func receive(on connection: NWConnection) {
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, let connection, error == nil, let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = obj["type"] as? String else { return }
+            let requestID = obj["id"] as? String ?? ""
+            switch type {
+            case "hello":
+                self.send(self.hello, on: connection)
+            case "session_list_request":
+                self.reply(["type": "session_list_response", "requestId": requestID, "sessions": []], on: connection)
+            case "session_profiles_request":
+                if let golden = try? FixtureConformanceTests.edited("session_profiles_response", [
+                    "requestId": requestID,
+                    "profiles": [
+                        ["id": "work", "label": "Work", "harnesses": ["claude", "codex"]],
+                        ["id": "lab", "label": "Lab", "harnesses": ["claude", "codex"]],
+                    ],
+                    "default": ["id": "work", "source": "folder"],
+                ]) {
+                    self.send(golden, on: connection)
+                }
+            case "session_choices_request":
+                let profileID = obj["profileId"] as? String ?? "work"
+                let harness = obj["harness"] as? String ?? "codex"
+                self.lock.lock()
+                let builder = self.choicesQueue.isEmpty ? nil : self.choicesQueue.removeFirst()
+                self.lock.unlock()
+                if let builder, let payload = try? builder(requestID, profileID, harness) {
+                    self.send(payload, on: connection)
+                }
+            case "create_session_request":
+                self.lock.lock(); self.createCount += 1; self.lock.unlock()
+            default:
+                break
+            }
+            self.receive(on: connection)
+        }
+    }
+
+    private func reply(_ fields: [String: Any], on connection: NWConnection) {
+        var frame = fields
+        frame["id"] = UUID().uuidString.lowercased()
+        frame["timestamp"] = "2026-12-25T00:00:00.000Z"
+        if let data = try? JSONSerialization.data(withJSONObject: frame) { send(data, on: connection) }
+    }
+
+    private func send(_ data: Data, on connection: NWConnection) {
+        let context = NWConnection.ContentContext(
+            identifier: "owned-choices-text",
+            metadata: [NWProtocolWebSocket.Metadata(opcode: .text)]
+        )
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
     }
 }

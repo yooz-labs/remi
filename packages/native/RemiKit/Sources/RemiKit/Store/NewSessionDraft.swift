@@ -46,8 +46,10 @@ public final class NewSessionDraft {
             controlsFlowMachineID = nil
             profileUsageRequestedRoute = nil
             hasSubmittedLegacyCreate = false
+            lastEffectiveProfileID = nil
+            model = ""
             lastObservedRoute = liveAdmittedRoute
-            resetProfile(clearRetained: true)
+            resetProfile(clearRetained: true, clearChoicesCache: true, resetChoiceSelection: true)
             commitDestination()
             requestProfileUsageIfNeeded()
         }
@@ -55,9 +57,10 @@ public final class NewSessionDraft {
 
     public var repository = "" {
         didSet {
-            // Any edit invalidates the choice at once; a lookup waits for a committed destination.
+            // Any edit invalidates the profile lookup at once; a lookup waits for a committed
+            // destination. Keep the per-route choices cache across folder edits on the same route.
             guard oldValue != repository, trimmedRepository != committedDirectory else { return }
-            resetProfile(clearRetained: true)
+            resetProfile(clearRetained: true, clearChoicesCache: false, resetChoiceSelection: false)
         }
     }
     /// What a machine offers that does not say: Claude alone, as before `hello_ack.harnesses`.
@@ -67,11 +70,22 @@ public final class NewSessionDraft {
         didSet {
             guard oldValue != harness else { return }
             choiceSelection = .defaultChoice
+            retainedChoice = nil
+            choiceResetNeedsConfirmation = false
+            choiceResetMessage = nil
             reconcileProfileSelection()
             requestSessionChoicesIfNeeded()
         }
     }
-    public var model = ""
+    public var model = "" {
+        didSet {
+            guard oldValue != model else { return }
+            if choiceResetNeedsConfirmation {
+                choiceResetNeedsConfirmation = false
+                choiceResetMessage = nil
+            }
+        }
+    }
 
     /// Model and effort choices keyed by `(route, harness, profileID)`: one request per pair while
     /// the form is open (ADR 0056).
@@ -112,6 +126,30 @@ public final class NewSessionDraft {
     var retainedProfileID: String?
     /// Display label of the profile chosen before disconnect, kept visible while offline.
     public internal(set) var retainedProfileLabel: String?
+    /// Keeps the person's chosen model and effort scoped to `(machine, agent, profile)` across
+    /// a connection drop so reconnect restores it only after the fresh catalog confirms both.
+    struct RetainedChoiceSelection: Equatable {
+        let machineID: String
+        let agent: String
+        let profileID: String
+        let selection: SessionChoiceSelection
+        let displayValue: String
+
+        func matches(machineID: String, agent: String, profileID: String?) -> Bool {
+            self.machineID == machineID
+                && self.agent == agent
+                && self.profileID == profileID
+        }
+    }
+    var retainedChoice: RetainedChoiceSelection?
+    /// True after reconnect when a retained model or effort disappeared, blocking Start until the
+    /// person sees the reset and confirms or chooses again.
+    public internal(set) var choiceResetNeedsConfirmation = false
+    /// Notice shown when a retained model or effort disappeared on reconnect.
+    public internal(set) var choiceResetMessage: String?
+    /// Tracks the last resolved/selected profile so changing to a different effective profile
+    /// (including via a folder lookup) resets the legacy typed `model` and choice selection.
+    var lastEffectiveProfileID: String?
     /// The machine this sheet saw `session_controls` on, so a temporary disconnect keeps the
     /// calm Model row instead of flipping to the legacy text field.
     var controlsFlowMachineID: String?
@@ -412,6 +450,8 @@ extension NewSessionDraft {
             if profileCreateUncertain { return AccountProfileCopy.uncertainCreate }
             if selectedProfile == nil { return AccountProfileCopy.chooseRequired }
             if let issue = profileSignInIssue, issue.blocksCreate { return issue.reasonText }
+            if isReconcilingRetainedChoice { return SessionChoicesCopy.asking }
+            if choiceResetNeedsConfirmation { return choiceResetMessage ?? SessionChoicesCopy.choiceRefusal }
             return nil
         }
     }
@@ -446,7 +486,9 @@ extension NewSessionDraft {
     /// The route itself is checked again by the store when sending: a changed admission gives
     /// `routeChanged` and a fresh lookup, never a send.
     var canCreateInProfile: Bool {
-        guard !isCreatingInProfile, !profileCreateUncertain, case .ready(let ticket, let response) = profileLookup,
+        guard !profileCreated, !isCreatingInProfile, !profileCreateUncertain,
+              !isReconcilingRetainedChoice, !choiceResetNeedsConfirmation,
+              case .ready(let ticket, let response) = profileLookup,
               response.refusal == nil, selectedProfile != nil,
               profileSignInIssue?.blocksCreate != true,
               ticket.directory == trimmedRepository,
@@ -485,8 +527,15 @@ extension NewSessionDraft {
             requestSessionChoicesIfNeeded()
             return
         }
+        let currentRoute = profileSupport.route
+        let sameRouteCache = currentRoute != nil && !choicesByKey.isEmpty
+            && choicesByKey.keys.allSatisfy { $0.route == currentRoute }
         let retained = preserveRetained ? (selectedProfileID ?? retainedProfileID) : nil
-        resetProfile(clearRetained: !preserveRetained)
+        resetProfile(
+            clearRetained: !preserveRetained,
+            clearChoicesCache: !sameRouteCache,
+            resetChoiceSelection: !sameRouteCache && !preserveRetained
+        )
         if preserveRetained { retainedProfileID = retained }
         committedDirectory = directory
         guard !directory.isEmpty, let store, profileSupport.route != nil else { return }
@@ -537,14 +586,47 @@ extension NewSessionDraft {
             let priorProfile = selectedProfileID ?? retainedProfileID
             let priorLabel = selectedProfile?.label ?? retainedProfileLabel
             let priorDirectory = committedDirectory ?? ticket.directory ?? trimmedRepository
+            let priorChoice: RetainedChoiceSelection?
+            if choiceSelection != .defaultChoice, let priorProfile {
+                let priorKey = SessionChoicesKey(route: ticket.route, harness: harness, profileID: priorProfile)
+                let priorModels: [SessionModelChoice]
+                if case .listed(let models)? = choicesByKey[priorKey] {
+                    priorModels = models
+                } else {
+                    priorModels = listedModels
+                }
+                priorChoice = RetainedChoiceSelection(
+                    machineID: machineID,
+                    agent: harness,
+                    profileID: priorProfile,
+                    selection: choiceSelection,
+                    displayValue: Self.formattedRowValue(for: choiceSelection, in: priorModels)
+                )
+            } else if let existing = retainedChoice,
+                      existing.matches(machineID: machineID, agent: harness, profileID: priorProfile) {
+                priorChoice = existing
+            } else {
+                priorChoice = nil
+            }
             let downgradedToLegacy: Bool
             if case .incapable = profileSupport { downgradedToLegacy = true } else { downgradedToLegacy = false }
-            if case .incapable = sessionControlsSupport { controlsFlowMachineID = nil }
-            resetProfile(clearRetained: downgradedToLegacy)
+            let lostControlsCapability: Bool
+            if case .incapable = sessionControlsSupport {
+                controlsFlowMachineID = nil
+                lostControlsCapability = true
+            } else {
+                lostControlsCapability = false
+            }
+            resetProfile(clearRetained: downgradedToLegacy, clearChoicesCache: true, resetChoiceSelection: true)
             if !downgradedToLegacy {
                 retainedProfileID = priorProfile
                 retainedProfileLabel = priorLabel
                 committedDirectory = priorDirectory.isEmpty ? nil : priorDirectory
+                retainedChoice = lostControlsCapability ? nil : priorChoice
+                if lostControlsCapability {
+                    choiceResetNeedsConfirmation = false
+                    choiceResetMessage = nil
+                }
             }
             if current != nil {
                 commitDestination(preserveRetained: !downgradedToLegacy && priorProfile != nil)
@@ -568,7 +650,14 @@ extension NewSessionDraft {
         selectedProfileID = id
         retainedProfileID = nil
         profileChosenByPerson = response.offeredDefault(for: harness)?.id != id
-        if changed { choiceSelection = .defaultChoice }
+        if changed {
+            choiceSelection = .defaultChoice
+            model = ""
+            retainedChoice = nil
+            choiceResetNeedsConfirmation = false
+            choiceResetMessage = nil
+        }
+        lastEffectiveProfileID = id
         profileCreateMessage = nil
         profileSignInCheckNote = nil
         refreshProfileSignInGuideIfNeeded()
@@ -677,7 +766,7 @@ extension NewSessionDraft {
     /// `profileCreated`; a refusal keeps the whole draft and shows the machine's text.
     @discardableResult
     public func createInProfile() -> Bool {
-        guard let store, canCreate, case .ready(let ticket, _) = profileLookup,
+        guard !profileCreated, let store, canCreate, case .ready(let ticket, _) = profileLookup,
               let profile = selectedProfile, let submission else { return false }
         profileCreateMessage = nil
         let gate = AccountProfileReplyGate<AccountProfileCreateOutcome>()
@@ -719,6 +808,18 @@ extension NewSessionDraft {
                 selectedProfileID = response.offeredDefault(for: harness)?.id
                 profileChosenByPerson = false
             }
+            let effectiveProfileChanged = lastEffectiveProfileID != nil && lastEffectiveProfileID != selectedProfileID
+            if effectiveProfileChanged {
+                model = ""
+                choiceSelection = .defaultChoice
+            }
+            if let retained = retainedChoice,
+               !retained.matches(machineID: machineID, agent: harness, profileID: selectedProfileID) {
+                retainedChoice = nil
+                choiceResetNeedsConfirmation = false
+                choiceResetMessage = nil
+            }
+            lastEffectiveProfileID = selectedProfileID
             refreshProfileSignInStatusAndGuide()
             requestProfileUsageIfNeeded()
             requestSessionChoicesIfNeeded()
@@ -764,18 +865,29 @@ extension NewSessionDraft {
         }
     }
 
-    func resetProfile(clearRetained: Bool = true) {
+    func resetProfile(
+        clearRetained: Bool = true,
+        clearChoicesCache: Bool = true,
+        resetChoiceSelection: Bool = true
+    ) {
         guard !isCreatingInProfile else { return }
         profileLookup = .idle
         pendingLookupID = nil
         selectedProfileID = nil
         profileChosenByPerson = false
         committedDirectory = nil
-        choicesByKey = [:]
-        choiceSelection = .defaultChoice
+        if clearChoicesCache {
+            choicesByKey = [:]
+        }
+        if resetChoiceSelection {
+            choiceSelection = .defaultChoice
+        }
         if clearRetained {
             retainedProfileID = nil
             retainedProfileLabel = nil
+            retainedChoice = nil
+            choiceResetNeedsConfirmation = false
+            choiceResetMessage = nil
         }
         profileSignInGuideSteps = []
         profileSignInGuideFailed = false
@@ -786,6 +898,7 @@ extension NewSessionDraft {
 
     func reconcileProfileSelection() {
         guard case .ready(_, let response) = profileLookup else { return }
+        let priorProfile = selectedProfileID
         if let id = selectedProfileID, !eligibleProfiles.contains(where: { $0.id == id }) {
             selectedProfileID = nil
             profileChosenByPerson = false
@@ -793,6 +906,10 @@ extension NewSessionDraft {
         if selectedProfileID == nil, let offered = response.offeredDefault(for: harness) {
             selectedProfileID = offered.id
             profileChosenByPerson = false
+        }
+        if priorProfile != selectedProfileID {
+            model = ""
+            lastEffectiveProfileID = selectedProfileID
         }
         profileSignInCheckNote = nil
         refreshProfileSignInGuideIfNeeded()
@@ -880,18 +997,49 @@ extension NewSessionDraft {
         choiceSelection.launchChoice(in: listedModels)
     }
 
-    /// Value shown on the Model row: `"Default"`, `"GPT-6 Luna"`, or `"GPT-6 Luna · High"`.
-    public var modelRowValue: String {
-        guard let model = selectedModelChoice else { return SessionChoicesCopy.defaultTitle }
+    /// True while a model/effort selection kept across a disconnect is waiting on the fresh
+    /// catalog for `(machine, agent, profile)` before Start may be enabled.
+    public var isReconcilingRetainedChoice: Bool {
+        guard let retained = retainedChoice else { return false }
+        let activeProfile = selectedProfileID ?? retainedProfileID
+        return retained.matches(machineID: machineID, agent: harness, profileID: activeProfile)
+    }
+
+    static func formattedRowValue(
+        for selection: SessionChoiceSelection,
+        in models: [SessionModelChoice]
+    ) -> String {
+        guard let model = selection.selectedModel(in: models) else {
+            return SessionChoicesCopy.defaultTitle
+        }
         let label = SessionChoicesCopy.choiceText(model.label)
-        if let effort = effectiveEffort, !effort.isEmpty {
+        let effort: String?
+        if let chosenEffort = selection.effort,
+           model.efforts.contains(where: { WireGuards.same($0, chosenEffort) }) {
+            effort = chosenEffort
+        } else {
+            effort = model.defaultEffort
+        }
+        if let effort, !effort.isEmpty {
             return "\(label) · \(SessionChoicesCopy.effortLabel(effort))"
         }
         return label
     }
 
+    /// Value shown on the Model row: `"Default"`, `"GPT-6 Luna"`, or `"GPT-6 Luna · High"`.
+    public var modelRowValue: String {
+        if selectedModelChoice != nil {
+            return Self.formattedRowValue(for: choiceSelection, in: listedModels)
+        }
+        if isReconcilingRetainedChoice, let retained = retainedChoice {
+            return retained.displayValue
+        }
+        return SessionChoicesCopy.defaultTitle
+    }
+
     /// Status sentence for the current choices state, word-for-word from web.
     public func modelStatusMessage(machineLabel: String) -> String? {
+        if let reset = choiceResetMessage { return reset }
         guard let choices = currentChoices else { return nil }
         switch choices {
         case .loading: return SessionChoicesCopy.asking
@@ -904,7 +1052,17 @@ extension NewSessionDraft {
     public func selectModelChoice(_ selection: SessionChoiceSelection) {
         guard !isCreatingInProfile else { return }
         choiceSelection = selection
+        retainedChoice = nil
+        choiceResetNeedsConfirmation = false
+        choiceResetMessage = nil
         profileCreateMessage = nil
+    }
+
+    /// The person saw that their pre-disconnect model/effort is no longer offered and chose to
+    /// proceed with the default.
+    public func acknowledgeChoiceReset() {
+        choiceResetNeedsConfirmation = false
+        choiceResetMessage = nil
     }
 
     /// Calm one-line footer under the Agent group (matches approved design picture).
@@ -956,7 +1114,11 @@ extension NewSessionDraft {
 
     /// Sends at most one `session_choices_request` per `(route, harness, profileID)` while the form is open.
     func requestSessionChoicesIfNeeded() {
-        guard let key = activeChoicesKey, choicesByKey[key] == nil, let store else { return }
+        guard let key = activeChoicesKey, let store else { return }
+        if choicesByKey[key] != nil {
+            reconcileRetainedChoice(for: key)
+            return
+        }
         controlsFlowMachineID = machineID
         let gate = AccountProfileReplyGate<SessionChoicesOutcome>()
         guard let ticket = store.requestSessionChoices(
@@ -967,6 +1129,7 @@ extension NewSessionDraft {
             onResult: gate.deliver
         ) else {
             choicesByKey[key] = .unavailable
+            reconcileRetainedChoice(for: key)
             return
         }
         choicesByKey[key] = .loading(requestID: ticket.requestID)
@@ -998,5 +1161,39 @@ extension NewSessionDraft {
         case .failed:
             choicesByKey[key] = .unavailable
         }
+        reconcileRetainedChoice(for: key)
+    }
+
+    private func reconcileRetainedChoice(for key: SessionChoicesKey) {
+        guard let retained = retainedChoice,
+              retained.matches(machineID: machineID, agent: key.harness, profileID: key.profileID)
+        else { return }
+        guard let state = choicesByKey[key] else { return }
+        if case .loading = state { return }
+        retainedChoice = nil
+        if case .listed(let models) = state,
+           let chosen = retained.selection.selectedModel(in: models) {
+            let effortConfirmed: Bool
+            if let effort = retained.selection.effort {
+                effortConfirmed = chosen.efforts.contains(where: { WireGuards.same($0, effort) })
+            } else {
+                effortConfirmed = true
+            }
+            if effortConfirmed {
+                choiceSelection = retained.selection
+                choiceResetNeedsConfirmation = false
+                choiceResetMessage = nil
+                return
+            }
+            choiceSelection = .defaultChoice
+            choiceResetNeedsConfirmation = true
+            choiceResetMessage = SessionChoicesCopy.effortReset
+            profileCreateResultRevision += 1
+            return
+        }
+        choiceSelection = .defaultChoice
+        choiceResetNeedsConfirmation = true
+        choiceResetMessage = SessionChoicesCopy.choiceRefusal
+        profileCreateResultRevision += 1
     }
 }
