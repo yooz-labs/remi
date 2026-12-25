@@ -107,11 +107,9 @@ extension MachineStore {
 
     /// Whether Send is on for this session, whichever way it is reached.
     public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
-        if let machine = machine(withIdentifier: machineID),
-           isClearOpenOnSocket(for: sessionKey(machineID: machineID, sessionID: session.sessionId), machine: machine) {
-            return false
+        if let box = composerPresentation(machineID: machineID, session: session) {
+            return box.state == .ready && box.clear?.isWaiting != true
         }
-        if let box = composerPresentation(machineID: machineID, session: session) { return box.state == .ready }
         return composerReadiness(machineID: machineID, session: session).isReady
     }
 
@@ -136,9 +134,6 @@ extension MachineStore {
             return route.unreachable.contains(key.sessionID) ? .unavailable : .connecting
         }
         guard attachment.sendBinding != nil else { return .unavailable }
-        if route.controller.isClearing {
-            return composerClearStates[key]?.isWaiting == true ? .ready : .sendingElsewhere
-        }
         if let pending = route.controller.pendingSessionID { return pending == key.sessionID ? .sending : .sendingElsewhere }
         return .ready
     }
@@ -386,6 +381,7 @@ extension MachineStore {
             }
             self.takeBack(intent, to: draft, leftAt: left, image: image, refusal, row: (group, requestID, origin))
             if refusal == .refused(.tuiBusy), let clearTarget,
+               controller.pendingSessionID != key.sessionID,
                self.currentComposerClearTarget(for: key) == clearTarget {
                 self.composerClearStates[key] = .attached(target: clearTarget, phase: .offer)
             }
@@ -417,13 +413,6 @@ extension MachineStore {
         return composerClearTarget(for: key.sessionID, on: endpoint, route: route)
     }
 
-    func isClearOpenOnSocket(for key: MachineSessionKey, machine: MachineState) -> Bool {
-        if composerClearStates[key]?.isWaiting == true { return true }
-        guard let endpoint = composerEndpoint(for: key, machine: machine),
-              let route = currentComposerRoute(endpoint, machine: machine) else { return false }
-        return route.controller.isClearing
-    }
-
     private func activeClearPresentation(
         for key: MachineSessionKey, endpoint: MachineEndpoint?, machine: MachineState
     ) -> ComposerClearPresentation? {
@@ -433,6 +422,7 @@ extension MachineStore {
             return state.presentation
         case .attached(_, let target, _):
             guard let endpoint, let route = currentComposerRoute(endpoint, machine: machine),
+                  route.controller.pendingSessionID != key.sessionID,
                   composerClearTarget(for: key.sessionID, on: endpoint, route: route) == target else { return nil }
             return state.presentation
         }
@@ -475,6 +465,7 @@ extension MachineStore {
             composerClearStates[key] = nil
             return
         }
+        guard route.controller.pendingSessionID != key.sessionID else { return }
         let waitingID = UUID(), socket = route.controller.socket
         composerClearStates[key] = .attached(id: waitingID, target: target, phase: .waiting)
         if let immediate = route.controller.clear(

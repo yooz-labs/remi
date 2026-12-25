@@ -216,14 +216,7 @@ extension MachineStore {
             latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
-        if isClearOpenOnSocket(for: key, machine: machine) {
-            if composerClearStates[key]?.isWaiting == true { return false }
-            if composerPath(for: key, machine: machine) == .unified {
-                return refuseToSend(intent, .stillSending)
-            }
-            setTransientOperationError(ComposerCopy.sendingElsewhere)
-            return false
-        }
+        if composerClearStates[key]?.isWaiting == true { return false }
         if case .disconnectedUncertain = composerClearStates[key] {
             composerClearStates[key] = nil
         }

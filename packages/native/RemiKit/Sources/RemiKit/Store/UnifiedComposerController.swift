@@ -129,7 +129,6 @@ final class UnifiedComposerController {
         let sequence: UInt32
         let permit: StructuredChatSendPermit
         let settled: @MainActor (ComposerClearOutcome, Bool) -> Void
-        var sendFinished = false
 
         func isAnswered(by result: ComposerClearResult) -> Bool {
             WireGuards.same(result.requestID, id)
@@ -145,17 +144,14 @@ final class UnifiedComposerController {
     private var watermarks: [String: UInt32] = [:]
     private var clearWatermarks: [String: UInt32] = [:]
     private var pending: Request?
-    private var clearPending: ClearRequest?
-    /// A clear that already ended for the person while its transport send call has not returned yet.
-    /// Keeps the sequence rollback record alive and holds the next clear until `send` finishes.
-    private var drainingClear: ClearRequest?
+    private var clearPending: [String: ClearRequest] = [:]
     private var queued: [String: Request] = [:]
     private var timeoutTask: Task<Void, Never>?
-    private var clearTimeoutTask: Task<Void, Never>?
+    private var clearTimeoutTasks: [String: Task<Void, Never>] = [:]
     /// Set by an unknown outcome and by a lost sequence. Only another socket clears it.
     private(set) var block: ComposerBlock?
     var pendingSessionID: String? { pending?.sessionID }
-    var isClearing: Bool { clearPending != nil || drainingClear != nil }
+    func isClearing(sessionID: String) -> Bool { clearPending[sessionID] != nil }
 
     init(socket: UUID) { self.socket = socket }
 
@@ -169,7 +165,8 @@ final class UnifiedComposerController {
         settled: @escaping @MainActor (Settlement) -> Void
     ) -> ComposerNotice? {
         guard block == nil else { return .refused(.unavailable) }
-        guard pending == nil, !isClearing else { return .stillSending }
+        guard pending == nil else { return .stillSending }
+        guard clearPending[sessionID] == nil else { return .refused(.busy) }
         guard content.utf8.count <= ComposerFrame.textBytes else { return .tooLong }
         let last = watermarks[sessionID] ?? 0
         guard last < .max, last > 0 || watermarks.count < Self.maxSessions else {
@@ -216,14 +213,13 @@ final class UnifiedComposerController {
     }
 
     /// Sends one explicit clear request with its own per-session sequence (#2008). Returns an immediate
-    /// refusal without sending when another send or clear is open (including a send call still draining)
-    /// or the request cannot be formed.
+    /// refusal without sending when a message or clear of this session is open or the request cannot be formed.
     func clear(
         sessionID: String, attachmentID: UUID, binding: ComposerBinding, timeout: Duration = .seconds(15),
         send: @escaping @Sendable (ClearSubmission) async -> RemiConnection.ChatSendResult,
         settled: @escaping @MainActor (ComposerClearOutcome, Bool) -> Void
     ) -> ComposerClearOutcome? {
-        guard pending == nil, !isClearing else { return .refused(.busy) }
+        guard pending?.sessionID != sessionID, clearPending[sessionID] == nil else { return .refused(.busy) }
         let last = clearWatermarks[sessionID] ?? 0
         guard last < .max, last > 0 || clearWatermarks.count < Self.maxSessions else { return .refused(.unavailable) }
         let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
@@ -232,36 +228,43 @@ final class UnifiedComposerController {
         guard let frame = try? ComposerClearFrame.request(request).encode() else { return .refused(.unavailable) }
         clearWatermarks[sessionID] = request.sequence
         let permit = StructuredChatSendPermit()
-        clearPending = ClearRequest(id: header.id, sessionID: sessionID, sequence: request.sequence,
-                                    permit: permit, settled: settled)
-        clearTimeoutTask = Task { [weak self] in
+        clearPending[sessionID] = ClearRequest(id: header.id, sessionID: sessionID, sequence: request.sequence,
+                                               permit: permit, settled: settled)
+        clearTimeoutTasks[sessionID] = Task { [weak self] in
             do { try await Task.sleep(for: timeout) } catch { return }
-            self?.settleClear(header.id, .uncertain, disconnected: false)
+            self?.abandonClear(sessionID: sessionID, id: header.id, disconnected: false)
         }
         let submission = ClearSubmission(request: request, frame: frame, attachmentID: attachmentID, permit: permit)
         Task { [weak self] in
             let result = await send(submission)
-            self?.finishClearSend(header.id, result: result)
+            guard let self, self.clearPending[sessionID]?.id == header.id else { return }
+            switch result {
+            case .handedOff: break
+            case .uncertain: self.settleClear(sessionID: sessionID, id: header.id, .uncertain, disconnected: false)
+            case .notInvoked, .deviceKeyUnproven:
+                self.rollbackClearSequence(sessionID: sessionID, sequence: request.sequence)
+                self.settleClear(sessionID: sessionID, id: header.id, .refused(.unavailable), disconnected: false)
+            }
         }
         return nil
     }
 
     func receiveClear(_ result: ComposerClearResult, socket: UUID) {
-        guard socket == self.socket, let clear = clearPending, clear.isAnswered(by: result) else { return }
-        settleClear(clear.id, result.outcome, disconnected: false)
+        guard socket == self.socket,
+              let clear = clearPending.values.first(where: { $0.isAnswered(by: result) }) else { return }
+        settleClear(sessionID: clear.sessionID, id: clear.id, result.outcome, disconnected: false)
     }
 
     func disconnectClear(sessionID: String) {
-        guard let clear = clearPending, WireGuards.same(clear.sessionID, sessionID) else { return }
-        settleClear(clear.id, .uncertain, disconnected: true)
+        for clear in clearPending.values where WireGuards.same(clear.sessionID, sessionID) {
+            abandonClear(sessionID: clear.sessionID, id: clear.id, disconnected: true)
+        }
     }
 
     /// The socket is gone, and no result can come any more.
     func transportLost() {
-        drainingClear = nil
-        if let clear = clearPending {
-            clearPending?.sendFinished = true
-            settleClear(clear.id, .uncertain, disconnected: true)
+        for clear in Array(clearPending.values) {
+            abandonClear(sessionID: clear.sessionID, id: clear.id, disconnected: true)
         }
         if let pending { settle(pending.id, .result(.uncertain(.deliveryUnknown))) }
         let waiting = queued.values
@@ -269,40 +272,29 @@ final class UnifiedComposerController {
         for request in waiting { finish(request, .lostWhileQueued) }
     }
 
-    private func finishClearSend(_ id: String, result: RemiConnection.ChatSendResult) {
-        if var clear = clearPending, clear.id == id {
-            clear.sendFinished = true
-            clearPending = clear
-            switch result {
-            case .handedOff: break
-            case .uncertain: settleClear(id, .uncertain, disconnected: false)
-            case .notInvoked, .deviceKeyUnproven:
-                rollbackClearSequence(clear)
-                settleClear(id, .refused(.unavailable), disconnected: false)
-            }
-            return
-        }
-        if let drained = drainingClear, drained.id == id {
-            drainingClear = nil
-            if result == .notInvoked || result == .deviceKeyUnproven {
-                rollbackClearSequence(drained)
-            }
+    /// Claims the single-use send permit: if claimed here, nothing can go out any more and the
+    /// sequence is free again; if already taken by the transport, the frame was handed over.
+    private func abandonClear(sessionID: String, id: String, disconnected: Bool) {
+        guard let clear = clearPending[sessionID], clear.id == id else { return }
+        if clear.permit.claim() {
+            rollbackClearSequence(sessionID: sessionID, sequence: clear.sequence)
+            settleClear(sessionID: sessionID, id: id, .refused(.unavailable), disconnected: false)
+        } else {
+            settleClear(sessionID: sessionID, id: id, .uncertain, disconnected: disconnected)
         }
     }
 
-    private func rollbackClearSequence(_ clear: ClearRequest) {
-        if clearWatermarks[clear.sessionID] == clear.sequence {
-            clearWatermarks[clear.sessionID] = clear.sequence > 1 ? clear.sequence - 1 : nil
+    private func rollbackClearSequence(sessionID: String, sequence: UInt32) {
+        if clearWatermarks[sessionID] == sequence {
+            clearWatermarks[sessionID] = sequence > 1 ? sequence - 1 : nil
         }
     }
 
-    private func settleClear(_ id: String, _ outcome: ComposerClearOutcome, disconnected: Bool) {
-        guard let clear = clearPending, clear.id == id else { return }
-        clearTimeoutTask?.cancel()
-        clearTimeoutTask = nil
-        clearPending = nil
+    private func settleClear(sessionID: String, id: String, _ outcome: ComposerClearOutcome, disconnected: Bool) {
+        guard let clear = clearPending[sessionID], clear.id == id else { return }
+        clearTimeoutTasks.removeValue(forKey: sessionID)?.cancel()
+        clearPending[sessionID] = nil
         clear.permit.retire()
-        if !clear.sendFinished { drainingClear = clear }
         clear.settled(outcome, disconnected)
     }
 
