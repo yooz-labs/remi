@@ -700,6 +700,15 @@ Bun.serve({
         return leaks;
       };
 
+      const emitText = (text: string) =>
+        fetch('http://localhost/emit', {
+          unix: consumerSock,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text }),
+        } as never);
+      let steadyOutput: ReturnType<typeof setInterval> | undefined;
+
       /** Where the session's own settings send this hook of Claude. */
       const claudeHook = (event: string): string => {
         const settings = JSON.parse(
@@ -735,16 +744,24 @@ Bun.serve({
         if (!rawLine.trim()) continue;
         const req = JSON.parse(rawLine) as Record<string, unknown>;
         const cmd = req['cmd'];
-        if (cmd === 'stop') break;
+        if (cmd === 'stop') {
+          clearInterval(steadyOutput);
+          break;
+        }
         if (cmd === 'emit') {
           const text = String(req['text'] ?? '');
-          const res = await fetch('http://localhost/emit', {
-            unix: consumerSock,
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text }),
-          } as never);
+          const res = await emitText(text);
           out({ kind: 'emitted', ok: res.ok });
+        } else if (cmd === 'emit_all_the_time') {
+          // The agent writes without a pause, so that every read of the terminal is a new picture.
+          clearInterval(steadyOutput);
+          let line = 0;
+          if (req['on'])
+            steadyOutput = setInterval(
+              () => void emitText(`\x1b[5;1HSTEADY_${++line}`).catch(() => {}),
+              100,
+            );
+          out({ kind: 'steady', ok: true });
         } else if (cmd === 'resize_local') {
           const cols = Number(req['cols']);
           const rows = Number(req['rows']);

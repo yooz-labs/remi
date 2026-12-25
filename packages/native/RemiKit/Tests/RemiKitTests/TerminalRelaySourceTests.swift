@@ -14,6 +14,7 @@ struct TerminalRelaySourceTests {
     @MainActor struct Home {
         let fixture: Fixture
         let store: MachineStore
+        let identity: ClientIdentity
         let sessionID: String
         let marker: String
         var machine: MachineState { store.machines[0] }
@@ -67,7 +68,7 @@ struct TerminalRelaySourceTests {
                     machineID: try MachineIdentityVerifier.machineID(forPublicKey: key), routes: [direct, relay],
                     displayName: "Studio", connectionPreference: preference, machinePublicKey: RelayCrypto.b64(key))],
                 identity: identity, clientVersion: "test", clientId: UUID().uuidString.lowercased())
-            let home = Home(fixture: fixture, store: store,
+            let home = Home(fixture: fixture, store: store, identity: identity,
                             sessionID: try #require(fixture.meta["sessionId"] as? String), marker: marker)
             do {
                 store.start()
@@ -82,10 +83,11 @@ struct TerminalRelaySourceTests {
     }
 
     /// How long a "No" takes from the tap until the agent has it.
-    private func answerNo(_ home: Home) async throws -> Double {
+    private func answerNo(_ home: Home, behindARead: Bool = false) async throws -> Double {
         _ = try await home.fixture.command(["cmd": "hold_question"])
         try await until("the question", home) { !home.machine.questions.isEmpty }
         let card = try #require(home.machine.questions.first), no = try #require(card.question.options.first { $0.isNo })
+        if behindARead { try await aReadGoesOut(home) }
         let started = ContinuousClock.now
         home.store.answer(machineID: home.machine.id, sessionId: card.sessionId, questionId: card.question.id,
                           answer: no.value, claudeSessionId: card.claudeSessionId)
@@ -97,7 +99,7 @@ struct TerminalRelaySourceTests {
     }
 
     /// How long a message takes until the session has accepted it.
-    private func say(_ text: String, _ home: Home) async throws -> Double {
+    private func say(_ text: String, _ home: Home, behindARead: Bool = false) async throws -> Double {
         #expect(try await home.fixture.command(["cmd": "idle"])["ok"] as? Bool == true)
         let row = try #require(home.machine.sessions.first { $0.sessionId == home.sessionID })
         try await until("the message box", home) {
@@ -105,6 +107,7 @@ struct TerminalRelaySourceTests {
         }
         let draft = home.store.drafts[home.key], controller = RemiSessionSendController()
         draft.text = text
+        if behindARead { try await aReadGoesOut(home) }
         let started = ContinuousClock.now
         #expect(controller.submit(state: .liveMain(promptWaiting: false), draft: draft, hasConfirmedImageDraft: false,
                                   preserveText: true) { await home.store.send($0, claudeSessionId: row.claudeSessionId) })
@@ -114,12 +117,117 @@ struct TerminalRelaySourceTests {
         return Double(took.components.seconds) * 1000 + Double(took.components.attoseconds) / 1e15
     }
 
+    /// A read of the terminal is on its way right now.
+    private func aReadGoesOut(_ home: Home) async throws {
+        for _ in 0..<6000 {
+            if home.store.terminalViews[home.key]?.isReading == true { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("No read"); throw CancellationError()
+    }
+
+    /// The same "No" and the same message, by turns without and with a terminal whose agent writes all the
+    /// time and whose reads go on. What counts is the difference, from the middle one of each, so that a
+    /// busy computer weighs on both alike.
+    @Test func answersAndMessagesTakeNoLongerBesideTheTerminal() async throws {
+        try await withHome { home in
+            _ = try await home.fixture.command(["cmd": "emit_all_the_time", "on": true])
+            let pane = Task { @MainActor in
+                while !Task.isCancelled { home.store.tickPanes(); try? await Task.sleep(for: .milliseconds(100)) }
+            }
+            defer { pane.cancel() }
+            var no = (without: [Double](), with: [Double]()), message = no, pictures = 0
+            for round in 0..<5 {
+                no.without.append(try await answerNo(home))
+                if round < 3 { message.without.append(try await say("round \(round) without", home)) }
+
+                home.open()
+                try await until("the picture", home) { home.live != nil }
+                no.with.append(try await answerNo(home, behindARead: true))
+                try await until("a picture after the answer", home) { home.live != nil }
+                if round < 3 {
+                    let before = home.store.terminalViews[home.key]?.screen?.revision ?? 0
+                    message.with.append(try await say("round \(round) with", home, behindARead: true))
+                    try await until("a newer picture", home) { (home.store.terminalViews[home.key]?.screen?.revision ?? 0) > before }
+                    pictures += 1
+                }
+                home.leave()
+            }
+            _ = try await home.fixture.command(["cmd": "emit_all_the_time", "on": false])
+            func middle(_ all: [Double]) -> Double { all.sorted()[all.count / 2] }
+            print("T1B_LATENCY no \(no.without.map(Int.init)) without, \(no.with.map(Int.init)) with; message \(message.without.map(Int.init)) without, \(message.with.map(Int.init)) with")
+            #expect(pictures == 3)
+            #expect(middle(no.with) - middle(no.without) < 150)
+            #expect(middle(message.with) - middle(message.without) < 150)
+        }
+    }
+
+    /// The hub's own lane, with one pong that never comes. It asks again, and the picture goes on.
+    @Test func aLostPongDoesNotStopThePicture() async throws {
+        try await withHome { home in
+            home.open()
+            try await until("the picture", home) { home.shows(home.marker) }
+            await home.store.terminalLinks[home.machine.id]?.connection.loseOwnedPongs(1)
+            _ = try await home.fixture.command(["cmd": "emit", "text": "\u{1b}[2;1HPONG_IS_LOST"])
+            try await until("the picture whose pong is lost", home) { home.shows("PONG_IS_LOST") }
+            _ = try await home.fixture.command(["cmd": "emit", "text": "\u{1b}[3;1HAFTER_THE_LOSS"])
+            try await until("the next picture", home) {
+                if case .reason(let reason) = home.pane { Issue.record("\(reason)"); throw CancellationError() }
+                return home.shows("AFTER_THE_LOSS")
+            }
+        }
+    }
+
+    /// An answer from a notification dials its own channel. The terminal's one is in the way, and its
+    /// goodbye hangs here: the answer has to be through before that ends.
+    @Test func aNotificationAnswerHasTheChannelBeforeTheTerminalSaidGoodbye() async throws {
+        final class Order: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [String] = [], isFree = false
+            func note(_ event: String) { lock.withLock { events.append(event) } }
+            var all: [String] { lock.withLock { events } }
+            func free() { lock.withLock { isFree = true } }
+            var hangs: Bool { lock.withLock { !isFree } }
+        }
+        try await withHome { home in
+            home.open()
+            try await until("the picture", home) { home.shows(home.marker) }
+            let link = try #require(home.store.terminalLinks[home.machine.id]), order = Order()
+            await link.connection.beforeOwnedStop {
+                order.note("goodbye begins")
+                for _ in 0..<400 where order.hangs { try await Task.sleep(for: .milliseconds(50)) }
+                order.note("goodbye ends")
+            }
+            let pin = try #require(link.relay.relayPin), url = try #require(pin.clientURL)
+            let broker = RelayChannelBroker.shared
+            let key = RelayChannelBroker.key(device: home.identity.publicKeyRaw, room: RelayCrypto.room(try RelayCrypto.unb64(pin.machinePublicKey)))
+            // The steps of `answerRelayNotification`.
+            let lease = try #require(broker.claim(key: key))
+            await lease.retired.value
+            order.note("the channel is free")
+            let answer = RemiConnection(configuration: .init(url: url, clientVersion: "test", clientId: "answer", relayPin: pin),
+                                        identity: home.identity, stateHandler: { _ in }, eventHandler: { _ in })
+            try await answer.configureOneShot()
+            await answer.start()
+            try await answer.waitForRelayReady(until: .now.advanced(by: .seconds(60)))
+            order.note("the hub takes the answer")
+            #expect(order.all.filter { $0 != "goodbye begins" } == ["the channel is free", "the hub takes the answer"])
+            // The terminal's connection never comes back to take the channel away.
+            await link.connection.start()
+            try await until("the view that ended with its channel", home, ticking: false) { try await home.stats()["reservedViews"] as? Int == 0 }
+            try await answer.waitForRelayReady(until: .now.advanced(by: .seconds(1)))
+            order.free()
+            await answer.stop()
+            broker.release(lease)
+        }
+    }
+
     @Test func aPictureComesOverTheRelayWhileChatStaysOnPlainDirect() async throws {
         try await withHome { home in
             let store = home.store
             #expect(home.machine.endpoint.relayPin == nil && !home.machine.endpoint.secure)
             let child = try #require(store.routeBySession[home.key]), generation = store.connectionGenerations[child]
-            let before = (no: try await answerNo(home), message: try await say("before the terminal", home))
+            _ = (try await answerNo(home), try await say("before the terminal", home))
 
             #expect(home.open() == .waiting, "The relay is opened beside chat")
             try await until("the picture", home) { home.shows(home.marker) }
@@ -130,16 +238,14 @@ struct TerminalRelaySourceTests {
             #expect(store.machines[0].endpoint.relayPin == nil)
             #expect(store.routeBySession[home.key] == child && store.connectionGenerations[child] == generation)
             #expect(store.connections.keys.allSatisfy { $0.relayPin == nil })
-            let during = (no: try await answerNo(home), message: try await say("with the terminal", home))
-            print("T1B_LATENCY no \(Int(before.no)) ms without, \(Int(during.no)) ms with; message \(Int(before.message)) ms without, \(Int(during.message)) ms with")
-            #expect(during.no < max(1000, before.no * 3) && during.message < max(1000, before.message * 3))
+            _ = (try await answerNo(home), try await say("with the terminal", home))
             let typed = try await home.fixture.command(["cmd": "typed"])["text"] as? String ?? ""
             #expect(typed.contains("before the terminal") && typed.contains("with the terminal"))
             #expect(typed.components(separatedBy: "terminal").count == 3, "Each message arrived once and nothing else was typed")
             try await until("a picture after both", home) { home.live != nil }
 
             home.leave()
-            #expect(store.terminalPanes[home.key] == nil && store.terminalWatches[home.key]?.lastPicture == nil)
+            #expect(store.terminalPanes[home.key] == nil && store.terminalWatches[home.key]?.picture == nil)
             try await until("the closed view", home) { try await home.stats()["reservedViews"] as? Int == 0 }
             let stats = try await home.stats()
             #expect(stats["plainTerminals"] as? Int == 0, "No picture frame reached the session on a plain connection")
@@ -197,7 +303,7 @@ struct TerminalRelaySourceTests {
             _ = try await home.fixture.command(["cmd": "revoke"])
             try await until("the end of the picture", home) {
                 if case .picture = home.pane { return false }
-                return home.store.terminalWatches[home.key]?.lastPicture == nil
+                return home.store.terminalWatches[home.key]?.picture == nil
             }
             try await until("the closed view", home) { try await home.stats()["reservedViews"] as? Int == 0 }
             for _ in 0..<20 {

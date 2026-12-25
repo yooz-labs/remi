@@ -331,6 +331,7 @@ public actor RemiConnection {
     private var ownedImageBeforeSend: (@Sendable () async throws -> Void)?
     private var ownedImageAfterSend: (@Sendable () async throws -> Void)?
     private var ownedBeforeChildSignature: (@Sendable () async throws -> Void)?
+    private var ownedPongsToLose = 0
     private var ownedBeforeStop: (@Sendable () async throws -> Void)?
     #endif
     private var ready = false
@@ -488,6 +489,7 @@ public actor RemiConnection {
     func beforeOwnedChildSignature(_ callback: @escaping @Sendable () async throws -> Void) throws {
         guard !shouldRun else { throw RelayFailure.state }; ownedBeforeChildSignature = callback
     }
+    func loseOwnedPongs(_ count: Int) { ownedPongsToLose = count }
     func beforeOwnedStop(_ callback: @escaping @Sendable () async throws -> Void) {
         ownedBeforeStop = callback
     }
@@ -571,6 +573,19 @@ public actor RemiConnection {
         }
         stopTask = task
         await awaitStopTask(task)
+    }
+
+    /// Leaves the relay channel to somebody who needs it now: when this returns the socket is closed, and
+    /// this connection never dials or sends again. No BYE is sent or waited for; the Worker tells the hub.
+    /// Only for a connection that nothing of a person is lost with, such as one for terminal pictures.
+    func giveWay() {
+        shouldRun = false
+        hasStopped = true
+        stopEpoch &+= 1
+        runTask?.cancel()
+        runTask = nil
+        closeSocket()
+        transition(to: .stopped)
     }
 
     private func awaitStopTask(_ task: Task<Void, Never>) async {
@@ -1943,6 +1958,9 @@ public actor RemiConnection {
             }
         case "ping":
             let ping = try decoder.decode(PingMessage.self, from: data)
+            #if DEBUG
+            if ownedPongsToLose > 0 { ownedPongsToLose -= 1; break }
+            #endif
             let pong = PongMessage(
                 id: UUID().uuidString.lowercased(),
                 timestamp: Date().ISO8601Format(),
