@@ -191,7 +191,7 @@ public struct RemiUsageWarningToggle: View {
 
 extension View {
     /// For what shows usage while it is on the screen: asks each machine for it once for each connection,
-    /// and never by a timer.
+    /// and never by a timer. `isShown` is false for a column that stays in the hierarchy while it is hidden.
     @MainActor public func remiAsksForUsage(of store: MachineStore, isShown: Bool = true) -> some View {
         let routes = isShown ? store.machines.compactMap { store.profileUsageRoute(machineID: $0.id) } : []
         return task(id: routes) {
@@ -199,41 +199,10 @@ extension View {
         }
     }
 
-    /// For a list of sessions, or for the screen of one `session`. While it is on the screen, a change of
-    /// status also asks for the session list again, because only the list says that a session waits.
-    /// `isShown` is false for a column that stays in the hierarchy while it is hidden.
-    @MainActor public func remiShowsSessionUsage(of store: MachineStore, session: MachineSessionKey? = nil,
-                                                 isShown: Bool = true) -> some View {
-        remiAsksForUsage(of: store, isShown: isShown)
-            .modifier(RemiUsageSurface(store: store, surface: .init(session: session, isShown: isShown)))
-    }
-
     /// For the root of a window: takes markers and notices away when their reset comes, and keeps their
     /// ages right. Runs only while one shows.
     public func remiKeepsUsageSignalsCurrent(in store: MachineStore) -> some View {
         modifier(RemiUsageSignalClock(store: store))
-    }
-}
-
-private struct RemiUsageSurface: ViewModifier {
-    struct Surface: Equatable {
-        let session: MachineSessionKey?
-        let isShown: Bool
-    }
-
-    @State private var id = UUID()
-    let store: MachineStore
-    let surface: Surface
-
-    func body(content: Content) -> some View {
-        content
-            .onAppear { apply(surface) }
-            .onChange(of: surface) { _, surface in apply(surface) }
-            .onDisappear { store.hideUsageSurface(id) }
-    }
-
-    private func apply(_ surface: Surface) {
-        if surface.isShown { store.showUsageSurface(id, session: surface.session) } else { store.hideUsageSurface(id) }
     }
 }
 

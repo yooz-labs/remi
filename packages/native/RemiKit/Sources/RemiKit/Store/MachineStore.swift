@@ -22,6 +22,16 @@ public final class MachineStore {
         /// The session this socket is attached to (M2): the ack's session when its `attachState` is
         /// `attached`, nil for a query, queued or failed attach, and cleared when the session ends.
         var attachedSessionID: String?
+        var socket = SocketFacts()
+    }
+
+    /// What came over one socket. A hello that repeats keeps it, and it goes with the socket.
+    struct SocketFacts: Equatable, Sendable {
+        enum Usage { case notAsked, asked, subscribed }
+        var id = UUID()
+        /// The sessions in its latest list that run on the machine.
+        var listedSessions: Set<String> = []
+        var usage = Usage.notAsked
     }
 
     public internal(set) var machines: [MachineState]
@@ -108,7 +118,6 @@ public final class MachineStore {
     func ownedParentEpoch(_ endpoint: MachineEndpoint) -> UUID? { directParentHelloFences[endpoint]?.snapshot().0 }
     func ownedResetParentHello(_ endpoint: MachineEndpoint) { _ = directParentHelloFences[endpoint]?.reset() }
     private(set) var ownedSessionListReceipts: Set<String> = []
-    private(set) var ownedSessionListRequests = 0
     func ownedRequestSessions(_ endpoint: MachineEndpoint) -> String? { requestSessions(from: endpoint) }
     var ownedSessionRoutes: [MachineSessionKey: MachineEndpoint] { routeBySession }
     var ownedParentRoutes: [MachineEndpoint: MachineEndpoint] { parentByConnection }
@@ -265,15 +274,6 @@ public final class MachineStore {
     /// Sign-in status, settings and the requests under way (#1789).
     var profileStatus = ProfileStatusState()
     var profileUsage = ProfileUsageState()
-    /// The connection of each route whose session list came after its latest hello. Only what such a list
-    /// names is current.
-    var listedSinceHello: [MachineEndpoint: UUID] = [:]
-    /// The session list each route was last asked for and has not answered.
-    @ObservationIgnored var openSessionLists: [MachineEndpoint: (generation: UUID, requestID: String)] = [:]
-    /// Sessions that changed their status after their route was last asked for its list.
-    @ObservationIgnored var sessionsToRecheck: [MachineEndpoint: Set<MachineSessionKey>] = [:]
-    /// What is on the screen: a list of sessions (nil) or one session.
-    @ObservationIgnored var usageSurfaces: [UUID: MachineSessionKey?] = [:]
     /// Every usage signal reads it, so a tick of the clock draws them again (`tickUsageSignals`).
     var usageSignalTick = 0
     /// The Inbox notices of usage that this device dismissed, each with the reset it was about.
@@ -748,7 +748,6 @@ public final class MachineStore {
             where pending.endpoint == endpoint && pending.generation == generation {
                 finishSubagentControl(requestID, outcome: .uncertain, humanActive: nil)
             }
-            listedSinceHello[endpoint] = nil
             if profileAdmissions[endpoint]?.generation == generation { profileAdmissions[endpoint] = nil }
             failAccountProfileRequests { $0.endpoint == endpoint && $0.generation == generation }
             switch state {
@@ -1019,7 +1018,6 @@ public final class MachineStore {
                 }) { rereadLocalConfig(route) }
             }
         case .sessionUpdate(let message):
-            noteStatusForWaits(message.session.status, sessionID: message.session.id, machineIndex: index, on: endpoint)
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             noteComposerActivity(message.session.status, sessionID: message.session.id, machineID: machines[index].id)
             // An ended session is no longer this socket's attachment (M2).
@@ -1032,7 +1030,6 @@ public final class MachineStore {
             // A detach, possibly by another client, leaves this socket open but unattached (M2).
             if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
         case .remiStatus(let message):
-            noteStatusForWaits(message.status.sessionStatus, sessionID: message.sessionId, machineIndex: index, on: endpoint)
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
             noteComposerActivity(message.status.sessionStatus, sessionID: message.sessionId, machineID: machines[index].id)
         case .terminalView(let message):
@@ -1136,7 +1133,10 @@ public final class MachineStore {
                     $0.machineID == machineID && routeBySession[$0] == endpoint && !isReachedThroughComposer($0)
                 })
             }
-            listedSinceHello[endpoint] = nil
+            let sameSocket = previousHello.flatMap { before in
+                before.generation == generation && before.socketEpoch == callbackEpoch && before.authorityKey == authority
+                    ? before.socket : nil
+            }
             helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
                 generation: generation,
                 ack: supportAck,
@@ -1151,7 +1151,8 @@ public final class MachineStore {
                 terminalUnavailable: acknowledgment.terminalUnavailable,
                 localHubStatus: previousHello?.socketEpoch == callbackEpoch && !identityChanged && acknowledgment.isSessionlessHub
                     ? previousHello?.localHubStatus : nil,
-                attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
+                attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil,
+                socket: sameSocket ?? .init()
             )
             // The session itself can name another conversation before the list does.
             if let sessionID = acknowledgment.sessionId {
@@ -1171,20 +1172,13 @@ public final class MachineStore {
                 machines[index].capabilities = acknowledgment.capabilities ?? []
                 machines[index].helloAck = supportAck
                 machines[index].hasCurrentSessionList = false
-                let admission = UUID()
-                // Both are forgotten with the socket, so what is left is from this one.
-                let repeated = profileAdmissions[endpoint].flatMap { before in
-                    before.generation == generation && previousHello?.socketEpoch == callbackEpoch
-                        && previousHello?.authorityKey == authority ? before.socket ?? before.id : nil
-                }
-                profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: admission,
-                                                                      socket: repeated ?? admission)
+                profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: UUID())
                 // A new admission starts from no evidence; its census and lookups supply it again.
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
                 failProfileStatusRequests { $0.machineID == admittedMachine }
-                if repeated == nil { failProfileUsageRequests { $0.machineID == admittedMachine } }
                 dropProfileStatusOfAnotherKey(machineIndex: index)
+                if sameSocket == nil { failProfileUsageRequests { $0.machineID == admittedMachine } }
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
                 machines[index].harnesses = acknowledgment.harnesses ?? NewSessionDraft.defaultHarnesses
@@ -1208,7 +1202,6 @@ public final class MachineStore {
             #if DEBUG
             if ownedSessionListReceipts.count < 128 { ownedSessionListReceipts.insert(response.requestId) }
             #endif
-            finishSessionListRequest(response.requestId, on: endpoint)
             if let descriptor = response.machine {
                 guard let merged = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index) else { return }
                 index = merged
@@ -1271,7 +1264,10 @@ public final class MachineStore {
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
             if activeOrigin && currentParentSocket {
                 applyProfileCensus(response.sessions, from: endpoint, machineIndex: index)
-                listedSinceHello[endpoint] = generation
+                if helloAcksByEndpoint[endpoint]?.socketEpoch == callbackEpoch {
+                    helloAcksByEndpoint[endpoint]?.socket.listedSessions =
+                        Set(response.sessions.filter { $0.source == "daemon" }.map(\.sessionId))
+                }
             }
             if endpoint == parent && activeOrigin {
                 machines[index].hasLoadedSessions = true
@@ -1490,9 +1486,6 @@ public final class MachineStore {
             }
         case .error(let error, let socket):
             noteChatMediaError(error, on: endpoint)
-            if case .string(let requestID)? = error.details?["requestId"] {
-                finishSessionListRequest(requestID, on: endpoint)
-            }
             if let route = currentUsageRoute(), receiveProfileUsageError(error, on: route) { return }
             if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }
             // The attached session ended under this socket (M2).
@@ -1543,16 +1536,11 @@ public final class MachineStore {
 
     @discardableResult func requestSessions(from endpoint: MachineEndpoint) -> String? {
         guard let connection = connections[endpoint] else { return nil }
-        #if DEBUG
-        ownedSessionListRequests += 1
-        #endif
         let request = SessionListRequestMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
             includeExternal: true
         )
-        openSessionLists[endpoint] = connectionGenerations[endpoint].map { ($0, request.id) }
-        sessionsToRecheck[endpoint] = nil
         Task { try? await connection.send(request) }
         return request.id
     }

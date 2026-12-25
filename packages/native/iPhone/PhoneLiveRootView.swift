@@ -497,7 +497,7 @@ struct PhoneLiveRootView: View {
             usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
-        .remiShowsSessionUsage(of: store)
+        .remiAsksForUsage(of: store)
     }
 
     private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
@@ -560,7 +560,7 @@ struct PhoneLiveRootView: View {
             onPreferences: { present(.preferences) }
         )
         // A hidden sidebar can stay in the hierarchy; the compact drawer leaves it.
-        .remiShowsSessionUsage(of: store, isShown: !chrome.usesSidebar || sidebarPlacement.visibility != .detailOnly)
+        .remiAsksForUsage(of: store, isShown: !chrome.usesSidebar || sidebarPlacement.visibility != .detailOnly)
     }
 
     private func present(_ sheet: PhoneShellSheet) {
@@ -1193,7 +1193,7 @@ struct PhoneLiveRootView: View {
             onSubagentControl: { requestSubagentControl(session, $0) },
             profileUsage: RemiSessionProfileUsage(store: store, session: session)
         )
-        .remiShowsSessionUsage(of: store, session: store.sessionKey(machineID: session.machineID, sessionID: session.id))
+        .remiAsksForUsage(of: store)
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
         .task(id: session.composerTransportID) {

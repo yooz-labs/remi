@@ -15,6 +15,8 @@ final class SessionUsageMachines {
     struct Machine {
         var capabilities = ["session_profiles", "profile_status", "profile_usage"]
         var provesKey = true
+        /// Nil gives each its own.
+        var key: UInt8?
     }
 
     let store: MachineStore
@@ -52,7 +54,7 @@ final class SessionUsageMachines {
 
     func admit(_ index: Int, name: String) throws {
         let endpoint = endpoints[index]
-        let key = machines[index].provesKey ? Data(repeating: UInt8(index + 1), count: 32) : nil
+        let key = machines[index].provesKey ? Data(repeating: machines[index].key ?? UInt8(index + 1), count: 32) : nil
         store.ownedObserveParentHello(endpoint, key: key)
         let machine = try key.map { key in
             ["id": try MachineIdentityVerifier.machineID(forPublicKey: key), "name": name, "platform": "darwin",
@@ -70,11 +72,17 @@ final class SessionUsageMachines {
         store.receive(.retrying(attempt: 1, delaySeconds: 1), from: endpoints[index], generation: try generation(index))
     }
 
-    func status(_ status: String, of session: Int = 0) throws {
-        let message = try JSONDecoder().decode(RemiStatusMessage.self, from: JSONSerialization.data(withJSONObject: [
-            "type": "remi_status", "id": "owned", "timestamp": "owned", "sessionId": "session-\(session)", "status": ["sessionStatus": status],
-        ]))
-        store.receive(.remiStatus(message), from: endpoints[0], generation: try generation(0))
+    func ask(_ id: String, on index: Int = 0) throws {
+        let question = try JSONDecoder().decode(QuestionMessage.self,
+            from: FixtureConformanceTests.edited("question", ["sessionId": id]))
+        store.receive(.question(question), from: endpoints[index], generation: try generation(index))
+    }
+
+    func resolve(_ id: String) throws {
+        let question = try #require(store.machines.flatMap(\.questions).first { $0.sessionId == id })
+        let resolved = try JSONDecoder().decode(QuestionResolvedMessage.self,
+            from: FixtureConformanceTests.edited("question_resolved", ["sessionId": id, "questionId": question.question.id]))
+        store.receive(.questionResolved(resolved), from: endpoints[0], generation: try generation(0))
     }
 
     private func generation(_ index: Int) throws -> UUID { try #require(store.connectionGenerations[endpoints[index]]) }
@@ -92,9 +100,7 @@ final class SessionUsageMachines {
             return session
         }
         let list = try JSONDecoder().decode(SessionListResponse.self,
-            from: FixtureConformanceTests.edited("session_list_response_limit_wait", [
-                "sessions": sessions, "requestId": store.openSessionLists[endpoints[index]]?.requestID ?? "unasked",
-            ]))
+            from: FixtureConformanceTests.edited("session_list_response_limit_wait", ["sessions": sessions]))
         store.receive(.sessions(list), from: endpoints[index], generation: try generation(index))
     }
 
@@ -245,16 +251,17 @@ struct SessionUsageTests {
         #expect(try machines.signal(1)?.text == "Weekly 97%")
 
         try machines.admit(0, name: "Studio")
-        #expect(try machines.signal() == nil && machines.signal(1) == nil, "Kept from before the hello")
-        try machines.list(["work", nil])
-        #expect(try machines.signal()?.text == "Weekly 91%", "The same socket still has its usage")
+        #expect(try machines.signal()?.text == "Weekly 91%", "A second hello on the same socket takes nothing away")
 
         try machines.list([])
         #expect(try machines.signal() == nil && machines.signal(1) == nil, "The latest list has neither row")
 
+        try machines.list(["work", nil])
         try machines.disconnect()
         #expect(try machines.signal() == nil)
+        try machines.list(["work", nil])
         try machines.admit(0, name: "Studio")
+        #expect(machines.store.helloAcksByEndpoint[machines.endpoints[0]]?.socket.listedSessions.isEmpty == true, "A reply of the last socket")
         try machines.list(["work", nil])
         #expect(try machines.signal() == nil && machines.signal(1) == nil, "The usage is of the last connection")
         try machines.report(usage)
@@ -285,6 +292,10 @@ struct SessionUsageTests {
         #expect(wait.isWait && wait.text == continues(in: 3_600) && wait.accessibilityLabel == wait.text)
         try report(100, weekly: 100)
         #expect(try machines.signal()?.text == continues(in: 7_200), "Both must reset")
+        try machines.report(["work": [.init(id: "claude:fiveHour", minutes: 300, used: 100, resetsIn: 3_600),
+                                      .init(id: "claude:sevenDay", used: 100)]])
+        #expect(try machines.signal()?.text == "Waiting for the usage reset", "One of the two resets is not known")
+        try report(100, weekly: 100)
         try machines.list(["work"], harness: "claude",
                           wait: ["since": 1_767_225_600_000, "continuesAt": (machines.now.timeIntervalSince1970 + 1_800) * 1_000])
         #expect(try machines.signal()?.text == continues(in: 1_800), "Its own time comes first")
@@ -305,47 +316,6 @@ struct SessionUsageTests {
         let list = try JSONDecoder().decode(SessionListResponse.self, from: FixtureConformanceTests.fixture("session_list_response_limit_wait"))
         #expect(list.sessions.map(\.limitWait?.continuesAt) == [nil, 1_767_236_400_000])
         #expect(list.sessions.allSatisfy { $0.limitWait?.since == 1_767_225_600_000 })
-    }
-
-    /// The host sends no list when a wait begins or ends; a change of status is the only sign.
-    @Test func aUsageWaitIsLookedForWhenAStatusChangesOnTheScreen() throws {
-        let machines = try SessionUsageMachines()
-        defer { machines.close() }
-        let store = machines.store
-        func asked(_ body: () throws -> Void) rethrows -> Int {
-            let before = store.ownedSessionListRequests
-            try body()
-            return store.ownedSessionListRequests - before
-        }
-        try machines.list([nil, nil])
-        #expect(try asked { try machines.status("thinking") } == 0, "No list is on the screen")
-        let list = UUID(), detail = UUID()
-        #expect(asked { store.showUsageSurface(list, session: nil) } == 1, "What changed meanwhile")
-        try machines.list([nil, nil])
-
-        #expect(try asked { try machines.status("idle") } == 1, "A wait can begin without one before")
-        #expect(try asked { for status in ["thinking", "idle", "thinking"] { try machines.status(status) } } == 0, "One is open")
-        #expect(try asked { try machines.list([nil, nil], wait: Self.wait) } == 1, "One more for what changed meanwhile")
-        #expect(try asked { try machines.list([nil, nil], wait: Self.wait) } == 0)
-        #expect(try machines.signal()?.isWait == true)
-        #expect(try asked { try machines.status("thinking") } == 0, "The same status")
-
-        store.hideUsageSurface(list)
-        store.showUsageSurface(detail, session: store.sessionKey(machineID: machines.id(), sessionID: "session-0"))
-        #expect(try asked { try machines.status("idle", of: 1) } == 0, "Another session is on the screen")
-        #expect(try asked { try machines.status("idle") } == 1)
-        try machines.list([nil, nil])
-        #expect(try machines.signal() == nil)
-    }
-
-    @Test func aMachineWithoutUsageIsNotAskedForItsListAgain() throws {
-        let machines = try SessionUsageMachines([.init(capabilities: [])])
-        defer { machines.close() }
-        machines.store.showUsageSurface(UUID(), session: nil)
-        try machines.list([nil])
-        let before = machines.store.ownedSessionListRequests
-        try machines.status("thinking")
-        #expect(machines.store.ownedSessionListRequests == before)
     }
 
     @Test func usageDismissalStaysOnThisDeviceUntilTheNextPeriod() throws {
@@ -396,10 +366,7 @@ struct SessionUsageTests {
         #expect(shown() == [0, nil])
         #expect(RemiMenuBarStatus(store: store).base == .calm)
 
-        let question = try JSONDecoder().decode(QuestionMessage.self,
-            from: FixtureConformanceTests.edited("question", ["sessionId": "session-0"]))
-        store.receive(.question(question), from: machines.endpoints[0],
-                      generation: try #require(store.connectionGenerations[machines.endpoints[0]]))
+        try machines.ask("session-0")
         #expect(shown() == [1, 1], "Only the question")
         store.dismissUsageNotice(try #require(store.profileUsageNotices.first))
         #expect(shown() == [1, 1])
@@ -462,7 +429,7 @@ struct SessionUsageTests {
     private struct SessionList: View {
         let store: MachineStore
         var isShown = true
-        var body: some View { Text("Sessions").remiShowsSessionUsage(of: store, isShown: isShown) }
+        var body: some View { Text("Sessions").remiAsksForUsage(of: store, isShown: isShown) }
     }
 
     @Test func aSessionListAsksEachMachineForUsageOncePerConnection() async throws {
@@ -478,7 +445,7 @@ struct SessionUsageTests {
         }
         #expect(machines.requests.isEmpty, "Nothing asks before a list is on the screen")
         try await show(false)
-        #expect(machines.requests.isEmpty && machines.store.usageSurfaces.isEmpty, "A hidden column asks for nothing")
+        #expect(machines.requests.isEmpty, "A hidden column asks for nothing")
         try await show()
         #expect(machines.requests.count == 1)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -495,8 +462,25 @@ struct SessionUsageTests {
         try machines.admit(0, name: "Studio")
         try await show()
         #expect(machines.requests.count == 2)
-        #expect(machines.store.usageSurfaces.isEmpty, "Each list left the screen")
         #expect(machines.requests.allSatisfy { $0.type == "profile_usage_request" })
+    }
+
+    /// One machine over two addresses: each socket is asked once, also when the person comes back to the first.
+    @Test func usageIsAskedOnceForEachSocketOfAMachine() throws {
+        let machines = try SessionUsageMachines([.init(key: 1), .init(key: 1)])
+        defer { machines.close() }
+        let store = machines.store, id = store.machines[0].id
+        #expect(store.machines.count == 1 && store.machines[0].routes.count == 2)
+        for index in [0, 1] {
+            store.machines[0].activate(machines.endpoints[index])
+            try machines.admit(index, name: "Studio")
+            store.requestProfileUsageOnce(machineID: id)
+            #expect(machines.requests.count == index + 1)
+            try machines.report(["work": [.init(used: 91, resetsIn: 900)]], on: index)
+        }
+        store.machines[0].activate(machines.endpoints[0])
+        store.requestProfileUsageOnce(machineID: id)
+        #expect(machines.requests.count == 2 && store.profileUsageIsCurrent(machineID: id))
     }
 
     /// A tap on a warning can start the app while the machine is away: no hello, so no capabilities yet.
@@ -534,6 +518,14 @@ struct SessionUsageTests {
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while !view.shows("Calm"), .now < deadline { try await view.settle() }
         #expect(view.shows("Calm"))
+
+        // The time of a wait passes without a window beside it.
+        try machines.list([nil], wait: ["since": 1_767_225_600_000, "continuesAt": (Date().timeIntervalSince1970 + 2) * 1_000])
+        try await view.settle()
+        #expect(view.shows("Claude Code continues"))
+        let end = ContinuousClock.now.advanced(by: .seconds(10))
+        while view.shows("Claude Code continues"), .now < end { try await view.settle() }
+        #expect(view.shows("Waiting for the usage reset") && !view.shows("Claude Code continues"))
     }
     #endif
 }

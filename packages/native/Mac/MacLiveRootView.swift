@@ -167,7 +167,7 @@ struct MacLiveRootView: View {
                                 onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) },
                                 usageAction: usageAction
                             )
-                            .remiShowsSessionUsage(of: store, isShown: columnVisibility != .detailOnly)
+                            .remiAsksForUsage(of: store, isShown: columnVisibility != .detailOnly)
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 380, ideal: 480, max: 620)
@@ -278,7 +278,7 @@ struct MacLiveRootView: View {
                             onSubagentControl: { requestSubagentControl(session, $0) },
                             profileUsage: RemiSessionProfileUsage(store: store, session: session)
                         )
-                        .remiShowsSessionUsage(of: store, session: viewsKey)
+                        .remiAsksForUsage(of: store)
                         .task(id: session.key) {
                             store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id)
                         }
@@ -775,7 +775,7 @@ struct MacLiveRootView: View {
             usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
-        .remiShowsSessionUsage(of: store)
+        .remiAsksForUsage(of: store)
         .navigationTitle("Board")
         .toolbar {
             ToolbarItem {

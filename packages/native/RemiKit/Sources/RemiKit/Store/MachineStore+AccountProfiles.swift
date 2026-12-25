@@ -6,9 +6,6 @@ import Foundation
 struct AccountProfileAdmission: Equatable {
     let generation: UUID
     let id: UUID
-    /// The first admission of the same socket and machine. Usage is subscribed for each socket, so it
-    /// outlives a hello that repeats.
-    var socket: UUID? = nil
 }
 
 /// The admitted, active machine route a profile lookup or create is bound to. Two values are

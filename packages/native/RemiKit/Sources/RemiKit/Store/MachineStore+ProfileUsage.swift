@@ -20,7 +20,6 @@ struct ProfileUsageState {
         let machineKey: String?
         var profiles: [ProfileUsageRow] = []
         var route: AccountProfileRoute
-        var subscribed = false
         var listFailure: ProfileRequestFailure?
         var refresh: [String: ProfileUsageRefreshState] = [:]
         var hubClockOffset: TimeInterval = 0
@@ -52,7 +51,7 @@ extension MachineStore {
               let route = profileStatusSupport(machineID: machineID).route else { return nil }
         return AccountProfileRoute(machineID: route.machineID, endpoint: route.endpoint, lifetime: route.lifetime,
                                    generation: route.generation,
-                                   admission: profileAdmissions[route.endpoint]?.socket ?? route.admission)
+                                   admission: helloAcksByEndpoint[route.endpoint]?.socket.id ?? route.admission)
     }
 
     private func knownProfileUsage(machineID: String) -> ProfileUsageState.Machine? {
@@ -69,9 +68,9 @@ extension MachineStore {
     }
 
     public func profileUsageIsCurrent(machineID: String) -> Bool {
-        guard let route = profileUsageRoute(machineID: machineID) else { return false }
-        guard let known = knownProfileUsage(machineID: machineID) else { return false }
-        return known.route == route && known.subscribed
+        guard let route = profileUsageRoute(machineID: machineID), knownProfileUsage(machineID: machineID) != nil
+        else { return false }
+        return helloAcksByEndpoint[route.endpoint]?.socket.usage == .subscribed
     }
 
     public func profileUsageListFailure(machineID: String) -> ProfileRequestFailure? {
@@ -101,13 +100,15 @@ extension MachineStore {
             ?? .init(lifetime: machine.pairingLifetime, machineKey: machine.durableMachinePublicKey, route: route)
         profileUsage.machines[route.machineID]?.route = route
         profileUsage.machines[route.machineID]?.listFailure = nil
+        helloAcksByEndpoint[route.endpoint]?.socket.usage = .asked
         sendUsageRequest(on: route, profileID: nil)
     }
 
-    /// For a list of sessions on the screen: one request for each connection, also when it failed.
+    /// For a list of sessions on the screen: one request for each socket, also when it failed.
     public func requestProfileUsageOnce(machineID: String) {
         guard let route = profileUsageRoute(machineID: machineID),
-              knownProfileUsage(machineID: machineID)?.route != route else { return }
+              helloAcksByEndpoint[route.endpoint]?.socket.usage == .notAsked || knownProfileUsage(machineID: machineID) == nil
+        else { return }
         requestProfileUsage(machineID: machineID)
     }
 
@@ -173,7 +174,6 @@ extension MachineStore {
             _ = takeUsageRequest(id)
         }
         for (id, machine) in profileUsage.machines where matches(machine.route) {
-            profileUsage.machines[id]?.subscribed = false
             profileUsage.machines[id]?.listFailure = nil
             profileUsage.machines[id]?.refresh = [:]
         }
@@ -213,13 +213,12 @@ extension MachineStore {
             profileUsage.machines[route.machineID]?.refresh[refresh.id]?.isPending = false
             profileUsage.machines[route.machineID]?.refresh[refresh.id]?.result = .reported(refresh.outcome)
         } else {
-            profileUsage.machines[route.machineID]?.subscribed = true
+            helloAcksByEndpoint[route.endpoint]?.socket.usage = .subscribed
         }
     }
 
     func receiveProfileUsage(_ update: ProfileUsageUpdateMessage, on route: AccountProfileRoute) {
-        guard let known = knownProfileUsage(machineID: route.machineID), known.route == route, known.subscribed
-        else { return }
+        guard profileUsageIsCurrent(machineID: route.machineID) else { return }
         replaceUsage(update.profiles, timestamp: update.timestamp, on: route)
     }
 
@@ -234,7 +233,7 @@ extension MachineStore {
         failUsageRequest(requestID, .machineError)
         if error.code == "AUTH_REQUIRED" {
             // Like profile status, keep the last-known rows and stop treating the route as current.
-            profileUsage.machines[route.machineID]?.subscribed = false
+            helloAcksByEndpoint[route.endpoint]?.socket.usage = .asked
             profileUsage.machines[route.machineID]?.listFailure = .machineError
         }
         return true
