@@ -535,7 +535,7 @@ const REFUSED: Readonly<Record<ComposerRefusalCode, string>> = {
   starting: `The agent is still starting. Send again when it is ready. ${NOT_SENT}`,
   binding_changed: `The session moved to another conversation. Check it, then send again. ${NOT_SENT}`,
   prompt_up: `Answer the waiting prompt first. ${NOT_SENT}`,
-  tui_busy: `There is unsent text in the terminal. Send or clear it there first. ${NOT_SENT}`,
+  tui_busy: `There may be unsent text in the terminal. Clear it there, or send a short message there. ${NOT_SENT}`,
   busy: `The agent is working. ${NOT_SENT}`,
   queue_full: `Too many messages are waiting. Send again when this turn ends. ${NOT_SENT}`,
   queue_expired: `The turn took too long. Send again if you still want to. ${NOT_SENT}`,

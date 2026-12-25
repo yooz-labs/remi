@@ -268,7 +268,7 @@ expects = "subscription"
     const replies: ProtocolMessage[] = [];
     const handlers = createProfileStatusHandlers({
       profiles: () => currentProfilesStrict(f.configPath),
-      scheduler: createCheckScheduler({ now: () => nowMs }),
+      scheduler: createCheckScheduler({ now: () => nowMs, monotonicNow: () => nowMs }),
       send: (_id, msg) => {
         replies.push(msg);
         return true;

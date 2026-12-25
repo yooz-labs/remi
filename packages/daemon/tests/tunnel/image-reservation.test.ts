@@ -183,3 +183,15 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  'legacy image insertion resets an empty shell box before writing the reference',
+  async () => {
+    const { child, client } = await start();
+    const staged = await client.upload(PNG);
+    await child.launched.type('!ls\x15');
+    expect(await insert(client, staged.artifactId)).toMatchObject({ outcome: 'inserted' });
+    expect(await child.written()).toMatch(/^!ls\x15\x7f @"[^"\r\n]+" $/u);
+  },
+  TIMEOUT,
+);

@@ -89,6 +89,9 @@ export interface PTYSessionConfig {
 
   /** Whether nothing runs in the program, so that a Ctrl-C clears its box. Left out, something may. */
   readonly atRest?: () => boolean;
+
+  /** False when a Ctrl-C never clears the program's box. */
+  readonly interruptClears?: boolean;
 }
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
@@ -177,7 +180,9 @@ export class PTYSession {
   readonly createdAt: Timestamp;
 
   private state: SessionState = 'created';
-  private readonly config: Required<Omit<PTYSessionConfig, 'promptUp' | 'atRest'>>;
+  private readonly config: Required<
+    Omit<PTYSessionConfig, 'promptUp' | 'atRest' | 'interruptClears'>
+  >;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
   private readonly clearDelay: NonNullable<PTYSessionDependencies['clearDelay']>;
@@ -220,6 +225,8 @@ export class PTYSession {
     this.input = new WrapperInputArbitrator({
       promptUp: config.promptUp,
       atRest: config.atRest,
+      interruptClears: config.interruptClears,
+      boxLive: () => this.modes.bracketedPaste,
       columns: () => this.columns,
       now: dependencies.now,
     });
@@ -449,9 +456,11 @@ export class PTYSession {
         throw new Error(`Cannot write to session in state: ${this.state}`);
       }
       if (!guard()) return false;
+      const before = this.input.beforeText;
       // Before the write, because a write that fails may have left a part of the text.
       this.input.noteUnsent(text, 'insertion');
-      this.termWrite(text);
+      this.termWrite(before + text);
+      if (before !== '') this.input.noteShellReset();
       return true;
     });
   }
@@ -462,12 +471,13 @@ export class PTYSession {
    * exact bytes, then writes them. Callers must have already checked `running`
    * and must only call this from inside `enqueueWrite` (#795).
    */
-  private termWrite(data: string | Uint8Array): number {
+  private termWrite(data: string | Uint8Array): void {
     this.writes += 1;
     if (typeof data === 'string' ? data.includes('\x03') : data.includes(3))
       this.input.noteClearAttempt();
     ptyCapture.in(data);
-    return this.process?.terminal?.write(data) ?? 0;
+    const bytes = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
+    if (this.process?.terminal?.write(data) !== bytes) throw new Error('Incomplete PTY write');
   }
 
   /** The only remote clear byte. Authority and the box are checked at the serialized write. */
@@ -538,9 +548,10 @@ export class PTYSession {
       const wasEmpty = this.input.state === 'clean';
       let tried = false;
       let entered = false;
+      const before = target === 'message' ? this.input.beforeText : '';
       try {
         // Write the text first. A write that fails may have left a part of it.
-        this.termWrite(text);
+        this.termWrite(before + text);
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -555,7 +566,7 @@ export class PTYSession {
         entered = true;
       } finally {
         if (target === 'message') {
-          if (entered) this.noteMessageEnter(text, wasEmpty);
+          if (entered) this.noteMessageEnter(text, wasEmpty, before !== '');
           else this.input.noteUnsent(text, 'message', tried);
         }
       }
@@ -574,16 +585,18 @@ export class PTYSession {
    * every `ENTER_RETRY_MS` for at most `ENTER_RETRY_LIMIT_MS`. An Enter that was written, or whose
    * write failed, is never written again.
    *
-   * Text left without an Enter that certainly followed is never cleaned up. `input` then notes it as
-   * unsent, which is also a draft. This method does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
-   * or it is appended to that text.
+   * The paste starts with Backspace when the box is known to be empty.
+   * If the Enter is uncertain, `input` records the text as unsent.
+   * The caller must refuse the next message while that draft remains.
    */
   async submitBracketedInput(text: string, commit: InputCommit): Promise<BracketedInputResult> {
     const body = text.replace(/\r\n?/g, '\n');
     if (UNSAFE_IN_PASTE.test(body)) return 'refused';
     return this.enqueueWrite(async () => {
       const wasEmpty = this.input.state === 'clean';
-      const paste = this.commitWrite('text', `\x1b[200~${body}\x1b[201~`, commit);
+      const before = this.input.beforeText;
+      const bracketed = `${before}\x1b[200~${body}\x1b[201~`;
+      const paste = this.commitWrite('text', bracketed, commit);
       if (paste === 'not-called') return 'refused';
       if (paste === 'written') {
         let waited = true;
@@ -601,7 +614,7 @@ export class PTYSession {
           enter = this.commitWrite('enter', '\r', commit);
         }
         if (enter === 'written') {
-          this.noteMessageEnter(text, wasEmpty);
+          this.noteMessageEnter(text, wasEmpty, before !== '');
           return 'submitted';
         }
         if (enter === 'failed') {
@@ -679,7 +692,8 @@ export class PTYSession {
     };
   }
 
-  private noteMessageEnter(text: string, wasEmpty: boolean): void {
+  private noteMessageEnter(text: string, wasEmpty: boolean, resetShell: boolean): void {
+    if (resetShell) this.input.noteShellReset();
     // Read again: what an Escape put back may have been found while the text was on its way.
     const alone = wasEmpty && this.input.state === 'clean';
     this.input.noteEnter(text);

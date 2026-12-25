@@ -321,8 +321,8 @@ const CHAT_NOT_ACCEPTED_MESSAGE =
   'This session does not take typed messages from the app yet; type in the terminal.';
 
 const CLEARING_MESSAGE = 'The terminal message box is being cleared.';
-const UNSENT_TEXT_MESSAGE =
-  'An earlier message is still in the terminal and was not sent. Send it there, or clear it with Ctrl-C.';
+const UNSAFE_DRAFT_MESSAGE =
+  'Message was not submitted. Check the terminal for a draft or shell mode.';
 
 /** The `input_refused` trace record's reason, by source. */
 const PROMPT_UP_TRACE_REASON: Readonly<Record<PromptUp, string>> = {
@@ -1557,7 +1557,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         // Text of an earlier message would be sent with this one, perhaps for another person. An
         // inserted image is not that: it waits for this message.
         if (phase === 'text' && !terminal.input.mayWrite('appended')) {
-          return refuse('INPUT_NOT_DELIVERED', UNSENT_TEXT_MESSAGE);
+          return refuse('INPUT_NOT_DELIVERED', UNSAFE_DRAFT_MESSAGE);
         }
         // From this synchronous boundary onward, a failed write may have typed text.
         inputMayBePartial = true;

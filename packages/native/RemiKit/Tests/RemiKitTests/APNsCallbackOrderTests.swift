@@ -32,7 +32,8 @@ private final class APNsOrderedCallbacks: @unchecked Sendable {
                     delivery.callback(production ? .match : .mismatch)
                     returned.signal()
                 }
-                waits.append(returned.wait(timeout: .now() + 3) == .success)
+                // A busy computer can leave a background task waiting for long. The limit only ends a hang.
+                waits.append(returned.wait(timeout: .now() + 60) == .success)
             }
         }
     }

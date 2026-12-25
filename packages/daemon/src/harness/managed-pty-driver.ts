@@ -17,6 +17,7 @@
  * - `interrupted`: two seconds later still nothing did. A person's Send is allowed again.
  */
 
+import { startsWithShellCommand } from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
@@ -35,9 +36,6 @@ const CONFIRM_MS = 2_000;
 const ESCAPE_MS = 2_000;
 /** Another process can hold the grant's lock for a moment, which is no revocation. */
 const ENTER_COMMIT_MS = 250;
-
-/** With this as its first visible character, a message can run as a shell command (E6). */
-const SHELL_COMMAND = /^[\s\p{Cf}]*!/u;
 
 /** The signal that chat and Stop read too, for the driver and for the terminal's own `input`. */
 export const isPromptUp = (decisions: DecisionChannel): boolean =>
@@ -236,7 +234,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     const idleOnly = input.idleOnly === true;
     if (images !== undefined && imageReference === undefined) return refused('unsupported');
     if (images === undefined && input.text.trim() === '') return refused('malformed');
-    if (SHELL_COMMAND.test(input.text)) return refused('shell_text');
+    if (startsWithShellCommand(input.text)) return refused('shell_text');
     const references =
       imageReference === undefined ? [] : (images?.paths.map(imageReference) ?? []);
     const text = input.text + references.join('');

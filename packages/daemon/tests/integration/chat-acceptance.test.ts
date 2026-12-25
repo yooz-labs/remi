@@ -84,7 +84,8 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
     pty = new PTYSession(
       {
         command: '/bin/sh',
-        args: ['-c', 'stty raw -echo; printf __ready__; exec /bin/cat'],
+        // Bracketed paste on: its message box is live.
+        args: ['-c', "stty raw -echo; printf '\\033[?2004h__ready__'; exec /bin/cat"],
         cwd: home,
         promptUp: () => promptUp !== null,
       },

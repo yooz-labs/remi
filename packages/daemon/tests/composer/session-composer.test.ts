@@ -320,6 +320,11 @@ test('7. a delegated worker: its inbox keeps the order, and both see each other'
   });
   const inbox = new SessionInbox(writer);
   writer.noteStatus('idle');
+  await it.type('!ls\x15');
+  expect(await inbox.sendAgent('shell', 'parent', '\u200b!ls')).toEqual({
+    outcome: 'refused',
+    code: 'unavailable',
+  });
   const agent = inbox.sendAgent('agent-1', 'parent', 'from the parent');
   const human = inbox.runHuman(() => it.send('from a person'));
   expect(await agent).toMatchObject({ outcome: 'accepted' });
@@ -329,7 +334,7 @@ test('7. a delegated worker: its inbox keeps the order, and both see each other'
     outcome: 'refused',
     code: 'human_active',
   });
-  expect(await written(it)).toEqual(['from the parent\r']);
+  expect(await written(it)).toEqual(['!ls\x15\x7ffrom the parent\r']);
 });
 
 test('the last 64 finished ids are known', async () => {
@@ -341,13 +346,13 @@ test('the last 64 finished ids are known', async () => {
   expect(await again(ids[0])).toEqual(refused('tui_busy'));
 });
 
-test('an image that an older client inserted is a draft, with the bytes it always had', async () => {
+test("an older client's image reference is a draft with one reset", async () => {
   const reference = ' @"/private/some directory/image" ';
   expect(await it.pty.insertText(reference, () => false)).toBe(false);
   expect(it.pty.input.state).toBe('clean');
   expect(await it.pty.insertText(reference, () => true)).toBe(true);
   expect(await it.send('hello')).toEqual(refused('tui_busy'));
-  expect(await written(it)).toEqual([reference]);
+  expect(await written(it)).toEqual([`\x7f${reference}`]);
   // The person's own message takes it along, and the box is empty again.
   await it.legacy('look');
   await it.took(`${reference}look`);
@@ -356,7 +361,7 @@ test('an image that an older client inserted is a draft, with the bytes it alway
 });
 
 describe('an older client beside the composer', () => {
-  test('its message during a turn is typed at once, with the bytes it always had', async () => {
+  test('its message during a turn is typed at once, without interrupting the earlier input', async () => {
     await it.took('from the terminal');
     await it.legacy('hello\nthere');
     expect(await written(it)).toEqual(['hello\nthere\r']);
@@ -368,7 +373,7 @@ describe('an older client beside the composer', () => {
     await fresh.legacy('early');
     await fresh.type('mine');
     await fresh.legacy('hello');
-    expect(await written(fresh)).toEqual(['early\rminehello\r']);
+    expect(await written(fresh)).toEqual(['\x7fearly\rminehello\r']);
     expect(fresh.replies).toEqual([]);
   });
 
@@ -388,7 +393,7 @@ describe('an older client beside the composer', () => {
     });
     await other;
     expect(await written(it)).toEqual([
-      `${paste('pasted')}\rtyped\rtyped again\r${paste('pasted again')}\r`,
+      `${paste('pasted')}\rtyped\rtyped again\r${paste('pasted again', false)}\r`,
     ]);
   });
 
@@ -401,7 +406,7 @@ describe('an older client beside the composer', () => {
     await it.legacy('half');
     expect(it.replies).toMatchObject([{ type: 'error', code: 'PROMPT_WAITING' }]);
     expect(it.pty.input.state).toBe('draft');
-    expect(await written(it)).toEqual(['hello\rhalf']);
+    expect(await written(it)).toEqual(['\x7fhello\r\x7fhalf']);
   });
 });
 

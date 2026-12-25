@@ -4,12 +4,22 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Native profile manager on iPhone, iPad and Mac (`#1789`):** Machines whose `hello_ack` advertises `profile_status` now expose a read-only profile manager in the iPhone and iPad Machines sheet (side by side at regular width) and on Mac in Settings, the machine context menu ("Profiles and Usage…") and the Go menu ("Show Profiles and Usage", Option-Command-P).
+  Each profile row shows every agent's sign-in state on one compact line with its own symbol and check age, marks non-current or offline checks as "when last checked", supports inline non-blocking Check beside Sign-in (up to 130 seconds) following the hub's interval, lists up to 5 tappable sessions on the profile plus overflow count, displays read-only settings and Claude/Codex rules in plain words, and offers hub-generated commands for Add, Sign in, Rename, Remove and List with Copy inside the command box (suppressing Copy on hidden, format or control characters).
+  Both apps restore the last-known profile list on launch (complete file protection, backup excluded, email-shaped labels replaced by id) with an explicit Offline label at readable contrast, and clear both disk and open manager state on Forget or removal; the new-session sheet asks for fresh status on open, shows selected-agent sign-in guidance with retry, and disables Create only on a current signed-out or wrong-credential result while leaving stale, failed or unknown results enabled; session lists and the Board add a neutral profile filter chip and profile-label search without affecting Inbox or notifications.
+  The apps never write configuration, run commands or sign in; verification covers Swift unit, offscreen-render and source-hub integration tests plus unsigned Xcode builds, while the docs site, simulator largest-text captures and signed devices remain open.
+- **Images from the chat history, for clients to come:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
+  The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
+  They come only from the session's own history, never from a path, and are never in a push notification or a log.
+  No app asks for them yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
   Remi reads the phone's permission while other sessions use the file.
   If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.
   A longer fault ends the connection, and the phone can reconnect after the store recovers.
   Taking a device's permission away still ends its connection at once.
 - **Readable in dark (Mac, iPhone and iPad):** "Yes" and Submit on a question card are dark text on solid lime, where they were near black on dark olive. A permission that lasts longer than one time is now neutral, like "No". The question count in the Mac session list has its lime capsule. Checkmarks, the working mark and warning marks have colors that can be seen in light and in dark, and dark surfaces are lighter. What each answer sends is unchanged.
+- **Claude Code and Antigravity shell mode:** Remi now resets an empty shell box before sending text.
+  Claude Code was also affected in 0.9.7, where an empty box still in shell mode could run an incoming message as a command without asking.
 - **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
   - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
   - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.
@@ -28,6 +38,7 @@ All notable changes to Remi are documented here.
   The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
   The log names the kind of failure and the time it took.
 - **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
+- **Image check speed (for `#1993`):** Removed `BUN_JSC_useJIT: '0'` from the disposable image-decoder worker environment in `packages/daemon/src/tunnel/image-process.ts`. The setting dated from a Bun 1.3.11 macOS startup trap (`#1417`, `#1453`) that did not reproduce on Bun 1.4.2 or 1.5.0, and it forced a 4032 x 3024 JPEG to spend more than 8 s of CPU time against the 5 s decode limit. The worker environment stays private (`PATH`, `LANG`, `TMPDIR`), and limits and crash handling are unchanged.
 
 ## [0.9.8] - 2026-12-23
 

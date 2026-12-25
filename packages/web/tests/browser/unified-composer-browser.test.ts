@@ -119,7 +119,7 @@ for (const viewport of SIZES)
         await box.text.and(page.locator(':enabled')).waitFor();
         // That text is still in the terminal's own box.
         await box.write('Run the tests.');
-        await alert('There is unsent text in the terminal. Send or clear it there first.');
+        await alert('There may be unsent text in the terminal. Clear it there, or send a short message there.');
         expect(await box.text.inputValue()).toBe('Run the tests.');
         await claude.shoot('tui-busy');
         expect(child.requests).toMatchObject({ typed: 0, structured: 0, inserts: 0 });

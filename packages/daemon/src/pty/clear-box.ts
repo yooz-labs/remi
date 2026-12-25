@@ -19,7 +19,8 @@ export function beginBoxClear(
   input: WrapperInputArbitrator,
   signals: ClearObservations,
   commit: (effect: () => void) => boolean,
-  write: () => number,
+  /** Throws unless the whole key was written. */
+  write: () => void,
 ): ComposerClearOutcome | ((observedThroughEnd?: boolean) => ComposerClearOutcome) {
   const uncertain = { outcome: 'uncertain' } as const;
   let outcome: ComposerClearOutcome = { outcome: 'refused', code: 'unavailable' };
@@ -34,15 +35,13 @@ export function beginBoxClear(
         return;
       }
       const prompt = signals.observed();
-      const mayOpenList = input.clearMustBeUncertain;
       input.markDraft(false);
       input.clearing = true;
       attempted = true;
       outcome = uncertain;
       const before = signals.activity();
-      if (write() !== 1) return;
+      write();
       witnessed = () =>
-        !mayOpenList &&
         signals.activity() === before + 1 &&
         signals.observed() === prompt &&
         signals.available() &&

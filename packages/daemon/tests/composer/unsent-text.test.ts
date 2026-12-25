@@ -23,10 +23,10 @@ const arrived = (bytes: string) => until(() => it.bytes().endsWith(bytes), 'the 
 const acked = { type: 'kill_session_response', success: true };
 
 /** A Send whose sender loses its authority after the paste, so that its Enter is never written. */
-async function leave(text: string, during: () => unknown = () => {}): Promise<void> {
+async function leave(text: string, during: () => unknown = () => {}, reset = true): Promise<void> {
   const grant = await fixtures.grant();
   it.beforeEnter(async () => {
-    await arrived(paste(text));
+    await arrived(paste(text, reset));
     await grant.revoke();
     await during();
   });
@@ -90,7 +90,7 @@ describe('a Stop', () => {
     await it.pty.insertText(image, () => true);
     await arrived(image);
     it.stop();
-    await closedWith(image);
+    await closedWith(`\x7f${image}`);
     it = await fixtures.launch('claude');
     await it.start();
     await it.type('mine');
@@ -128,8 +128,9 @@ describe('what shows that the text is gone', () => {
   test('not a report of an Enter from before it, although that holds the same words', async () => {
     await it.took('from the terminal');
     await it.send('please delete it');
-    await leave('delete it');
+    await leave('delete it', undefined, false);
     await it.took('please delete it');
+    expect(it.pty.input.mayWrite('exit')).toBe(false);
     await it.type('\r');
     await it.took('something else');
     expect(it.pty.input.mayWrite('exit')).toBe(false);
@@ -169,7 +170,7 @@ describe('a key that went to a prompt', () => {
     expect(await it.settled()).toBe(left);
     await it.type('\x03');
     await it.legacy('next');
-    expect(await it.settled()).toBe(`${left}\x03next\r`);
+    expect(await it.settled()).toBe(`${left}\x03\x7fnext\r`);
   });
 
   test('is no Enter that sent the text, although a report then holds the same words', async () => {
@@ -353,8 +354,12 @@ describe('a prompt that only the program reports', () => {
       expect(await it.send('next')).toEqual(refused('tui_busy'));
       expect(await it.settled()).toBe(`${paste('left')}\x03`);
       await it.type('\x03');
+      if (name === 'agy') {
+        expect(it.driver.readiness()).toBe('tui_busy');
+        expect(await it.settled()).toBe(`${paste('left')}\x03\x03`);
+        return;
+      }
       expect(it.driver.readiness()).toBe('ready');
-      if (name === 'agy') return;
       await it.print(report('blocked:kind=permission'));
       await it.legacy('next');
       expect(it.replies).toMatchObject([{ code: 'PROMPT_WAITING' }]);
@@ -397,10 +402,11 @@ describe('Ctrl-U in the box', () => {
 
 describe('ordinary chat after a recovery that proves nothing', () => {
   // Stop still closes without typing then. The session was to end anyway.
-  test('an edited text that was sent, once a person clears the box', async () => {
+  test('a later draft stays after an edited message was sent', async () => {
     await leave('delete it');
     await it.type(' not');
     await it.type('\r');
+    await it.type('new draft');
     await it.took('something else');
     await it.ended();
     expect(await it.send('next')).toEqual(refused('tui_busy'));
@@ -430,7 +436,7 @@ describe('ordinary chat after a recovery that proves nothing', () => {
     expect(it.driver.readiness()).toBe('tui_busy');
     await it.type('\x03');
     await it.legacy('next');
-    expect(await it.settled()).toBe(`${paste('hello')}\r\x03\x03next\r`);
+    expect(await it.settled()).toBe(`${paste('hello')}\r\x03\x03\x7fnext\r`);
     expect(it.replies).toEqual([]);
   });
 });
@@ -446,7 +452,7 @@ describe('the other writers of a text and an Enter', () => {
     await it.pty.insertText(' @"/private/image" ', () => true);
     await it.legacy('look');
     expect(it.replies).toEqual([]);
-    expect(await written(it)).toEqual([' @"/private/image" look\r']);
+    expect(await written(it)).toEqual(['\x7f @"/private/image" look\r']);
   });
 
   test("an older client's own text without its Enter counts the same", async () => {
@@ -456,9 +462,9 @@ describe('the other writers of a text and an Enter', () => {
     await it.legacy('again');
     expect(it.replies).toMatchObject([{ code: 'PROMPT_WAITING' }, { code: 'INPUT_NOT_DELIVERED' }]);
     it.replies.length = 0;
-    expect(await it.settled()).toBe('half');
+    expect(await it.settled()).toBe('\x7fhalf');
     it.stop();
-    await closedWith('half');
+    await closedWith('\x7fhalf');
   });
 
   test('/compact is refused, also over a draft of a person', async () => {

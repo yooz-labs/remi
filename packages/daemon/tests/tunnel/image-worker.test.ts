@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import jpeg from 'jpeg-js';
 import inputs from '../../../shared/tests/fixtures/image-staging/inputs.json';
 import {
   type DecodedPixels,
@@ -13,6 +14,7 @@ import {
   MAX_RESULT_BYTES,
   type RepeatedDecodeReady,
 } from '../../src/tunnel/image-process';
+import { createImageDecoder } from '../../src/tunnel/image-worker-command';
 
 const fixture = (name: string) =>
   fs.readFileSync(
@@ -20,7 +22,11 @@ const fixture = (name: string) =>
   );
 const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
 
-function exited(controller: DecoderProcess, code: number | null, signal: string | null) {
+function exited(
+  controller: Pick<DecoderProcess, 'lastChildPID' | 'lastChildExit'>,
+  code: number | null,
+  signal: string | null,
+) {
   const observed: DecoderChildExit | undefined = controller.lastChildExit;
   expect(observed).toBeDefined();
   if (!observed) throw new Error('owned decoder child exit metadata missing');
@@ -37,15 +43,16 @@ function exited(controller: DecoderProcess, code: number | null, signal: string 
 test('image worker decodes, cancels and resumes across owned child processes', async () => {
   expect(MAX_RESULT_BYTES).toBe(4096);
   const policyKeys = ['BUN_JSC_useJIT', 'BUN_JSC_useBaselineJIT', 'REMI_DECODER_POLICY_SENTINEL'];
-  const parentPolicy = policyKeys.map((key) => process.env[key]);
+  const savedPolicy = policyKeys.map((key) => process.env[key]);
+  const parentPolicy = ['0', '0', 'parent-sentinel'];
   const home = fs.mkdtempSync(path.join(tmpdir(), 'remi-image-worker-adoption-'));
   const entry = path.join(home, 'entry.ts');
   const worker = path.resolve(import.meta.dir, '../../src/tunnel/image-worker.ts');
   const code = [
     "import assert from 'node:assert/strict';",
     `import { decodeRepeatedWorker, decodeWorker } from ${JSON.stringify(worker)};`,
-    "assert.equal(process.env['BUN_JSC_useJIT'], '0');",
-    "assert(Object.keys(process.env).filter(key => key.startsWith('BUN_JSC_')).every(key => key === 'BUN_JSC_useJIT'));",
+    "assert.equal(process.env['BUN_JSC_useJIT'], undefined);",
+    "assert.deepEqual(Object.keys(process.env).filter(key => key.startsWith('BUN_JSC_')), []);",
     "assert.equal(process.env['REMI_DECODER_POLICY_SENTINEL'], undefined);",
     "if (process.argv.includes('--repeat-decode')) await decodeRepeatedWorker(process.argv.at(-1));",
     'else await decodeWorker(process.argv.at(-1));',
@@ -54,6 +61,7 @@ test('image worker decodes, cancels and resumes across owned child processes', a
   let cancellation: AbortController | undefined;
   let repeated: Promise<{ kind: 'completed' } | { kind: 'refused'; error: unknown }> | undefined;
   try {
+    for (const [index, key] of policyKeys.entries()) process.env[key] = parentPolicy[index];
     fs.chmodSync(home, 0o700);
     fs.writeFileSync(entry, `${code}\n`, { flag: 'wx', mode: 0o600 });
     for (const [index, mediaType] of (['image/png', 'image/jpeg'] as const).entries()) {
@@ -122,7 +130,50 @@ test('image worker decodes, cancels and resumes across owned child processes', a
   } finally {
     cancellation?.abort();
     if (repeated) await repeated;
+    for (const [index, key] of policyKeys.entries()) {
+      const previous = savedPolicy[index];
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
     fs.rmSync(home, { recursive: true, force: true });
   }
   // #1637: five sequential child lifetimes, each still bounded to MAX_DECODE_MS above.
 }, 75_000);
+
+function makePhonePhotoJpeg(width: number, height: number): Buffer {
+  const data = Buffer.allocUnsafe(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const green = (y * 255) / height;
+    const row = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const red = (x * 255) / width;
+      const offset = row + x * 4;
+      data[offset] = red;
+      data[offset + 1] = green;
+      data[offset + 2] = (red + green) >> 1;
+      data[offset + 3] = 255;
+    }
+  }
+  return jpeg.encode({ data, width, height }, 80).data;
+}
+
+test('real worker decodes a 4032 x 3024 JPEG within the production limit', async () => {
+  const [width, height] = [4032, 3024];
+  const photo = makePhonePhotoJpeg(width, height);
+  expect(photo.byteLength).toBeGreaterThan(0);
+  expect(photo.byteLength).toBeLessThanOrEqual(10 * 1024 * 1024);
+  const privateCwd = fs.mkdtempSync(path.join(tmpdir(), 'remi-image-worker-photo-'));
+  try {
+    fs.chmodSync(privateCwd, 0o700);
+    const decoder = createImageDecoder(privateCwd);
+    // Uses the production limit. With BUN_JSC_useJIT=0 this took 8 to 18 s of processor time (#1993).
+    const decoded = await decoder.decode(photo, 'image/jpeg');
+    expect(decoded.width).toBe(width);
+    expect(decoded.height).toBe(height);
+    expect(decoded.pixelBytes).toBe(width * height * 4);
+    expect(decoded.pixelSha256).toMatch(/^[0-9a-f]{64}$/);
+    exited(decoder, 0, null);
+  } finally {
+    fs.rmSync(privateCwd, { recursive: true, force: true });
+  }
+}, 60000);

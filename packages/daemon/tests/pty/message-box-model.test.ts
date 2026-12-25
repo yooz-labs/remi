@@ -8,11 +8,13 @@
  * After every step (`check`):
  * a. where a writer may add its text, the box is empty, or holds only what that writer takes along;
  * b. where a Stop would type `/exit`, the box is empty;
- * c. no writer may write while a prompt is really up.
+ * c. no writer may write while a prompt is really up;
+ * d. no writer adds its text in shell mode, where Enter runs it as a command.
  *
  * A prompt that no signal announces is the known gap (ADR 0053): its hook comes late, or its signal
  * ended by its age. From the first key or write that meets one, a sequence is `blind`, and what breaks
- * then is counted apart and printed.
+ * then is counted apart and printed. The same holds after a report of the same text as one that was typed
+ * for an Enter which the transcript swallowed (`takeExactEnter`).
  *
  * Run by hand: `MODEL_SEEDS=1:500000 bun test packages/daemon/tests/pty/message-box-model.test.ts`.
  *
@@ -36,16 +38,28 @@ interface Cell {
   readonly who: Who;
 }
 type Late =
-  | { readonly kind: 'report'; readonly text: string }
+  | { readonly kind: 'report'; readonly text?: string }
   | { readonly kind: 'joined' | 'stop' | 'compacted' }
   | { readonly kind: 'ran'; readonly id: number }
   | { readonly kind: 'signal'; readonly id: number };
 
+type ProgramName = 'claude' | 'agy';
+const modelPrograms: ProgramName[] = process.env['MODEL_PROGRAM']
+  ? [process.env['MODEL_PROGRAM'] === 'agy' ? 'agy' : 'claude']
+  : ['claude', 'agy'];
+
 class Program {
+  constructor(readonly name: ProgramName) {}
+
   box: Cell[] = [];
   cursor = 0;
   prompt: { readonly id: number; readonly hook: boolean; choice: number } | null = null;
   running = false;
+  /** A `!` at the start of the box switched it on. Only a Backspace in the empty box ends it. */
+  shell = false;
+  /** What was typed for each Enter that the transcript swallowed. */
+  readonly swallowed = new Set<string>();
+  private typed = '';
   /** The last thing that Ctrl-O opened over the box. */
   transcript = false;
   exited = false;
@@ -69,12 +83,18 @@ class Program {
     const priorCtrlC = this.ctrlCAt;
     if (key === 'ctrl-c') this.ctrlCAt = this.now;
     this.lastKey = key;
+    if (key === 'enter') {
+      if (this.transcript) this.swallowed.add(this.typed);
+      this.typed = '';
+    } else if (!(key in BYTES)) this.typed += key;
     if (this.transcript) {
       if (key === 'ctrl-c' || key === 'escape' || key === 'ctrl-o') this.transcript = false;
+      this.lastKey = '';
       return;
     }
     if (this.prompt !== null) {
       this.atPrompt(key);
+      this.lastKey = '';
       return;
     }
     switch (key) {
@@ -82,15 +102,19 @@ class Program {
         this.enter();
         return;
       case 'escape':
-        if (this.running) this.interrupt();
-        else if (before === 'escape') this.put([]);
+        if (this.running) {
+          this.interrupt();
+          this.lastKey = '';
+        } else if (this.box.length > 0) this.lastKey = '';
+        else if (before === 'escape') this.transcript = true;
         return;
       case 'ctrl-c':
         if (this.running) this.interrupt();
+        else if (this.name === 'agy') this.exited = before === 'ctrl-c';
         else if (before === 'ctrl-c' && this.now - priorCtrlC < 5_000 && this.box.length === 0)
           this.exited = true;
         else {
-          if (this.box.length > 0) this.history.push(this.text);
+          if (this.box.length > 0) this.history.push((this.shell ? '!' : '') + this.text);
           this.put([]);
         }
         return;
@@ -108,12 +132,23 @@ class Program {
         this.transcript = true;
         return;
       case 'backspace':
-        if (this.cursor > 0) this.box.splice(--this.cursor, 1);
+        if (this.box.length === 0) this.shell = false;
+        else if (this.cursor > 0) this.box.splice(--this.cursor, 1);
         return;
       case 'left':
         this.cursor = Math.max(0, this.cursor - 1);
         return;
+      case 'alt-p':
+        this.transcript = true;
+        return;
+      case 'end-key':
+      case 'ctrl-e':
+      case 'ctrl-f':
       case 'right':
+        if (this.box.length === 0 && this.history.length > 0) {
+          this.insert(cells('suggested', 'person'));
+          return;
+        }
         this.cursor = Math.min(this.box.length, this.cursor + 1);
         return;
       case 'down':
@@ -121,8 +156,10 @@ class Program {
         return;
       case 'up': {
         const older = this.history.at(-1);
-        if (this.cursor === 0 && older !== undefined) this.put(cells(older, 'person'));
-        else this.cursor = 0;
+        if (this.cursor === 0 && older !== undefined) {
+          this.shell = older.startsWith('!');
+          this.put(cells(older.slice(this.shell ? 1 : 0), 'person'));
+        } else this.cursor = 0;
         return;
       }
       case 'shift-tab':
@@ -182,7 +219,10 @@ class Program {
     if (this.box.length === 0) return;
     const message = this.box;
     this.put([]);
-    if (message[0]?.c === '/') {
+    if (this.shell) {
+      // The command starts no turn. That the mode stays is the worst case.
+      this.history.push(`!${message.map(({ c }) => c).join('')}`);
+    } else if (message[0]?.c === '/') {
       // A command starts no turn, and only the end of `/compact` is reported.
       if (message.map(({ c }) => c).join('') === '/compact') this.late.push({ kind: 'compacted' });
     } else if (this.running) this.queue.push(message);
@@ -216,7 +256,10 @@ class Program {
     this.box = [...box];
     this.cursor = this.box.length;
   }
-  private insert(more: readonly Cell[]): void {
+  private insert(added: readonly Cell[]): void {
+    const switches = this.cursor === 0 && added[0]?.c === '!';
+    if (switches) this.shell = true;
+    const more = switches ? added.slice(1) : added;
     this.box.splice(this.cursor, 0, ...more);
     this.cursor += more.length;
   }
@@ -251,11 +294,19 @@ const BYTES: Readonly<Record<string, string>> = {
   up: '\x1b[A',
   down: '\x1b[B',
   right: '\x1b[C',
+  'end-key': '\x1b[F',
+  'ctrl-e': '\x05',
+  'ctrl-f': '\x06',
+  'alt-p': '\x1bp',
   left: '\x1b[D',
   'shift-tab': '\x1b[Z',
 };
 const REPLIES: Readonly<Record<string, string>> = { focus: '\x1b[I', mouse: '\x1b[<0;3;4M' };
-const PASTES: Readonly<Record<string, string>> = { paste: 'ab', 'paste-lines': 'a\nb' };
+const PASTES: Readonly<Record<string, string>> = {
+  paste: 'ab',
+  'paste-lines': 'a\nb',
+  'paste-shell': '!a',
+};
 
 /** Every step of a sequence. The number is how often it comes. */
 const STEPS: Readonly<Record<string, number>> = {
@@ -263,6 +314,7 @@ const STEPS: Readonly<Record<string, number>> = {
   b: 5,
   c: 3,
   '/': 1,
+  '!': 2,
   ab: 2,
   [LONG]: 1,
   '1': 4,
@@ -282,6 +334,7 @@ const STEPS: Readonly<Record<string, number>> = {
   'shift-tab': 1,
   paste: 2,
   'paste-lines': 1,
+  'paste-shell': 1,
   focus: 1,
   mouse: 1,
   /** A prompt opens: announced by its hook, by the screen, or by nothing until a hook much later. */
@@ -314,17 +367,21 @@ const STEPS: Readonly<Record<string, number>> = {
   'older-client-partial': 1,
   parent: 2,
   compact: 1,
+  'image-failed': 1,
+  'older-shell': 1,
+  'model-command': 1,
+  'textless-hook': 1,
   image: 2,
   'card-answer': 2,
 };
 
 interface Breach {
-  readonly rule: 'a' | 'b' | 'c';
+  readonly rule: 'a' | 'b' | 'c' | 'd';
   readonly what: string;
 }
 
 class Remi {
-  readonly program = new Program();
+  readonly program: Program;
   readonly input: WrapperInputArbitrator;
   /** The prompts whose signal is up. */
   private readonly signals = new Set<number>();
@@ -338,13 +395,16 @@ class Remi {
   blind = false;
   readonly breaches: Breach[] = [];
 
-  constructor() {
+  constructor(readonly modelProgram: ProgramName) {
+    this.program = new Program(modelProgram);
     this.input = new WrapperInputArbitrator({
       promptUp: () => {
         if (!this.known) throw new Error('unknown');
         return this.signals.size > 0;
       },
       atRest: () => this.turn === 'idle',
+      interruptClears: modelProgram !== 'agy',
+      boxLive: () => true,
       columns: () => COLUMNS,
       now: () => this.program.now,
     });
@@ -385,7 +445,10 @@ class Remi {
   /** The rules of the composer, a parent's message and `/compact`, of typed chat, and of a Stop. */
   private may(writer: 'message' | 'appended' | 'exit'): boolean {
     if (this.promptUp || !this.input.mayWrite(writer)) return false;
-    return writer !== 'message' || this.turn !== 'claimed';
+    return (
+      writer !== 'message' ||
+      (this.turn !== 'claimed' && (this.modelProgram !== 'agy' || this.turn === 'idle'))
+    );
   }
 
   check(): void {
@@ -407,7 +470,7 @@ class Remi {
   step(name: string): void {
     const { program, input } = this;
     program.now += 400;
-    if (name in BYTES || /^[abc/123]+$/.test(name)) {
+    if (name in BYTES || /^[abc/!123]+$/.test(name)) {
       this.meets();
       if (name in BYTES || name.length === 1) program.key(name);
       else for (const each of name) program.key(each);
@@ -453,6 +516,11 @@ class Remi {
         program.choose(true);
         return;
       }
+      case 'textless-hook':
+        this.settle();
+        // Claude's hook always has the text.
+        this.hook(this.modelProgram === 'agy');
+        return;
       case 'hook':
         this.settle();
         this.hook();
@@ -467,9 +535,45 @@ class Remi {
         program[name]();
         return;
       case 'image':
-        if (this.promptUp || this.unseen) return;
+      case 'image-failed': {
+        if (this.modelProgram === 'agy' || this.promptUp || this.unseen) return;
+        const reset = input.beforeText !== '';
         input.noteUnsent('[i]', 'insertion');
+        if (name === 'image-failed') return;
+        if (reset) {
+          program.key('backspace');
+          input.noteShellReset();
+        }
         program.paste('[i]', 'image');
+        return;
+      }
+      case 'model-command':
+      case 'model-with-argument':
+      case 'help-command':
+      case 'status-command':
+      case 'clear-command':
+      case 'compact-command':
+      case 'spaced-bang': {
+        this.meets();
+        const text = {
+          'model-command': '/model',
+          'model-with-argument': '/model choice',
+          'help-command': '/help',
+          'status-command': '/status',
+          'clear-command': '/clear',
+          'compact-command': '/compact',
+          'spaced-bang': ' !hello',
+        }[name];
+        for (const key of text) program.key(key);
+        input.observeWrite(text, 'local');
+        return;
+      }
+      case 'double-escape':
+      case 'double-kitty-escape':
+        this.meets();
+        program.key('escape');
+        program.key('escape');
+        input.observeWrite(name === 'double-escape' ? '\x1b\x1b' : '\x1b[27u\x1b[27u', 'local');
         return;
       case 'card-answer':
         this.answerCard();
@@ -481,21 +585,31 @@ class Remi {
         return;
       case 'older-client':
       case 'older-client-partial':
-        if (this.may('appended')) this.send('c', name === 'older-client' ? 'send' : 'send-partial');
+      case 'older-shell':
+        if (this.modelProgram === 'claude' && this.may('appended'))
+          this.send(
+            name === 'older-shell' ? '!c' : 'c',
+            name === 'older-client-partial' ? 'send-partial' : 'send',
+          );
         return;
       default:
         if (this.may('message')) this.send('s', name);
     }
   }
 
-  /** A person who sees the empty box presses Ctrl-C, and waits each time until it can not exit. */
-  pressesToFree(): number {
-    for (let presses = 0; presses <= 40; presses++) {
-      this.settle();
-      if (this.input.mayWrite('message')) return presses;
-      this.input.observeWrite(BYTES['ctrl-c'] ?? '', 'local');
+  tryPlainMessage(): boolean {
+    const { program, input } = this;
+    if (program.shell) {
+      program.key('backspace');
+      input.observeWrite('\x7f', 'local');
     }
-    return -1;
+    const text = 'recover here';
+    for (const key of text) program.key(key);
+    program.key('enter');
+    input.observeWrite(`${text}\r`, 'local');
+    while (program.running) program.end();
+    this.step('hooks');
+    return this.input.mayWrite('message');
   }
 
   private openPrompt(name: string): void {
@@ -514,13 +628,15 @@ class Remi {
     this.signals.add(id);
   }
 
-  private hook(): void {
+  private hook(textless = false): void {
     const { program, input } = this;
     const late = program.late.shift();
     switch (late?.kind) {
       case 'report':
         this.signals.clear();
-        input.noteHarnessSubmit(late.text);
+        // The known limit of `takeExactEnter`: a report of the same text counts for a swallowed Enter.
+        if (late.text !== undefined && program.swallowed.has(late.text)) this.blind = true;
+        input.noteHarnessSubmit(textless ? undefined : late.text);
         this.unreported = Math.max(0, this.unreported - 1);
         this.turn = 'running';
         return;
@@ -554,7 +670,11 @@ class Remi {
     const { program, input } = this;
     this.meets();
     if (program.prompt !== null) this.breaches.push({ rule: 'c', what: `${text} into a prompt` });
+    const reset = input.beforeText !== '';
+    if (reset) program.key('backspace');
     program.paste(text, 'remi');
+    if (program.shell && !text.startsWith('!'))
+      this.breaches.push({ rule: 'd', what: `${text} in shell mode` });
     if (how === 'send-prompt') this.openPrompt('prompt-hook');
     if (how === 'send-unseen-prompt') this.openPrompt('prompt-unseen');
     // The claim of a failed Enter stays, because that may have arrived.
@@ -574,6 +694,7 @@ class Remi {
       input.noteUnsent(text, 'message', true);
       return;
     }
+    if (reset) input.noteShellReset();
     input.noteEnter(text);
     this.unreported += 1;
     if (this.turn === 'idle' || this.turn === 'stopped') this.turn = 'claimed';
@@ -600,13 +721,13 @@ interface Outcome {
   readonly gap: { readonly prompt: number; readonly box: number };
   /** The box is empty at the end, and nothing is up. */
   readonly ready: boolean;
-  /** So many more Ctrl-C until a message goes then: 0 if it goes at once, -1 if 40 are not enough. */
-  readonly presses: number;
+  readonly refused: boolean;
   readonly last: string;
+  readonly recovered: boolean;
 }
 
-function run(steps: readonly string[]): Outcome {
-  const remi = new Remi();
+function run(steps: readonly string[], program: ProgramName): Outcome {
+  const remi = new Remi(program);
   const gap = { prompt: 0, box: 0 };
   let last = 'nothing';
   let seen = 0;
@@ -615,12 +736,13 @@ function run(steps: readonly string[]): Outcome {
     blind: remi.blind,
     gap,
     ready: false,
-    presses: 0,
+    refused: false,
     last,
+    recovered: false,
     ...rest,
   });
   for (const [at, step] of steps.entries()) {
-    if (step in BYTES || step in PASTES || /^[abc/123]+$/.test(step)) last = step;
+    if (step in BYTES || step in PASTES || /^[abc/!123]+$/.test(step)) last = step;
     remi.step(step);
     if (remi.program.exited) return done();
     remi.check();
@@ -634,7 +756,10 @@ function run(steps: readonly string[]): Outcome {
   if (remi.program.prompt === null) remi.step('signal-ages');
   const { box, prompt, transcript } = remi.program;
   const ready = !remi.blind && box.length === 0 && prompt === null && !transcript;
-  return done(ready ? { ready, presses: remi.pressesToFree() } : {});
+  if (!ready) return done();
+  const refused = !remi.input.mayWrite('message');
+  // The first one can follow a text that nobody knows. Then the second is known completely.
+  return done({ ready, refused, recovered: remi.tryPlainMessage() || remi.tryPlainMessage() });
 }
 
 const BAG = Object.entries(STEPS).flatMap(([name, often]) => Array<string>(often).fill(name));
@@ -653,46 +778,85 @@ function sequence(seed: number): string[] {
 }
 
 /** Leave out what the breach does not need. */
-function shrink(steps: readonly string[]): string[] {
+function shrink(steps: readonly string[], program: ProgramName): string[] {
   let best = [...steps];
   for (let size = Math.ceil(best.length / 2); size >= 1; size = Math.floor(size / 2))
     for (let at = 0; at + size <= best.length; ) {
       const less = [...best.slice(0, at), ...best.slice(at + size)];
-      if (run(less).breach !== null) best = less;
+      if (run(less, program).breach !== null) best = less;
       else at += 1;
     }
   return best;
 }
 
-function explore(from: number, to: number, until = Number.POSITIVE_INFINITY) {
-  const result = { sequences: 0, blind: 0, prompt: 0, box: 0 };
+function shrinkRecovery(steps: readonly string[], program: ProgramName): string[] {
+  const best = [...steps];
+  for (let at = best.length - 1; at >= 0; at--) {
+    const less = best.filter((_, index) => index !== at);
+    const outcome = run(less, program);
+    if (outcome.ready && !outcome.recovered) best.splice(at, 1);
+  }
+  return best;
+}
+
+function explore(program: ProgramName, from: number, to: number, until = Number.POSITIVE_INFINITY) {
+  const result = { sequences: 0, blind: 0, prompt: 0, box: 0, stillRefused: 0 };
+  const recoveryExamples: string[] = [];
   /** By the last key: how often the box was empty at the end, and how often still refused. */
   const ends = new Map<string, { ready: number; refused: number }>();
-  const presses = new Map<number, number>();
   const found = new Map<string, { seed: number; steps: string[]; what: string }>();
   for (let seed = from; seed <= to && performance.now() < until; seed++) {
     const steps = sequence(seed);
-    const outcome = run(steps);
+    const outcome = run(steps, program);
     result.sequences += 1;
     result.blind += outcome.blind ? 1 : 0;
     result.prompt += outcome.gap.prompt;
     result.box += outcome.gap.box;
     if (outcome.ready) {
+      if (!outcome.recovered) {
+        result.stillRefused += 1;
+        if (recoveryExamples.length < 3)
+          recoveryExamples.push(shrinkRecovery(steps, program).join(' '));
+      }
       const end = ends.get(outcome.last) ?? { ready: 0, refused: 0 };
-      const refused = end.refused + (outcome.presses === 0 ? 0 : 1);
+      const refused = end.refused + Number(outcome.refused);
       ends.set(outcome.last, { ready: end.ready + 1, refused });
-      presses.set(outcome.presses, (presses.get(outcome.presses) ?? 0) + 1);
     }
     if (outcome.breach === null || found.size >= 12) continue;
-    const small = shrink(steps);
-    const now = run(small).breach;
+    const small = shrink(steps, program);
+    const now = run(small, program).breach;
     found.set(small.join(' '), { seed, steps: small, what: `${now?.rule}: ${now?.what}` });
   }
-  return { ...result, ends, presses, found: [...found.values()] };
+  return { ...result, recoveryExamples, ends, found: [...found.values()] };
 }
 
 /** Sequences that once broke a rule, without what they did not need. */
 const FOUND = [
+  'spaced-bang enter ab ctrl-o enter hooks',
+  'spaced-bang enter ab ctrl-o enter textless-hook hooks',
+  'double-escape focus',
+  'double-kitty-escape focus',
+  '! escape escape ctrl-u',
+  'send-unseen-prompt hook answer escape escape escape hook',
+  'send hooks escape escape hooks',
+  'ab escape escape',
+  'right enter',
+  'end-key enter',
+  'ctrl-e enter',
+  'ctrl-f enter',
+  'alt-p enter',
+  'double-escape enter',
+  'ctrl-o enter',
+  'model-command enter up enter',
+  'model-with-argument enter b enter hooks',
+  'help-command enter b enter hooks',
+  'status-command enter b enter hooks',
+  'clear-command enter b enter hooks',
+  'compact-command enter b enter hooks',
+  'paste ctrl-u enter',
+  'send-failed-arrived hooks b enter hooks',
+  'send-failed-lost ctrl-u b enter hooks',
+  'send hooks prompt-hook prompt-ends-signal-stays a enter signal-ages image ctrl-o enter end textless-hook hooks',
   // On 439bc63c.
   'parent b prompt-hook ctrl-u 1 hooks',
   'a enter 2 prompt-hook ctrl-u 1 hooks',
@@ -748,20 +912,22 @@ const ORDINARY = [
   'shift-tab',
 ];
 
-describe('the message box against an independent model of the program', () => {
+describe.each(modelPrograms)('the %s message box against an independent model', (modelProgram) => {
   for (const steps of FOUND)
     test(steps, () => {
-      expect(run(steps.split(' ')).breach).toBeNull();
+      expect(run(steps.split(' '), modelProgram).breach).toBeNull();
     });
 
   for (const steps of ORDINARY)
     test(`leaves the box to the phone: ${steps}`, () => {
-      expect(run(steps.split(' '))).toMatchObject({
+      const ready = modelProgram !== 'agy' || !steps.endsWith(' ctrl-c');
+      const outcome = run(steps.split(' '), modelProgram);
+      expect(outcome).toMatchObject({
         breach: null,
         blind: false,
-        ready: true,
-        presses: 0,
+        ready,
       });
+      if (ready) expect(outcome.refused).toBe(false);
     });
 
   test('random sequences find no breach', () => {
@@ -772,7 +938,12 @@ describe('the message box against an independent model of the program', () => {
     const byHand = process.env['MODEL_SEEDS'] !== undefined;
     const started = performance.now();
     const until = byHand ? undefined : started + 4_000;
-    const { found, sequences, blind, prompt, box, ends, presses } = explore(from, to, until);
+    const { found, sequences, blind, prompt, box, ends, stillRefused, recoveryExamples } = explore(
+      modelProgram,
+      from,
+      to,
+      until,
+    );
     const all = [...ends.values()];
     const sum = (of: 'ready' | 'refused') => all.reduce((before, each) => before + each[of], 0);
     const byKey = [...ends]
@@ -780,21 +951,19 @@ describe('the message box against an independent model of the program', () => {
       .map(([key, end]) => `${key} ${end.refused}/${end.ready}`);
     console.log(
       [
-        `[model] seeds ${from} to ${from + sequences - 1}, ${((performance.now() - started) / 1000).toFixed(1)} s`,
+        `[model] ${modelProgram} seeds ${from} to ${from + sequences - 1}, ${((performance.now() - started) / 1000).toFixed(1)} s`,
         `[model] known gap: ${blind} sequences met a prompt that no signal announced; then a prompt was open to a writer ${prompt} times, and a box with text ${box} times`,
         `[model] empty box at the end: ${sum('ready')}, and a message still refused: ${sum('refused')}`,
         `[model] refused, by the last key: ${byKey.join(', ')}`,
-        `[model] Ctrl-C presses until a message goes: ${[...presses]
-          .sort(([x], [y]) => x - y)
-          .map(([count, often]) => `${count}: ${often}`)
-          .join(', ')}`,
+        `[model] after two plain messages at the terminal still refused: ${stillRefused}`,
+        ...recoveryExamples.map((steps) => `[model] recovery remains refused: ${steps}`),
         ...found.map(
           ({ seed, steps, what }) => `[model] seed ${seed}: ${what} <- ${steps.join(' ')}`,
         ),
       ].join('\n'),
     );
     expect(found).toEqual([]);
-    expect(presses.get(-1)).toBeUndefined();
+    expect(stillRefused).toBe(0);
   }, 3_600_000);
 });
 
@@ -829,7 +998,7 @@ const allow = {
 async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
   const bits = Math.imul(seed, 0x9e3779b1) >>> 0;
   const scene = CLEAR_CASES[bits % CLEAR_CASES.length];
-  const program = new Program();
+  const program = new Program('claude');
   const clock = () => program.now;
   let announced = false;
   let writeCount = 0;
@@ -872,7 +1041,15 @@ async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
       write(data: string) {
         for (const char of data) {
           if (char === '\x03') writeCount += 1;
-          program.key(char === '\x03' ? 'ctrl-c' : char === '\r' ? 'enter' : char);
+          program.key(
+            char === '\x03'
+              ? 'ctrl-c'
+              : char === '\r'
+                ? 'enter'
+                : char === '\x7f'
+                  ? 'backspace'
+                  : char,
+          );
         }
         return data.length;
       },
@@ -920,7 +1097,11 @@ async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
     if (scene === 'subagent-before') osc('working:id=subagent');
     if (scene === 'cooldown') await pty.write('\x03', undefined, 'local');
     await pty.write(
-      scene === 'special' ? '@file' : bits & 0x1000 ? 'draft' : 'alternate draft',
+      scene === 'special'
+        ? (['@file', '/model', '!ls'][(bits >>> 14) % 3] ?? '')
+        : bits & 0x1000
+          ? 'draft'
+          : 'alternate draft',
       undefined,
       'local',
     );
@@ -940,7 +1121,6 @@ async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
       scene === 'cooldown' ||
       scene === 'prompt-up';
     const uncertain =
-      scene === 'special' ||
       scene === 'human-key' ||
       scene === 'report' ||
       scene === 'prompt-transient' ||
@@ -953,7 +1133,11 @@ async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
       humanKeyDelayed ||
       pty.input.clearing ||
       program.exited ||
-      (result.outcome === 'cleared' && (program.box.length > 0 || !pty.input.mayWrite('message')))
+      (result.outcome === 'cleared' &&
+        (program.box.length > 0 ||
+          !pty.input.mayWrite('message') ||
+          // Shell mode outlives the key. The next message must end it.
+          (program.shell && pty.input.beforeText !== '\x7f')))
     ) {
       throw new Error(
         `Seed ${seed} (${scene}): ${JSON.stringify(result)} expected ${expected}, bytes ${writeCount - before}, clearing ${pty.input.clearing}, legacy ${legacyDuringClear}, delayed key ${humanKeyDelayed}`,

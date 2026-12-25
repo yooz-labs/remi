@@ -134,7 +134,7 @@ describe('what the session is doing', () => {
       await child.launched.print(report('working'));
       await child.command('hold');
       expect(await client.submit(client.request('no'))).toMatchObject(outcome('prompt_up'));
-      expect(await written(child)).toEqual([`${paste('more')}\r`]);
+      expect(await written(child)).toEqual([`${paste('more', false)}\r`]);
     },
     TIMEOUT,
   );

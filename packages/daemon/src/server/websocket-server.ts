@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  isChatMediaCandidate,
   isComposerCandidate,
   isComposerClearCandidate,
   isFileDownloadCandidate,
@@ -851,6 +852,10 @@ export class WebSocketServer {
     if (connection) {
       if (isTerminalViewCandidate(message)) {
         connection.handleTerminalViewFrame(message);
+        return;
+      }
+      if (typeof message !== 'string' && isChatMediaCandidate(message)) {
+        connection.handleChatMediaFrame(message);
         return;
       }
       if (typeof message !== 'string' && isFileDownloadCandidate(message)) {

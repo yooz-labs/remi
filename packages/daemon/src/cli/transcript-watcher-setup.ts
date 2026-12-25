@@ -14,10 +14,14 @@
  */
 
 import * as fs from 'node:fs';
-import type { ProtocolMessage, UUID } from '@remi/shared';
+import type { ChatMediaItem, ProtocolMessage, UUID } from '@remi/shared';
 
 import type { MessageAPI } from '../api/message-api.ts';
-import { TranscriptMessageBridge, TranscriptWatcher } from '../transcript/index.ts';
+import {
+  TranscriptMedia,
+  TranscriptMessageBridge,
+  TranscriptWatcher,
+} from '../transcript/index.ts';
 import type { AssistantEntry } from '../transcript/index.ts';
 import { log, logError } from './logger.ts';
 
@@ -28,8 +32,16 @@ function entryLabel(uuid: unknown): string {
   return typeof uuid === 'string' && UUID_SHAPE.test(uuid) ? uuid.slice(0, 8) : 'malformed-id';
 }
 
+/** Told of new images after the text of the entries that brought them went out (ADR 0054). */
+export type TranscriptMediaSink = (
+  sessionId: UUID,
+  media: TranscriptMedia,
+  items: readonly ChatMediaItem[],
+) => void;
+
 export interface StartTranscriptWatcherDeps {
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
+  onMedia?: TranscriptMediaSink;
   onQueuedCommand?: (sessionId: UUID, prompt: string, timestamp: unknown, uuid: string) => void;
 }
 
@@ -47,8 +59,23 @@ export function startTranscriptWatcher(
   log(`[Transcript] Watching: ${transcriptPath}`);
   log(`[Transcript] File exists: ${fs.existsSync(transcriptPath)}`);
 
+  const media = new TranscriptMedia(transcriptPath);
+  let fresh: ChatMediaItem[] = [];
+  const noteMedia = (items: readonly ChatMediaItem[]) => {
+    if (items.length === 0 || !deps.onMedia) return;
+    // One read hands over all its entries in one step. What they brought is announced together.
+    if (fresh.length === 0)
+      queueMicrotask(() => {
+        const items = fresh;
+        fresh = [];
+        deps.onMedia?.(sessionId, media, items);
+      });
+    fresh.push(...items);
+  };
+
   const bridge = new TranscriptMessageBridge({ sessionId }, messageApi, {
     onTranscriptContent: (message) => {
+      media.shown(message.entryUuid);
       log(`[Transcript] Delivering content (${message.type}) to clients`);
       sendAndRecord(message);
     },
@@ -61,13 +88,15 @@ export function startTranscriptWatcher(
       pollIntervalMs: 1000,
     },
     {
-      onAssistantMessage: (entry: AssistantEntry) => {
+      onAssistantMessage: (entry: AssistantEntry, line) => {
+        noteMedia(media.add(entry, line));
         const content: unknown = entry.message?.content;
         const blocks = Array.isArray(content) ? content.length : 0;
         log(`[Transcript] Assistant entry: ${entryLabel(entry.uuid)} (${blocks} blocks)`);
         bridge.handleAssistantEntry(entry);
       },
-      onUserMessage: (entry, liveAppend) => {
+      onUserMessage: (entry, liveAppend, line) => {
+        noteMedia(media.add(entry, line));
         log(`[Transcript] User entry: ${entryLabel(entry.uuid)}`);
         if (
           liveAppend &&

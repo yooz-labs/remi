@@ -165,7 +165,10 @@ struct PhoneLiveRootView: View {
         }
         // Secure (WSS) profiles live in their own file, read before any of them is dialed and
         // never written through the legacy store (#1641).
-        .task { store.reconcileSecureProfiles(from: .shared) }
+        .task {
+            store.reconcileSecureProfiles(from: .shared)
+            store.restoreProfileStatus(from: .shared)
+        }
         // Retries a failed read (for example before first unlock) and any unsaved change.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -652,14 +655,28 @@ struct PhoneLiveRootView: View {
                 notificationStates: store.pairedNotificationStates,
                 onRevokeNotifications: relayNotifications.revoke,
                 profiles: PhoneMachineProfilesEntry(
+                    count: { state in store.lastKnownProfileStatus(machineID: state.id)?.profiles.count },
                     note: { state in
                         if case .incapable(let message) = store.accountProfileSupport(machineID: state.id) { return message }
                         return nil
                     },
-                    content: { state in AnyView(RemiMachineProfilesView(store: store, machineID: state.id)) }
+                    content: { state in
+                        AnyView(
+                            RemiProfileManagerView(
+                                store: store,
+                                machineID: state.id,
+                                sessions: allSessions.filter { $0.machineID == state.id },
+                                onOpenSession: { session in
+                                    activeSheet = nil
+                                    selectSession(session)
+                                },
+                                style: .adaptive
+                            )
+                        )
+                    }
                 )
             )
-            .presentationSizing(.form)
+            .presentationSizing(.page)
         }
     }
 
@@ -714,7 +731,8 @@ struct PhoneLiveRootView: View {
                 reachability: reachability(machine.status),
                 transport: .of(machine),
                 sessionCount: machine.activeSessions.count,
-                openQuestionCount: machine.questions.count
+                openQuestionCount: machine.questions.count,
+                hasCurrentSessionList: machine.hasCurrentSessionList
             )
         }
     }

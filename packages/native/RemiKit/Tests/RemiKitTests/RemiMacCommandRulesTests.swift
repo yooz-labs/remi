@@ -110,4 +110,23 @@ import Testing
         let sessions = [session("a", machine: "A", status: .working)]
         #expect(RemiNeedsYouJump.target(from: nil, sessions: sessions, machineOrder: ["A"], offset: 1) == nil)
     }
+
+    @Test func showProfilesShortcutIsUniqueAndEnabledForSelectedMachine() {
+        let keys = RemiMacCommandRules.allShortcuts.map { "\($0.key)|\($0.modifiers.sorted().joined(separator: "+"))" }
+        #expect(Set(keys).count == keys.count, "Every Mac menu command shortcut must be distinct")
+        #expect(RemiMacCommandRules.allShortcuts.contains(RemiMacCommandRules.showProfilesShortcut))
+
+        let none = RemiMacCommandAvailability(
+            machineCount: 0, needsYouSessionCount: 0, sessionListCount: 0, reconnect: nil
+        )
+        #expect(!none.showProfiles)
+        let inbox = RemiMacCommandAvailability(
+            machineCount: 1, needsYouSessionCount: 0, sessionListCount: 0, reconnect: nil, showsInbox: true
+        )
+        #expect(!inbox.showProfiles)
+        let selected = RemiMacCommandAvailability(
+            machineCount: 1, needsYouSessionCount: 0, sessionListCount: 0, reconnect: nil, showsInbox: false
+        )
+        #expect(selected.showProfiles)
+    }
 }
