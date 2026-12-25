@@ -18,7 +18,7 @@ public struct RemiSessionUsageLabel: View {
                 .accessibilityHidden(true)
             Text(verbatim: signal.text)
                 .monospacedDigit()
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : signal.isWait ? 2 : 1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : signal.isWait ? 3 : 1)
                 .fixedSize(horizontal: !signal.isWait, vertical: true)
         }
         .accessibilityElement(children: .ignore)
