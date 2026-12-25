@@ -438,6 +438,24 @@ struct SessionChoicesStoreTests {
         #expect(draft.selectedProfileID == nil)
         #expect(!draft.canCreate)
         #expect(draft.profileBlocker == AccountProfileCopy.chooseRequired)
+        // Legacy hub (no session_profiles): lost connection disables Start and keeps entered fields.
+        let (legacyLostStore, _) = makeStore()
+        defer { legacyLostStore.stop() }
+        let legacyGen = try admit(legacyLostStore, capabilities: ["workspaces"])
+        let legacyLostDraft = NewSessionDraft(
+            machines: legacyLostStore.machines,
+            recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/legacy",
+            store: legacyLostStore
+        )
+        legacyLostDraft.createsWorktree = true
+        legacyLostDraft.branch = "feature/offline"
+        #expect(legacyLostDraft.canCreate)
+        legacyLostStore.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: legacyGen)
+        #expect(legacyLostDraft.isConnectionLost)
+        #expect(!legacyLostDraft.canCreate)
+        #expect(legacyLostDraft.repository == "/src/legacy")
+        #expect(legacyLostDraft.branch == "feature/offline")
     }
 
     @Test func lateAnswersFromEarlierPairOrSocketChangeNothing() async throws {
