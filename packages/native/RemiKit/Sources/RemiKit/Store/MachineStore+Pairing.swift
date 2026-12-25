@@ -442,6 +442,7 @@ extension MachineStore {
         forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         forgetProfileStatus(machineIDs: keyMachineIDs)
+        forgetProfileUsage(machineIDs: keyMachineIDs)
         return true
     }
 

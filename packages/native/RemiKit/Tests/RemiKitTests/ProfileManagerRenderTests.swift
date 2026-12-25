@@ -22,10 +22,11 @@ struct ProfileManagerRenderTests {
     private static let studio = MachineEndpoint(host: "192.0.2.40", port: 28100)
     private static let key = Data(repeating: 7, count: 32)
 
-    private static func makeSeededModel(
+    static func makeSeededModel(
         now: Date,
         offline: Bool = false,
-        settingsFixture: String = "profile_settings_response_rules"
+        settingsFixture: String = "profile_settings_response_rules",
+        includesUsage: Bool = false
     ) throws -> (MachineStore, RemiProfileManagerModel) {
         let store = MachineStore(endpoints: [studio], identity: ClientIdentity(), clientVersion: "test", clientId: "render")
         var sentFrames: [[String: Any]] = []
@@ -39,7 +40,7 @@ struct ProfileManagerRenderTests {
         store.ownedObserveParentHello(studio, key: key)
         let helloData = try FixtureConformanceTests.edited("hello_ack_profile", [
             "profile": nil, "sessionId": nil,
-            "capabilities": ["session_profiles", "profile_status"],
+            "capabilities": ["session_profiles", "profile_status"] + (includesUsage ? ["profile_usage"] : []),
             "harnesses": ["claude", "codex"],
             "machine": ["id": try MachineIdentityVerifier.machineID(forPublicKey: key), "name": "Studio",
                         "platform": "darwin", "remiVersion": "0.9.8", "harnesses": ["claude", "codex"], "capabilities": []],
@@ -90,6 +91,17 @@ struct ProfileManagerRenderTests {
             ])
             store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_guide_response", from: loginGuide))),
                           from: studio, generation: generation)
+        }
+
+        if includesUsage {
+            store.profileUsageNow = { now }
+            store.requestProfileUsage(machineID: machineID)
+            let request = try #require(sentFrames.last(where: { $0["type"] as? String == "profile_usage_request" })?["id"] as? String)
+            let snapshot = try FixtureConformanceTests.edited("profile_usage_response", [
+                "requestId": request, "timestamp": WireTimestamp.string(from: now),
+            ])
+            let event = try #require(RemiInboundEvent.decodeProfileUsage(type: "profile_usage_response", from: snapshot))
+            store.receive(event, from: studio, generation: generation)
         }
 
         if offline {

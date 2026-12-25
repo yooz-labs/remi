@@ -258,6 +258,10 @@ public final class MachineStore {
     @ObservationIgnored var profileReports = ProfileReports()
     /// Sign-in status, settings and the requests under way (#1789).
     var profileStatus = ProfileStatusState()
+    var profileUsage = ProfileUsageState()
+    @ObservationIgnored var profileUsageTimeout: Duration = .seconds(15)
+    @ObservationIgnored var profileUsageNow: () -> Date = { Date() }
+    @ObservationIgnored var profileUsageUptime: () -> ContinuousClock.Instant = { .now }
     /// Where the last-known lists are kept between runs; nil keeps them in memory only.
     @ObservationIgnored var profileStatusCache: ProfileStatusCache?
     /// How long a screen waits. The machine may run each harness's own check first, for up to
@@ -845,6 +849,12 @@ public final class MachineStore {
 
         var index = initialIndex
         let currentParentSocket = callbackEpoch.map { directParentHelloFences[parent]?.isCurrent($0) == true } ?? true
+        func currentUsageRoute() -> AccountProfileRoute? {
+            guard currentParentSocket, endpoint == parent,
+                  let route = profileUsageRoute(machineID: machines[index].id),
+                  route.endpoint == endpoint, route.generation == generation else { return nil }
+            return route
+        }
 
         if machines[index].machineDescriptor != nil,
            machines[index].endpoint.id != parent.id {
@@ -1132,6 +1142,7 @@ public final class MachineStore {
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
                 failProfileStatusRequests { $0.machineID == admittedMachine }
+                failProfileUsageRequests { $0.machineID == admittedMachine }
                 dropProfileStatusOfAnotherKey(machineIndex: index)
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
@@ -1364,6 +1375,12 @@ public final class MachineStore {
         case .profileStatus(let reply):
             receiveProfileStatus(reply, from: endpoint, generation: generation,
                                  machineIndex: index, currentParentSocket: currentParentSocket)
+        case .profileUsageResponse(let response):
+            if let route = currentUsageRoute() { receiveProfileUsage(response, on: route) }
+        case .profileUsageUpdate(let update):
+            if let route = currentUsageRoute() { receiveProfileUsage(update, on: route) }
+        case .profileUsageUnreadable(let requestID):
+            if let route = currentUsageRoute() { receiveUnreadableProfileUsage(requestID, on: route) }
         case .resumeSessionResponse(let response):
             guard currentParentSocket else {
                 finishResume(requestID: response.requestId,
@@ -1429,6 +1446,7 @@ public final class MachineStore {
                 }
             }
         case .error(let error, let socket):
+            if let route = currentUsageRoute(), receiveProfileUsageError(error, on: route) { return }
             if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
