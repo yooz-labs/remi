@@ -965,7 +965,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         peer.ws.bufferedAmount === 0,
       enqueue: (lane, original, childCurrent) =>
         lane === 'media'
-          ? this.enqueueLane(peer, original, peer.mediaAdvertised, childCurrent)
+          ? this.enqueueLane(peer, original, lane, childCurrent)
           : this.enqueueTerminal(peer, original, childCurrent),
       forwardMedia: (sessionId, original) =>
         peer.proxy?.sendMedia(sessionId, original) ?? 'unavailable',
@@ -1323,21 +1323,21 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     original: string,
     childCurrent?: () => boolean,
   ): Promise<void> | undefined {
-    return this.enqueueLane(peer, original, peer.terminalAdvertised, childCurrent);
+    return this.enqueueLane(peer, original, 'terminal', childCurrent);
   }
 
   /** For a lane that waits behind everything else on the channel. */
   private enqueueLane(
     peer: Peer,
     original: string,
-    advertised: boolean | undefined,
+    lane: 'terminal' | 'media',
     childCurrent?: () => boolean,
   ): Promise<void> | undefined {
     const authority = peer.pushAuthority;
     if (
       !authority ||
       !peer.channel ||
-      !advertised ||
+      !(lane === 'media' ? peer.mediaAdvertised : peer.terminalAdvertised) ||
       peer.scope !== 'full' ||
       !this.active(peer) ||
       peer.transportClosing ||
@@ -1369,9 +1369,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (revoked) void this.closePeer(peer, true);
       if (known) throw error;
       if (error instanceof InterprocessFileLockError && error.retryable) return;
-      // An unreadable store says nothing about the device. The look that starts here ends the
-      // channel after two seconds of it, and until then the lane tries again (ADR 0055).
-      if (!this.canQueue(peer)) throw error;
+      // An unreadable store says nothing about the device. A screen has its own receipt for that.
+      // For an image the look that starts here ends the channel after two seconds of it, and until
+      // then the lane tries again (ADR 0055).
+      if (lane === 'terminal' || !this.canQueue(peer)) throw error;
       return;
     }
   }

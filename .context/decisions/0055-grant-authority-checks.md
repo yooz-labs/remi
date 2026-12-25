@@ -107,7 +107,7 @@ A contention refusal from that guard can become `busy` when the driver confirms 
 The held-answer and subagent commit contracts are synchronous and have no distinct busy result.
 A failed commit leaves the held answer unapplied. Subagent control reports a refusal or an uncertain outcome according to its existing receipt contract.
 The terminal and media relay lanes retry temporary contention before counter assignment and keep their existing deadlines.
-An unreadable store at that point is retried too, and the look that it starts ends the channel after two seconds.
+The media lane also retries an unreadable store at that point, and the look that it starts ends the channel after two seconds.
 A chat media request goes neither ahead of a message that still waits for its authority or its child nor behind it: it is `busy`, and the client asks again.
 Check authority before assigning a send counter and again at emission.
 An unknown result preserves ordered work while recovery is possible.
