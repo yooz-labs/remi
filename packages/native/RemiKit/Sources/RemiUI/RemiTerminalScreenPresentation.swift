@@ -11,14 +11,15 @@ public struct RemiTerminalCell: Sendable, Equatable {
 /// The snapshot of a read-only terminal view prepared for drawing and for VoiceOver (#1639).
 ///
 /// Pure: it escapes every cell for display (`RemiDisplayText`), measures wide characters so the
-/// grid stays aligned, places the cursor in a cell, and has the words for VoiceOver. There
-/// is no color: the screen is monochrome (ADR 0046).
+/// grid stays aligned, places the cursor in a cell, and has the words for VoiceOver.
+/// Styled pictures use the producer's cell geometry and palette.
 public struct RemiTerminalScreenPresentation: Sendable, Equatable {
     public struct Row: Sendable, Equatable, Identifiable {
         public let id: Int
         public let cells: [RemiTerminalCell]
         /// The grid column the cursor is on in this row, nil when the cursor is hidden or elsewhere.
         public let cursorColumn: Int?
+        public var styledCells: [TerminalPictureCell]? = nil
 
         /// True when every cell is one column wide, so the row can be drawn as a single run of text.
         public var isUniformWidth: Bool { cells.allSatisfy { $0.width == 1 } }
@@ -38,9 +39,12 @@ public struct RemiTerminalScreenPresentation: Sendable, Equatable {
         revision = snapshot.revision
         cursor = snapshot.cursor
         rows = snapshot.lines.enumerated().map { index, line in
-            Row(
-                id: index, cells: Self.cells(of: line),
-                cursorColumn: snapshot.cursor?.row == index ? snapshot.cursor?.column : nil)
+            let styled = snapshot.styledLines?[index].cells
+            return Row(
+                id: index,
+                cells: styled?.map { RemiTerminalCell(text: RemiDisplayText.escape($0.text), width: $0.width) }
+                    ?? Self.cells(of: line),
+                cursorColumn: snapshot.cursor?.row == index ? snapshot.cursor?.column : nil, styledCells: styled)
         }
     }
 
@@ -55,7 +59,13 @@ public struct RemiTerminalScreenPresentation: Sendable, Equatable {
 
     /// The rows to draw: blank ones after the last text and the cursor say nothing.
     public var shownRows: ArraySlice<Row> {
-        let last = rows.lastIndex { $0.cursorColumn != nil || $0.text.contains { $0 != " " } } ?? 0
+        let last = rows.lastIndex { row in
+            if row.cursorColumn != nil { return true }
+            if let cells = row.styledCells {
+                return cells.contains { $0.text != " " || $0.background != 0 || $0.inverse }
+            }
+            return row.text.contains { $0 != " " }
+        } ?? 0
         return rows.prefix(last + 1)
     }
 

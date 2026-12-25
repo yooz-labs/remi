@@ -1,10 +1,11 @@
 # ADR 0056: Model and effort for a new session
 
-Status: Accepted for the S3a contract, 2026-12-24.
+Status: Accepted for the S3a contract and S4 Claude Code and Antigravity support, 2026-12-25.
 
 ## Decision
 
-A hub advertises `session_controls` under protocol version 1.
+A hub advertises `session_controls` in its session-less `hello_ack` under protocol version 1.
+Session-bearing acknowledgments can carry reported controls.
 A client with a supporting hub can ask for the choices of one remotely selectable profile and harness.
 It can include an optional model and effort when creating a session.
 An account change in the creation sheet returns to that account's default, and the account is fixed once the session starts.
@@ -44,7 +45,7 @@ If a reply is lost, the notice says the update could not be confirmed. A later r
 An effort selection names a model because the catalog's default can differ from the configured one.
 
 The session row carries the live `controls` value for new and resumed sessions.
-Every session `hello_ack` carries the controls reported at the time it is sent. A settings change triggers a row update.
+Every session `hello_ack` carries the controls reported at the time it is sent. A report change triggers a row update.
 For Codex the source is `thread/read` and subsequent `thread/settings/updated` reports, including changes made in the terminal.
 These fields describe the thread's configured values. A provider can use different values for an individual turn.
 An absent field means the agent did not report that value.
@@ -52,11 +53,24 @@ A lost app-server connection clears the row's report.
 A malformed controls field is omitted without discarding the row or limiting the rest of the list.
 The relay carries the same contract for supporting clients.
 
+Claude Code lists the machine's bounded `[[claude.models]]` catalog, loaded at hub startup.
+Antigravity lists the ordered rows returned by `agy models` in the selected sign-in's launch environment. An effort variant remains part of its model ID.
+Default omits both fields. Explicit choices replace model and effort options before the literal prompt tail, using an optional `--effort` for Claude and only `--model` for Antigravity.
+
+Claude reports the latest main-conversation assistant answer in the bound transcript, including on resume.
+The model comes from `message.model` and the effort from `perTurnEffort` or `effort` on that entry.
+Antigravity reports the model from its latest root `PreInvocation` hook without a separate effort.
+A binding change or session disposal clears the old report.
+The web header uses the hub's capability to show “Model unreported” while a live session has no report.
+Native session details show “Model unreported” whenever the report is absent, including on a legacy hub.
+Native creation offers the optional legacy model text field on a hub without `session_controls` or when the agent returns `not_offered`.
 A later control for a running session takes effect with its next message.
-Claude's creation list will contain its default plus the machine's configured list.
-S3a implements the Codex creation and reporting paths.
 
 ## Evidence
+
+S4 exercises the Claude catalog and Antigravity listing, launch arguments, observed controls, and updates through Direct WebSocket and the Relay child proxy.
+Web header tests use a session-less hub acknowledgment for the capability and a session-bearing acknowledgment for the report.
+S4 native render evidence covers the Mac picker and session details offscreen. iPhone and iPad simulator captures for S4 are pending.
 
 S0 D1 observed a paginated catalog and thread reports.
 S0 D2 observed a session-only settings update, a first request with the selected values, and identical approval and sandbox values across the update.

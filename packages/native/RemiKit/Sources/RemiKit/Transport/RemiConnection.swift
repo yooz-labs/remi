@@ -829,11 +829,11 @@ public actor RemiConnection {
             }
             let request = try? TerminalViewMessage.decode(data)
             switch request {
-            case .open, .read, .close: break
+            case .open, .read, .readStyled, .readHistory, .close: break
             default:
                 throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing terminal request.")
             }
-            guard configuration.relayPin == nil || request?.sessionId.map(relaysTerminal(of:)) == true else {
+            guard let request, admitsTerminalExtension(request) else {
                 throw PaneTransportBlocked(reason: "This session does not offer its terminal on this connection.")
             }
             return
@@ -868,10 +868,26 @@ public actor RemiConnection {
     }
 
     /// Over the relay the hub has to route this family, and the session's own ack has to offer it.
-    private func relaysTerminal(of sessionID: String) -> Bool {
-        guard let admittedHello, let attachment = composerAttachments[sessionID], attachment.isAttached else { return false }
-        return HubSupport.check(HubSupportAck(admittedHello), needs: [.terminalViewRelay]).isSupported
-            && HubSupport.check(attachment.ack, needs: [.terminalView]).isSupported
+    private func admitsTerminalExtension(_ frame: TerminalViewMessage) -> Bool {
+        let needs: [HubCapability]
+        switch frame {
+        case .readStyled, .styledSnapshot:
+            needs = [.terminalViewStyled]
+        case .readHistory, .historyPage:
+            needs = [.terminalViewStyled, .terminalViewHistory]
+        default:
+            needs = []
+        }
+        if configuration.relayPin != nil {
+            guard let admittedHello, let session = frame.sessionId,
+                  let attachment = composerAttachments[session], attachment.isAttached else { return false }
+            return HubSupport.check(HubSupportAck(admittedHello), needs: [.terminalViewRelay] + needs).isSupported
+                && HubSupport.check(attachment.ack, needs: [.terminalView] + needs).isSupported
+        }
+        if needs.isEmpty { return true }
+        guard let admittedHello, let session = admittedHello.sessionId,
+              frame.sessionId.map({ WireGuards.same($0, session) }) == true else { return false }
+        return HubSupport.check(HubSupportAck(admittedHello), needs: [.terminalView] + needs).isSupported
     }
 
     /// The types of a connection that is there for terminal pictures alone.
@@ -2445,10 +2461,11 @@ public actor RemiConnection {
             }
             eventHandler(.pushRegistration(result))
         case "session_terminal_opened", "session_terminal_snapshot", "session_terminal_unchanged",
-            "session_terminal_closed", "session_terminal_refused":
+            "session_terminal_closed", "session_terminal_refused", "session_terminal_styled_snapshot",
+            "session_terminal_history_page":
             // A picture is read only from an encrypted connection, whoever sends one.
             if terminalCarrierBlock(terminalPolicy) == nil, let message = try? TerminalViewMessage.decode(data),
-               configuration.relayPin == nil || message.sessionId.map(relaysTerminal(of:)) == true {
+               admitsTerminalExtension(message) {
                 eventHandler(.terminalView(message))
             } else {
                 eventHandler(.unsupported(type: envelope.type))

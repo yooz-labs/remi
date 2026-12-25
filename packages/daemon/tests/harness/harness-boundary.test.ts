@@ -867,6 +867,7 @@ const AGY_DIR = 'harness/agy';
 const AGY_IMPORTERS = ['cli.ts'] as const;
 
 const AGY_MAY_IMPORT: ReadonlyArray<{ readonly target: string; readonly why: string }> = [
+  { target: 'harness/model-args', why: 'validated launch model arguments and model tokens' },
   {
     target: 'harness/types',
     why: 'the harness contract: Harness, HarnessLaunchContext, HarnessSession',

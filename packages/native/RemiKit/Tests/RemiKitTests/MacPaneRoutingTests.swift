@@ -288,7 +288,8 @@ import AppKit
                 store.ownedObserveParentHello(child, key: authority)
                 let childAck: HelloAckMessage = try MacPaneRoutingTests.decodeFrame([
                     "type": "hello_ack", "serverVersion": "0.9.4", "protocolVersion": 1,
-                    "sessionId": MacPaneRoutingTests.sharedSession,
+                    "sessionId": MacPaneRoutingTests.sharedSession, "attachState": "attached",
+                    "harness": "claude", "harnessSessionId": "claude-\(name)",
                     "capabilities": ["terminal_view", "native_image_ingress", "image_staging", "image_insertion"],
                     "machine": descriptor,
                 ])

@@ -15,6 +15,8 @@ public enum TerminalViewLimits {
 public enum TerminalViewOperation: String, Sendable, Equatable, CaseIterable {
     case open = "session_terminal_open"
     case read = "session_terminal_read"
+    case readStyled = "session_terminal_read_styled"
+    case readHistory = "session_terminal_read_history"
     case close = "session_terminal_close"
 }
 
@@ -67,6 +69,30 @@ public struct SessionTerminalRead: Sendable, Equatable {
     }
 }
 
+public struct SessionTerminalReadHistory: Sendable, Equatable {
+    public let header: WireHeader
+    public let viewId: String
+    public let position: TerminalHistoryPosition
+
+    public init(header: WireHeader, viewId: String, position: TerminalHistoryPosition) {
+        self.header = header
+        self.viewId = viewId
+        self.position = position
+    }
+}
+
+public struct SessionTerminalHistoryPage: Sendable, Equatable {
+    public let header: WireHeader
+    public let requestId: String
+    public let viewId: String
+    public let position: TerminalHistoryPosition
+    public let start: Int
+    public let columns: Int
+    public let earlier: Bool
+    public let expired: Bool
+    public let lines: [TerminalPictureRow]
+}
+
 /// Zero-based cursor position inside the snapshot's geometry.
 public struct TerminalCursor: Sendable, Equatable {
     public let row: Int
@@ -87,12 +113,15 @@ public struct SessionTerminalSnapshot: Sendable, Equatable {
     public let columns: Int
     public let rows: Int
     public let lines: [String]
+    public let styledLines: [TerminalPictureRow]?
+    public let history: TerminalHistoryPosition?
     /// Nil when the cursor is hidden.
     public let cursor: TerminalCursor?
 
     public init(
         header: WireHeader, requestId: String, viewId: String, revision: Int, columns: Int, rows: Int,
-        lines: [String], cursor: TerminalCursor?
+        lines: [String], cursor: TerminalCursor?, styledLines: [TerminalPictureRow]? = nil,
+        history: TerminalHistoryPosition? = nil
     ) {
         self.header = header
         self.requestId = requestId
@@ -101,6 +130,8 @@ public struct SessionTerminalSnapshot: Sendable, Equatable {
         self.columns = columns
         self.rows = rows
         self.lines = lines
+        self.styledLines = styledLines
+        self.history = history
         self.cursor = cursor
     }
 }
@@ -156,7 +187,7 @@ public struct SessionTerminalRefused: Sendable, Equatable {
     }
 }
 
-/// The eight `session_terminal_*` messages (ADR 0047). Structural validity only: a valid frame
+/// The twelve `session_terminal_*` messages (ADR 0047). Structural validity only: a valid frame
 /// grants no authority, lease or revision freshness, and direct use still requires signed WSS
 /// admission, child route ownership and opt-in `[daemon.panes].terminal_view`.
 public enum TerminalViewMessage: Sendable, Equatable {
@@ -164,6 +195,10 @@ public enum TerminalViewMessage: Sendable, Equatable {
     case opened(SessionTerminalOpened)
     case read(SessionTerminalRead)
     case snapshot(SessionTerminalSnapshot)
+    case readStyled(SessionTerminalRead)
+    case styledSnapshot(SessionTerminalSnapshot)
+    case readHistory(SessionTerminalReadHistory)
+    case historyPage(SessionTerminalHistoryPage)
     case unchanged(SessionTerminalUnchanged)
     case close(SessionTerminalClose)
     case closed(SessionTerminalClosed)
@@ -193,14 +228,19 @@ public enum TerminalViewMessage: Sendable, Equatable {
                 SessionTerminalOpened(
                     header: try f.header(), requestId: try f.uuid4("requestId"),
                     viewId: try f.encoded("viewId", bytes: 16...16), expiresAt: try f.timestamp("expiresAt")))
-        case "session_terminal_read":
+        case "session_terminal_read", "session_terminal_read_styled":
             let f = try fields(false, ["viewId", "afterRevision"])
             let after = try f.raw("afterRevision")
-            return .read(
-                SessionTerminalRead(
-                    header: try f.header(), viewId: try f.encoded("viewId", bytes: 16...16),
-                    afterRevision: after == .null
-                        ? nil : try WireFields.integer(after, key: "afterRevision", in: 0...Self.maxSafeInteger)))
+            let message = SessionTerminalRead(
+                header: try f.header(), viewId: try f.encoded("viewId", bytes: 16...16),
+                afterRevision: after == .null
+                    ? nil : try WireFields.integer(after, key: "afterRevision", in: 0...Self.maxSafeInteger))
+            return type == "session_terminal_read" ? .read(message) : .readStyled(message)
+        case "session_terminal_read_history":
+            let f = try fields(false, ["viewId", "position"])
+            return .readHistory(SessionTerminalReadHistory(
+                header: try f.header(), viewId: try f.encoded("viewId", bytes: 16...16),
+                position: try TerminalHistoryPosition(f.raw("position"))))
         case "session_terminal_close":
             let f = try fields(false, ["viewId"])
             return .close(SessionTerminalClose(header: try f.header(), viewId: try f.encoded("viewId", bytes: 16...16)))
@@ -225,7 +265,11 @@ public enum TerminalViewMessage: Sendable, Equatable {
                     operation: try f.oneOf("operation", TerminalViewOperation.self),
                     code: try f.oneOf("code", TerminalViewRefusalCode.self)))
         case "session_terminal_snapshot":
-            return .snapshot(try decodeSnapshot(json))
+            return .snapshot(try decodeSnapshot(json, styled: false))
+        case "session_terminal_styled_snapshot":
+            return .styledSnapshot(try decodeSnapshot(json, styled: true))
+        case "session_terminal_history_page":
+            return .historyPage(try decodeHistoryPage(json))
         default:
             throw WireFrameError.invalid("type")
         }
@@ -233,9 +277,38 @@ public enum TerminalViewMessage: Sendable, Equatable {
 
     static let maxSafeInteger = 9_007_199_254_740_991
 
-    private static func decodeSnapshot(_ json: WireJSON) throws -> SessionTerminalSnapshot {
+    private static func decodeHistoryPage(_ json: WireJSON) throws -> SessionTerminalHistoryPage {
+        let f = try WireFields(json, keys: wireKeys(response: true,
+            ["viewId", "position", "start", "columns", "earlier", "expired", "lines"]))
+        let position = try TerminalHistoryPosition(f.raw("position"))
+        let start = try f.integer("start", in: 0...Self.maxSafeInteger)
+        let columns = try f.integer("columns", in: TerminalViewLimits.minimumColumns...TerminalViewLimits.columns)
+        guard case .array(let items) = try f.raw("lines"), items.count <= 30,
+              case .bool(let earlier) = try f.raw("earlier"), case .bool(let expired) = try f.raw("expired")
+        else { throw WireFrameError.invalid("history page") }
+        let atEnd = items.isEmpty && expired ? start == 0 && !earlier : start + items.count == position.before
+        guard atEnd, !earlier || (!items.isEmpty && start > 0 && !expired)
+        else { throw WireFrameError.invalid("history position") }
+        return SessionTerminalHistoryPage(
+            header: try f.header(), requestId: try f.uuid4("requestId"),
+            viewId: try f.encoded("viewId", bytes: 16...16), position: position, start: start,
+            columns: columns, earlier: earlier, expired: expired, lines: try pictureRows(items, columns: columns))
+    }
+
+    private static func pictureRows(_ items: [WireJSON], columns: Int) throws -> [TerminalPictureRow] {
+        var bytes = 0
+        return try items.map { item in
+            let line = try TerminalPictureRow(item, columns: columns)
+            bytes += line.text.utf8.count
+            guard bytes <= TerminalViewLimits.textBytes else { throw WireFrameError.invalid("lines") }
+            return line
+        }
+    }
+
+    private static func decodeSnapshot(_ json: WireJSON, styled: Bool) throws -> SessionTerminalSnapshot {
         let f = try WireFields(
-            json, keys: wireKeys(response: true, ["viewId", "revision", "columns", "rows", "lines", "cursor"]))
+            json, keys: wireKeys(response: true,
+                ["viewId", "revision", "columns", "rows", "lines", "cursor"] + (styled ? ["history"] : [])))
         let columns = try f.integer("columns", in: TerminalViewLimits.minimumColumns...TerminalViewLimits.columns)
         let rows = try f.integer("rows", in: 1...TerminalViewLimits.rows)
         guard case .array(let items) = try f.raw("lines"), items.count == rows else {
@@ -243,7 +316,9 @@ public enum TerminalViewMessage: Sendable, Equatable {
         }
         var lines: [String] = []
         var total = 0
-        for item in items {
+        let picture = styled ? try pictureRows(items, columns: columns) : nil
+        if let picture { lines = picture.map(\.text) }
+        for item in styled ? [] : items {
             guard case .string(let line) = item, !Self.containsUnsafeScreenText(line) else {
                 throw WireFrameError.invalid("lines")
             }
@@ -266,7 +341,8 @@ public enum TerminalViewMessage: Sendable, Equatable {
             header: try f.header(), requestId: try f.uuid4("requestId"),
             viewId: try f.encoded("viewId", bytes: 16...16),
             revision: try f.integer("revision", in: 0...maxSafeInteger), columns: columns, rows: rows, lines: lines,
-            cursor: cursor)
+            cursor: cursor, styledLines: picture,
+            history: styled ? try TerminalHistoryPosition(f.raw("history")) : nil)
     }
 
     /// Screen text is inert: no C0/C1/escape controls, row separators, bidi display controls or
@@ -290,17 +366,29 @@ public enum TerminalViewMessage: Sendable, Equatable {
             return wireObject(
                 type: "session_terminal_opened", header: m.header, requestId: m.requestId,
                 [("viewId", view(m.viewId)), ("expiresAt", .string(m.expiresAt))])
-        case .read(let m):
+        case .read(let m), .readStyled(let m):
+            let type = if case .readStyled = self { "session_terminal_read_styled" } else { "session_terminal_read" }
             return wireObject(
-                type: "session_terminal_read", header: m.header,
+                type: type, header: m.header,
                 [("viewId", view(m.viewId)), ("afterRevision", m.afterRevision.map { .number(Double($0)) } ?? .null)])
-        case .snapshot(let m):
+        case .readHistory(let m):
+            return wireObject(type: "session_terminal_read_history", header: m.header,
+                [("viewId", view(m.viewId)), ("position", m.position.json)])
+        case .historyPage(let m):
+            return wireObject(type: "session_terminal_history_page", header: m.header, requestId: m.requestId, [
+                ("viewId", view(m.viewId)), ("position", m.position.json), ("start", .number(Double(m.start))),
+                ("columns", .number(Double(m.columns))), ("earlier", .bool(m.earlier)),
+                ("expired", .bool(m.expired)), ("lines", .array(m.lines.map(\.json))),
+            ])
+        case .snapshot(let m), .styledSnapshot(let m):
+            let type = if case .styledSnapshot = self { "session_terminal_styled_snapshot" } else { "session_terminal_snapshot" }
+            let history: [(String, WireJSON)] = m.history.map { [("history", $0.json)] } ?? []
             return wireObject(
-                type: "session_terminal_snapshot", header: m.header, requestId: m.requestId,
+                type: type, header: m.header, requestId: m.requestId,
                 [
                     ("viewId", view(m.viewId)), ("revision", .number(Double(m.revision))),
                     ("columns", .number(Double(m.columns))), ("rows", .number(Double(m.rows))),
-                    ("lines", .array(m.lines.map { .string($0) })),
+                    ("lines", .array(m.styledLines?.map(\.json) ?? m.lines.map { .string($0) })),
                     (
                         "cursor",
                         m.cursor.map {
@@ -311,7 +399,7 @@ public enum TerminalViewMessage: Sendable, Equatable {
                                 ]))
                         } ?? .null
                     ),
-                ])
+                ] + history)
         case .unchanged(let m):
             return wireObject(
                 type: "session_terminal_unchanged", header: m.header, requestId: m.requestId,

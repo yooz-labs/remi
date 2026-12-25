@@ -300,6 +300,7 @@ export interface UISession {
   /** Visible configured profile associated with this session, when present. */
   readonly profile?: SessionProfileRef;
   readonly controls?: SessionControls | undefined;
+  readonly reportsModel?: boolean;
   /** Whether the profile identity belongs on the card, header, or neither. */
   readonly profileDisplay?: 'hidden' | 'header' | 'card';
   /** Current harness thread, kept separate from the Claude-specific identity. */

@@ -115,11 +115,16 @@ struct MachinePanesTests {
         for (child, session) in [(childA, Self.sessionA), (childB, Self.sessionB)] {
             let childGeneration = try #require(store.connectionGenerations[child])
             store.ownedObserveParentHello(child, key: authority)
-            let childAck: HelloAckMessage = try Self.frame([
+            let row = try #require(list.sessions.first { $0.sessionId == session })
+            let harness = row.harness ?? "claude"
+            let conversation = row.harnessSessionId ?? (harness == "claude" ? row.claudeSessionId : nil)
+            var fields: [String: Any] = [
                 "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
-                "sessionId": session, "capabilities": capabilities,
-                "machine": try Self.descriptor(),
-            ])
+                "sessionId": session, "capabilities": capabilities, "attachState": "attached",
+                "harness": harness, "machine": try Self.descriptor(),
+            ]
+            fields["harnessSessionId"] = conversation
+            let childAck: HelloAckMessage = try Self.frame(fields)
             store.receive(.hello(childAck, authorityPublicKey: authority), from: child, generation: childGeneration)
             store.receive(.connected(sessionId: session), from: child, generation: childGeneration)
             store.routeBySession[store.sessionKey(machineID: machineID, sessionID: session)] = child
@@ -307,7 +312,8 @@ struct MachinePanesTests {
         // Capability withdrawal drops the view and clears the cached screen immediately.
         let withdrawn: HelloAckMessage = try Self.frame([
             "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
-            "sessionId": Self.sessionA, "capabilities": ["workspaces"],
+            "sessionId": Self.sessionA, "capabilities": ["workspaces"], "attachState": "attached",
+            "harness": "claude", "harnessSessionId": "claude-a",
             "machine": try Self.descriptor(),
         ])
         try f.deliver(.hello(withdrawn, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
@@ -316,7 +322,8 @@ struct MachinePanesTests {
         // Restore capability, reopen, then rotate binding in session_list_response.
         let restored: HelloAckMessage = try Self.frame([
             "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
-            "sessionId": Self.sessionA, "capabilities": ["terminal_view"],
+            "sessionId": Self.sessionA, "capabilities": ["terminal_view"], "attachState": "attached",
+            "harness": "claude", "harnessSessionId": "claude-a",
             "machine": try Self.descriptor(),
         ])
         try f.deliver(.hello(restored, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)

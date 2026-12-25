@@ -7,7 +7,10 @@ import { parseProfiles } from '../../src/profiles/profile-config.ts';
 import { PROFILE_CREDENTIAL_ENV, profileEnvironment } from '../../src/profiles/profile-env.ts';
 import { resolveProfile } from '../../src/profiles/resolve-profile.ts';
 import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
-import developBaseline from './develop-config-baseline.json';
+import capturedDevelopBaseline from './develop-config-baseline.json';
+
+// Captured on origin/develop fbd2841d, with updates for hub autostart, `[agy]` (#1881), and S4's empty Claude model list.
+const developBaseline = { ...capturedDevelopBaseline, claudeModels: [] };
 
 function config(raw: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-model-'));
@@ -316,7 +319,6 @@ describe('profile configuration', () => {
     const result = config('');
     const { profiles, ...rest } = result;
     expect(profiles).toEqual({ entries: {}, notices: [] });
-    // Captured on origin/develop fbd2841d, updated for the hub autostart and `[agy]` defaults (#1881).
     expect<unknown>(rest).toEqual(developBaseline);
   });
 });

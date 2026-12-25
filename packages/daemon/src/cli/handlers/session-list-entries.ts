@@ -7,13 +7,19 @@
  * broadcast a Codex session read as Claude until the next request.
  */
 
-import { createSessionListResponse, errorToString, generateId } from '@remi/shared';
+import {
+  SESSION_CONTROLS_CAPABILITY,
+  createSessionListResponse,
+  errorToString,
+  generateId,
+} from '@remi/shared';
 import type {
   ComposerSupport,
   DiscoverableSession,
   MachineDescriptor,
   ProtocolMessage,
   SessionChatMode,
+  SessionControls,
   UUID,
 } from '@remi/shared';
 import type { Harness, HarnessSession } from '../../harness/types.ts';
@@ -143,6 +149,22 @@ export function broadcastSessionList(deps: SessionListBroadcastDeps): void {
       deps.machine?.(),
     ),
   );
+}
+
+export function publishSessionControls(
+  deps: Omit<SessionListBroadcastDeps, 'broadcast'>,
+  id: UUID,
+  controls: SessionControls | undefined,
+  socket?: { broadcast(message: ProtocolMessage, clientCapability: string): void },
+): void {
+  const session = deps.sessionRegistry.getSession(id);
+  if (!session || JSON.stringify(session.controls) === JSON.stringify(controls)) return;
+  session.controls = controls;
+  if (!socket) return;
+  broadcastSessionList({
+    ...deps,
+    broadcast: (message) => socket.broadcast(message, SESSION_CONTROLS_CAPABILITY),
+  });
 }
 
 /** The same current list sent after an existing workspace read changes (#1285). */

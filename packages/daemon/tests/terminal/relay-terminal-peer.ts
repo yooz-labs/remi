@@ -1,20 +1,26 @@
 /** An owned device process the integration test can stop without stopping the Worker or hub. */
 import {
   type ProtocolMessage,
+  type TerminalViewMessage,
+  type TerminalViewRequest,
   decodeTerminalViewFrame,
   deserialize,
+  encodeTerminalViewFrame,
   relayV2,
   serialize,
 } from '@remi/shared';
 import { Socket, admit } from '../../../signaling/tests/e2e/endpoints.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 
+export type ExtendedTerminal = Exclude<TerminalViewMessage, ProtocolMessage>;
+export type TerminalPeerMessage = ProtocolMessage | ExtendedTerminal;
 export async function openTerminalPeer(
   url: string,
   deviceHome: string,
   machineKey: Uint8Array,
   receive: (message: ProtocolMessage) => void,
   failed: (error: unknown) => void,
+  receiveExtension?: (message: ExtendedTerminal) => void,
 ) {
   const endpoint = new URL(url);
   const port = Number(endpoint.port);
@@ -55,15 +61,33 @@ export async function openTerminalPeer(
           const decoded = await channel.receive(frame);
           if (decoded === null) return socket.close();
           const original = new TextDecoder().decode(decoded);
-          const message = decodeTerminalViewFrame(original) ?? deserialize(original);
-          if (message) receive(message);
+          const terminal = decodeTerminalViewFrame(original);
+          if (
+            terminal?.type === 'session_terminal_read_styled' ||
+            terminal?.type === 'session_terminal_read_history' ||
+            terminal?.type === 'session_terminal_styled_snapshot' ||
+            terminal?.type === 'session_terminal_history_page'
+          )
+            receiveExtension?.(terminal);
+          else {
+            const message = terminal ?? deserialize(original);
+            if (message) receive(message);
+          }
         })
         .catch(failed);
     });
     return {
       socket,
       sendOriginal: (original: string) => channel.send(Buffer.from(original)),
-      send: (message: ProtocolMessage) => channel.send(Buffer.from(serialize(message))),
+      send: (message: ProtocolMessage | TerminalViewRequest) =>
+        channel.send(
+          Buffer.from(
+            message.type === 'session_terminal_read_styled' ||
+              message.type === 'session_terminal_read_history'
+              ? encodeTerminalViewFrame(message)
+              : serialize(message),
+          ),
+        ),
     };
   } catch (error) {
     socket.close();
@@ -72,11 +96,15 @@ export async function openTerminalPeer(
 }
 
 export type PeerCommand =
-  | { readonly kind: 'send'; readonly message: ProtocolMessage; readonly stop: boolean }
+  | {
+      readonly kind: 'send';
+      readonly message: ProtocolMessage | TerminalViewRequest;
+      readonly stop: boolean;
+    }
   | { readonly kind: 'close' };
 export type PeerEvent =
   | { readonly kind: 'ready' | 'closed' }
-  | { readonly kind: 'received'; readonly message: ProtocolMessage }
+  | { readonly kind: 'received'; readonly message: TerminalPeerMessage }
   | { readonly kind: 'stopping'; readonly id: string }
   | { readonly kind: 'failed'; readonly reason: string };
 
@@ -91,6 +119,7 @@ if (import.meta.main) {
     Buffer.from(encodedKey, 'base64'),
     (message) => report({ kind: 'received', message }),
     fail,
+    (message) => report({ kind: 'received', message }),
   );
   process.on('message', (command: PeerCommand) => {
     if (command.kind === 'close') {

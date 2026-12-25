@@ -1,6 +1,7 @@
 /** Read-only views on signed direct WSS and verified Relay children. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
+  TerminalHistoryPosition,
   TerminalUnavailable,
   TerminalViewBinding,
   TerminalViewMessage,
@@ -22,6 +23,7 @@ import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import type {
+  BorrowedTerminalFrame,
   TerminalCaptureContext,
   TerminalCaptureHost,
   TerminalCaptureView,
@@ -68,6 +70,9 @@ interface Record {
   until: number;
   expiresAt: string;
   lastRead: number;
+  historyHead?: TerminalHistoryPosition | undefined;
+  historyBefore?: TerminalHistoryPosition | undefined;
+  previousPage?: TerminalHistoryPosition | undefined;
   intent: TerminalIngress | null;
   borrowing: boolean;
   state: 'open' | 'receipt' | 'retired';
@@ -90,6 +95,8 @@ const sameActor = (a: Authority, b: Authority) =>
   a.attachment === b.attachment &&
   a.runtime === b.runtime &&
   a.context === b.context;
+const samePosition = (a: TerminalHistoryPosition, b: TerminalHistoryPosition | undefined) =>
+  a.generation === b?.generation && a.before === b.before;
 const correlation = (ingress: TerminalIngress): TerminalCorrelation =>
   ingress.kind === 'request'
     ? {
@@ -385,7 +392,12 @@ export class TerminalViewService {
               return;
             }
             try {
-              connection.send(this.response(record, ingress, frame.revision, frame.snapshot, null));
+              const response = this.response(record, ingress, frame, null);
+              if (
+                response.type === 'session_terminal_opened' ||
+                response.type === 'session_terminal_refused'
+              )
+                connection.send(response);
             } finally {
               frame.release();
             }
@@ -497,7 +509,7 @@ export class TerminalViewService {
           };
           let entered = false;
           try {
-            const response = this.response(owned, ingress, frame.revision, frame.snapshot, fault);
+            const response = this.response(owned, ingress, frame, fault);
             answered = true;
             // Relay refusals carry no screen and never have a native receipt behind them.
             if (owned.authority.proxy && response.type === 'session_terminal_refused') {
@@ -547,13 +559,7 @@ export class TerminalViewService {
   private response(
     record: Record,
     ingress: TerminalIngress,
-    revision: number,
-    snapshot: {
-      columns: number;
-      rows: number;
-      lines: readonly string[];
-      cursor: { row: number; column: number } | null;
-    },
+    frame: BorrowedTerminalFrame,
     authorityFault: TerminalViewRefusalCode | null,
   ): Response {
     const request = correlation(ingress);
@@ -588,6 +594,9 @@ export class TerminalViewService {
       record.expiresAt = new Date(Date.now() + 300000).toISOString();
       // A new lease ID reuses this charged connection view and its read throttle.
       record.state = 'open';
+      record.historyHead = undefined;
+      record.historyBefore = undefined;
+      record.previousPage = undefined;
       return {
         ...header,
         type: 'session_terminal_opened',
@@ -607,17 +616,59 @@ export class TerminalViewService {
     }
     if (!record.authority.proxy && time - record.lastRead < 500) return refuse('busy');
     record.lastRead = time;
+    const { revision, snapshot } = frame;
+    if (message.type === 'session_terminal_read_history') {
+      const position = message.position;
+      if (
+        ![record.historyHead, record.historyBefore, record.previousPage].some((issued) =>
+          samePosition(position, issued),
+        )
+      )
+        return refuse('malformed');
+      const page = frame.page(position);
+      if (!page) return refuse('busy');
+      record.previousPage = position;
+      if (page.earlier)
+        record.historyBefore = { generation: position.generation, before: page.start };
+      else record.historyBefore = undefined;
+      return {
+        ...header,
+        type: 'session_terminal_history_page',
+        viewId: record.viewId,
+        position,
+        start: page.start,
+        columns: page.columns,
+        earlier: page.earlier,
+        expired: page.expired,
+        lines: page.lines,
+      };
+    }
     if (message.afterRevision !== null && message.afterRevision > revision)
       return refuse('malformed');
-    return message.afterRevision === revision
-      ? { ...header, type: 'session_terminal_unchanged', viewId: record.viewId, revision }
-      : {
-          ...header,
-          type: 'session_terminal_snapshot',
-          viewId: record.viewId,
-          revision,
-          ...snapshot,
-        };
+    if (message.afterRevision === revision)
+      return { ...header, type: 'session_terminal_unchanged', viewId: record.viewId, revision };
+    if (message.type === 'session_terminal_read_styled') {
+      const lines = frame.picture();
+      if (!lines) return refuse('unsupported_screen');
+      const history = frame.historyPosition();
+      record.historyHead = history;
+      return {
+        ...header,
+        ...snapshot,
+        type: 'session_terminal_styled_snapshot',
+        viewId: record.viewId,
+        revision,
+        lines,
+        history,
+      };
+    }
+    return {
+      ...header,
+      ...snapshot,
+      type: 'session_terminal_snapshot',
+      viewId: record.viewId,
+      revision,
+    };
   }
 
   private receipt(record: Record, reason: Record['reason']): void {

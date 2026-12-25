@@ -8,9 +8,10 @@ All notable changes to Remi are documented here.
   One tap opens the shared full-screen or 900-point side viewer with zoom, Escape or Close dismissal, and focus return.
   The existing **Images in chat** setting applies here too (**One line** performs no display decode before a tap).
   Local sent images stay in memory only under a 64 MiB app-wide limit, drop with their outgoing row when the transcript takes its place (history media appears independently on its exact `entryUuid`), release their viewer on background or lock, clear on sign-out, machine or session removal, lost authority or conversation change, and never appear on the Board, in push notifications, on the lock screen or in logs.
+- **Claude Code and Antigravity model choices:** Choose a model at launch on web, iPhone, iPad and Mac, and see the model reported by the latest Claude answer or Antigravity invocation.
 - **Model and effort for a new session on iPhone, iPad and Mac (ADR 0056):** The new-session sheet now uses two groups ("Where" and "Agent") with a Start button, one line of profile usage under Profile, and a Model picker with efforts on hubs that advertise `session_controls`.
   Choosing Default sends neither model nor effort, switching profile or agent resets the model choice, a lost connection keeps your entered fields while disabling Start and rechecks on reconnect without switching accounts silently, and hubs without `session_controls` or agents returning `not_offered` keep the existing "Model (optional)" text field.
-  Session details show the agent's latest reported model and effort beside the profile (or "Model not reported"), while lists and the Board stay unchanged.
+  Session details show the agent's latest reported model and effort beside the profile (or "Model unreported"), while lists and the Board stay unchanged.
 - **Chat history images on iPhone, iPad and Mac:** Claude history shows images under the steps and messages they came from on supporting WSS and relay connections.
   Tap a preview to zoom, use **Show older images** for another page, or choose **One line** in **Images in chat** to load previews only on demand.
 - **Clear unsent text at the computer on iPhone, iPad and Mac (#2008):** When unsent text at the computer blocks a message on a supporting session daemon (and on Relay, a supporting hub), the apps offer **Clear it...** above the message box with an inline confirmation.
@@ -20,6 +21,8 @@ All notable changes to Remi are documented here.
 - **Chat and Terminal in the Mac, iPhone and iPad apps:** Every live session has one switch, "Chat" and "Terminal", and "Both" where there is room.
   - **The terminal also comes over the relay.** With the relay paired, it shows while chat runs on a plain direct connection, and chat stays where it is. A picture never travels over plain `ws://`.
   - **It is view only,** asked for only while it is on screen, and hidden when the app is not in front. You can still write and send from the message box below it.
+  - **Terminal shows ANSI colors and keeps wide and combining characters aligned** on supporting sessions.
+    Use **Earlier lines** at the top to read recent output and **Back to live** to return to the current screen.
   - **Without a picture the app says why,** in one sentence with one step, such as the two lines to copy when terminal viewing is off on the computer.
   - **To turn it on,** set `terminal_view = true` under `[daemon.panes]` on the computer, then restart the hub and your sessions. It stays off by default.
 - **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.

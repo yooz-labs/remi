@@ -1166,6 +1166,9 @@ Bun.serve({
         void capture.closeAll();
       });
 
+      const boundIdentity = bindings.getIdentity(sessionId);
+      if (boundIdentity?.harnessSessionId !== harnessSessionId)
+        throw new Error('Missing short-TTL session binding');
       let service: TerminalViewService | undefined;
       const adapter = new WebSocketAdapter(
         {
@@ -1181,8 +1184,8 @@ Bun.serve({
             server.sendTo(
               id,
               createHelloAck('owned-short-ttl', sessionId, {
-                harness: 'claude',
-                harnessSessionId,
+                binding: { identity: boundIdentity, transcriptPath: null },
+                attachState: 'attached',
                 capabilities: ['workspaces', 'terminal_view'],
               }),
             );
@@ -1313,12 +1316,17 @@ Bun.serve({
                 id: randomUUID(),
                 timestamp: new Date().toISOString(),
                 sessionId,
+                claudeSessionId: sessionId,
+                harnessSessionId: sessionId,
               } as unknown as ProtocolMessage);
             } else {
               connection.send(
                 createHelloAck('0.8.0', sessionId, {
-                  harness: 'claude',
-                  harnessSessionId: sessionId,
+                  binding: {
+                    identity: { harness: 'claude', harnessSessionId: sessionId },
+                    transcriptPath: null,
+                  },
+                  attachState: 'attached',
                   capabilities: ['workspaces'],
                 }),
               );

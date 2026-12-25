@@ -146,6 +146,10 @@ export interface HookBridgeDeps {
     rateLimit(): void;
     rotate(): void;
   };
+  onControlsChanged?: (
+    id: UUID,
+    controls: import('@remi/shared').SessionControls | undefined,
+  ) => void;
   withholdTranscriptPath: boolean;
   sessionRegistry: SessionRegistry;
   bindingStore: SessionBindingStore;
@@ -786,6 +790,7 @@ export function setupHookBridge(
         deps.chatAcceptance?.queuedCommand?.(id, prompt, timestamp, uuid);
       },
       ...(deps.onMedia && { onMedia: deps.onMedia }),
+      ...(deps.onControlsChanged && { onControlsChanged: deps.onControlsChanged }),
       withholdTranscriptPath: deps.withholdTranscriptPath,
       messageApi,
       sendAndRecord,

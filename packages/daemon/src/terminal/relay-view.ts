@@ -1,12 +1,16 @@
 /** Bounded terminal work on one encrypted machine channel. */
 import {
+  type TerminalReadRequest,
   type TerminalViewMessage,
   type TerminalViewRefusalCode,
   type TerminalViewRequest,
   createPing,
   generateId,
+  isTerminalPicture,
+  isTerminalRead,
   now,
   serialize,
+  terminalReadMatches,
 } from '@remi/shared';
 import type { TerminalCorrelation } from './ingress.ts';
 
@@ -29,9 +33,8 @@ const CONTROL_LIMIT = 8;
 /** How long a challenge may be out before a read that needs the lane has it asked again. */
 const CHALLENGE_AGAIN_MS = 1500;
 const CHALLENGES = 4;
-type ReadRequest = Extract<TerminalViewRequest, { type: 'session_terminal_read' }>;
 interface Read {
-  readonly request: ReadRequest;
+  readonly request: TerminalReadRequest;
   readonly socket: WebSocket;
   readonly deadline: number;
   frame?: {
@@ -103,7 +106,7 @@ export class RelayTerminalView {
     this.timer.unref();
   }
 
-  begin(request: ReadRequest, socket: WebSocket): void {
+  begin(request: TerminalReadRequest, socket: WebSocket): void {
     this.read = { request, socket, deadline: performance.now() + READ_DEADLINE_MS };
     this.tick();
   }
@@ -117,7 +120,7 @@ export class RelayTerminalView {
     if (
       message.type === 'session_terminal_opened' ||
       message.type === 'session_terminal_closed' ||
-      (message.type === 'session_terminal_refused' && message.operation !== 'session_terminal_read')
+      (message.type === 'session_terminal_refused' && !isTerminalRead(message.operation))
     ) {
       const pending = this.pending.get(message.requestId);
       if (pending?.socket !== socket || pending.request.sessionId !== message.sessionId) return;
@@ -149,9 +152,7 @@ export class RelayTerminalView {
     if (
       !read ||
       read.socket !== socket ||
-      message.requestId !== read.request.id ||
-      message.sessionId !== read.request.sessionId ||
-      ('viewId' in message && message.viewId !== read.request.viewId) ||
+      !terminalReadMatches(read.request, message) ||
       read.frame
     )
       return;
@@ -159,7 +160,7 @@ export class RelayTerminalView {
       this.read = undefined;
       this.control(original);
     } else {
-      read.frame = { original, snapshot: message.type === 'session_terminal_snapshot', current };
+      read.frame = { original, snapshot: isTerminalPicture(message.type), current };
     }
   }
 

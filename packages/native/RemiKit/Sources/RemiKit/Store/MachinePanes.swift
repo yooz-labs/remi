@@ -197,8 +197,10 @@ extension TerminalViewMessage {
         switch self {
         case .open(let m): m.header.sessionId
         case .opened(let m): m.header.sessionId
-        case .read(let m): m.header.sessionId
-        case .snapshot(let m): m.header.sessionId
+        case .read(let m), .readStyled(let m): m.header.sessionId
+        case .snapshot(let m), .styledSnapshot(let m): m.header.sessionId
+        case .readHistory(let m): m.header.sessionId
+        case .historyPage(let m): m.header.sessionId
         case .unchanged(let m): m.header.sessionId
         case .close(let m): m.header.sessionId
         case .closed(let m): m.header.sessionId

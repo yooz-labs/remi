@@ -15,7 +15,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
     case machineOutdated
     /// The session was started by a remi that knows no terminals.
     case sessionOutdated
-    /// The computer speaks a newer protocol than this app, or could not read its request.
+    /// The computer uses a newer protocol than this app supports.
     case appOutdated
     /// Chat is on a plain connection and this computer is not paired over the relay.
     case needsEncryption
@@ -35,6 +35,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
     case noTerminal
     /// Every place for a captured screen was taken when the session started.
     case allPlacesTaken
+    case storageUnavailable
     case busy
     /// The screen holds something that the read-only view cannot show safely.
     case unsupportedScreen
@@ -79,9 +80,9 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .needsEncryption: .pairRelay
         case .relayNotAllowed: .allowRelay
         case .viewingOff: .copySetting
-        case .relayUnreachable, .sessionUnreachable, .notStarted, .busy, .conversationChanged, .stopped, .unsupportedScreen: .tryAgain
+        case .relayUnreachable, .sessionUnreachable, .notStarted, .busy, .conversationChanged, .stopped: .tryAgain
         case .machineOutdated, .sessionOutdated, .appOutdated, .notCaptured, .noTerminal,
-             .allPlacesTaken, .sessionEnded, .unavailable: .openChat
+             .allPlacesTaken, .storageUnavailable, .unsupportedScreen, .sessionEnded, .unavailable: .openChat
         }
     }
 
@@ -102,7 +103,8 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .viewingOff: "Terminal viewing is off on \(machine)"
         case .notCaptured, .unavailable: "Terminal is not available for this session"
         case .noTerminal: "This session has no terminal"
-        case .allPlacesTaken: "Too many terminals on \(machine)"
+        case .allPlacesTaken: "Too many terminals"
+        case .storageUnavailable: "Terminal storage is unavailable"
         case .busy: "Terminal is busy"
         case .unsupportedScreen: "This screen cannot be shown"
         case .conversationChanged: "The conversation changed"
@@ -125,11 +127,12 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .sessionUnreachable: "\(machine) is connected, but this session is not."
         case .notStarted: "The agent has not started one. It may be waiting for an answer on \(machine)."
         case .viewingOff: "Turn it on in the settings file on \(machine). It works for sessions you start after that."
-        case .notCaptured: "Its screen was not recorded in full. A new session can show its own."
+        case .notCaptured: "Start a new session to see its terminal."
         case .noTerminal: "The agent runs without one."
-        case .allPlacesTaken: "End a session there, then start this one again."
+        case .allPlacesTaken: "Free a terminal slot on \(machine), then start a new session."
+        case .storageUnavailable: "Check the terminal status on \(machine)."
         case .busy: "\(machine) is busy with other terminals. Try again in a moment."
-        case .unsupportedScreen: "Something on it is not safe to show here. Look at it on \(machine)."
+        case .unsupportedScreen: "Open the terminal on \(machine) to see this screen."
         case .conversationChanged: "Open the terminal again for the new one."
         case .stopped: "No picture came for a while."
         case .sessionEnded: "Its terminal is gone. The conversation is in Chat."
@@ -145,6 +148,8 @@ public enum TerminalUnavailable: String, Sendable, Equatable, CaseIterable {
     case notCaptured = "not_captured"
     case noTerminal = "no_terminal"
     case noPlace = "no_place"
+    case storageUnavailable = "storage_unavailable"
+    case unsupportedScreen = "unsupported_screen"
 }
 
 extension TerminalReason {
@@ -154,6 +159,8 @@ extension TerminalReason {
         case .notCaptured: .notCaptured
         case .noTerminal: .noTerminal
         case .noPlace: .allPlacesTaken
+        case .storageUnavailable: .storageUnavailable
+        case .unsupportedScreen: .unsupportedScreen
         }
     }
 }

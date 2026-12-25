@@ -77,3 +77,24 @@ Raw PTY, terminal input/resize and emulator replies stay refused on that path.
 The selected component does not weaken those boundaries or advertise support
 before a real secure handler and shipping caller pass.
 Native cell/font parity, signed hardware and deployed acceptance remain separate.
+
+## Amendment: styled cells and bounded normal-screen history (T2)
+
+The same pinned emulator retains foreground, background and inverse SGR after
+the scanner checks the entire sequence. The scanner drops other attributes and
+continues to refuse concealment and ambiguous controls. Geometry comes from
+the emulator's cell widths and scalar counts. The original text viewport is
+available through its existing projection.
+
+The emulator keeps one normal scrollback row so the capture can copy it when
+it leaves the viewport. A marker distinguishes a new scroll-off row from an
+alternate-screen switch or a scroll inside a partial region. Capture stores
+up to 120 rows and 128 KiB, whichever fills first. The byte charge includes
+packed text, cell positions, palette and runs, with an allowance for each
+allocation and index. Reset, scrollback erase, resize and retirement clear
+that history. Alternate-screen rows stay outside it.
+
+Styled projections drop color globally when the complete styled frame would
+exceed the existing limit. Every cell position still belongs to the complete
+viewport. History reads fit a suffix of up to 30 rows into a single bounded
+reply, and the borrowed projection uses the same send accounting as a snapshot.

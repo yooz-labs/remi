@@ -21,6 +21,7 @@ import {
   profileCheckIntervalSeconds,
   profileCheckTimeoutSeconds,
 } from '../profiles/profile-config.ts';
+import { parseClaudeModels } from './claude-models.ts';
 import { remiHome } from './remi-home.ts';
 import { registryTemplateTable, settingNamesInTable } from './settings-registry.ts';
 
@@ -247,6 +248,7 @@ const RETIRED_AGY_KEYS: ReadonlySet<string> = new Set(['hub_backend', 'acp_home'
 export interface RemiConfig {
   readonly profiles: Profiles;
   readonly harness: HarnessConfig;
+  readonly claudeModels: ReturnType<typeof parseClaudeModels>;
   readonly agy: AgyConfig;
   readonly daemon: DaemonConfig;
   readonly awake: AwakeConfig;
@@ -264,6 +266,7 @@ export interface RemiConfig {
 export const DEFAULT_CONFIG: RemiConfig = {
   profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
+  claudeModels: [],
   agy: { permission_cards: 'auto' },
   awake: {
     level1: true,
@@ -390,6 +393,7 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
   return {
     profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
+    claudeModels: parseClaudeModels(partial['claude']),
     agy: mergeSection(base.agy, partial['agy'] as Record<string, unknown> | undefined),
     daemon: mergedDaemon,
     awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
@@ -936,6 +940,13 @@ export function generateDefaultConfig(): string {
 [harness]
 # CLI session launches only; ${HARNESS_LAUNCH.map((row) => `remi ${row.subcommand}`).join('/')} and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
+
+# Optional Claude model choices offered by the hub. Restart the hub after editing.
+# [[claude.models]]
+# id = "sonnet"
+# label = "Claude Sonnet"
+# efforts = ["low", "medium", "high"]
+# default_effort = "medium"
 
 [agy]
 # Antigravity PreToolUse permission cards (#1881): "auto" | "always" | "never".

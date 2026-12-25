@@ -144,7 +144,7 @@ export function NewSessionModal({
             <div
               role="radiogroup"
               aria-label="Harness"
-              className="flex gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-light)] p-1"
+              className="flex flex-wrap gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-light)] p-1"
             >
               {advertisedHarnesses.map((item) => {
                 const active = item === activeHarness;
