@@ -670,6 +670,7 @@ export interface HelloAckMessage {
    * that names a session; absent on a session-less ack and from an older daemon.
    */
   readonly composer?: ComposerSupport | undefined;
+  /** 'relay' is a session-less hub's forwarding support. 'thread' and 'message' describe a session writer. */
   readonly composerModelSelection?: ComposerModelSelectionMode | undefined;
   /**
    * Why the ack's session shows no terminal to anyone (T1b), so a person learns what to do about it
@@ -2846,6 +2847,7 @@ export interface CreateHelloAckOptions {
   chatMode?: SessionChatMode | undefined;
   /** See {@link HelloAckMessage.composer}; ignored on a session-less ack. */
   composer?: ComposerSupport | undefined;
+  /** See {@link HelloAckMessage.composerModelSelection}. The mode must match the scope of the ack. */
   composerModelSelection?: ComposerModelSelectionMode | undefined;
   /** See {@link HelloAckMessage.terminalUnavailable}; ignored on a session-less ack. */
   terminalUnavailable?: TerminalUnavailable | undefined;
@@ -2904,7 +2906,10 @@ export function createHelloAck(
     ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
     ...(sessionId !== null && options.controls !== undefined && { controls: options.controls }),
     ...(sessionId !== null && options.composer !== undefined && { composer: options.composer }),
-    ...(options.composerModelSelection !== undefined && {
+    ...((sessionId === null
+      ? options.composerModelSelection === 'relay'
+      : options.composerModelSelection === 'thread' ||
+        options.composerModelSelection === 'message') && {
       composerModelSelection: options.composerModelSelection,
     }),
     ...(sessionId !== null &&

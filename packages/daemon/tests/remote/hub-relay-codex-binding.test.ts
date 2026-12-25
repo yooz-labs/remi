@@ -1,6 +1,6 @@
 /**
  * Live Codex thread-binding propagation over Direct and encrypted Relay routes:
- * - Unit tests for `pushCodexBindingCommit`: per-connection capability scoping,
+ * - Unit tests for `pushHarnessBindingCommit`: per-connection capability scoping,
  *   failure isolation, and mismatched/failed/retired guards.
  * - Real Direct `cli.ts --daemon --harness codex` tests (both `--no-auth` non-TLS and
  *   signed authenticated Direct): already-attached client receives pushed `hello_ack`
@@ -47,7 +47,7 @@ import { startWorker } from '../../../signaling/tests/e2e/harness.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
-import { pushCodexBindingCommit } from '../../src/cli/handlers/session-list-entries.ts';
+import { pushHarnessBindingCommit } from '../../src/cli/handlers/session-list-entries.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -112,6 +112,7 @@ function chatSubmitRequest(
 async function connectAuthenticatedDirect(
   port: number,
   device: Awaited<ReturnType<typeof unlockIdentity>>,
+  clientCapabilities?: readonly string[],
 ) {
   const received: ProtocolMessage[] = [];
   const chatResults: ChatSubmitResult[] = [];
@@ -139,7 +140,7 @@ async function connectAuthenticatedDirect(
       });
     } else if (msg.type === 'auth_result' && msg.success) {
       authed = true;
-      ws.send(serialize(createHello('signed-direct-test', '2.0.0')));
+      ws.send(serialize(createHello('signed-direct-test', '2.0.0', { clientCapabilities })));
     } else if (msg.type === 'hello_ack') {
       helloed = true;
     }
@@ -177,7 +178,7 @@ function wireStructuredChatHandlers(server: FakeAppServer): { turnStarts: unknow
   return { turnStarts };
 }
 
-describe('pushCodexBindingCommit unit guards and scoping', () => {
+describe('pushHarnessBindingCommit unit guards and scoping', () => {
   test('scopes capabilities per connection, isolates send failures, and skips invalid/retired commits', async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-codex-push-')));
     const registry = new SessionRegistry();
@@ -276,14 +277,16 @@ describe('pushCodexBindingCommit unit guards and scoping', () => {
     });
 
     // Guard checks: null commit, mismatched sessionId, mismatched threadId emit nothing.
-    pushCodexBindingCommit(makeDeps(), sessionId, THREAD_A, null);
-    pushCodexBindingCommit(makeDeps(), sessionId, THREAD_B, committed);
-    pushCodexBindingCommit(makeDeps(), generateId(), THREAD_A, committed);
+    pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_A, null);
+    pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_B, committed);
+    pushHarnessBindingCommit(makeDeps(), generateId(), THREAD_A, committed);
     expect(sent.size).toBe(0);
     expect(broadcasts).toHaveLength(0);
 
     // Valid commit: connFailing throws without blocking connSigned, connPlain, or the broadcast.
-    expect(() => pushCodexBindingCommit(makeDeps(), sessionId, THREAD_A, committed)).not.toThrow();
+    expect(() =>
+      pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_A, committed),
+    ).not.toThrow();
 
     const signedAcks = (sent.get(connSigned) ?? []).filter(isAck);
     const plainAcks = (sent.get(connPlain) ?? []).filter(isAck);
@@ -318,11 +321,103 @@ describe('pushCodexBindingCommit unit guards and scoping', () => {
     sent.clear();
     broadcasts.length = 0;
     await registry.shutdown();
-    pushCodexBindingCommit(makeDeps(), sessionId, THREAD_A, committed);
+    pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_A, committed);
     expect(sent.size).toBe(0);
     expect(broadcasts).toHaveLength(0);
   });
 });
+
+test('a signed Antigravity session pushes model support when its first conversation binds', async () => {
+  const { home, work } = makeIsolatedDirs();
+  const remiDir = path.join(home, '.remi');
+  fs.mkdirSync(remiDir, { recursive: true, mode: 0o700 });
+  const trust = new IdentityStore(remiDir);
+  await trust.generate();
+  const device = await unlockIdentity(await createIdentity());
+  await trust.addAuthorizedKey(device.publicKeyRaw, 'model-selection-device');
+  const agents = installFakeAgents(home, {});
+  const release = path.join(work, 'bind-now');
+  const hooked = path.join(work, 'hooked');
+  fs.writeFileSync(
+    path.join(home, 'fake-bin', 'agy'),
+    `#!/usr/bin/env bun
+import fs from 'node:fs';
+while (!fs.existsSync(${JSON.stringify(release)})) await Bun.sleep(20);
+const hooks = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'));
+const key = Object.keys(hooks).find((name) => name.startsWith('remi-bridge-'));
+const command = hooks[key].SessionStart[0].command;
+const id = ${JSON.stringify(THREAD_A)};
+const result = Bun.spawnSync(['/bin/sh', '-c', command], {
+  stdin: Buffer.from(JSON.stringify({ hookEventName: 'SessionStart', conversationId: id, rootConversationId: id })),
+});
+fs.writeFileSync(${JSON.stringify(hooked)}, String(result.exitCode));
+await Bun.sleep(30000);
+`,
+    { mode: 0o755 },
+  );
+  const port = await reserveRange(1, 50, '127.0.0.1');
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      CLI_TS,
+      '--daemon',
+      '--port',
+      String(port),
+      '--no-relay',
+      '--no-telegram',
+      '--no-mdns',
+      '--auth',
+      '--harness',
+      'agy',
+    ],
+    {
+      cwd: work,
+      env: isolatedEnv(home, agents.env),
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  );
+  const output = { text: '' };
+  collect(proc.stdout, output);
+  collect(proc.stderr, output);
+  cleanups.push(() => cleanupHub({ proc, home, work, port }));
+  await pollUntil(
+    () => {
+      if (proc.exitCode !== null) throw new Error(output.text);
+      return (
+        fs.existsSync(path.join(work, '.agents', 'hooks.json')) &&
+        output.text.includes('WebSocket adapter listening')
+      );
+    },
+    10000,
+    'Antigravity session listener and hooks',
+  );
+  const client = await connectAuthenticatedDirect(port, device, [SESSION_CONTROLS_CAPABILITY]);
+  cleanups.push(async () => client.ws.close());
+  const initial = client.received.find(isAck);
+  expect(initial).toMatchObject({
+    harness: 'agy',
+    harnessSessionId: null,
+    attachState: 'attached',
+  });
+  expect(initial).not.toHaveProperty('composerModelSelection');
+
+  fs.writeFileSync(release, '');
+  await pollUntil(() => fs.existsSync(hooked), 5000, 'SessionStart hook exit');
+  expect(fs.readFileSync(hooked, 'utf8')).toBe('0');
+  await pollUntil(
+    () =>
+      client.received.some(
+        (message) =>
+          isAck(message) &&
+          message.harnessSessionId === THREAD_A &&
+          message.composerModelSelection === 'message',
+      ),
+    5000,
+    'pushed Antigravity hello_ack with model selection',
+  );
+}, 30000);
 
 describe('Direct live Codex binding propagation', () => {
   test('non-TLS --no-auth daemon pushes hello_ack + session_list_response on async bind without granting structured_chat', async () => {

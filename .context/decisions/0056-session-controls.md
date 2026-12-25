@@ -96,13 +96,15 @@ The thread still had no turns, the fake provider received no requests, and the c
 The composer chip shows the reported model and effort, or “Model unreported”.
 On an admitted Antigravity route, the chip opens the catalog for the running session's fixed profile.
 A choice stays staged for later sends until the user chooses “Use session model” or loses that route, conversation, or profile revision.
-Only the exact first root invocation for the prompt can confirm the selected model.
+“Next:” marks a staged choice or a send awaiting the agent's report.
+A confirmed choice appears under its model label once the exact first root invocation for the prompt reports that model.
+“Unconfirmed:” marks an uncertain send, and “Reselect:” marks a choice that must be replaced or cleared before sending.
 The session header continues to show the last model reported by the agent.
 
 The attached session advertises `composerModelSelection: "message"` in its Unified Composer hello.
 A relay route also needs `"relay"` on the current machine hello.
 The machine hub supplies the fixed profile's catalog through `session_choices_request`.
-The request contains only an optional model and effort, with no account override.
+The submit request carries optional `modelSelection` containing a required `model` and optional `effort`. The running session owns the profile.
 Antigravity accepts a listed id with any effort already embedded and writes `/model <id> <prompt>` as one guarded paste followed by Enter.
 A profile revision change, an unavailable id, or a busy runtime prevents the selected write.
 An interrupted paste uses the existing composer uncertainty path.

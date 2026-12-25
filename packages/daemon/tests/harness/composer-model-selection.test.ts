@@ -61,6 +61,10 @@ test('refuses unsafe text and refuses text retained by the terminal', async () =
     '',
     '/help',
     '  /model one',
+    'one\rtwo',
+    'one\u200btwo',
+    'one\u2028two',
+    'one\u2029two',
     '\nnot on the first line',
     'x'.repeat(16 * 1024),
   ]) {
@@ -150,4 +154,31 @@ test('the production Codex composer exposes no selected-send writer', async () =
       ({ frame }) => frame['method'] === 'turn/start' || frame['method'] === 'turn/steer',
     ),
   ).toEqual([]);
+});
+
+test('a stale root prompt does not confirm a selected send', async () => {
+  const sent = session.send(prompt, undefined, { modelSelection });
+  await until(() => session.bytes().endsWith('\r'), 'Enter');
+  await session.hook('PreInvocation', {
+    invocationNum: 0,
+    lastUserInput: 'An earlier prompt',
+    modelName: modelSelection.model,
+  });
+  expect(await sent).toEqual({ outcome: 'accepted', delivery: 'pty_submitted' });
+});
+
+test('a follow-up root invocation cannot supply the selected model receipt', async () => {
+  const sent = session.send(prompt, undefined, { modelSelection });
+  await until(() => session.bytes().endsWith('\r'), 'Enter');
+  await session.hook('PreInvocation', {
+    invocationNum: 1,
+    lastUserInput: prompt,
+    modelName: modelSelection.model,
+  });
+  await session.hook('PreInvocation', {
+    invocationNum: 0,
+    lastUserInput: prompt,
+    modelName: 'gpt-probe-a',
+  });
+  expect(await sent).toEqual({ outcome: 'accepted', delivery: 'started' });
 });

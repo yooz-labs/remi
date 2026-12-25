@@ -108,17 +108,17 @@ struct ComposerModelSelectionTests {
         #expect(direct.modelSelection(for: session, attachment: lost) == nil)
     }
 
-    #if os(macOS)
-    @Test func offscreenModelAndPickerStates() async throws {
+    private func attachedStore() throws -> (MachineStore, MachineSessionKey, ComposerModelTarget, UnifiedComposerController) {
         let key = ClientIdentity().publicKeyRaw
         let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(key))
         let endpoint = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
         let store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "S5", clientId: "fixture")
         store.ownedSuppressConnectionStart = true
         store.start()
-        defer { store.stop() }
         let generation = try #require(store.connectionGenerations[endpoint])
-        let hub = try ack(sessionID: nil, mode: "relay", caps: ["unified_composer", "session_controls"])
+        let hub = try ack(sessionID: nil, mode: "relay", caps: [
+            "unified_composer", "session_controls", "session_profiles", "profile_status", "profile_usage",
+        ])
         let child = try ack(sessionID: session, mode: "message", caps: ["unified_composer"])
         let socket = UUID()
         store.receive(.hello(hub, authorityPublicKey: key), from: endpoint, generation: generation)
@@ -129,10 +129,58 @@ struct ComposerModelSelectionTests {
         let draftKey = MachineSessionKey(machineID: machine, sessionID: session)
         store.routeBySession[draftKey] = endpoint
         let target = try #require(store.composerModelTarget(machineID: machine, sessionID: session))
+        let controller = try #require(store.composerRoutes[endpoint]?.controller)
+        return (store, draftKey, target, controller)
+    }
+
+    @Test func secondSendReturnsConfirmedChoiceToPendingUntilTheNextReceipt() throws {
+        let (store, key, target, controller) = try attachedStore()
+        defer { store.stop() }
+        let draft = store.drafts[key]
+        draft.modelChoice = ComposerDraftModelChoice(target: target, selection: selection, label: "Probe B")
+
+        for sequence in 1...2 {
+            let text = "Message \(sequence)"
+            draft.text = text
+            let intent = try #require(draft.beginSend(text))
+            if sequence == 2 { #expect(intent.modelChoice?.state == .confirmed) }
+            #expect(store.startComposerSend(intent, image: nil) { _ in } == nil)
+            #expect(draft.modelChoice?.state == .pending)
+            let row = try #require(store.outgoingMessages(machineID: key.machineID, sessionID: session)
+                .first { $0.content == text })
+            controller.receive(ComposerResult(header: header(), sequence: UInt32(sequence), requestID: row.id,
+                outcome: .accepted(.started, turnID: nil), observedModelSelection: selection), socket: controller.socket)
+            #expect(draft.modelChoice?.state == .confirmed)
+            draft.endSend(intent, taken: true)
+        }
+    }
+
+    #if os(macOS)
+    @Test func offscreenModelAndPickerStates() async throws {
+        let (store, draftKey, target, _) = try attachedStore()
+        defer { store.stop() }
+        let machine = draftKey.machineID
+        let badge = RemiSessionProfileBadge(evidence: .init(capable: true, sharesNondefault: false, profile: nil))
+        let summary = RemiSessionSummary(id: session, machineID: machine, machineName: "Fixture",
+            name: "Session", harness: "agy", project: "Test", status: .idle, profileBadge: badge)
+        let usage = try #require(RemiSessionProfileUsage(store: store, session: summary))
+        var usageRequestID: String?
+        store.profileFrameSender = { data in
+            usageRequestID = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["id"] as? String
+            return .handedOff
+        }
+        store.requestProfileUsage(machineID: machine)
+        let usageFrame = try FixtureConformanceTests.edited("profile_usage_response", [
+            "requestId": try #require(usageRequestID),
+        ])
+        let usageEvent = try #require(RemiInboundEvent.decodeProfileUsage(type: "profile_usage_response", from: usageFrame))
+        store.receive(usageEvent, from: target.catalogRoute.endpoint, generation: target.catalogRoute.generation)
+        #expect(!store.lastKnownProfileUsage(machineID: machine).isEmpty)
+        store.profileFrameSender = nil
         let actions = RemiComposerModelActions(store: store, machineID: machine, sessionID: session, newSession: {})
         let draft = store.drafts[draftKey]
         draft.text = "Check the next message."
-        let states = ["reported", "pending", "claude", "unreported", "picker", "refused", "uncertain"]
+        let states = ["reported", "pending", "confirmed", "claude", "unreported", "picker", "refused", "uncertain"]
         let sizes: [(String, CGFloat, DynamicTypeSize)] = [
             ("phone", 390, .large), ("phone-largest", 390, .accessibility5),
             ("ipad", 820, .large), ("mac", 780, .large),
@@ -143,6 +191,7 @@ struct ComposerModelSelectionTests {
                 for state in states {
                     let choiceState: ComposerDraftModelChoice.State? = switch state {
                     case "pending": .pending
+                    case "confirmed": .confirmed
                     case "refused": .unavailable
                     case "uncertain": .unconfirmed
                     default: nil
@@ -151,17 +200,22 @@ struct ComposerModelSelectionTests {
                         ComposerDraftModelChoice(target: target, selection: selection, label: "Probe B", state: $0)
                     }
                     let active = state != "claude" && state != "unreported"
-                    let content = RemiSessionInteractionBar(
-                        draft: draft, state: .liveMain(promptWaiting: false),
-                        controls: state == "unreported" ? nil : state == "claude"
-                            ? .init(model: .init(id: "Claude Sonnet")) : reported,
-                        modelActions: active ? actions : nil, onSend: { _ in true }, onInterrupt: nil)
-                        .environment(\.dynamicTypeSize, dynamicType)
+                    let controls: SessionControls? = state == "unreported" ? nil : state == "claude"
+                        ? .init(model: .init(id: "Claude Sonnet")) : reported
+                    let content = VStack {
+                        RemiSessionModelHeader(controls: controls)
+                        RemiSessionInteractionBar(
+                            draft: draft, state: .liveMain(promptWaiting: false),
+                            imageAttachment: RemiImageAttachmentActions(state: .idle, onChooseFile: {}, onClearStatus: { _ in }),
+                            controls: controls,
+                            modelActions: active ? actions : nil, onSend: { _ in true }, onInterrupt: nil)
+                    }
+                    .environment(\.dynamicTypeSize, dynamicType)
                     let models = [
                         SessionModelChoice(id: "gpt-probe-a", label: "Probe A", efforts: [], defaultEffort: nil, isDefault: false),
                         SessionModelChoice(id: "gpt-probe-b", label: "Probe B", efforts: [], defaultEffort: nil, isDefault: false),
                     ]
-                    let picker = RemiComposerModelPicker(profileLabel: target.profileLabel, usage: nil, choices: .listed(models),
+                    let picker = RemiComposerModelPicker(profileLabel: target.profileLabel, usage: usage, choices: .listed(models),
                                                         selected: selection, close: {}, newSession: {}) { _, _ in }
                     let scene = state == "picker" ? AnyView(picker) : AnyView(content)
                     let height: CGFloat = state == "picker" ? 430 : 180
@@ -170,8 +224,32 @@ struct ComposerModelSelectionTests {
                     try await view.settle()
                     if state == "picker" {
                         #expect(view.element("New session on another profile") != nil)
+                        #expect(view.element("Profile · \(target.profileLabel)")?.isEnabled == true)
+                        #expect(view.shows("Probe B"))
                     } else {
-                        #expect(view.element("Send message") != nil)
+                        let send = try #require(view.element("Send message"))
+                        let attachmentControl = view.elements.first { $0.role == "AXMenuButton" && $0.text == "Attachments" }
+                        let accessibility = view.elements.map { "\($0.role): \($0.text)" }
+                        let attach = try #require(attachmentControl, "Missing attachment menu in \(accessibility)")
+                        #expect(!send.frame.isEmpty && !attach.frame.isEmpty)
+                        #expect(!send.frame.intersects(attach.frame))
+                        let chip = view.element("Choose model")
+                        if active {
+                            let chip = try #require(chip)
+                            let value = switch state {
+                            case "pending": "Next: Probe B"
+                            case "confirmed": "Probe B"
+                            case "refused": "Reselect: Probe B"
+                            case "uncertain": "Unconfirmed: Probe B"
+                            default: "Probe A"
+                            }
+                            #expect(chip.value == value)
+                            #expect(!chip.frame.intersects(send.frame))
+                            #expect(view.shows("Model Probe A"))
+                        } else {
+                            #expect(chip == nil)
+                            #expect(view.elements.filter { $0.text == (state == "unreported" ? "Model unreported" : "Model Claude Sonnet") }.count >= 2)
+                        }
                     }
                     if let output = ProcessInfo.processInfo.environment["REMI_S5_NATIVE_RENDER"] {
                         let png = try snapshot(scene, width: width, height: height, scheme: scheme, dynamicType: dynamicType)
@@ -182,6 +260,37 @@ struct ComposerModelSelectionTests {
             }
         }
     }
+    @Test func stagedModelKeepsSessionDefaultUnselectedWithoutAListedMatch() async throws {
+        for choices: SessionChoicesState in [.loading(requestID: "fixture"), .unavailable, .signedOut, .notOffered, .listed([])] {
+            for staged in [true, false] {
+                let picker = RemiComposerModelPicker(profileLabel: "Workshop", usage: nil, choices: choices,
+                    selected: staged ? selection : nil, close: {}, newSession: {}) { _, _ in }
+                let view = RenderedView(picker, size: CGSize(width: 390, height: 430))
+                defer { view.close() }
+                try await view.settle()
+                let option = try #require(view.element("Use session model, Send without a model choice"))
+                #expect(option.isSelected == !staged)
+            }
+        }
+    }
+
+    @Test func oversizedLeadingRowKeepsSendSeparate() async throws {
+        let size = CGSize(width: 180, height: 160)
+        let scene = RemiComposer(text: .constant("Message"), promptWaiting: false,
+                                 onSend: {}, onInterrupt: nil, controlsBelowField: true) {
+            Button("Wide model chip") {}
+                .frame(maxWidth: 300)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Wide model chip")
+        }
+        let view = RenderedView(scene, size: size)
+        defer { view.close() }
+        try await view.settle()
+        let chip = try #require(view.elements.first { $0.text == "Wide model chip" })
+        let send = try #require(view.element("Send message"))
+        #expect(chip.frame.maxX <= send.frame.minX)
+    }
+
     private func snapshot(_ scene: AnyView, width: CGFloat, height: CGFloat, scheme: ColorScheme,
                           dynamicType: DynamicTypeSize) throws -> Data {
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)

@@ -1959,13 +1959,19 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     )
       return false;
     // This hub's strict ingress decodes the extended composer request and forwards its original bytes.
-    const advertised =
-      message.type === 'hello_ack' &&
-      message.sessionId === null &&
-      peer.scope === 'full' &&
-      hubSupport(message, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY]).supported
-        ? { ...message, composerModelSelection: 'relay' as const }
-        : message;
+    let advertised = message;
+    if (message.type === 'hello_ack') {
+      if (
+        message.sessionId === null &&
+        peer.scope === 'full' &&
+        hubSupport(message, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY]).supported
+      ) {
+        advertised = { ...message, composerModelSelection: 'relay' };
+      } else if (!peer.modelSelectionAdvertised && message.composerModelSelection !== undefined) {
+        const { composerModelSelection: _selection, ...rest } = message;
+        advertised = rest;
+      }
+    }
     const visible = forSessionControlsClient(
       advertised,
       peer.connection?.connectionClientCapabilities ?? [],

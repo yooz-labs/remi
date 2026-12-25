@@ -192,7 +192,12 @@ export class SessionComposerService {
     )
       return undefined;
     const facts = this.sessionFacts(session);
-    if (!facts || !isHarnessId(facts.harness) || facts.composer.modelSelectionMode !== 'message')
+    if (
+      !facts ||
+      facts.harnessSessionId === null ||
+      !isHarnessId(facts.harness) ||
+      facts.composer.modelSelectionMode !== 'message'
+    )
       return undefined;
     try {
       return this.host.modelCatalog?.owner(sessionId, facts.harness, facts.harnessSessionId)

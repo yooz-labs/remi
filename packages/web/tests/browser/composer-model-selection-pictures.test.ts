@@ -25,6 +25,26 @@ render('composer model chip and fixed-profile picker in both themes and widths',
             const send = page.getByRole('button', { name: /Send message/ });
             await attach.waitFor();
             await send.waitFor();
+            if (width === 390) {
+              const field = await page.locator('[data-message-box]').boundingBox();
+              const attachBounds = await attach.boundingBox();
+              const sendBounds = await send.boundingBox();
+              if (!field || !attachBounds || !sendBounds) throw new Error('Missing composer controls');
+              expect(field.width).toBeGreaterThan(350);
+              expect(field.y + field.height).toBeLessThanOrEqual(attachBounds.y);
+              expect(attachBounds.x + attachBounds.width).toBeLessThan(sendBounds.x);
+              expect(sendBounds.x + sendBounds.width).toBeLessThanOrEqual(width);
+              expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+            }
+            if (state === 'reported' || state === 'picker') {
+              expect(await choose.locator('.lucide-clock').count()).toBe(0);
+            }
+            if (state === 'pending' || state === 'refused' || state === 'uncertain') {
+              const prefix = state === 'pending' ? 'Next:' : state === 'refused' ? 'Reselect:' : 'Unconfirmed:';
+              expect(await choose.getAttribute('aria-label')).toContain(prefix);
+              expect(await page.locator('header').textContent()).toBe('Reported model · gemini-4-neon-high');
+              expect(await choose.locator('.lucide-clock').count()).toBe(state === 'pending' ? 1 : 0);
+            }
             if (state === 'picker') {
               await choose.click();
               await page.getByRole('dialog').getByText('Workshop profile', { exact: false }).waitFor();
@@ -38,6 +58,15 @@ render('composer model chip and fixed-profile picker in both themes and widths',
               await page.keyboard.press('Escape');
               expect(await page.getByRole('dialog').count()).toBe(0);
               expect(await choose.evaluate((node) => node === document.activeElement)).toBe(true);
+              await choose.click();
+              const dialog = page.getByRole('dialog');
+              await dialog.evaluate((node) => node.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null })));
+              expect(await dialog.isVisible()).toBe(true);
+              await choose.click();
+              expect(await dialog.count()).toBe(0);
+              await choose.click();
+              await page.locator('main').click({ position: { x: 5, y: 5 } });
+              expect(await dialog.count()).toBe(0);
             }
           }
         }

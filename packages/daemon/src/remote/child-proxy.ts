@@ -732,8 +732,9 @@ export class ChildProxy {
             this.forgetSession(sessionId);
             const child = this.children.get(sessionId);
             if (child?.hello) {
+              const { composerModelSelection: _selection, ...hello } = child.hello;
               child.hello = {
-                ...child.hello,
+                ...hello,
                 capabilities: child.hello.capabilities?.filter(
                   (name) =>
                     name !== 'terminal_view' &&
@@ -853,6 +854,7 @@ export class ChildProxy {
           input.modelSelection &&
           (!child.helloDelivered ||
             child.hello?.attachState !== 'attached' ||
+            !child.hello.harnessSessionId ||
             child.hello.composer?.input !== true ||
             (child.hello.composerModelSelection !== 'thread' &&
               child.hello.composerModelSelection !== 'message') ||

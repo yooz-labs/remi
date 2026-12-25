@@ -23,6 +23,7 @@ import {
   SESSION_CONTROLS_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
   type UUID,
+  createDetachSessionAck,
   createSessionListResponse,
   now,
   relayV2,
@@ -122,6 +123,10 @@ export interface ComposerFixtureOptions {
   readonly queues?: (harness: ComposerHarness) => boolean;
   readonly beforeClear?: () => Promise<void>;
   readonly modelChoices?: boolean;
+  readonly profiles?: typeof noProfiles;
+  readonly sidecar?: (sessionId: UUID) => ReturnType<typeof emptySidecar>;
+  readonly agyProfile?: { readonly id: string; readonly revision: string };
+  readonly unboundAgy?: boolean;
   readonly beforeModelCatalog?: () => Promise<void>;
 }
 
@@ -152,6 +157,11 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
   let attached: () => Iterable<UUID> = () => [];
   const authEnabled = options.mode !== 'no-auth';
   const program: HarnessName = harness === 'opencode' ? 'claude' : harness;
+  const profile = harness === 'agy' ? options.agyProfile : undefined;
+  const profileMetadata = profile && {
+    profile: profile.id,
+    profileSnapshot: { revision: profile.revision },
+  };
   const launched: Launched = await programs.launch(
     program,
     options.liveHistory
@@ -161,11 +171,13 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
           },
           onMedia: (...news) => media?.live(...news),
           agyCatalog: options.modelChoices,
+          ...(profileMetadata && { profileMetadata }),
         }
-      : { agyCatalog: options.modelChoices },
+      : { agyCatalog: options.modelChoices, ...(profileMetadata && { profileMetadata }) },
   );
   await launched.start();
-  if (options.modelChoices && harness === 'agy') await launched.hook('SessionStart');
+  if (options.modelChoices && harness === 'agy' && !options.unboundAgy)
+    await launched.hook('SessionStart');
   const { sessionId, registry } = launched;
   attached = () => [...(registry.getSession(sessionId)?.attachedConnections ?? [])];
   const session: RegisteredHarnessSession = options.driverless
@@ -232,7 +244,11 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
   /** The final outcome of every send that waited, also of one that nobody hears about. */
   const settled: InputOutcome[] = [];
   const waiting: { next: (() => unknown) | undefined } = { next: undefined };
-  const catalog = { profiles: noProfiles, sidecar: emptySidecar, sessions: launched.store };
+  const catalog = {
+    profiles: options.profiles ?? noProfiles,
+    sidecar: () => options.sidecar?.(sessionId) ?? emptySidecar(),
+    sessions: launched.store,
+  };
   const choices = createSessionChoices({
     ...catalog,
     live,
@@ -462,7 +478,10 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
         send(id, hello(id));
       },
       onDisconnect: (id, reason) => void connectionHandlers.onDisconnect(id, reason),
-      onDetachSession: (id) => registry.detachConnection(id),
+      onDetachSession: (id, detached) => {
+        registry.detachConnection(id);
+        send(id, createDetachSessionAck(detached, true));
+      },
       ...(media && {
         onChatMedia: (id, ingress) => media?.handle(id, ingress),
       }),

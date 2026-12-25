@@ -107,4 +107,24 @@ test('model selection is bounded and strict at both levels of the frame', () => 
   } as const;
   expect(decodeComposerFrame(encodeComposerFrame(result))).toEqual(result);
   expect(decodeComposerFrame(JSON.stringify({ ...result, delivery: 'pty_submitted' }))).toBeNull();
+  const { delivery: _delivery, ...withoutDelivery } = result;
+  for (const outcome of [
+    { outcome: 'refused', code: 'unavailable' },
+    { outcome: 'uncertain', code: 'conflict' },
+  ]) {
+    const { observedModelSelection, ...base } = withoutDelivery;
+    expect(decodeComposerFrame(JSON.stringify({ ...base, ...outcome }))).not.toBeNull();
+    expect(
+      decodeComposerFrame(JSON.stringify({ ...base, ...outcome, observedModelSelection })),
+    ).toBeNull();
+  }
+  for (const effort of [null, '-high', 'x'.repeat(129)]) {
+    const observedModelSelection = { ...result.observedModelSelection, effort };
+    expect(decodeComposerFrame(JSON.stringify({ ...result, observedModelSelection }))).toBeNull();
+  }
+  const duplicated = encodeComposerFrame(result).replace(
+    '"model":"gpt-probe-b"',
+    '"model":"gpt-probe-a","model":"gpt-probe-b"',
+  );
+  expect(decodeComposerFrame(duplicated)).toBeNull();
 });

@@ -345,7 +345,7 @@ extension MachineStore {
 
     /// Everything from the checks to the handoff happens in one step on the main actor. A returned
     /// notice means that nothing was started and `settled` never runs.
-    private func startComposerSend(
+    func startComposerSend(
         _ intent: SessionSendIntent, image: ClaimedComposerImage?,
         settled: @escaping @MainActor (UnifiedComposerController.Settlement) -> Void
     ) -> ComposerNotice? {
@@ -404,6 +404,9 @@ extension MachineStore {
             if refusal == .refused(.bindingChanged) { self.requestSessions(from: endpoint) }
         }
         if refusal != nil { priority?.endPriority() }
+        else if let choice = intent.modelChoice, draft.modelChoice?.revision == choice.revision {
+            draft.modelChoice?.state = .pending
+        }
         return refusal
     }
 

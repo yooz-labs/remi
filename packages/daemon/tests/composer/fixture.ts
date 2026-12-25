@@ -164,6 +164,10 @@ export interface Launched {
 }
 
 interface LaunchOptions {
+  readonly profileMetadata?: Pick<
+    import('../../src/session/session-store.ts').StoredSession,
+    'profile' | 'profileSnapshot'
+  >;
   readonly agyCatalog?: boolean | undefined;
   readonly extraArgs?: string[];
   readonly localTerminal?: boolean;
@@ -338,7 +342,7 @@ export class Fixtures {
         ? await this.claude(context, common, directory, options.onMedia)
         : name === 'codex'
           ? this.codex(context, common)
-          : this.agy(context, common, directory, inert);
+          : this.agy(context, common, directory, inert, options.profileMetadata);
     const { session } = parts;
     this.sessions.push(session);
     const launch = normalizeHarnessSession(session);
@@ -627,10 +631,17 @@ export class Fixtures {
     };
   }
 
-  private agy(context: HarnessLaunchContext, common: Common, directory: string, inert: string) {
+  private agy(
+    context: HarnessLaunchContext,
+    common: Common,
+    directory: string,
+    inert: string,
+    profileMetadata: LaunchOptions['profileMetadata'],
+  ) {
     const harness = new AgyHarness({
       ...common,
       hooksDir: path.join(directory, 'hooks'),
+      ...(profileMetadata && { profileMetadata }),
       env: () => process.env,
       legacyWriters: () => [],
       permissionTimeoutSec: () => 90,

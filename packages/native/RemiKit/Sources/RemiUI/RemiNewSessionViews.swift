@@ -1027,6 +1027,7 @@ struct RemiModelPicker: View {
     let status: String?
     let choices: SessionChoicesState?
     var inSession = false
+    var selectedModelID: String? = nil
     let select: (SessionChoiceSelection) -> Void
 
     private var searchable: Bool { models.count > 8 }
@@ -1169,7 +1170,7 @@ struct RemiModelPicker: View {
     }
 
     private var defaultOptionRow: some View {
-        let isSelected = chosenModel == nil
+        let isSelected = inSession ? selectedModelID == nil : chosenModel == nil
         return Button {
             select(.defaultChoice)
         } label: {

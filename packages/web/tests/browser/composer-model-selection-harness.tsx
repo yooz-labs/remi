@@ -29,7 +29,7 @@ function Fixture() {
           profile: 'Workshop profile', usage: 'Five-hour window · 24% used',
           choices: { status: 'listed', models: agyCatalog },
           selection, label: agyCatalog.find(({ id }) => selection.model === id)?.label,
-          state: present === 'uncertain' ? 'unconfirmed' : present === 'refused' ? 'unavailable' : 'pending',
+          state: selection.model ? present === 'uncertain' ? 'unconfirmed' : present === 'refused' ? 'unavailable' : 'pending' : undefined,
           load() {}, select(choice) { setSelection(choice); setPresent('pending'); }, newSession() {},
         }} />}
         leading={<button type="button" className="min-h-11 px-2">Attach</button>}

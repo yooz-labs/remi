@@ -176,7 +176,7 @@ struct RemiComposerModelPicker: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, RemiTheme.Spacing.m)
             RemiModelPicker(models: models, chosenModel: chosen, selectedEffort: selected?.effort,
-                            status: status, choices: choices, inSession: true) { selection in
+                            status: status, choices: choices, inSession: true, selectedModelID: selected?.model) { selection in
                 select(selection, models)
             }
             Button("New session on another profile", action: newSession)

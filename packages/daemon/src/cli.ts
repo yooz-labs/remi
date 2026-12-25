@@ -650,7 +650,7 @@ const {
   sessionStore,
   subagentViews,
   transcriptIndex,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
   publishSessionControls,
   publishSessionList,
 } = registries;
@@ -1303,7 +1303,7 @@ const {
   daemonTls,
   harnessRegistry,
   machineDescriptor,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
   registry,
   get relayChildAuthority() {
     return relayChildAuthority;

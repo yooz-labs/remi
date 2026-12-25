@@ -31,7 +31,7 @@ export function createAgyInput(
         effort === undefined &&
         isModelArg(model) &&
         !text.trimStart().startsWith('/') &&
-        !/[\r\p{Cf}]/u.test(text) &&
+        !/[\r\p{Cf}\p{Zl}\p{Zp}]/u.test(text) &&
         text.split('\n', 1)[0]?.trim() !== ''
           ? `/model ${model} ${text}`
           : undefined,

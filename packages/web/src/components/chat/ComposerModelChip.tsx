@@ -31,14 +31,21 @@ export function ComposerModelChip({
     if (!available) setOpen(false);
   }, [available]);
   useEffect(() => {
-    if (open) dialog.current?.focus();
+    if (!open) return;
+    dialog.current?.focus();
+    function outside(event: PointerEvent) {
+      if (event.target instanceof Node &&
+        !dialog.current?.contains(event.target) && !button.current?.contains(event.target)) setOpen(false);
+    }
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
   }, [open]);
   const reported = controls ? reportedControlsLabel(controls) : 'Model unreported';
   if (!picker)
-    return <span title={reported} className="mb-3 min-w-0 max-w-[28%] truncate text-xs text-[var(--color-text-secondary)]">{reported}</span>;
+    return <span title={reported} className="min-w-0 max-w-full truncate text-xs text-[var(--color-text-secondary)]">{reported}</span>;
 
   const effort = picker.selection.effort;
-  const selection = picker.label && (effort ? `${picker.label} · ${effortLabel(effort)}` : picker.label);
+  const selection = picker.selection.model && picker.label && (effort ? `${picker.label} · ${effortLabel(effort)}` : picker.label);
   const label = selection
     ? picker.state === 'pending' ? `Next: ${selection}`
       : picker.state === 'unconfirmed' ? `Unconfirmed: ${selection}`
@@ -50,7 +57,7 @@ export function ComposerModelChip({
   };
 
   return (
-    <div className="min-w-0 max-w-[35%]">
+    <div className="min-w-0">
       <button
         type="button"
         ref={button}
@@ -65,7 +72,7 @@ export function ComposerModelChip({
         aria-expanded={open}
         aria-controls={open ? id : undefined}
       >
-        {picker.state === 'pending' && <Clock className="size-3 shrink-0" aria-hidden="true" />}
+        {Boolean(selection && picker.state === 'pending') && <Clock className="size-3 shrink-0" aria-hidden="true" />}
         <span className="truncate">{label}</span>
         <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
       </button>
@@ -77,7 +84,8 @@ export function ComposerModelChip({
           aria-label="Choose model for the next message"
           tabIndex={-1}
           onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== button.current)
+            const nextFocus = event.relatedTarget;
+            if (nextFocus instanceof Node && nextFocus !== button.current && !event.currentTarget.contains(nextFocus))
               setOpen(false);
           }}
           onKeyDown={(event) => {

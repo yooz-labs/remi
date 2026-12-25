@@ -79,6 +79,7 @@ interface ChatViewProps {
    *  `false` indicates a pre-invocation refusal and keeps the draft. */
   readonly modelChip?: React.ReactNode;
   readonly modelNotice?: string | undefined;
+  readonly onDismissModelNotice?: () => void;
   readonly onSend: (message: string) => boolean | void;
   readonly composerReadiness?: ComposerReadiness | null | undefined;
   readonly codexReadiness?: CodexComposerReadiness | null | undefined;
@@ -161,6 +162,7 @@ export function ChatView({
   onSend,
   modelChip,
   modelNotice,
+  onDismissModelNotice,
   composerReadiness,
   codexReadiness,
   codexNotice,
@@ -431,7 +433,12 @@ export function ChatView({
               sendable={routed}
             />
           )}
-          {modelNotice && <p role="status" className="px-3 text-xs text-[var(--color-text-secondary)]">{modelNotice}</p>}
+          {modelNotice && (
+            <div className="flex items-center justify-between gap-2 px-3 text-xs text-[var(--color-text-secondary)]">
+              <p role="status">{modelNotice}</p>
+              <button type="button" className="min-h-11 shrink-0" onClick={onDismissModelNotice} aria-label="Dismiss model notice">Dismiss</button>
+            </div>
+          )}
           <InputArea
             key={JSON.stringify([session.connectionId, session.id])}
             onSend={onSend}

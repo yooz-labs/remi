@@ -16,6 +16,21 @@ interface Choice {
   readonly state: 'pending' | 'confirmed' | 'unconfirmed' | 'unavailable';
 }
 
+interface Owner {
+  readonly scope: object | undefined;
+  readonly profileId: string;
+  readonly hubGeneration: object | null | undefined;
+}
+
+interface ModelDraft {
+  readonly owner: Owner;
+  readonly choices?: SessionChoices | undefined;
+  readonly choice?: Choice | undefined;
+  readonly notice?: string | undefined;
+}
+
+const unavailableNotice = 'The selected model is no longer available. Pick another model or choose "Use session model".';
+
 /** The catalog comes from the same authenticated machine as the attached session. */
 export function composerCatalogHub(connection: ConnectionState | undefined, connections: readonly ConnectionState[]) {
   if (!connection || connection.status !== 'connected') return undefined;
@@ -49,53 +64,70 @@ export function useComposerModel({
   const enabled = !!(session && hub && epoch && mode && isHarnessId(harness) && profile?.state !== 'changed');
   const scope = enabled ? epoch : undefined;
   const hubGeneration = hub?.mode === 'direct' ? hub.socket : hub?.relayPin;
-  const owner = useRef({ scope, profileId, hubGeneration });
-  const [choices, setChoices] = useState<SessionChoices | undefined>();
-  const [choice, setChoice] = useState<Choice>();
-  const [notice, setNotice] = useState<string>();
-  const loadRef = useRef<(() => void) | undefined>(undefined);
-  const current = owner.current.scope === scope && owner.current.profileId === profileId &&
-    owner.current.hubGeneration === hubGeneration;
+  const key = session && JSON.stringify([session.connectionId, session.id]);
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, ModelDraft>>(() => new Map());
+  const loads = useRef(new Map<string, () => void>());
+  const draft = key ? drafts.get(key) : undefined;
+  const owner = draft?.owner;
+  const current = owner?.scope === scope && owner?.profileId === profileId &&
+    owner?.hubGeneration === hubGeneration;
+
   useEffect(() => {
-    if (current) return;
-    owner.current = { scope, profileId, hubGeneration };
-    loadRef.current?.();
-    loadRef.current = undefined;
-    setChoices(undefined);
-    setChoice(undefined);
-    if (choice) setNotice('The model choice was cleared when the session connection or profile changed.');
-  }, [scope, profileId, hubGeneration, current, choice]);
-  useEffect(() => () => loadRef.current?.(), []);
+    if (!key || current) return;
+    loads.current.get(key)?.();
+    setDrafts((previous) => new Map(previous).set(key, {
+      owner: { scope, profileId, hubGeneration },
+      notice: draft?.choice ? 'The model choice was cleared when the session connection or profile changed.' : undefined,
+    }));
+  }, [key, scope, profileId, hubGeneration, current, draft]);
+  useEffect(() => {
+    const pending = loads.current;
+    return () => { for (const cleanup of pending.values()) cleanup(); };
+  }, []);
+
+  const { choices, choice } = current && draft ? draft : {};
+
+  function update(change: (latest: ModelDraft) => ModelDraft) {
+    if (!key) return;
+    setDrafts((previous) => {
+      const latest = previous.get(key);
+      if (!latest || latest.owner !== owner) return previous;
+      const next = change(latest);
+      return next === latest ? previous : new Map(previous).set(key, next);
+    });
+  }
 
   function load() {
-    if (!hub || !enabled || !current || !isHarnessId(harness) || loadRef.current) return;
+    if (!key || !hub || !enabled || !current || !isHarnessId(harness) || loads.current.has(key)) return;
+    const sessionKey = key;
     const request = createSessionChoicesRequest(profileId, harness);
-    const forOwner = owner.current;
     const timer = setTimeout(() => {
       cleanup();
-      if (owner.current === forOwner) setChoices({ status: 'unavailable' });
+      update((latest) => ({ ...latest, choices: { status: 'unavailable' } }));
     }, CHOICE_TIMEOUT_MS);
     function cleanup() {
       clearTimeout(timer);
       requests.current.delete(request.id);
-      loadRef.current = undefined;
+      loads.current.delete(sessionKey);
     }
-    loadRef.current = cleanup;
-    setChoices({ status: 'loading', deadline: performance.now() + CHOICE_TIMEOUT_MS, requestId: request.id });
+    loads.current.set(key, cleanup);
+    update((latest) => ({ ...latest, choices: { status: 'loading', deadline: performance.now() + CHOICE_TIMEOUT_MS, requestId: request.id } }));
     requests.current.set(request.id, {
       connectionId: hub.connectionId,
       receive(response) {
         cleanup();
-        if (owner.current !== forOwner || response.profileId !== profileId || response.harness !== harness)
-          return;
-        setChoices(response);
-        setChoice((previous) => previous && !selectedModel(response, previous.selection)
-          ? { ...previous, state: 'unavailable' } : previous);
+        if (response.profileId !== profileId || response.harness !== harness) return;
+        update((latest) => ({
+          ...latest,
+          choices: response,
+          choice: latest.choice && !selectedModel(response, latest.choice.selection)
+            ? { ...latest.choice, state: 'unavailable' } : latest.choice,
+        }));
       },
     });
     if (!sendMessage(hub.connectionId, request)) {
       cleanup();
-      setChoices({ status: 'unavailable' });
+      update((latest) => ({ ...latest, choices: { status: 'unavailable' } }));
     }
   }
 
@@ -108,52 +140,62 @@ export function useComposerModel({
   const picker: ComposerModelPicker | undefined = enabled && hub && session ? {
     profile: profile?.label ?? 'Default profile',
     usage: usageWindow ? `${usageWindowSummary(usageWindow)} · Checked ${usageAge(usageWindow.observedAt, now)} ago` : undefined,
-    choices: current ? choices : undefined,
-    selection: current ? choice?.selection ?? {} : {},
-    label: current ? choice?.label : undefined,
-    state: current ? choice?.state : undefined,
+    choices: choices,
+    selection: choice?.selection ?? {},
+    label: choice?.label,
+    state: choice?.state,
     load,
     select(selection) {
       if (!current) return;
-      if (!selection.model) { setChoice(undefined); setNotice(undefined); return; }
+      if (!selection.model) {
+        update((latest) => ({ ...latest, choice: undefined, notice: undefined }));
+        return;
+      }
       const listed = selectedModel(choices, selection);
       if (!listed) return;
       const effort = mode === 'thread' ? selection.effort ?? listed.defaultEffort : undefined;
       if (mode === 'thread' && (!effort || !listed.efforts.includes(effort))) {
-        setNotice('Choose a listed effort for this model.');
+        update((latest) => ({ ...latest, notice: 'Choose a listed effort for this model.' }));
         return;
       }
-      setChoice({
-        selection: { model: listed.id, ...(effort && { effort }) },
-        label: choiceText(listed.label), revision: {}, state: 'pending',
-      });
-      setNotice(undefined);
+      update((latest) => ({
+        ...latest,
+        choice: {
+          selection: { model: listed.id, ...(effort && { effort }) },
+          label: choiceText(listed.label), revision: {}, state: 'pending',
+        },
+        notice: undefined,
+      }));
     },
     newSession: () => openNewSession({ connectionId: hub.connectionId, directory: session.cwd ?? '' }),
   } : undefined;
   return {
     picker,
-    notice,
+    notice: current ? draft?.notice : undefined,
+    dismissNotice: () => update((latest) => ({ ...latest, notice: undefined })),
     send(content: string) {
-      if (choice && (!current || !scope || choice.state === 'unavailable')) return false;
+      if (draft?.choice && (!current || !scope || choice?.state === 'unavailable')) {
+        update((latest) => ({ ...latest, notice: unavailableNotice }));
+        return false;
+      }
       if (!choice || !scope) return send(content);
       const { selection, revision } = choice;
-      const capturedOwner = owner.current;
       const started = send(content, { selection, epoch: scope, report: (outcome) => {
-        if (owner.current !== capturedOwner) return;
-        setChoice((latest) => {
-          if (latest?.revision !== revision) return latest;
+        update((latest) => {
+          const staged = latest.choice;
+          if (staged?.revision !== revision) return latest;
           if (outcome.outcome === 'accepted' && outcome.observedModelSelection) {
-            return mode === 'thread' ? undefined : { ...latest, state: 'confirmed' };
+            return { ...latest, choice: mode === 'thread' ? undefined : { ...staged, state: 'confirmed' } };
           }
-          if (outcome.outcome === 'uncertain') return { ...latest, state: 'unconfirmed' };
+          if (outcome.outcome === 'uncertain') return { ...latest, choice: { ...staged, state: 'unconfirmed' } };
           if (outcome.outcome === 'refused' &&
             ['unsupported', 'unavailable', 'binding_changed'].includes(outcome.code))
-            return { ...latest, state: 'unavailable' };
+            return { ...latest, choice: { ...staged, state: 'unavailable' } };
           return latest;
         });
       } });
-      if (started) setChoice((latest) => latest?.revision === revision ? { ...latest, state: 'pending' } : latest);
+      if (started) update((latest) => latest.choice?.revision === revision
+        ? { ...latest, choice: { ...latest.choice, state: 'pending' }, notice: undefined } : latest);
       return started;
     },
   };

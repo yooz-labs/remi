@@ -402,8 +402,9 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={composerModel.send}
-      modelChip={<ComposerModelChip controls={activeSession.controls} picker={composerModel.picker} />}
+      modelChip={<ComposerModelChip key={JSON.stringify([activeSession.connectionId, activeSession.id])} controls={activeSession.controls} picker={composerModel.picker} />}
       modelNotice={composerModel.notice}
+      onDismissModelNotice={composerModel.dismissNotice}
       composerReadiness={activeComposerReadiness}
       codexNotice={activeCodexNotice}
       onDismissCodexNotice={() =>
