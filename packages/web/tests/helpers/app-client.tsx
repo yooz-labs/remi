@@ -306,22 +306,28 @@ export async function startAppClient(
 }
 
 /**
- * Mount the real QuestionCard on the existing test document and return a handle that dispatches a
- * real React click on its "No" button through the caller's `onAnswer` handler.
+ * Mount the real ChatMediaStrip (with an auto-intersecting IntersectionObserver firing visibility
+ * on mount) and real QuestionCard on the existing test document, wired through the exact callbacks
+ * that `App.tsx` hands down to `ChatView` (`handleAnswer`, `setChatMediaVisible`, `loadChatMedia`,
+ * `retryChatMedia`, `setChatMediaDialogOpen`, `getChatMediaItem`, `subscribeChatMediaItem`).
  */
-export async function mountQuestionNoButton(
+export async function mountAppChatMediaAndQuestion(
+  app: AppClient,
+  sessionId: string,
   question: import('../../src/types').UIQuestion,
-  onAnswer: (answer: string) => void,
 ): Promise<{ readonly clickNo: () => void; readonly unmount: () => void }> {
-  const [{ act }, { createRoot }, { QuestionCard }] = await Promise.all([
+  const [{ act }, { createRoot }, { ChatMediaStrip }, { QuestionCard }] = await Promise.all([
     import('react'),
     import('react-dom/client'),
+    import('../../src/components/chat/ChatMediaStrip'),
     import('../../src/components/chat/QuestionCard'),
   ]);
   const prevAct = Object.getOwnPropertyDescriptor(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
   const prevCreate = Object.getOwnPropertyDescriptor(document, 'createElement');
   const prevCreateNs = Object.getOwnPropertyDescriptor(document, 'createElementNS');
   const prevCreateText = Object.getOwnPropertyDescriptor(document, 'createTextNode');
+  const prevIO = Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver');
+  const prevRO = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
   class NodeStub extends EventTarget {
     readonly nodeType: number;
     readonly nodeName: string;
@@ -339,6 +345,9 @@ export async function mountQuestionNoButton(
     }
     get lastChild() {
       return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
+    get isConnected() {
+      return true;
     }
     appendChild(child: NodeStub) {
       if (child.parentNode) child.parentNode.removeChild(child);
@@ -381,6 +390,8 @@ export async function mountQuestionNoButton(
     readonly namespaceURI = 'http://www.w3.org/1999/xhtml';
     readonly attrs = new Map<string, string>();
     readonly style: Record<string, string> = {};
+    clientWidth = 600;
+    tabIndex = 0;
     constructor(tag: string) {
       super(1, tag.toUpperCase());
       this.tagName = tag.toUpperCase();
@@ -393,6 +404,9 @@ export async function mountQuestionNoButton(
     }
     removeAttribute(k: string) {
       this.attrs.delete(k);
+    }
+    closest() {
+      return null;
     }
     click() {
       const ev = new Event('click', { bubbles: true, cancelable: true });
@@ -416,6 +430,31 @@ export async function mountQuestionNoButton(
       walk(this);
       return out;
     }
+  }
+  class ImmediateIO {
+    private readonly cb: IntersectionObserverCallback;
+    constructor(cb: IntersectionObserverCallback) {
+      this.cb = cb;
+    }
+    observe(target: Element) {
+      this.cb(
+        [{ isIntersecting: true, target } as unknown as IntersectionObserverEntry],
+        this as unknown as IntersectionObserver,
+      );
+    }
+    unobserve() {}
+    disconnect() {}
+    takeRecords() {
+      return [];
+    }
+    readonly root = null;
+    readonly rootMargin = '';
+    readonly thresholds: readonly number[] = [];
+  }
+  class NoopRO {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
   }
   const withAct = (fn: () => void) => {
     Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
@@ -442,10 +481,38 @@ export async function mountQuestionNoButton(
     value: (t: string) => new TextStub(t),
     configurable: true,
   });
+  Object.defineProperty(globalThis, 'IntersectionObserver', {
+    value: ImmediateIO,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    value: NoopRO,
+    configurable: true,
+    writable: true,
+  });
+
+  // Wire the exact callbacks that `App.tsx` hands down to `ChatView`.
+  const { manager, chat } = app.now();
+  const items = manager.chatMedia.get(sessionId)?.items ?? [];
   const host = new ElemStub('div');
   const root = createRoot(host as unknown as Element);
   withAct(() => {
-    root.render(<QuestionCard question={question} onAnswer={onAnswer} />);
+    root.render(
+      <div>
+        <ChatMediaStrip
+          items={items}
+          mode="previews"
+          getItem={(ref) => manager.getChatMediaItem(sessionId, ref)}
+          subscribeItem={(ref, listener) => manager.subscribeChatMediaItem(sessionId, ref, listener)}
+          onVisible={(ref, visible) => manager.setChatMediaVisible(sessionId, ref, visible)}
+          onDialogOpen={(ref) => manager.setChatMediaDialogOpen(sessionId, ref)}
+          onLoad={(ref) => manager.loadChatMedia(sessionId, ref)}
+          onRetry={(ref) => manager.retryChatMedia(sessionId, ref)}
+        />
+        <QuestionCard question={question} onAnswer={(ans) => chat.handleAnswer(question, ans)} />
+      </div>,
+    );
   });
   const noBtn = host.buttons().find((b) => b.textContent.includes('No'));
   if (!noBtn) throw new Error('Expected QuestionCard to render a No button');
@@ -463,6 +530,10 @@ export async function mountQuestionNoButton(
       else Reflect.deleteProperty(document, 'createElementNS');
       if (prevCreateText) Object.defineProperty(document, 'createTextNode', prevCreateText);
       else Reflect.deleteProperty(document, 'createTextNode');
+      if (prevIO) Object.defineProperty(globalThis, 'IntersectionObserver', prevIO);
+      else Reflect.deleteProperty(globalThis, 'IntersectionObserver');
+      if (prevRO) Object.defineProperty(globalThis, 'ResizeObserver', prevRO);
+      else Reflect.deleteProperty(globalThis, 'ResizeObserver');
     },
   };
 }

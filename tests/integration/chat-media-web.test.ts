@@ -38,7 +38,10 @@ import {
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
 import { placeChatMedia } from '../../packages/web/src/components/chat/chat-media-placement';
-import { mountQuestionNoButton, startAppClient } from '../../packages/web/tests/helpers/app-client';
+import {
+  mountAppChatMediaAndQuestion,
+  startAppClient,
+} from '../../packages/web/tests/helpers/app-client';
 import {
   bytesAt,
   installImagePlatform,
@@ -258,7 +261,7 @@ for (const mode of ['direct', 'relay'] as const) {
 }
 
 test(
-  'clicking "No" on QuestionCard during a 10 MiB relay load puts "No" on the wire ahead of the next read',
+  'clicking "No" on QuestionCard during a 10 MiB relay load puts "No" as the very next frame and holds the next read behind it',
   async () => {
     const bigBytes = 10 * 1024 * 1024 - 4096;
     const bigPng = png(100, 100, bigBytes);
@@ -269,7 +272,7 @@ test(
     const { fixture, child, openApp } = await startStack('relay', history);
     const { app } = await openApp();
 
-    // Observe every decrypted client-to-host application frame arriving at the real HubRelay in wire order.
+    // Observe every decrypted client-to-host application frame arriving at the real HubRelay.
     const hubWire: Array<{ type: string; seq?: number; questionId?: string }> = [];
     const relay = fixture.relay as HubRelay;
     const origReceive = Reflect.get(relay, 'receiveApplication') as (
@@ -308,7 +311,7 @@ test(
     const bigRef = sessionMedia()?.items[0]?.ref;
     if (!bigRef) throw new Error('Expected 10 MiB ref');
 
-    // Hold a real permission question and render the real QuestionCard.
+    // Hold a real permission question on the daemon so it arrives in the client's question state.
     await child.command('hold');
     await app.until(
       () => [...app.now().session.questions.values()].some((q) => q.sessionId === child.sessionId),
@@ -319,22 +322,83 @@ test(
       (q) => q.sessionId === child.sessionId,
     );
     if (!question) throw new Error('Expected permission question');
-    const card = await mountQuestionNoButton(question, (ans) =>
-      app.now().chat.handleAnswer(question, ans),
-    );
-    cleanups.push(card.unmount);
 
-    // Start the real 10 MiB transfer and wait until chunk reads are actively streaming on the wire.
-    app.now().manager.setChatMediaVisible(child.sessionId, bigRef, true);
+    // Gate host-to-client chunk(seq=2) AND answer_result/question_resolved on the real peer channel:
+    // 1. State established: read(seq=2) is on the wire, its chunk(seq=2) answer is held back, and
+    //    read(seq=3) is ready to go the moment chunk(seq=2) arrives at the client.
+    // 2. Press "No", release chunk(seq=2) while answer_result is still held -> if priority works,
+    //    "answer" is the VERY NEXT frame after read(seq=2) AND read(seq=3) does NOT hit the wire
+    //    even after chunk(seq=2) lands on the client! Without priority, read(seq=3) fires at once.
+    const peers = Reflect.get(relay, 'peers') as Map<
+      string,
+      { channel?: { send: (plain: Uint8Array) => Promise<void> } }
+    >;
+    const peerChannel = [...peers.values()].find((p) => p.channel)?.channel;
+    if (!peerChannel) throw new Error('Expected active HubRelay peer channel');
+    const origChannelSend = peerChannel.send.bind(peerChannel);
+    const chunk2Held = Promise.withResolvers<void>();
+    const chunk2Release = Promise.withResolvers<void>();
+    const answerResultRelease = Promise.withResolvers<void>();
+    let chunk2SentToClient = false;
+    peerChannel.send = async (plain: Uint8Array) => {
+      let parsed: { type?: string; seq?: number; questionId?: string } | null = null;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(plain)) as {
+          type?: string;
+          seq?: number;
+          questionId?: string;
+        };
+      } catch {}
+      if (parsed?.type === 'chat_media_fetch_chunk' && parsed.seq === 2) {
+        chunk2Held.resolve();
+        await chunk2Release.promise;
+        await origChannelSend(plain);
+        chunk2SentToClient = true;
+        return;
+      }
+      if (
+        (parsed?.type === 'answer_result' || parsed?.type === 'question_resolved') &&
+        parsed.questionId === question.id
+      ) {
+        await answerResultRelease.promise;
+      }
+      return origChannelSend(plain);
+    };
+
+    // Mount real ChatMediaStrip + QuestionCard wired through App.tsx's exact callbacks:
+    // ChatMediaStrip's IntersectionObserver triggers the 10 MiB fetch automatically!
+    const ui = await mountAppChatMediaAndQuestion(app, child.sessionId, question);
+    cleanups.push(ui.unmount);
+
+    // Wait until read(seq=2) is on the wire and its chunk(seq=2) reply is held back.
+    await chunk2Held.promise;
+    const read2Idx = hubWire.findIndex((f) => f.type === 'chat_media_fetch_read' && f.seq === 2);
+    expect(read2Idx).toBeGreaterThanOrEqual(2);
+    expect(hubWire.length).toBe(read2Idx + 1);
+
+    // Press "No" on QuestionCard and release chunk(seq=2) while answer_result is still held.
+    ui.clickNo();
+    chunk2Release.resolve();
+
+    // Wait for "answer" to land on HubRelay AND for chunk(seq=2) to have been delivered to the client.
     await app.until(
-      () => hubWire.filter((f) => f.type === 'chat_media_fetch_read').length >= 3,
-      '10 MiB chunk reads streaming on the wire',
-      15_000,
+      () =>
+        chunk2SentToClient &&
+        hubWire.some((f) => f.type === 'answer' && f.questionId === question.id),
+      'No answer on wire and chunk(seq=2) delivered',
+      10_000,
     );
-    const readsAtClick = hubWire.filter((f) => f.type === 'chat_media_fetch_read').length;
+    // Give the client plenty of time to emit read(seq=3) if the priority gate were missing.
+    await Bun.sleep(100);
 
-    // Click the real "No" button on QuestionCard while chunks are actively flowing.
-    card.clickNo();
+    // 1. "answer" MUST be the VERY NEXT frame on the wire after read(seq=2) (zero reads in between).
+    expect(hubWire[read2Idx + 1]).toEqual({ type: 'answer', questionId: question.id });
+    // 2. Even though chunk(seq=2) already reached the client, read(seq=3) MUST still wait while
+    //    "No" is awaiting delivery/resolution (fails immediately if beginPriority() is removed!).
+    expect(hubWire.some((f) => f.type === 'chat_media_fetch_read' && f.seq === 3)).toBe(false);
+
+    // Release answer_result/question_resolved -> priority lifts, read(seq=3) resumes, 10 MiB finishes.
+    answerResultRelease.resolve();
     await app.until(
       () => {
         const q = [...app.now().session.questions.values()].find((each) => each.id === question.id);
@@ -343,25 +407,9 @@ test(
       'No answer delivered over relay',
       15_000,
     );
-
-    // Transfer resumes and finishes completely with verified SHA-256 after the answer.
     await app.until(() => itemOf(bigRef)?.phase === 'ready', '10 MiB transfer finished', 45_000);
     expect(digest(await bytesAt(itemOf(bigRef)?.url))).toBe(digest(bigPng));
-
-    // Prove wire order (no wall-clock measurement, no load skip):
-    // "answer" arrived on the real HubRelay wire before the next chat_media_fetch_read!
-    const answerIdx = hubWire.findIndex((f) => f.type === 'answer' && f.questionId === question.id);
-    expect(answerIdx).toBeGreaterThan(0);
-    const readsBeforeAnswer = hubWire
-      .slice(0, answerIdx)
-      .filter((f) => f.type === 'chat_media_fetch_read').length;
-    const readsAfterAnswer = hubWire
-      .slice(answerIdx + 1)
-      .filter((f) => f.type === 'chat_media_fetch_read').length;
-    // At most 1 already-sent read could have been in transit at the instant of the click;
-    // the remaining ~315 reads waited behind the "No" answer on the wire!
-    expect(readsBeforeAnswer).toBeLessThanOrEqual(readsAtClick + 1);
-    expect(readsAfterAnswer).toBeGreaterThan(250);
+    expect(hubWire.some((f) => f.type === 'chat_media_fetch_read' && f.seq === 3)).toBe(true);
   },
   TIMEOUT,
 );

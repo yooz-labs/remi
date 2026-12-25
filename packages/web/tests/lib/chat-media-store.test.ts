@@ -1,8 +1,12 @@
 /**
- * Unit tests for ChatMediaStore and the shared 64 MB ImageMemoryBudget:
- * multi-frame load/list/live batch ordering, unified budget across history/sent/transfers/decodes,
- * per-ref notifications without structural re-renders, pixel-decode failure, failed no-auto-retry,
- * Clear Messages hiding, detachAll, viewport visibility, One line mode, and reconnect recovery.
+ * Unit tests for ChatMediaStore (ADR 0054):
+ * - 64 MB history file cache with LRU eviction of off-screen/unopened items, keeping visible and
+ *   open-dialog images, separate from SentImages, and stale-decode ownership safety (Decision A)
+ * - Open dialog protection, dropped re-fetch, and reconnect once-per-connection fetch (Decision B)
+ * - Multi-frame mid-history gap paging across 3 pages + empty-page termination (Decision D)
+ * - Anchor settlement requiring both transcript_load_complete and final load frame, plus
+ *   Clear Messages keeping pending entries while hiding old/anchorless rows (Decision E)
+ * - Per-ref notifications without structural re-renders, One line, and zero URL leaks.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
@@ -13,7 +17,6 @@ import {
 } from '@remi/shared';
 import { ChatMediaClient, type ChatMediaFetched } from '../../src/lib/chat-media-client';
 import { ChatMediaStore } from '../../src/lib/chat-media-store';
-import { ImageMemoryBudget } from '../../src/lib/image-memory-budget';
 import { SentImages } from '../../src/lib/sent-images';
 import type { ConnectionId } from '../../src/types';
 import {
@@ -72,8 +75,6 @@ function fetchedOf(
     width: 100,
     height: 100,
     byteLength: bytes.length,
-    reservationId: null,
-    claimReservation: () => {},
     ...more,
   };
 }
@@ -81,7 +82,6 @@ function fetchedOf(
 function makeRig(
   options: {
     maxBytes?: number;
-    budget?: ImageMemoryBudget;
     leaveGraceMs?: number;
     mode?: 'direct' | 'relay';
   } = {},
@@ -90,7 +90,6 @@ function makeRig(
   let changes = 0;
   const store = new ChatMediaStore(() => changes++, {
     ...(options.maxBytes !== undefined && { maxBytes: options.maxBytes }),
-    ...(options.budget !== undefined && { budget: options.budget }),
     leaveGraceMs: options.leaveGraceMs ?? 20,
   });
   const client = new ChatMediaClient(
@@ -113,7 +112,6 @@ function makeRig(
       onDisconnected: () => store.disconnectConnection(CONN),
       onSessionReady: (sid) => store.sessionReady(CONN, sid),
     },
-    { budget: store.budget },
   );
   store.attachClient(CONN, client);
   if ((options.mode ?? 'relay') === 'relay') {
@@ -144,82 +142,162 @@ function makeRig(
 }
 
 describe('ChatMediaStore', () => {
-  test('assembles multi-frame load, older list, and multi-frame live bursts in true history order with more', () => {
+  test('pages a mid-history gap across three multi-frame pages with more to the end, and stops when a page adds nothing new', () => {
     const { store, client, sent } = makeRig();
-    // 1. Multi-frame live burst with NO prior load (65 images -> 2 frames newest-first + more: true).
-    store.applyItems(CONN, SESSION, {
-      kind: 'live',
-      requestId: null,
-      items: [item('live3'), item('live4')],
-      final: false,
-      more: false,
-    });
-    store.applyItems(CONN, SESSION, {
-      kind: 'live',
-      requestId: null,
-      items: [item('live1'), item('live2')],
-      final: true,
-      more: true,
-    });
-    const afterBurst = store.snapshot.get(SESSION);
-    expect(afterBurst?.items.map((each) => each.ref)).toEqual(['live1', 'live2', 'live3', 'live4']);
-    expect(afterBurst?.hasMore).toBe(true);
-    // "Show older images" asks before live1 (oldest of the burst).
-    expect(store.loadOlder(SESSION)).toBe(true);
-    expect(sent[0]).toMatchObject({ type: 'chat_media_list_request', before: 'live1' });
+    const sendListFrames = (
+      listReqId: string,
+      frames: ReadonlyArray<{ refs: readonly string[]; final: boolean; more: boolean }>,
+    ) => {
+      for (const frame of frames) {
+        client.receive({
+          type: 'chat_media_items',
+          id: generateId(),
+          timestamp: new Date().toISOString(),
+          sessionId: SESSION,
+          requestId: listReqId,
+          items: frame.refs.map((ref) => item(ref)),
+          final: frame.final,
+          more: frame.more,
+        });
+      }
+    };
 
-    // Older list completes through client.receive -> prepends before live1 and clears hasMore.
-    const listId = sent[0]?.id ?? generateId();
+    // Initial history: [r1, r2]
+    const loadId = generateId();
+    client.noteTranscriptLoad(SESSION, loadId);
     client.receive({
       type: 'chat_media_items',
       id: generateId(),
       timestamp: new Date().toISOString(),
       sessionId: SESSION,
-      requestId: listId,
-      items: [item('live0')],
+      requestId: loadId,
+      items: [item('r1'), item('r2')],
       final: true,
       more: false,
     });
-    const afterList = store.snapshot.get(SESSION);
-    expect(afterList?.items.map((each) => each.ref)).toEqual([
-      'live0',
-      'live1',
-      'live2',
-      'live3',
-      'live4',
-    ]);
-    expect(afterList?.hasMore).toBe(false);
 
-    // 2. Subsequent multi-frame live burst with more: true preserves earlier items and makes gap reachable.
-    store.applyItems(CONN, SESSION, {
-      kind: 'live',
+    // Live burst leaves a gap between r2 and r101 (2 frames newest-first, more: true).
+    client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      sessionId: SESSION,
       requestId: null,
-      items: [item('b3'), item('b4')],
+      items: [item('r103'), item('r104')],
       final: false,
       more: false,
     });
-    store.applyItems(CONN, SESSION, {
-      kind: 'live',
+    client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      sessionId: SESSION,
       requestId: null,
-      items: [item('b1'), item('b2')],
+      items: [item('r101'), item('r102')],
       final: true,
       more: true,
     });
-    const afterSecondBurst = store.snapshot.get(SESSION);
-    expect(afterSecondBurst?.items.map((each) => each.ref)).toEqual([
-      'live0',
-      'live1',
-      'live2',
-      'live3',
-      'live4',
-      'b1',
-      'b2',
-      'b3',
-      'b4',
+    expect(store.snapshot.get(SESSION)?.items.map((v) => v.ref)).toEqual([
+      'r1',
+      'r2',
+      'r101',
+      'r102',
+      'r103',
+      'r104',
     ]);
-    expect(afterSecondBurst?.hasMore).toBe(true);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(true);
+
+    // Page 1: asks before r101, arrives in 2 frames with more: true.
     expect(store.loadOlder(SESSION)).toBe(true);
-    expect(sent[1]).toMatchObject({ type: 'chat_media_list_request', before: 'b1' });
+    expect(sent[0]).toMatchObject({ type: 'chat_media_list_request', before: 'r101' });
+    sendListFrames(sent[0]?.id ?? '', [
+      { refs: ['r83', 'r84'], final: false, more: false },
+      { refs: ['r81', 'r82'], final: true, more: true },
+    ]);
+    expect(store.snapshot.get(SESSION)?.items.map((v) => v.ref)).toEqual([
+      'r1',
+      'r2',
+      'r81',
+      'r82',
+      'r83',
+      'r84',
+      'r101',
+      'r102',
+      'r103',
+      'r104',
+    ]);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(true);
+
+    // Page 2: advances cursor to r81 (NOT r101!), arrives in 2 frames with more: true.
+    expect(store.loadOlder(SESSION)).toBe(true);
+    expect(sent[1]).toMatchObject({ type: 'chat_media_list_request', before: 'r81' });
+    sendListFrames(sent[1]?.id ?? '', [
+      { refs: ['r63', 'r64'], final: false, more: false },
+      { refs: ['r61', 'r62'], final: true, more: true },
+    ]);
+    expect(store.snapshot.get(SESSION)?.items.map((v) => v.ref)).toEqual([
+      'r1',
+      'r2',
+      'r61',
+      'r62',
+      'r63',
+      'r64',
+      'r81',
+      'r82',
+      'r83',
+      'r84',
+      'r101',
+      'r102',
+      'r103',
+      'r104',
+    ]);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(true);
+
+    // Page 3: advances cursor to r61, closes the gap with more: false.
+    expect(store.loadOlder(SESSION)).toBe(true);
+    expect(sent[2]).toMatchObject({ type: 'chat_media_list_request', before: 'r61' });
+    sendListFrames(sent[2]?.id ?? '', [
+      { refs: ['r43', 'r44'], final: false, more: false },
+      { refs: ['r41', 'r42'], final: true, more: false },
+    ]);
+    expect(store.snapshot.get(SESSION)?.items.map((v) => v.ref)).toEqual([
+      'r1',
+      'r2',
+      'r41',
+      'r42',
+      'r43',
+      'r44',
+      'r61',
+      'r62',
+      'r63',
+      'r64',
+      'r81',
+      'r82',
+      'r83',
+      'r84',
+      'r101',
+      'r102',
+      'r103',
+      'r104',
+    ]);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(false);
+
+    // A page that brings nothing new (all duplicates) ends "Show older images" even if more: true.
+    client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      sessionId: SESSION,
+      requestId: null,
+      items: [item('r201')],
+      final: true,
+      more: true,
+    });
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(true);
+    expect(store.loadOlder(SESSION)).toBe(true);
+    expect(sent[3]).toMatchObject({ type: 'chat_media_list_request', before: 'r201' });
+    sendListFrames(sent[3]?.id ?? '', [{ refs: ['r103', 'r104'], final: true, more: true }]);
+    expect(store.snapshot.get(SESSION)?.hasMore).toBe(false);
   });
 
   test('load refusal ends the batch and exposes Show older images to ask again', () => {
@@ -277,12 +355,10 @@ describe('ChatMediaStore', () => {
     });
     expect(await bytesAt(good?.url)).toEqual(goodBytes);
     expect(platform.urls.size).toBe(1);
-    // Per-ref phase/URL updates MUST NOT fire structural changed() (which re-renders MessageList)!
     expect(rig.changes).toBe(structChangesBefore);
     expect(goodNotifications).toBe(2);
     expect(badNotifications).toBe(0);
 
-    // Corrupt pixels (passes SHA-256 on wire, fails browser decode) -> unsupported, no URL.
     platform.broken.add('image');
     const badBytes = taggedPng('bad');
     await store.applyFetched(CONN, SESSION, fetchedOf('bad', new Uint8Array(badBytes)));
@@ -295,111 +371,239 @@ describe('ChatMediaStore', () => {
     unsubBad();
   });
 
-  test('large screenshots on one screen all load: the budget counts files, not pixels', async () => {
-    const size = { width: 5120, height: 2880 };
-    const sample = taggedPng('screen', size);
-    const { store } = makeRig({ budget: new ImageMemoryBudget() });
-    const refs = ['w1', 'w2', 'w3', 'w4'];
-    store.applyItems(CONN, SESSION, {
-      kind: 'load',
-      requestId: generateId(),
-      items: refs.map((ref) => item(ref, { byteLength: sample.length, ...size })),
-      final: true,
-      more: false,
-    });
-    for (const ref of refs) {
-      store.setVisible(SESSION, ref, true);
-      await store.applyFetched(CONN, SESSION, fetchedOf(ref, new Uint8Array(sample), size));
-    }
-    expect(refs.map((ref) => store.getItem(SESSION, ref)?.phase)).toEqual(refs.map(() => 'ready'));
-  });
-
-  test('one shared 64 MB budget covers history previews, SentImages, running transfers, and decoding files', async () => {
+  test('finished history cache drops off-screen LRU above limit, keeps visible and open-dialog images, and stays separate from SentImages', async () => {
     const sample = taggedPng('a', { width: 20, height: 20 });
-    const perPreview = sample.length;
-    const limit = perPreview * 2;
-    const budget = new ImageMemoryBudget(limit);
-
-    let sentChanges = 0;
-    const sentImages = new SentImages(() => sentChanges++, limit, budget);
-    const { store, client, sent } = makeRig({ budget });
+    const limit = sample.length * 2;
+    const sentImages = new SentImages(() => {}, limit);
+    const { store, sent } = makeRig({ maxBytes: limit, mode: 'direct' });
     store.applyItems(CONN, SESSION, {
       kind: 'load',
       requestId: generateId(),
-      items: [
-        item('h1', { byteLength: sample.length, width: 20, height: 20 }),
-        item('h2', { byteLength: sample.length, width: 20, height: 20 }),
-        item('h3', { byteLength: sample.length, width: 20, height: 20 }),
-      ],
+      items: [item('h1'), item('h2'), item('h3'), item('h4')],
       final: true,
       more: false,
     });
 
-    // 1. SentImages preview counts toward the SAME shared budget as history previews.
+    // SentImages has its own independent budget: staging sent previews never drops history images.
     sentImages.stage('s1', CONN, SESSION, new File([new Uint8Array(sample)], 's1', { type: 'image/png' }));
-    sentImages.take('req-1', ['s1']);
+    sentImages.stage('s2', CONN, SESSION, new File([new Uint8Array(sample)], 's2', { type: 'image/png' }));
+    sentImages.take('req-1', ['s1', 's2']);
     await Bun.sleep(20);
-    expect(sentImages.all.get('req-1')?.[0]?.phase).toBe('ready');
-    expect(budget.bytesHeld).toBe(perPreview);
+    expect(sentImages.all.get('req-1')?.map((v) => v.phase)).toEqual(['ready', 'ready']);
 
-    // 2. While h1 is decoding (held), h2 fits (2 * perPreview <= limit), h3 MUST WAIT until room frees.
-    let releaseDecode = () => {};
-    platform.hold(new Promise<void>((resolve) => (releaseDecode = resolve)));
-    const decodingH1 = store.applyFetched(
-      CONN,
-      SESSION,
-      fetchedOf('h1', new Uint8Array(sample), { width: 20, height: 20 }),
-    );
-    await Bun.sleep(5);
-    // Peak while h1 is decoding + s1 is held == limit (never over!)
-    expect(budget.bytesHeld).toBe(perPreview * 2);
-
-    // h2 is visible -> evicts unpinned sent preview s1 BEFORE sending chat_media_fetch_begin!
-    store.setVisible(SESSION, 'h2', true);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'h2' });
-    expect(sentImages.all.get('req-1')?.[0]?.phase).toBe('lost');
-    expect(budget.bytesHeld).toBeLessThanOrEqual(limit);
-
-    // Release h1 decode -> h1 becomes ready and pinned (mark visible first).
-    store.setVisible(SESSION, 'h1', true);
-    releaseDecode();
-    await decodingH1;
-    expect(store.getItem(SESSION, 'h1')?.phase).toBe('ready');
-    expect(budget.bytesHeld).toBeLessThanOrEqual(limit);
-
-    // Complete h2 via its open transfer reservation so BOTH h1 and h2 are ready & pinned on screen.
-    const h2ResId = `transfer:${SESSION}\0h2`;
-    await store.applyFetched(
-      CONN,
-      SESSION,
-      fetchedOf('h2', new Uint8Array(sample), { width: 20, height: 20, reservationId: h2ResId }),
-    );
-    client.cancelSession(SESSION);
-    client.enterSession(SESSION);
-    store.setVisible(SESSION, 'h1', true);
-    store.setVisible(SESSION, 'h2', true);
-    expect(store.urlCount).toBe(2);
-    expect(budget.bytesHeld).toBe(perPreview * 2);
-
-    // Now h3 becomes visible while BOTH h1 and h2 are pinned on screen -> h3 MUST WAIT!
-    const sentBeforeH3 = sent.length;
-    store.setVisible(SESSION, 'h3', true);
-    expect(sent.length).toBe(sentBeforeH3);
-    expect(client.activeCount).toBe(0);
-
-    // Once h1 leaves screen (past leaveGraceMs), h1 unpins -> budget evicts h1 and h3 starts!
+    // Finish h1 (off-screen), h2 (on-screen), h3 (open in dialog) -> h1 is dropped, h2 and h3 stay.
+    await store.applyFetched(CONN, SESSION, fetchedOf('h1', new Uint8Array(sample)));
     const urlH1 = store.getItem(SESSION, 'h1')?.url;
-    store.setVisible(SESSION, 'h1', false);
-    await Bun.sleep(40);
-    expect(sent.length).toBe(sentBeforeH3 + 1);
-    expect(sent.at(-1)).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'h3' });
-    expect(platform.urls.has(urlH1 ?? '')).toBe(false);
+    await store.applyFetched(CONN, SESSION, fetchedOf('h2', new Uint8Array(sample)));
+    store.setVisible(SESSION, 'h2', true);
+    await store.applyFetched(CONN, SESSION, fetchedOf('h3', new Uint8Array(sample)));
+    store.setDialogOpen(SESSION, 'h3');
+
     expect(store.getItem(SESSION, 'h1')?.phase).toBe('idle');
-    expect(budget.bytesHeld).toBeLessThanOrEqual(limit);
+    expect(platform.urls.has(urlH1 ?? '')).toBe(false);
+    expect(store.getItem(SESSION, 'h2')?.phase).toBe('ready');
+    expect(store.getItem(SESSION, 'h3')?.phase).toBe('ready');
+    // SentImages previews were NOT evicted by history images.
+    expect(sentImages.all.get('req-1')?.map((v) => v.phase)).toEqual(['ready', 'ready']);
+
+    // When all held history images are on screen or open in dialog, adding another on-screen image keeps all of them (never waits, never drops visible/open).
+    store.setVisible(SESSION, 'h4', true);
+    await store.applyFetched(CONN, SESSION, fetchedOf('h4', new Uint8Array(sample)));
+    expect(store.getItem(SESSION, 'h2')?.phase).toBe('ready');
+    expect(store.getItem(SESSION, 'h3')?.phase).toBe('ready');
+    expect(store.getItem(SESSION, 'h4')?.phase).toBe('ready');
+    expect(store.bytesHeld).toBe(sample.length * 3);
+
+    // Closing the dialog unprotects h3 and trims back to limit.
+    const urlH3 = store.getItem(SESSION, 'h3')?.url;
+    store.setDialogOpen(SESSION, null);
+    expect(store.getItem(SESSION, 'h3')?.phase).toBe('idle');
+    expect(platform.urls.has(urlH3 ?? '')).toBe(false);
+    expect(store.bytesHeld).toBe(limit);
+
+    // Seeing dropped h1 again fetches it again.
+    const sentBefore = sent.length;
+    store.setVisible(SESSION, 'h1', true);
+    expect(sent.length).toBe(sentBefore + 1);
+    expect(sent.at(-1)).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'h1' });
+
     sentImages.clear();
     store.clear();
-    expect(sentChanges).toBeGreaterThan(0);
+  });
+
+  test('an old decode that finishes after disconnect and reconnect changes nothing on the new entry', async () => {
+    const sample1 = taggedPng('old', { width: 40, height: 40 });
+    const sample2 = taggedPng('new', { width: 80, height: 80 });
+    let releaseFirst = () => {};
+    let decodeCall = 0;
+    const store = new ChatMediaStore(() => {}, {
+      verifyPixels: async () => {
+        decodeCall++;
+        if (decodeCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return false; // even a failing old decode must not mark the new ready image unsupported!
+        }
+        return true;
+      },
+    });
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: generateId(),
+      items: [item('a')],
+      final: true,
+      more: false,
+    });
+
+    // Start decode #1, then disconnect before it settles.
+    const firstDecode = store.applyFetched(CONN, SESSION, fetchedOf('a', new Uint8Array(sample1)));
+    await Bun.sleep(5);
+    store.disconnectConnection(CONN);
+    expect(store.getItem(SESSION, 'a')?.phase).toBe('idle');
+
+    // Reconnect and complete decode #2 before decode #1 settles.
+    await store.applyFetched(CONN, SESSION, fetchedOf('a', new Uint8Array(sample2), { width: 80, height: 80 }));
+    const readyUrl = store.getItem(SESSION, 'a')?.url;
+    expect(readyUrl).toBeTruthy();
+    expect(store.getItem(SESSION, 'a')?.phase).toBe('ready');
+    expect(store.bytesHeld).toBe(sample2.length);
+
+    // Now old decode #1 finally settles -> MUST change nothing!
+    releaseFirst();
+    await firstDecode;
+    expect(store.getItem(SESSION, 'a')?.phase).toBe('ready');
+    expect(store.getItem(SESSION, 'a')?.url).toBe(readyUrl);
+    expect(platform.urls.has(readyUrl ?? '')).toBe(true);
+    expect(store.bytesHeld).toBe(sample2.length);
+    store.clear();
+  });
+
+  test('open dialog image in One line mode auto-fetches once per connection after reconnect, and a refusal waits for Try again', () => {
+    const { store, client, sent } = makeRig();
+    store.eager = false;
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: generateId(),
+      items: [item('d1')],
+      final: true,
+      more: false,
+    });
+
+    // Open in One line mode -> fetches immediately.
+    store.setDialogOpen(SESSION, 'd1');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'd1' });
+
+    // Refused on connection 1 -> stays failed and waits for Try again (even if sessionReady fires again).
+    client.receive({
+      type: 'chat_media_refused',
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      sessionId: SESSION,
+      requestId: sent[0]?.id ?? '',
+      operation: 'chat_media_fetch_begin',
+      code: 'unavailable',
+    });
+    expect(store.getItem(SESSION, 'd1')?.phase).toBe('failed');
+    store.sessionReady(CONN, SESSION);
+    expect(sent).toHaveLength(1);
+
+    // Disconnect and reconnect -> open image is fetched automatically once for the new connection.
+    client.disconnect();
+    expect(store.getItem(SESSION, 'd1')?.phase).toBe('idle');
+    const gen2 = Object.freeze({ g: 2 });
+    client.hello({ sessionId: null, protocolVersion: 1, capabilities: [CHAT_MEDIA_CAPABILITY] }, null, gen2);
+    client.hello(
+      { sessionId: SESSION, protocolVersion: 1, capabilities: [CHAT_MEDIA_CAPABILITY], attachState: 'attached' },
+      BINDING,
+      gen2,
+    );
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'd1' });
+
+    // A second sessionReady on the same connection does NOT fetch again; a refusal waits for Try again.
+    client.receive({
+      type: 'chat_media_refused',
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      sessionId: SESSION,
+      requestId: sent[1]?.id ?? '',
+      operation: 'chat_media_fetch_begin',
+      code: 'unavailable',
+    });
+    expect(store.getItem(SESSION, 'd1')?.phase).toBe('failed');
+    store.sessionReady(CONN, SESSION);
+    expect(sent).toHaveLength(2);
+
+    store.loadNow(SESSION, 'd1', { retry: true });
+    expect(sent).toHaveLength(3);
+  });
+
+  test('timestamp fallback waits for BOTH transcript_load_complete and the load final frame, and Clear Messages keeps pending entries without showing old or anchorless items', async () => {
+    const { store } = makeRig();
+    const loadId = generateId();
+
+    // 1. Nonfinal load frame -> NOT settled.
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: loadId,
+      items: [item('l2')],
+      final: false,
+      more: false,
+    });
+    expect(store.getItem(SESSION, 'l2')?.anchorSettled).toBe(false);
+
+    // 2. Final load frame BEFORE transcript_load_complete -> STILL NOT settled!
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: loadId,
+      items: [item('l1')],
+      final: true,
+      more: true,
+    });
+    expect(store.getItem(SESSION, 'l1')?.anchorSettled).toBe(false);
+    expect(store.getItem(SESSION, 'l2')?.anchorSettled).toBe(false);
+
+    // 3. Older-image list page BEFORE matching transcript load completes -> STILL NOT settled!
+    store.applyItems(CONN, SESSION, {
+      kind: 'list',
+      requestId: generateId(),
+      items: [item('l0')],
+      final: true,
+      more: false,
+    });
+    expect(store.getItem(SESSION, 'l0')?.anchorSettled).toBe(false);
+
+    // 4. Matching transcript_load_complete arrives -> NOW all settle!
+    store.noteTranscriptLoadComplete(CONN, SESSION, loadId);
+    expect(store.getItem(SESSION, 'l0')?.anchorSettled).toBe(true);
+    expect(store.getItem(SESSION, 'l1')?.anchorSettled).toBe(true);
+    expect(store.getItem(SESSION, 'l2')?.anchorSettled).toBe(true);
+
+    // 5. Clear Messages revokes URLs and sets requireVisibleEntry while keeping pending entries!
+    await store.applyFetched(CONN, SESSION, fetchedOf('l1', new Uint8Array(taggedPng('l1'))));
+    expect(platform.urls.size).toBe(1);
+    store.clearShownItems(SESSION);
+    expect(platform.urls.size).toBe(0);
+    const clearedSnap = store.snapshot.get(SESSION);
+    expect(clearedSnap?.requireVisibleEntry).toBe(true);
+    expect(clearedSnap?.items.map((v) => v.ref)).toEqual(['l0', 'l1', 'l2']);
+    expect(clearedSnap?.hasMore).toBe(false);
+
+    // 6. Next complete load (transcript_load_complete + final load frame) lifts requireVisibleEntry.
+    const load2 = generateId();
+    store.noteTranscriptLoadComplete(CONN, SESSION, load2);
+    expect(store.snapshot.get(SESSION)?.requireVisibleEntry).toBe(true);
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: load2,
+      items: [item('l1')],
+      final: true,
+      more: false,
+    });
+    expect(store.snapshot.get(SESSION)?.requireVisibleEntry).toBeUndefined();
+    expect(store.getItem(SESSION, 'l1')?.anchorSettled).toBe(true);
   });
 
   test('a failed image waits for explicit retry and never auto-retries on open/navigation', () => {
@@ -414,11 +618,9 @@ describe('ChatMediaStore', () => {
     store.applyFetchStatus(CONN, SESSION, 'f1', 'failed');
     expect(store.getItem(SESSION, 'f1')?.phase).toBe('failed');
 
-    // Opening or navigating to a failed image does NOT start a fetch.
     store.loadNow(SESSION, 'f1');
     expect(sent).toEqual([]);
 
-    // Explicit "Try again" (`retry: true`) starts a fetch.
     store.loadNow(SESSION, 'f1', { retry: true });
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'f1' });
@@ -462,72 +664,6 @@ describe('ChatMediaStore', () => {
     expect(sent).toHaveLength(1);
   });
 
-  test('Clear Messages hides images of cleared rows while allowing subsequent live images', async () => {
-    const { store } = makeRig();
-    store.applyItems(CONN, SESSION, {
-      kind: 'load',
-      requestId: generateId(),
-      items: [item('old1')],
-      final: true,
-      more: true,
-    });
-    await store.applyFetched(CONN, SESSION, fetchedOf('old1', new Uint8Array(taggedPng('old1'))));
-    expect(platform.urls.size).toBe(1);
-    expect(store.snapshot.get(SESSION)?.items).toHaveLength(1);
-
-    store.clearShownItems(SESSION);
-    expect(platform.urls.size).toBe(0);
-    expect(store.snapshot.get(SESSION)).toBeUndefined();
-
-    // New live image arriving after Clear Messages shows up normally.
-    store.applyItems(CONN, SESSION, {
-      kind: 'live',
-      requestId: null,
-      items: [item('new1')],
-      final: true,
-      more: false,
-    });
-    expect(store.snapshot.get(SESSION)?.items.map((v) => v.ref)).toEqual(['new1']);
-    expect(store.snapshot.get(SESSION)?.items[0]?.anchorSettled).toBe(false);
-    store.noteTranscriptLoadComplete(CONN, SESSION);
-    expect(store.snapshot.get(SESSION)?.items[0]?.anchorSettled).toBe(true);
-  });
-
-  test('reconnect re-asks for visible open tiles automatically', () => {
-    const { store, client, sent } = makeRig();
-    store.applyItems(CONN, SESSION, {
-      kind: 'load',
-      requestId: generateId(),
-      items: [item('r1')],
-      final: true,
-      more: false,
-    });
-    store.setVisible(SESSION, 'r1', true);
-    expect(sent).toHaveLength(1);
-
-    client.disconnect();
-    expect(store.getItem(SESSION, 'r1')?.phase).toBe('idle');
-
-    const gen2 = Object.freeze({ g: 2 });
-    client.hello(
-      { sessionId: null, protocolVersion: 1, capabilities: [CHAT_MEDIA_CAPABILITY] },
-      null,
-      gen2,
-    );
-    client.hello(
-      {
-        sessionId: SESSION,
-        protocolVersion: 1,
-        capabilities: [CHAT_MEDIA_CAPABILITY],
-        attachState: 'attached',
-      },
-      BINDING,
-      gen2,
-    );
-    expect(sent).toHaveLength(2);
-    expect(sent[1]).toMatchObject({ type: 'chat_media_fetch_begin', ref: 'r1' });
-  });
-
   test('session removal, machine removal, detachAll, sign-out and mid-decode removal leave zero URLs and clients', async () => {
     const { store } = makeRig();
     expect(store.clientCount).toBe(1);
@@ -562,7 +698,6 @@ describe('ChatMediaStore', () => {
     expect(platform.urls.size).toBe(0);
     expect(store.bytesHeld).toBe(0);
 
-    // Mid-decode detachAll leaves zero URLs, zero bytes, and zero retained clients.
     let releaseDecode = () => {};
     platform.hold(new Promise<void>((resolve) => (releaseDecode = resolve)));
     store.applyItems(CONN, SESSION, {

@@ -251,7 +251,6 @@ async function runBrowserDecodeSuite(): Promise<{
         longestSyncMs = Math.max(longestSyncMs, performance.now() - t0);
       },
     },
-    { budget: store.budget },
   );
   store.attachClient(HOST, client);
   client.hello({ sessionId: null, protocolVersion: 1, capabilities: [CHAT_MEDIA_CAPABILITY] }, null, GEN);

@@ -31,7 +31,6 @@ import {
   type ChatMediaFetched,
   sha256Base64Url,
 } from '../../src/lib/chat-media-client';
-import { ImageMemoryBudget } from '../../src/lib/image-memory-budget';
 import { RelayMachineChannel } from '../../src/lib/relay-machine-channel';
 import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
 import { WebSocketClient } from '../../src/lib/websocket-client';
@@ -964,33 +963,185 @@ describe('concurrency, ordering, priority, cancellation and lifecycle', () => {
     expect(h.items).toHaveLength(1);
   });
 
-  test('transfers make room in the shared budget before begin and wait when everything is on screen', () => {
-    const budget = new ImageMemoryBudget(100_000);
-    let evictedOffscreen = false;
-    budget.tryReserve('pinned-onscreen', 70_000, { kind: 'preview', pinned: true });
-    budget.tryReserve('unpinned-offscreen', 20_000, {
-      kind: 'preview',
-      pinned: false,
-      onEvict: () => {
-        evictedOffscreen = true;
-      },
-    });
-    expect(budget.bytesHeld).toBe(90_000);
+  test('transfers never wait for memory and are bounded only by concurrency (1 relay, 2 direct)', () => {
+    const relay = harness('relay');
+    relay.connect();
+    relay.client.requestFetch(SESSION_ID, 'r1', { order: 1 });
+    relay.client.requestFetch(SESSION_ID, 'r2', { order: 2 });
+    expect(relay.client.activeCount).toBe(1);
+    expect(relay.client.queuedCount).toBe(1);
 
-    const h = harness('relay', { budget });
-    h.connect();
-    // 50,000 bytes cannot fit while 70,000 is pinned on screen -> must NOT begin and must NOT evict needlessly!
-    h.client.requestFetch(SESSION_ID, 'waiting-img', { order: 1, estimatedBytes: 50_000 });
-    expect(h.client.activeCount).toBe(0);
-    expect(h.client.queuedCount).toBe(1);
-    expect(h.sent).toHaveLength(0);
-    expect(evictedOffscreen).toBe(false);
+    const direct = harness('direct');
+    direct.connect();
+    direct.client.requestFetch(SESSION_ID, 'd1', { order: 1 });
+    direct.client.requestFetch(SESSION_ID, 'd2', { order: 2 });
+    direct.client.requestFetch(SESSION_ID, 'd3', { order: 3 });
+    expect(direct.client.activeCount).toBe(2);
+    expect(direct.client.queuedCount).toBe(1);
+  });
 
-    // Once the on-screen item scrolls off (unpinned), budget makes room and the transfer begins immediately.
-    budget.setPinned('pinned-onscreen', false);
-    expect(h.client.activeCount).toBe(1);
-    expect(h.sent).toHaveLength(1);
-    expect(budget.bytesHeld).toBeLessThanOrEqual(100_000);
+  test('RelayMachineChannel bounds waiting pongs at 64, closes above 64, and clears on raw socket close', async () => {
+    const { relayV2 } = await import('@remi/shared');
+    type HostStep1 = Awaited<ReturnType<typeof relayV2.hostOnHello>>;
+    type HostChannel = Awaited<ReturnType<Awaited<ReturnType<HostStep1['onAuth']>>['ready']>>['channel'];
+    const machine = await relayV2.generateIdentity();
+    const device = await relayV2.generateIdentity();
+
+    const makePair = async () => {
+      let hostChannel: HostChannel | null = null;
+      let serverWs: { close: () => void } | null = null;
+      const hostReady = Promise.withResolvers<HostChannel>();
+      const step1BySocket = new WeakMap<object, HostStep1>();
+      const server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req)) return undefined;
+          return new Response('ok');
+        },
+        websocket: {
+          open(ws) {
+            serverWs = ws;
+            ws.send(
+              relayV2.encodeNotice({ t: 'nonce', nonce: crypto.getRandomValues(new Uint8Array(32)) }),
+            );
+          },
+          async message(ws, raw) {
+            if (hostChannel) {
+              const bytes =
+                raw instanceof Uint8Array ? raw : new Uint8Array(raw as unknown as ArrayBuffer);
+              await hostChannel.receive(bytes);
+              return;
+            }
+            const text = String(raw);
+            const parsed = JSON.parse(text) as Record<string, unknown>;
+            if (parsed['t'] === 'admit' || !('t' in parsed)) {
+              ws.send(relayV2.encodeNotice({ t: 'admitted', hostUp: true }));
+              ws.send(relayV2.encodeNotice({ t: 'open' }));
+              return;
+            }
+            if (parsed['t'] === 'hello') {
+              const policy = { isEnrolled: () => true, offers: [] };
+              const step1 = await relayV2.hostOnHello(
+                { machine: machine.signer, random: relayV2.systemRandom },
+                text,
+                policy,
+                Date.now(),
+              );
+              step1BySocket.set(ws, step1);
+              ws.send(step1.helloAck);
+              return;
+            }
+            if (parsed['t'] === 'auth') {
+              const step1 = step1BySocket.get(ws);
+              if (!step1) throw new Error('missing host step1');
+              const policy = { isEnrolled: () => true, offers: [] };
+              const step2 = await step1.onAuth(text, policy, Date.now());
+              const done = await step2.ready(Date.now(), {
+                emit: (f: string | Uint8Array) => {
+                  ws.send(f);
+                },
+                close: () => ws.close(),
+              });
+              hostChannel = done.channel;
+              ws.send(done.ready);
+              hostReady.resolve(done.channel);
+            }
+          },
+        },
+      });
+      servers.push(server);
+
+      const connected = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      let pingCount = 0;
+      const errors: string[] = [];
+      const channel = RelayMachineChannel.resume(
+        {
+          relayUrl: `ws://127.0.0.1:${server.port}`,
+          machinePublicKey: relayV2.b64u(machine.signer.publicKey),
+        },
+        device.signer,
+        () => true,
+        {
+          onPhase: (phase) => {
+            if (phase === 'connected') connected.resolve();
+            if (phase === 'closed') closed.resolve();
+          },
+          onMessage: (msg) => {
+            if (msg.type === 'ping') pingCount++;
+          },
+          onError: (err) => errors.push(err.message),
+        },
+      );
+      await channel.start();
+      const [, readyHost] = await Promise.all([connected.promise, hostReady.promise]);
+
+      const inner = Reflect.get(channel, 'channel') as {
+        send: (plain: Uint8Array) => Promise<void>;
+      };
+      const origSend = inner.send.bind(inner);
+      const gate = Promise.withResolvers<void>();
+      let gated = true;
+      inner.send = async (plain: Uint8Array) => {
+        if (gated) await gate.promise;
+        return origSend(plain);
+      };
+      for (let i = 0; i < relayV2.MAX_PENDING_SENDS; i++) {
+        expect(channel.send(createPing())).toBe(true);
+      }
+      return {
+        channel,
+        readyHost,
+        closeRawSocket: () => serverWs?.close(),
+        closed: closed.promise,
+        errors,
+        get pingCount() {
+          return pingCount;
+        },
+        pendingPongs: () => Reflect.get(channel, 'pendingPongs') as string[],
+        release: () => {
+          gated = false;
+          gate.resolve();
+        },
+      };
+    };
+
+    // 1. 64 waiting pongs stay open; the 65th closes the channel as broken and empties the queue.
+    const cap = await makePair();
+    for (let i = 0; i < 64; i++) {
+      await cap.readyHost.send(new TextEncoder().encode(serialize(createPing())));
+    }
+    const deadline1 = Date.now() + 5_000;
+    while (cap.pingCount < 64) {
+      if (Date.now() > deadline1) throw new Error('Timed out waiting for 64 pings');
+      await Bun.sleep(5);
+    }
+    expect(cap.channel.connected).toBe(true);
+    expect(cap.pendingPongs().length).toBe(64);
+
+    // 65th ping exceeds limit -> channel fails/closes and empties pendingPongs.
+    await cap.readyHost.send(new TextEncoder().encode(serialize(createPing())));
+    await cap.closed;
+    cap.release();
+    expect(cap.channel.connected).toBe(false);
+    expect(cap.errors.some((e) => e.includes('pong'))).toBe(true);
+    expect(cap.pendingPongs().length).toBe(0);
+
+    // 2. Raw socket close takes finish() and empties pendingPongs immediately.
+    const rawClose = await makePair();
+    for (let i = 0; i < 3; i++) {
+      await rawClose.readyHost.send(new TextEncoder().encode(serialize(createPing())));
+    }
+    const deadline2 = Date.now() + 5_000;
+    while (rawClose.pingCount < 3) {
+      if (Date.now() > deadline2) throw new Error('Timed out waiting for 3 pings');
+      await Bun.sleep(5);
+    }
+    expect(rawClose.pendingPongs().length).toBe(3);
+    rawClose.closeRawSocket();
+    await rawClose.closed;
+    rawClose.release();
+    expect(rawClose.pendingPongs().length).toBe(0);
   });
 
   test('RelayMachineChannel queues pacing pong when outbound queue is full and sends it ahead of chat_media', async () => {

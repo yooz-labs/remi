@@ -248,7 +248,15 @@ function installMiniDom(): { readonly host: HTMLElement; readonly restore: () =>
         cur = cur.parentNode;
       }
     }
-    closest(): MiniElement | null {
+    closest(selector: string): MiniElement | null {
+      const selectors = selector.split(',').map((s) => s.trim());
+      let cur: MiniNode | null = this;
+      while (cur) {
+        if (cur instanceof MiniElement && selectors.some((s) => matchesSimple(cur as MiniElement, s))) {
+          return cur;
+        }
+        cur = cur.parentNode;
+      }
       return null;
     }
     querySelectorAll(selector: string): MiniElement[] {
@@ -592,6 +600,35 @@ describe('ChatMediaStrip rendering and accessibility', () => {
     );
     expect(placedBeforeAll.beforeAll[0]?.items[0]?.ref).toBe('before-first');
     expect(placedBeforeAll.olderAnchor).toEqual({ where: 'beforeAll' });
+
+    // 5. After Clear Messages (requireVisibleEntry: true): ONLY images whose entry is in the list
+    // are shown; pending images appear when their entry arrives, and anchorless/older images stay hidden.
+    const clearedSession: SessionChatMedia = {
+      sessionId: 's',
+      items: [
+        makeView('anchorless', { anchorSettled: true, item: { afterEntryUuid: undefined } }),
+        makeView('old-cleared', { anchorSettled: true, item: { afterEntryUuid: 'gone-entry', at: '2026-12-24T10:00:30.000Z' } }),
+        makeView('pending-arrived', { anchorSettled: false, item: { afterEntryUuid: 'e-new', at: '2026-12-24T10:05:00.000Z' } }),
+      ],
+      hasMore: true,
+      loadingMore: false,
+      moreError: false,
+      requireVisibleEntry: true,
+    };
+    const placedClearedEmpty = placeChatMedia([], clearedSession, CONV_A);
+    expect(placedClearedEmpty.beforeAll).toEqual([]);
+    expect(placedClearedEmpty.afterGroup.size).toBe(0);
+    expect(placedClearedEmpty.olderAnchor).toBeNull();
+
+    const placedPendingArrived = placeChatMedia(
+      [{ type: 'message', message: makeMessage('m-new', { entryUuid: 'e-new', conversationId: CONV_A }) }],
+      clearedSession,
+      CONV_A,
+    );
+    expect(placedPendingArrived.beforeAll).toEqual([]);
+    expect(placedPendingArrived.afterGroup.get(0)?.[0]?.items.map((v) => v.ref)).toEqual([
+      'pending-arrived',
+    ]);
   });
 
   test('image without announced dimensions keeps its reserved box when accepted dimensions arrive', () => {
@@ -830,8 +867,6 @@ describe('ChatMediaStrip rendering and accessibility', () => {
           width: 320,
           height: 200,
           byteLength: pngBytes.length,
-          reservationId: null,
-          claimReservation: () => {},
         });
         store.applyFetchStatus(CONN, SESSION, 'img-b', 'failed');
       });
@@ -845,6 +880,113 @@ describe('ChatMediaStrip rendering and accessibility', () => {
       act(() => root.unmount());
       store.clear();
       globalThis.IntersectionObserver = prevIO;
+      platform.restore();
+      dom.restore();
+    }
+  });
+
+  test('One line dialog tracks open image via onDialogOpen and updates live through useSyncExternalStore', async () => {
+    const dom = installMiniDom();
+    const platform = installImagePlatform({});
+    const CONN = 'host:19500' as ConnectionId;
+    const SESSION = 'session-1';
+    const store = new ChatMediaStore(() => {});
+    store.eager = false;
+    store.applyItems(CONN, SESSION, {
+      kind: 'load',
+      requestId: 'load-1',
+      items: [
+        {
+          ref: 'img-1',
+          entryUuid: 'e-1',
+          at: '2026-12-24T10:00:00.000Z',
+          origin: 'tool',
+          mediaType: 'image/png',
+          byteLength: 100,
+          width: 320,
+          height: 200,
+          afterEntryUuid: 'step-1',
+        },
+        {
+          ref: 'img-2',
+          entryUuid: 'e-2',
+          at: '2026-12-24T10:00:01.000Z',
+          origin: 'tool',
+          mediaType: 'image/png',
+          byteLength: 100,
+          width: 320,
+          height: 200,
+          afterEntryUuid: 'step-1',
+        },
+      ],
+      final: true,
+      more: false,
+    });
+
+    const openEvents: Array<string | null> = [];
+    const root = createRoot(dom.host);
+    const items = store.snapshot.get(SESSION)?.items ?? [];
+    try {
+      act(() => {
+        root.render(
+          <ChatMediaStrip
+            items={items}
+            mode="line"
+            getItem={(ref) => store.getItem(SESSION, ref)}
+            subscribeItem={(ref, listener) => store.subscribeItem(SESSION, ref, listener)}
+            onVisible={() => {}}
+            onDialogOpen={(ref) => {
+              openEvents.push(ref);
+              store.setDialogOpen(SESSION, ref);
+            }}
+            onLoad={(ref) => store.loadNow(SESSION, ref)}
+          />,
+        );
+      });
+
+      const lineBtn = dom.host.querySelector('[data-history-image-line]') as HTMLElement | null;
+      expect(lineBtn).toBeTruthy();
+      act(() => {
+        lineBtn?.click();
+      });
+      expect(openEvents).toEqual(['img-1']);
+      expect(dom.host.querySelector('dialog')).toBeTruthy();
+      expect(dom.host.querySelector('dialog img')).toBeNull();
+
+      // Finish decode for img-1 -> dialog updates via useSyncExternalStore!
+      const png1 = new Uint8Array(taggedPng('img-1'));
+      await act(async () => {
+        await store.applyFetched(CONN, SESSION, {
+          ref: 'img-1',
+          bytes: png1,
+          mediaType: 'image/png',
+          width: 320,
+          height: 200,
+          byteLength: png1.length,
+        });
+      });
+      expect(dom.host.querySelector('dialog img')).toBeTruthy();
+
+      // Step to img-2 -> onDialogOpen moves protection to img-2.
+      const nextBtn = Array.from(dom.host.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label') === 'Next image',
+      );
+      act(() => {
+        nextBtn?.click();
+      });
+      expect(openEvents).toEqual(['img-1', 'img-2']);
+
+      // Close dialog -> onDialogOpen(null).
+      const closeBtn = Array.from(dom.host.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label') === 'Close image',
+      );
+      act(() => {
+        closeBtn?.click();
+      });
+      expect(openEvents).toEqual(['img-1', 'img-2', null]);
+    } finally {
+      act(() => root.unmount());
+      store.clear();
       platform.restore();
       dom.restore();
     }
