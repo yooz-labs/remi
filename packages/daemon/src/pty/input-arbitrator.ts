@@ -222,7 +222,7 @@ export class WrapperInputArbitrator {
   mayWrite(writer: BoxWriter): boolean {
     // Added to a draft in shell mode, the text would run as a command.
     if (writer === 'appended')
-      return this.unsentKind !== 'message' && !(this.shell && this.state === 'draft');
+      return this.unsentKind !== 'message' && !(this.shell && this.beforeText === '');
     if (this.state === 'draft' || this.mayComeBack) return false;
     return writer === 'message' || this.unsent.length === 0;
   }
@@ -230,11 +230,16 @@ export class WrapperInputArbitrator {
   /**
    * What Remi writes right before a text. A `!` puts the box of Claude Code and agy into shell mode, and
    * there Enter runs the text as a command, without a permission check. The mode outlives the text: a
-   * Ctrl-C, Ctrl-U or Escape empties the box and leaves the mode. One Backspace in an empty box ends it,
-   * and does nothing otherwise (Claude Code 2.1.358, agy 1.6.4).
+   * clear key can empty the box without leaving the mode. One Backspace in an empty box ends the
+   * mode and does nothing in a normal empty box (Claude Code 2.1.358, agy 1.6.4).
    */
   get beforeText(): string {
-    return this.state === 'clean' ? '\x7f' : '';
+    return this.state === 'clean' && !this.mayComeBack ? '\x7f' : '';
+  }
+
+  /** The write containing Backspace and the image reference completed. */
+  noteShellReset(): void {
+    this.shell = false;
   }
 
   get state(): DraftState {
@@ -316,7 +321,7 @@ export class WrapperInputArbitrator {
   noteEnter(message = ''): void {
     this.lastWasInterrupt = false;
     // `beforeText` went ahead of it.
-    if (this.state === 'clean') this.shell = false;
+    if (this.beforeText !== '') this.shell = false;
     const { draft, text, choice } = this.current;
     // An Enter that went to a prompt sent nothing of what was in the box.
     const after = this.unsent.length > 0 && !this.isPromptUp() ? this.lastUnsent : 0;
@@ -419,7 +424,6 @@ export class WrapperInputArbitrator {
 
   /** Remi wrote this text, and no Enter certainly followed. It is a draft, and more: see `mayWrite`. */
   noteUnsent(text: string, kind: UnsentText['kind'], enterMayHaveArrived = false): void {
-    if (this.state === 'clean') this.shell = false;
     if (enterMayHaveArrived) this.uncounted += 1;
     this.lastWasInterrupt = false;
     this.lastUnsent += 1;
@@ -783,7 +787,7 @@ export class WrapperInputArbitrator {
 
   private backspace(): void {
     const box = this.current;
-    if (this.state === 'clean' && !this.toPrompt) this.shell = false;
+    if (this.beforeText !== '' && !this.toPrompt) this.shell = false;
     if (!box.draft) return;
     // One of these can delete more, or less, than one character of the text.
     if (!box.simple) box.text = null;

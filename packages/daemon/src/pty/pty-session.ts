@@ -440,6 +440,7 @@ export class PTYSession {
       // Before the write, because a write that fails may have left a part of the text.
       this.input.noteUnsent(text, 'insertion');
       this.termWrite(before + text);
+      if (before !== '') this.input.noteShellReset();
       return true;
     });
   }
@@ -524,9 +525,9 @@ export class PTYSession {
    * every `ENTER_RETRY_MS` for at most `ENTER_RETRY_LIMIT_MS`. An Enter that was written, or whose
    * write failed, is never written again.
    *
-   * Text left without an Enter that certainly followed is never cleaned up. `input` then notes it as
-   * unsent, which is also a draft. This method does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
-   * or it is appended to that text.
+   * The paste starts with Backspace when the box is known to be empty.
+   * If the Enter is uncertain, `input` records the text as unsent.
+   * The caller must refuse the next message while that draft remains.
    */
   async submitBracketedInput(text: string, commit: InputCommit): Promise<BracketedInputResult> {
     const body = text.replace(/\r\n?/g, '\n');
