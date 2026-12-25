@@ -17,6 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type CompactResultMessage,
+  type ContextUsage,
   type ProtocolMessage,
   type UUID,
   generateId,
@@ -112,6 +113,7 @@ describe('Codex session compaction (#1751)', () => {
   ) {
     const mainThreadId = '019a0000-0000-7000-8000-000000000001';
     const compactCalls: unknown[] = [];
+    const contextReports: Array<ContextUsage | undefined> = [];
     const logs: string[] = [];
 
     const server = FakeAppServer.start();
@@ -156,6 +158,7 @@ describe('Codex session compaction (#1751)', () => {
         cleanup: () => new Promise<void>(() => {}),
         env: () => ({ CODEX_HOME: server.codexHome }),
         legacyWriters: () => [],
+        onContextUsage: (_, usage) => contextReports.push(usage),
         remiVersion: '0.9.2-test',
         onQuestionResolved: () => {},
         log: (m) => logs.push(m),
@@ -245,10 +248,111 @@ describe('Codex session compaction (#1751)', () => {
       connId,
       mainThreadId,
       compactCalls,
+      contextReports,
       sent,
       handlers,
     };
   }
+
+  test('Codex 0.179 reports latest context, clears invalid windows and ignores foreign threads', async () => {
+    const { server, session, mainThreadId, contextReports } = await bootCodex();
+    // rust-v0.179.0: v2/ThreadTokenUsageUpdatedNotification and v2/ThreadTokenUsage.
+    const emit = (threadId: string, totalTokens: number, modelContextWindow: number | null) => {
+      const count = (totalTokens: number) => ({
+        totalTokens,
+        inputTokens: totalTokens,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+      });
+      server.emit(
+        {
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId,
+            turnId: 'fixture-turn',
+            tokenUsage: { total: count(950_000), last: count(totalTokens), modelContextWindow },
+          },
+        },
+        { broadcast: true },
+      );
+    };
+    emit('foreign-thread', 10, 100);
+    emit(mainThreadId, 38_200, 100_000);
+    await until(() => contextReports.at(-1)?.usedTokens === 38_200, 'bound context report');
+    expect(contextReports.filter(Boolean)).toHaveLength(1);
+    emit(mainThreadId, 12_200, 100_000);
+    await until(
+      () => contextReports.at(-1)?.usedTokens === 12_200,
+      'lower context after compaction',
+    );
+    emit(mainThreadId, 12_200, null);
+    await until(() => contextReports.at(-1) === undefined, 'invalid context cleared');
+    emit(mainThreadId, 9000, 100_000);
+    await until(() => contextReports.at(-1)?.usedTokens === 9000, 'restored report');
+    session.dispose();
+    expect(contextReports.at(-1)).toBeUndefined();
+  });
+
+  test('reads descending Codex items with a bound final answer and cancels the in-flight RPC', async () => {
+    const { server, session, mainThreadId, compactCalls } = await bootCodex({ limitWait: true });
+    const read = session.readBrief;
+    if (!read) throw new Error('Codex brief reader missing');
+    const queries: unknown[] = [];
+    const user = (id: string, text: string) => ({
+      item: {
+        type: 'userMessage',
+        id,
+        content: [
+          { type: 'text', text },
+          { type: 'image', url: 'ignored' },
+        ],
+      },
+    });
+    server.onRequest('thread/items/list', (request) => {
+      const { sortDirection } = request as { sortDirection?: string };
+      if (sortDirection !== 'desc') return { data: [], nextCursor: null };
+      queries.push(request);
+      return {
+        nextCursor: 'unneeded-page',
+        data: [
+          user('user-3', 'Newest'),
+          {
+            item: {
+              type: 'agentMessage',
+              id: 'commentary',
+              phase: 'commentary',
+              text: 'Skip commentary',
+            },
+          },
+          { item: { type: 'agentMessage', id: 'unknown', text: 'Skip unclassified' } },
+          user('user-2', 'Middle'),
+          {
+            item: {
+              type: 'agentMessage',
+              id: 'final',
+              phase: 'final_answer',
+              text: 'Final answer',
+            },
+          },
+          user('user-1', 'Oldest'),
+        ],
+      };
+    });
+    expect(await read(mainThreadId, AbortSignal.timeout(1000))).toEqual({
+      users: ['Oldest', 'Middle', 'Newest'],
+      final: 'Final answer',
+      truncated: false,
+    });
+    expect(queries).toEqual([{ threadId: mainThreadId, limit: 50, sortDirection: 'desc' }]);
+    expect(compactCalls).toEqual([]);
+    server.onRequest('thread/items/list', () => new Promise(() => {}));
+    const stop = new AbortController();
+    const pending = read(mainThreadId, stop.signal);
+    stop.abort();
+    expect(await pending).toMatchObject({ users: [], truncated: true });
+  });
 
   test('calls thread/compact/start, ignores subagent/foreign contextCompaction, completes on mainThreadId without summary', async () => {
     const { server, sessionId, connId, mainThreadId, compactCalls, sent, handlers } =
@@ -279,6 +383,11 @@ describe('Codex session compaction (#1751)', () => {
     const pending = handlers.onCompactRequest(connId, sessionId, reqId);
     await until(() => compactCalls.length === 1, 'thread/compact/start RPC');
     expect(compactCalls[0]).toEqual({ threadId: mainThreadId });
+    if (process.env['REMI_SESSION_ACTIONS_ARTIFACTS'])
+      fs.appendFileSync(
+        path.join(process.env['REMI_SESSION_ACTIONS_ARTIFACTS'], 'daemon-ledger.txt'),
+        'Codex: one thread/compact/start RPC on the fixture main thread; no model turn\n',
+      );
 
     // Subagent and foreign contextCompaction events must be ignored.
     server.emit(
@@ -300,13 +409,31 @@ describe('Codex session compaction (#1751)', () => {
     await sleep(80);
     expect(sent).toHaveLength(0);
 
+    server.emit(
+      itemCompletedFrame(
+        mainThreadId,
+        {
+          id: 'stale-item',
+          type: 'contextCompaction',
+        },
+        { completedAtMs: Date.now() - 60_000 },
+      ),
+      { broadcast: true },
+    );
+    await sleep(40);
+    expect(sent).toHaveLength(0);
+
     // Main-thread contextCompaction completes the request without exposing summary.
     server.emit(
-      itemCompletedFrame(mainThreadId, {
-        id: 'item-main',
-        type: 'contextCompaction',
-        summary: 'internal codex summary',
-      }),
+      itemCompletedFrame(
+        mainThreadId,
+        {
+          id: 'item-main',
+          type: 'contextCompaction',
+          summary: 'internal codex summary',
+        },
+        { completedAtMs: Date.now() },
+      ),
       { broadcast: true },
     );
     await pending;
@@ -481,7 +608,7 @@ describe('Codex session compaction (#1751)', () => {
     });
   }, 15000);
 
-  test('app-server disconnect during in-flight thread/compact/start settles as failed/unavailable', async () => {
+  test('app-server disconnect during in-flight thread/compact/start is unconfirmed', async () => {
     const { server, sessionId, connId, sent, handlers } = await bootCodex({
       compactTimeoutMs: 60_000,
     });
@@ -494,8 +621,7 @@ describe('Codex session compaction (#1751)', () => {
     await handlers.onCompactRequest(connId, sessionId, reqId);
     expect(sent[0]?.message).toMatchObject({
       requestId: reqId,
-      outcome: 'failed',
-      code: 'unavailable',
+      outcome: 'not_confirmed',
     });
   }, 15000);
 });

@@ -371,6 +371,98 @@ export class SessionComposerService {
     });
   }
 
+  /** Session actions use the same grant rules without reserving composer state. */
+  captureSessionAction(id: UUID, sessionId: UUID) {
+    try {
+      const connection = this.connection(id);
+      const route = connection && this.route(connection);
+      if (!connection || !route || connection.connectionMode === 'query') return null;
+      const key = route === 'local' ? null : connectionDeviceKey(connection);
+      const look = () =>
+        key &&
+        readConnectionAuthorizationEpoch(
+          connection,
+          this.host.identityStore,
+          this.host.relayAuthority,
+        );
+      const session = this.host.sessions.getSessionForConnection(id);
+      const attachment = this.host.sessions.getAttachmentToken(id);
+      const harness = this.host.harnessFor(sessionId);
+      const identity = this.host.bindings.getIdentity(sessionId);
+      const binding = identity?.harnessSessionId;
+      const context = harness?.actionContext ? harness.actionContext() : harness?.runtime;
+      if (
+        !session ||
+        session.sessionId !== sessionId ||
+        !attachment ||
+        !harness ||
+        harness.runtime !== session.runtime ||
+        !harness.runtime.isRunning ||
+        !binding ||
+        !context
+      )
+        return null;
+
+      const grant =
+        look() ?? (key && route === 'signed' ? this.locked(key, (epoch) => epoch, true) : null);
+      const actor = route === 'local' ? null : connectionDeviceIdentity(connection, grant);
+      if (route !== 'local' && (!actor || !grant)) return null;
+      const attached = () => {
+        const latest = this.host.bindings.getIdentity(sessionId);
+        return (
+          !this.closed &&
+          this.connection(id) === connection &&
+          this.route(connection) === route &&
+          this.host.sessions.getSessionForConnection(id) === session &&
+          this.host.sessions.getAttachmentToken(id) === attachment &&
+          this.host.harnessFor(sessionId) === harness &&
+          session.runtime === harness.runtime &&
+          harness.runtime.isRunning &&
+          latest?.harness === identity?.harness &&
+          latest?.harnessSessionId === binding &&
+          (harness.actionContext ? harness.actionContext() : harness.runtime) === context
+        );
+      };
+      return {
+        binding,
+        current: (): boolean => {
+          try {
+            return look() === grant && attached();
+          } catch {
+            return false;
+          }
+        },
+        commit: (effect: () => void): boolean => {
+          try {
+            return this.locked(key, (epoch) => {
+              if (epoch !== grant || !attached()) return false;
+              if (actor) {
+                const current = connectionDeviceIdentityInsideLock(
+                  connection,
+                  epoch,
+                  this.host.relayAuthority,
+                );
+                if (
+                  current?.publicKey !== actor.publicKey ||
+                  current.fingerprint !== actor.fingerprint ||
+                  current.proxy !== actor.proxy
+                )
+                  return false;
+              }
+              effect();
+              return true;
+            });
+          } catch (error) {
+            if (error instanceof InterprocessFileLockError) return false;
+            throw error;
+          }
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
   // --- One request ------------------------------------------------------------------------------
 
   private lookAtClear(authority: Authority, learned = false): boolean {

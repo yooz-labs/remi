@@ -582,6 +582,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
               harnesses: () => harnessRegistry.available(),
               acceptsTypedChat: sessionAcceptsChat,
               chatMode: sessionChatModeFor,
+              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
               composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
               terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),

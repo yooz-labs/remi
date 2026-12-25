@@ -1,3 +1,5 @@
+import { HANDOFF_BRIEF_CAPABILITY, SESSION_COMPACTION_CAPABILITY } from '@remi/shared';
+import type { CompactRequestMessage, HandoffBriefRequest } from '@remi/shared';
 /** A remote device chooses a session id; only a live local registry chooses its port. */
 import {
   type AnswerMessage,
@@ -145,6 +147,8 @@ export class ChildProxy {
       hello: HelloAckMessage | undefined;
       stateOwner: boolean;
       helloDelivered: boolean;
+      actionEpoch: object;
+      actionDetached: boolean;
       optedInToChatAcceptance: boolean;
       /** Whether this child was told, in its one hello, that the end client is a native caller. */
       nativeImages: boolean;
@@ -329,7 +333,7 @@ export class ChildProxy {
   constructor(
     private readonly registry: SessionRegistryFile,
     private readonly deviceId: string,
-    private readonly receive: (message: ProtocolMessage) => void,
+    private readonly receive: (message: ProtocolMessage, current?: () => boolean) => void,
     private readonly failed: (sessionId: string, stateOwnerLost?: boolean) => void,
     private readonly authorized: (lifecycleOnly?: boolean) => boolean,
     private readonly relayAuthority?: SecurePushAuthority,
@@ -359,6 +363,66 @@ export class ChildProxy {
       ? child
       : null;
   }
+  private readonly actionIds = new Set<string>();
+  private readonly actions = new Map<
+    string,
+    {
+      request: CompactRequestMessage | HandoffBriefRequest;
+      ws: WebSocket;
+      binding: string;
+      epoch: object;
+      capability: string;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  /** Actions use only the existing verified attachment, without taking sequence ownership. */
+  async sendSessionAction(request: CompactRequestMessage | HandoffBriefRequest): Promise<boolean> {
+    const { id, sessionId } = request;
+    const capability =
+      request.type === 'compact_request' ? SESSION_COMPACTION_CAPABILITY : HANDOFF_BRIEF_CAPABILITY;
+    const child = this.attachedChild(sessionId, capability);
+    const binding = child?.hello?.harnessSessionId ?? child?.hello?.claudeSessionId;
+    const epoch = child?.actionEpoch;
+    if (
+      !child ||
+      child.actionDetached ||
+      !binding ||
+      !epoch ||
+      !this.waitForAuthorization ||
+      this.actionIds.size >= 512 ||
+      this.actionIds.has(id)
+    )
+      return false;
+    this.actionIds.add(id);
+    let sent = false;
+    await this.waitForAuthorization(() => {
+      const current = this.attachedChild(sessionId, capability);
+      if (
+        current !== child ||
+        current.actionDetached ||
+        current.actionEpoch !== epoch ||
+        (current.hello?.harnessSessionId ?? current.hello?.claudeSessionId) !== binding
+      )
+        return;
+      const timer = setTimeout(() => this.actions.delete(id), 80_000);
+      this.actions.set(id, { request, ws: child.ws, binding, epoch, capability, timer });
+      try {
+        child.ws.send(serialize(request));
+        sent = true;
+      } catch {
+        this.forgetAction(id);
+      }
+    }, {});
+    return sent;
+  }
+
+  private forgetAction(id: string): void {
+    const action = this.actions.get(id);
+    if (action) clearTimeout(action.timer);
+    this.actions.delete(id);
+  }
+
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
   sendTerminal(request: TerminalViewRequest, original: string): WebSocket | null {
     const child =
@@ -387,6 +451,10 @@ export class ChildProxy {
     return child.ws;
   }
   private forgetSession(sessionId: string, code?: 'binding_changed' | 'unavailable'): void {
+    const child = this.children.get(sessionId);
+    if (child) child.actionEpoch = {};
+    for (const [id, action] of this.actions)
+      if (action.request.sessionId === sessionId) this.forgetAction(id);
     this.terminal?.forgetSession(sessionId, code);
     // A new conversation is no lost session: the child says what is gone.
     if (code !== 'binding_changed') this.media?.forgetSession(sessionId);
@@ -394,6 +462,14 @@ export class ChildProxy {
   async send(sessionId: string, message: ProtocolMessage): Promise<void> {
     // The peer's own list is untrusted input: bound it before it is stored, as the child will.
     if (message.type === 'hello') this.setClientCapabilities(message.clientCapabilities);
+    if (message.type === 'detach_session') {
+      this.forgetSession(sessionId);
+      const child = this.children.get(sessionId);
+      if (child) {
+        child.helloDelivered = false;
+        child.actionDetached = true;
+      }
+    }
     return this.sendToChild(sessionId, { kind: 'message', message });
   }
   /**
@@ -685,6 +761,7 @@ export class ChildProxy {
               ) {
                 this.terminal?.forgetSession(sessionId);
               }
+              if (incoming.attachState !== 'attached') this.forgetSession(sessionId);
               if (
                 incoming.attachState !== 'attached' ||
                 !hubSupport(incoming, [CHAT_MEDIA_CAPABILITY]).supported
@@ -720,13 +797,33 @@ export class ChildProxy {
             this.forgetSession(sessionId);
             const child = this.children.get(sessionId);
             if (child?.hello) {
+              child.actionDetached = true;
               child.hello = {
                 ...child.hello,
                 capabilities: child.hello.capabilities?.filter(
                   (name) =>
                     name !== 'terminal_view' &&
                     !terminalReadCapabilities('session_terminal_read_history').includes(name) &&
-                    name !== CHAT_MEDIA_CAPABILITY,
+                    name !== CHAT_MEDIA_CAPABILITY &&
+                    name !== SESSION_COMPACTION_CAPABILITY &&
+                    name !== HANDOFF_BRIEF_CAPABILITY,
+                ),
+              };
+            }
+          }
+          if (incoming.type === 'session_rotated') {
+            this.forgetSession(sessionId, 'binding_changed');
+            const child = this.children.get(sessionId);
+            if (
+              child?.hello &&
+              incoming.sessionId === sessionId &&
+              child.hello.harnessSessionId !== incoming.newClaudeSessionId
+            ) {
+              child.hello = {
+                ...child.hello,
+                capabilities: child.hello.capabilities?.filter(
+                  (name) =>
+                    name !== SESSION_COMPACTION_CAPABILITY && name !== HANDOFF_BRIEF_CAPABILITY,
                 ),
               };
             }
@@ -736,9 +833,22 @@ export class ChildProxy {
             // child's own row: a model changed since the handshake must not come back.
             const child = this.children.get(sessionId);
             const row = incoming.sessions.find((session) => session.sessionId === sessionId);
-            if (row && child?.ws === ws && child.hello) {
-              const { controls: _saved, ...hello } = child.hello;
-              child.hello = { ...hello, ...(row.controls && { controls: row.controls }) };
+            if (child?.ws === ws && child.hello) {
+              const changedBinding =
+                !!row?.harnessSessionId && child.hello.harnessSessionId !== row.harnessSessionId;
+              if (changedBinding) this.forgetSession(sessionId, 'binding_changed');
+              const { controls: _saved, contextUsage: _usage, ...hello } = child.hello;
+              child.hello = {
+                ...hello,
+                ...(changedBinding && {
+                  capabilities: hello.capabilities?.filter(
+                    (name) =>
+                      name !== SESSION_COMPACTION_CAPABILITY && name !== HANDOFF_BRIEF_CAPABILITY,
+                  ),
+                }),
+                ...(row?.controls && { controls: row.controls }),
+                ...(!changedBinding && row?.contextUsage && { contextUsage: row.contextUsage }),
+              };
             }
             const list = this.lists.get(incoming.requestId);
             if (list?.sessionId === sessionId && list.ws === ws)
@@ -767,6 +877,32 @@ export class ChildProxy {
               answer.resolve(incoming.outcome);
             return;
           }
+          if (incoming.type === 'compact_result' || incoming.type === 'handoff_brief_result') {
+            const action = this.actions.get(incoming.requestId);
+            if (
+              !action ||
+              action.ws !== ws ||
+              action.request.sessionId !== incoming.sessionId ||
+              incoming.sessionId !== sessionId ||
+              (action.request.type === 'compact_request') !== (incoming.type === 'compact_result')
+            )
+              return;
+            void this.waitForAuthorization?.(() => {
+              if (this.actions.get(incoming.requestId) !== action) return;
+              this.forgetAction(incoming.requestId);
+              const current = () => {
+                const child = this.attachedChild(sessionId, action.capability);
+                return (
+                  child?.ws === ws &&
+                  !child.actionDetached &&
+                  child.actionEpoch === action.epoch &&
+                  (child.hello?.harnessSessionId ?? child.hello?.claudeSessionId) === action.binding
+                );
+              };
+              if (current()) this.receive(incoming, current);
+            }, {}).catch(() => this.forgetAction(incoming.requestId));
+            return;
+          }
           // Defense before forwarding: the remote relay never receives raw terminal bytes.
           if (
             incoming.type !== 'raw_pty_output' &&
@@ -793,6 +929,7 @@ export class ChildProxy {
             if (current.advertisedChatAcceptance) this.listChanged?.();
           }
           this.refuseAnswers(sessionId, ws);
+          for (const [id, action] of this.actions) if (action.ws === ws) this.forgetAction(id);
           for (const list of this.lists.values())
             if (list.sessionId === sessionId && list.ws === ws)
               list.reject(new Error('CHILD_UNAVAILABLE'));
@@ -807,6 +944,8 @@ export class ChildProxy {
         hello: undefined,
         stateOwner: false,
         helloDelivered: false,
+        actionEpoch: {},
+        actionDetached: false,
         optedInToChatAcceptance: false,
         nativeImages: false,
         advertisedChatAcceptance: false,
@@ -881,6 +1020,7 @@ export class ChildProxy {
   }
   close(): void {
     this.closed = true;
+    for (const id of this.actions.keys()) this.forgetAction(id);
     this.refuseAnswers();
     for (const list of this.lists.values()) list.reject(new Error('CHILD_UNAVAILABLE'));
     this.lists.clear();

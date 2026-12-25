@@ -271,7 +271,7 @@ export interface HookBridgeDeps {
    * Non-blocking notification that Claude Code completed compaction (`PostCompact`, #1751).
    * Called for an admitted event without holding the HTTP hook response. Throw-safe here.
    */
-  onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+  onPostCompact?: (event: { binding: string; trigger: string; compactSummary?: string }) => void;
   /** Runs on resolver entry, before the binder or gate can answer the request. */
   onPermissionRequestObserved?: () => void;
   /**
@@ -1418,6 +1418,7 @@ export function setupHookBridge(
     if (!binder.admits(input) || isSubagentEvent(input)) return;
     try {
       deps.onPostCompact?.({
+        binding: input.session_id,
         trigger: input.trigger,
         ...(typeof input.compact_summary === 'string' && { compactSummary: input.compact_summary }),
       });

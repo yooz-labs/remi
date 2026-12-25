@@ -73,6 +73,7 @@ export interface ConnectionHandlerDeps {
    */
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   /** What this connection may send through the composer (`SessionComposerService.supportFor`). */
+  contextUsage?: ((sessionId: UUID) => import('@remi/shared').ContextUsage | undefined) | undefined;
   controls?: ((sessionId: UUID) => import('@remi/shared').SessionControls | undefined) | undefined;
   composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
   /** Why nobody can see this session's terminal (`TerminalViewService.whyUnavailable`, T1b). */
@@ -140,6 +141,7 @@ export function createConnectionHello(
     | 'acceptsTypedChat'
     | 'chatMode'
     | 'controls'
+    | 'contextUsage'
     | 'composer'
     | 'terminalUnavailable'
     | 'subagentBoard'
@@ -164,6 +166,7 @@ export function createConnectionHello(
     ...options,
     acceptsTypedChat,
     chatMode,
+    contextUsage: sessionId === null ? undefined : deps.contextUsage?.(sessionId),
     controls: sessionId === null ? undefined : deps.controls?.(sessionId),
     composer: sessionId === null ? undefined : deps.composer?.(connectionId, sessionId),
     terminalUnavailable: sessionId === null ? undefined : deps.terminalUnavailable?.(sessionId),

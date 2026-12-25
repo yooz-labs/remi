@@ -476,6 +476,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       // #1818: a chat acceptance is for a client that shows pending sent text; attach sends raw keys.
       user_input_result: 'ignore',
       // #1751: session compaction is requested by remote clients, not terminal attach.
+      handoff_brief_request: 'ignore',
+      handoff_brief_result: 'ignore',
       compact_request: 'ignore',
       compact_result: 'ignore',
       // M2: Board worker state and control belong to remote clients, not terminal attach.

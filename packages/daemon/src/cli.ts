@@ -524,6 +524,10 @@ const {
   turnFailedRoutes,
 } = securePush;
 const endpoints = createSessionEndpoints({
+  get sessionRegistry() {
+    return sessionRegistry;
+  },
+  harnessFor: (id) => harnessSessions.get(id),
   authEnabled,
   harnessId,
   nativeImagesEnabled,
@@ -652,6 +656,7 @@ const {
   transcriptIndex,
   pendingCodexBindingPush,
   publishSessionControls,
+  publishContextUsage,
   publishSessionList,
 } = registries;
 const delegation = createDelegationRuntime({
@@ -1055,6 +1060,7 @@ function createCodexHarness(): CodexHarness {
     cleanup,
     selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
     onControlsChanged: publishSessionControls,
+    onContextUsage: publishContextUsage,
     // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
     // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
     turnEvents,

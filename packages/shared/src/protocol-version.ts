@@ -117,6 +117,9 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
    * where it serves them, and a hub because it routes them; over the relay a client needs both.
    */
   chat_media: 'show the images of the attached session',
+  handoff_brief: 'read a handoff brief for the attached session',
+  session_actions_relay: 'forward actions to an attached session',
+  session_context_usage: 'report the context used by a session',
   session_compaction: 'compact the attached session on its current account',
   native_image_ingress: 'attach an image from the native app to the attached Claude session',
   subagent_board: 'show delegated workers, or take over and hand back a worker',

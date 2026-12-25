@@ -1,3 +1,4 @@
+import type { HandoffBriefRequest } from '@remi/shared';
 /**
  * WebSocket Connection - Wraps a WebSocket with protocol handling.
  *
@@ -493,6 +494,7 @@ export class Connection {
     if (
       message.type !== 'native_answer' &&
       message.type !== 'subagent_control_request' &&
+      message.type !== 'compact_request' &&
       this.messageTracker.checkAndMark(message.id)
     ) {
       if (message.type === 'answer') {
@@ -577,6 +579,7 @@ export class Connection {
             createSecurePushUnregisterResponse(m.id, { success: false, error: 'UNSUPPORTED' }),
           ),
         user_input: (m) => this.handleUserInput(m),
+        handoff_brief_request: (m) => this.handleHandoffBrief(m),
         compact_request: (m) => this.handleCompactRequest(m),
         subagent_control_request: (m) => this.handleSubagentControlRequest(m),
         answer: (m) => this.handleAnswer(m),
@@ -1343,38 +1346,63 @@ export class Connection {
     });
   }
 
+  private readonly compactRequests = new Set<string>();
+
   private handleCompactRequest(message: CompactRequestMessage): void {
-    if (this.state !== 'connected') {
+    if (!this.isConnected) {
       this.sendError('NOT_CONNECTED', 'Connection not established');
       return;
     }
     if (!this.events.onCompactRequest) {
-      this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${message.type}`);
+      this.sendError('UNKNOWN_MESSAGE', 'Compaction is unavailable');
       return;
     }
     if (this._mode === 'query') {
       this.send(
-        createCompactResult(message.id, message.sessionId, 'refused', {
-          code: 'not_attached',
-          reason: 'Query connections cannot compact a session.',
+        createCompactResult(message.id, message.sessionId, 'refused', { code: 'not_attached' }),
+      );
+      return;
+    }
+    if (
+      message.id.length > 128 ||
+      this.compactRequests.has(message.id) ||
+      this.compactRequests.size >= 256
+    ) {
+      this.send(
+        createError('REQUEST_REFUSED', 'Compaction request already used or capacity reached', {
+          requestId: message.id,
         }),
       );
       return;
     }
+    this.compactRequests.add(message.id);
     this.sendAck(message.id, 'delivered');
     void Promise.resolve(
       this.events.onCompactRequest(message.sessionId, message.id, message.instructions),
-    ).catch((err) => {
-      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
-      if (this.state === 'connected') {
-        this.send(
-          createCompactResult(message.id, message.sessionId, 'failed', {
-            code: 'unavailable',
-            reason: 'Compaction failed unexpectedly.',
-          }),
-        );
-      }
-    });
+    ).catch(() => {});
+  }
+
+  private handleHandoffBrief(message: HandoffBriefRequest): void {
+    if (!this.isConnected) {
+      this.sendError('NOT_CONNECTED', 'Connection not established');
+      return;
+    }
+    if (!this.events.onHandoffBrief || this._mode === 'query') {
+      this.send({
+        type: 'handoff_brief_result',
+        id: generateId(),
+        timestamp: now(),
+        requestId: message.id,
+        sessionId: message.sessionId,
+        outcome: 'refused',
+        code: this._mode === 'query' ? 'not_attached' : 'unavailable',
+      });
+      return;
+    }
+    this.sendAck(message.id, 'delivered');
+    void Promise.resolve(this.events.onHandoffBrief(message, (result) => this.send(result))).catch(
+      () => {},
+    );
   }
 
   private async handleNativeAnswer(message: NativeAnswerMessage): Promise<void> {

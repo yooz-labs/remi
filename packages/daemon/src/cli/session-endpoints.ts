@@ -1,3 +1,4 @@
+import { HANDOFF_BRIEF_CAPABILITY } from '@remi/shared';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
   CHAT_MEDIA_CAPABILITY,
@@ -95,6 +96,7 @@ import {
   type CreateSessionHandlers,
   createCreateSessionHandlers,
 } from './handlers/create-session-events.ts';
+import { createHandoffHandler } from './handlers/handoff-events.ts';
 import { createImageInsertionHandlers } from './handlers/image-insertion-events.ts';
 import type { InputHandlers } from './handlers/input-events.ts';
 import { createProfileStatusHandlers } from './handlers/profile-status-events.ts';
@@ -226,6 +228,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     harnesses: () => harnessRegistry.available(),
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    contextUsage: (sid) => deps.sessionRegistry.getSession(sid)?.contextUsage,
     controls: (sid) => deps.sessionRegistry.getSession(sid)?.controls,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
     terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
@@ -264,6 +267,8 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
 }
 
 interface CreateSessionEndpointsDeps {
+  readonly sessionRegistry?: SessionRegistry;
+  readonly harnessFor?: (id: UUID) => RegisteredHarnessSession | undefined;
   readonly authEnabled: boolean;
   readonly harnessId: HarnessId;
   readonly nativeImagesEnabled: boolean;
@@ -377,11 +382,19 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     ...(harnessId === 'claude' && deps.hooks.hookServer !== null
       ? [CHAT_ACCEPTANCE_CAPABILITY]
       : []),
-    // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
-    ...(!serveMode &&
-    (harnessId === 'codex' || (harnessId === 'claude' && deps.hooks.hookServer !== null))
-      ? [SESSION_COMPACTION_CAPABILITY]
-      : []),
+    ...(() => {
+      if (serveMode) return [];
+      const session = deps.sessionRegistry?.getSessionForConnection(id);
+      if (!session || !services.composerService?.captureSessionAction(id, session.sessionId))
+        return [];
+      const harness = deps.harnessFor?.(session.sessionId);
+      return [
+        ...(harness?.compact && harness.compactAvailable?.() !== false
+          ? [SESSION_COMPACTION_CAPABILITY]
+          : []),
+        ...(harness?.readBrief ? [HANDOFF_BRIEF_CAPABILITY] : []),
+      ];
+    })(),
     ...(!serveMode && services.composerService?.canClearFor(id) ? [COMPOSER_CLEAR_CAPABILITY] : []),
     ...(services.notificationHostService?.isAvailable(id) ? ['notifications'] : []),
     ...(configEventHandlers?.capabilitiesFor(id) ?? []),
@@ -1067,7 +1080,15 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     ...trivialHandlers,
     ...inputHandlers,
     ...(!serveMode && {
+      onHandoffBrief: createHandoffHandler(
+        sessionRegistry,
+        (id) => harnessSessions.get(id),
+        (connection, session) =>
+          deps.endpoints.composerService?.captureSessionAction(connection, session) ?? null,
+      ),
       onCompactRequest: createCompactEventHandlers({
+        capture: (connection, session) =>
+          deps.endpoints.composerService?.captureSessionAction(connection, session) ?? null,
         sessionRegistry,
         bindingStore,
         harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),

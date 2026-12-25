@@ -1,3 +1,4 @@
+import { SESSION_ACTIONS_RELAY_CAPABILITY } from '@remi/shared';
 /** Hub-owned v2 room. The Worker admits sockets; this host alone grants application authority. */
 import {
   type AgentStatus,
@@ -830,12 +831,16 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
               }
               if (!(await this.waitForAuthority(peer))) throw new Error('RELAY_CANCELLED');
               const ready = await step.ready(Date.now(), {
-                emit: async (frame) => {
+                emit: async (frame, current) => {
                   if (peer.orderlyClosing && frame[0] === relayV2.TYPE_BYE) {
                     ws.send(frame);
                     return;
                   }
-                  if (!(await this.waitForAuthority(peer, () => ws.send(frame), undefined, true)))
+                  const send = () => {
+                    if (current && !current()) throw new Error('CHILD_ATTACHMENT_RETIRED');
+                    ws.send(frame);
+                  };
+                  if (!(await this.waitForAuthority(peer, send, undefined, true)))
                     throw new Error('RELAY_CANCELLED');
                 },
                 close: (code, reason) => this.closePipe(peer, code, reason),
@@ -1014,9 +1019,9 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     peer.proxy = new ChildProxy(
       this.cfg.registry,
       peer.key as string,
-      (message) => {
+      (message, current) => {
         if (peer.scope === 'full' || message.type === 'answer_result')
-          this.sendRaw(peer.cid, message);
+          this.sendRaw(peer.cid, message, false, current);
       },
       (sessionId, stateOwnerLost) => {
         if (stateOwnerLost) {
@@ -1545,6 +1550,22 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return;
     }
     // The verified child's detach ack repeats this if the child detached independently.
+    if (message.type === 'compact_request' || message.type === 'handoff_brief_request') {
+      if (
+        peer.connection?.connectionMode !== 'query' &&
+        peer.terminalRoutingAck &&
+        hubSupport(peer.terminalRoutingAck, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported &&
+        (await peer.proxy?.sendSessionAction(message))
+      )
+        return;
+      this.sendRaw(
+        peer.cid,
+        createError('REQUEST_REFUSED', 'Session action attachment unavailable', {
+          requestId: message.id,
+        }),
+      );
+      return;
+    }
     if (message.type === 'detach_session') {
       peer.terminal?.forgetSession(message.sessionId);
       peer.media?.forgetSession(message.sessionId);
@@ -1900,11 +1921,11 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       ),
     );
   }
-  private enqueue(peer: Peer, bytes: Uint8Array): Promise<void> {
+  private enqueue(peer: Peer, bytes: Uint8Array, current?: () => boolean): Promise<void> {
     const channel = peer.channel;
     if (!channel) return Promise.resolve();
     peer.pendingSends++;
-    const sending = channel.send(bytes);
+    const sending = channel.send(bytes, current);
     peer.lastSend = sending;
     void sending
       .catch(() => {
@@ -1917,7 +1938,12 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       });
     return sending;
   }
-  sendRaw(id: string, message: ProtocolMessage, aggregated = false): boolean {
+  sendRaw(
+    id: string,
+    message: ProtocolMessage,
+    aggregated = false,
+    current?: () => boolean,
+  ): boolean {
     const peer = this.peers.get(id);
     if (peer && message.type === 'session_list_response' && !aggregated) {
       peer.hubLists.get(message.requestId)?.(message);
@@ -1964,7 +1990,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       peer.terminalRoutingAck = message;
       peer.mediaAdvertised = hubSupport(message, [CHAT_MEDIA_CAPABILITY]).supported;
     }
-    this.enqueue(peer, bytes);
+    this.enqueue(peer, bytes, current);
     return true;
   }
   broadcast(message: ProtocolMessage): void {

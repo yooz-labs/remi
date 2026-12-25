@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   type AckMessage,
+  type UUID,
   createAuthResponse,
   createHello,
   createHelloAck,
@@ -464,6 +465,7 @@ export interface OwnedRelayChild {
 export async function relayMachineFixture<T extends OwnedRelayChild>(
   f: T,
   additionalDevices: readonly import('@remi/shared').UnlockedIdentity[] = [],
+  hubCapabilities?: readonly string[],
 ) {
   let worker: import('../../../signaling/tests/e2e/harness.ts').TestWorker | undefined;
   let relay: import('../../src/remote/hub-relay.ts').HubRelay | undefined;
@@ -555,6 +557,11 @@ export async function relayMachineFixture<T extends OwnedRelayChild>(
         },
       },
       {
+        ...(hubCapabilities && {
+          onConnect: (id: UUID) => {
+            relay?.sendRaw(id, createHelloAck('owned', null, { capabilities: hubCapabilities }));
+          },
+        }),
         onSessionListRequest(id, requestId) {
           // This hub owns no session; actual child lists are aggregated by HubRelay.
           relay?.sendRaw(id, createSessionListResponse([], requestId));
