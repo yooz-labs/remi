@@ -7,6 +7,8 @@
  */
 import { isIP } from 'node:net';
 import type {
+  ComposerClearRequest,
+  ComposerClearResult,
   ComposerSubmitOutcome,
   ComposerSubmitRequest,
   ComposerSubmitResult,
@@ -24,7 +26,12 @@ import {
   readConnectionAuthorizationEpoch,
 } from '../../auth/relay-chat-authority';
 import { type QueuedSend, type SessionComposer, composerOf } from '../../composer/index';
-import { ComposerSequence, composerResult } from '../../harness/submission-sequence';
+import {
+  ComposerClearSequence,
+  ComposerSequence,
+  composerClearResult,
+  composerResult,
+} from '../../harness/submission-sequence';
 import type { InputOutcome, RegisteredHarnessSession, SessionRuntime } from '../../harness/types';
 import type { SecurePushStore } from '../../notifications/secure-push-store';
 import type { Connection } from '../../server/connection';
@@ -96,6 +103,7 @@ interface Queued {
 /** What one connection has sent that is not answered yet. */
 interface Arrivals {
   readonly pending: Set<Pick<ComposerSubmitRequest, 'sessionId' | 'seq'>>;
+  readonly clearing: Set<Pick<ComposerClearRequest, 'sessionId' | 'seq'>>;
   /** The capture before the next one: requests keep the order they arrived in. */
   last: Promise<unknown>;
 }
@@ -103,6 +111,7 @@ interface Arrivals {
 interface Pair {
   readonly sequence: ComposerSequence;
   authority: Authority | null;
+  clear?: { readonly sequence: ComposerClearSequence; authority: Authority | null };
 }
 
 const UNAVAILABLE = { outcome: 'refused', code: 'unavailable' } as const;
@@ -154,6 +163,14 @@ export class SessionComposerService {
       attachments:
         support.attachments && route !== 'local' && this.host.mayUpload?.(connectionId) !== false,
     };
+  }
+
+  canClearFor(id: UUID): boolean {
+    const connection = this.connection(id);
+    const session = this.host.sessions.getSessionForConnection(id);
+    if (!connection || !this.route(connection) || !session) return false;
+    const harness = this.host.harnessFor(session.sessionId);
+    return harness !== undefined && this.composerFor(harness).canClear;
   }
 
   // --- Who sends --------------------------------------------------------------------------------
@@ -356,6 +373,132 @@ export class SessionComposerService {
 
   // --- One request ------------------------------------------------------------------------------
 
+  private lookAtClear(authority: Authority, learned = false): boolean {
+    try {
+      const grant = authority.device
+        ? readConnectionAuthorizationEpoch(
+            authority.connection,
+            this.host.identityStore,
+            this.host.relayAuthority,
+          )
+        : null;
+      return this.current(authority, grant, { look: true, learned });
+    } catch {
+      return false;
+    }
+  }
+
+  async handleClear(
+    id: UUID,
+    request: ComposerClearRequest,
+    deliver: (result: ComposerClearResult) => void,
+  ): Promise<void> {
+    const connection = this.connection(id);
+    const route = connection && this.route(connection);
+    const arrivals = route ? this.arrivalsOf(id) : null;
+    const unavailable = () => deliver(composerClearResult(request, UNAVAILABLE));
+    if (!connection || !route || !arrivals) return unavailable();
+    if (arrivals.pending.size + arrivals.clearing.size >= MAX_PENDING) {
+      const clear = this.connections.get(id)?.get(request.sessionId)?.clear;
+      const recorded = clear?.sequence.recorded(request);
+      if (recorded) {
+        try {
+          if (
+            clear?.authority &&
+            this.hold(clear.authority, () => deliver(recorded), { learned: true })
+          )
+            return;
+        } catch {}
+        deliver(
+          composerClearResult(
+            request,
+            recorded.outcome === 'refused' ? UNAVAILABLE : { outcome: 'uncertain' },
+          ),
+        );
+      } else {
+        const waits = [...arrivals.clearing].some(
+          (each) => each.sessionId === request.sessionId && each.seq === request.seq,
+        );
+        deliver(
+          composerClearResult(
+            request,
+            waits
+              ? { outcome: 'uncertain' }
+              : {
+                  outcome: 'refused',
+                  code: 'busy',
+                },
+          ),
+        );
+      }
+      return;
+    }
+    const arrival = { sessionId: request.sessionId, seq: request.seq };
+    arrivals.clearing.add(arrival);
+    try {
+      const authority = await this.capture(connection, route, request.sessionId, arrivals);
+      const pair = connection === this.connection(id) ? this.pair(id, request.sessionId) : null;
+      if (this.closed || !pair) return unavailable();
+      pair.clear ??= { sequence: new ComposerClearSequence(), authority: null };
+      const clear = pair.clear;
+      if (clear.authority && !sameAuthority(clear.authority, authority))
+        clear.sequence.invalidateReceipts();
+      clear.authority = authority;
+      const result = await clear.sequence.submit(request, async ({ binding, id }) => {
+        if (!authority || !sameComposerBinding(binding, authority)) return UNAVAILABLE;
+        if (!this.lookAtClear(authority)) return UNAVAILABLE;
+        let busy = false;
+        const commit = (effect: () => void): boolean => {
+          let invoked = false;
+          try {
+            return this.hold(authority, () => {
+              invoked = true;
+              effect();
+            });
+          } catch (error) {
+            if (invoked) throw error;
+            busy = error instanceof InterprocessFileLockError && error.retryable;
+            return false;
+          }
+        };
+        const effect = () =>
+          authority.composer.clear(id, authority.context, {
+            current: () => this.lookAtClear(authority),
+            commit,
+          });
+        const outcome = await (this.host.humanChat ? this.host.humanChat(effect) : effect());
+        return busy && outcome.outcome === 'refused'
+          ? { outcome: 'refused', code: 'busy' }
+          : outcome;
+      });
+      if (authority) {
+        if (
+          result.outcome === 'refused' &&
+          result.code === 'busy' &&
+          this.lookAtClear(authority, true)
+        ) {
+          // Lock contention itself must still be reportable when the write took no effect.
+          deliver(result);
+          return;
+        }
+        if (await this.owned(authority, () => deliver(result))) return;
+      }
+      if (connection === this.connection(id))
+        deliver(
+          composerClearResult(
+            request,
+            result.outcome === 'refused'
+              ? UNAVAILABLE
+              : {
+                  outcome: 'uncertain',
+                },
+          ),
+        );
+    } finally {
+      arrivals.clearing.delete(arrival);
+    }
+  }
+
   async handle(
     id: UUID,
     request: ComposerSubmitRequest,
@@ -369,7 +512,7 @@ export class SessionComposerService {
       deliver(composerResult(request, UNAVAILABLE));
       return;
     }
-    if (arrivals.pending.size >= MAX_PENDING) {
+    if (arrivals.pending.size + arrivals.clearing.size >= MAX_PENDING) {
       this.overflow(id, arrivals, request, deliver);
       return;
     }
@@ -415,7 +558,7 @@ export class SessionComposerService {
     let arrivals = this.arrivals.get(id);
     if (!arrivals) {
       if (this.closed || this.arrivals.size >= MAX_CONNECTIONS) return null;
-      arrivals = { pending: new Set(), last: Promise.resolve() };
+      arrivals = { pending: new Set(), clearing: new Set(), last: Promise.resolve() };
       this.arrivals.set(id, arrivals);
     }
     return arrivals;
@@ -635,7 +778,10 @@ export class SessionComposerService {
    * and nobody gets a result.
    */
   forgetConnection(id: UUID): void {
-    for (const pair of this.connections.get(id)?.values() ?? []) pair.sequence.close();
+    for (const pair of this.connections.get(id)?.values() ?? []) {
+      pair.sequence.close();
+      pair.clear?.sequence.close();
+    }
     this.connections.delete(id);
     this.arrivals.delete(id);
     for (const entry of [...this.queued]) {

@@ -1,0 +1,11 @@
+{
+  "type": "composer_clear_request",
+  "id": "00112233-4455-4677-8899-aabbccddeeff",
+  "timestamp": "2026-12-23T12:00:00.000Z",
+  "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+  "seq": 1,
+  "binding": {
+    "harness": "claude",
+    "harnessSessionId": "11112233-4455-7677-8899-aabbccddeeff"
+  }
+}

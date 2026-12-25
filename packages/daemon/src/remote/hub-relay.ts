@@ -25,6 +25,7 @@ import {
   createSessionListResponse,
   createSessionUpdate,
   decodeChatMediaIngress,
+  decodeComposerClearFrame,
   decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageStagingIngress,
@@ -34,6 +35,7 @@ import {
   hubSupport,
   isChatMediaCandidate,
   isComposerCandidate,
+  isComposerClearCandidate,
   isFileDownloadCandidate,
   isImageStagingCandidate,
   isTerminalViewCandidate,
@@ -47,7 +49,7 @@ import {
   type IdentityStore,
   validatePublicKey,
 } from '../auth/identity-store.ts';
-import { composerResult } from '../harness/submission-sequence.ts';
+import { composerClearResult, composerResult } from '../harness/submission-sequence.ts';
 import type { RelayMediaLane } from '../media/relay-lane.ts';
 import { DEFAULT_PUSH_LEASE_MS } from '../notifications/push-lease.ts';
 import { sanitizePushPreferences } from '../notifications/push-preferences.ts';
@@ -94,6 +96,16 @@ interface StrictIngress {
 
 /** Null for every other family. `invalid` cannot be correlated, or is no request of a device. */
 function strictIngress(bytes: Uint8Array): StrictIngress | 'invalid' | null {
+  if (isComposerClearCandidate(bytes)) {
+    const request = decodeComposerClearFrame(bytes);
+    if (request?.type !== 'composer_clear_request') return 'invalid';
+    return {
+      requestId: request.id,
+      sessionId: request.sessionId,
+      image: false,
+      unavailable: () => composerClearResult(request, { outcome: 'refused', code: 'unavailable' }),
+    };
+  }
   if (isComposerCandidate(bytes)) {
     const request = decodeComposerFrame(bytes);
     if (request?.type !== 'composer_submit_request') return 'invalid';

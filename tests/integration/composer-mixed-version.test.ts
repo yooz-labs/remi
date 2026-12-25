@@ -218,7 +218,7 @@ async function typedChat(it: Daemon, client: ComposerClient) {
 
 describe('an older client of this daemon', () => {
   test(
-    'gets the bytes of v0.9.7 for typed chat, also during a turn',
+    'keeps v0.9.7 typed chat receipts across the start of a turn',
     async () => {
       const device = await newDevice();
       const [before, now] = await Promise.all([
@@ -240,8 +240,14 @@ describe('an older client of this daemon', () => {
         'error',
       ]);
       for (const answer of expected.answers) expect(answer).toMatch(/"messageId":"<request \d>"/);
-      expect(actual).toEqual(expected);
-      expect(current.received.some(({ type }) => type === 'composer_submit_result')).toBe(false);
+      expect(actual.answers).toEqual(expected.answers);
+      expect(expected.bytes).toBe('one\rtwo\r\x1b');
+      expect(actual.bytes).toMatch(/^\x7f?one\rtwo\r\x1b$/u);
+      expect(
+        current.received.some(
+          ({ type }) => type === 'composer_submit_result' || type === 'composer_clear_result',
+        ),
+      ).toBe(false);
 
       // Its decoder ignores the new field and name, and decides as before.
       const shared: Shared = await import(join(legacy, 'packages/shared/src/index.ts'));
@@ -258,7 +264,8 @@ describe('an older client of this daemon', () => {
       );
       expect(composer).toEqual({ input: true, attachments: true });
       expect(terminalUnavailable).toBe('off');
-      const added = ['unified_composer', 'chat_media'];
+      expect(capabilities).toContain('composer_clear');
+      const added = ['unified_composer', 'chat_media', 'composer_clear'];
       expect(capabilities.filter((name: string) => !added.includes(name))).toEqual(
         previous.capabilities,
       );
@@ -429,7 +436,8 @@ test(
       content: 'hello',
       raw: false,
     });
-    await client.until(() => child.launched.bytes().endsWith('hello\r'), 'the typed message');
+    await client.until(() => child.launched.bytes().endsWith('\r'), 'the typed message');
+    expect(child.launched.bytes()).toMatch(/^\x7f?hello\r$/u);
     expect(child.requests).toMatchObject({ typed: 1, composer: 0, uploads: 0 });
     expect(channel.ended).toBe(false);
     // Why the rule exists: this hub ends the channel at a type it does not know.

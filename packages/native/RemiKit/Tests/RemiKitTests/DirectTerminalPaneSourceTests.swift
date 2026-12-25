@@ -735,7 +735,7 @@ struct DirectTerminalPaneSourceTests {
                 claudeSessionId: card.claudeSessionId)
             let result = try await fixture.command(["cmd": "wait_held_no"])
             let elapsed = started.duration(to: .now)
-            // Not cancelled: a command that is cancelled on its way stops the whole fixture.
+            // Not canceled: that would close the fixture's input under a command that is on its way.
             stopFlag.stopped = true
 
             let wallMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15

@@ -52,7 +52,9 @@ export const uncertain = (code: 'delivery_unknown' | 'partial_input'): InputOutc
   outcome: 'uncertain',
   code,
 });
-export const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+/** Exact composer paste bytes before Enter. Set reset to false during a normal running turn. */
+export const paste = (text: string, reset = true) =>
+  `${reset ? '\x7f' : ''}\x1b[200~${text}\x1b[201~`;
 /** What Codex is sent for one message, as `written` shows it. */
 export const turn = (method: 'turn/start' | 'turn/steer', text: string) =>
   `${method} ${JSON.stringify([{ type: 'text', text }])}`;
@@ -154,6 +156,8 @@ export interface Launched {
 
 interface LaunchOptions {
   readonly localTerminal?: boolean;
+  /** Claude only: a program with a real shell mode. */
+  readonly shellBox?: boolean;
   /** Where the session's own messages go. */
   readonly sendMessage?: HarnessLaunchContext['sendMessage'];
   /** Claude only: the images that its live transcript brings. */
@@ -229,7 +233,16 @@ export class Fixtures {
     const inert = path.join(directory, 'inert');
     const bin = path.join(directory, 'bin');
     for (const each of [work, inert, bin]) fs.mkdirSync(each, { recursive: true });
-    fs.writeFileSync(path.join(bin, name), INERT, { mode: 0o755 });
+    let program = INERT;
+    if (options.shellBox) {
+      fs.symlinkSync(process.execPath, path.join(inert, 'bun'));
+      fs.copyFileSync(
+        path.join(import.meta.dir, 'shell-box-fixture.ts'),
+        path.join(inert, 'box.ts'),
+      );
+      program = INERT.replace('cat <&3 >> "$d/input" &', `"$d/bun" "$d/box.ts" "$d" ${name} <&3 &`);
+    }
+    fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
     Bun.spawnSync(['/usr/bin/mkfifo', path.join(inert, 'print')]);
     process.env['PATH'] = `${bin}:/usr/bin:/bin`;
     process.env['INERT_DIR'] = inert;

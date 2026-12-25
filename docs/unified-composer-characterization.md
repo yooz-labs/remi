@@ -257,6 +257,17 @@ First characters, pasted and not submitted, the same in both renderers:
 | `!` | **switches the box to shell mode**, also when text follows, so Enter would run it as a command |
 | `#` | plain text |
 
+**Addendum, December 24, 2026 (Claude Code 2.1.358 and Antigravity 1.6.4).**
+The captures are in `artifacts/unified-composer-shell/`.
+In Claude Code, Ctrl-C, Ctrl-U, Escape, Ctrl-W, and two Backspaces left the shell prompt active in `shell.txt`.
+A third Backspace returned to the normal prompt in that probe.
+In `r-agy-a.txt`, Antigravity kept the draft on Ctrl-C and displayed `press ctrl+c again to exit`.
+Ctrl-U emptied the Antigravity shell box, and Backspace returned it to the normal prompt before paste.
+The paste without Backspace stayed in shell mode in `bs-agy.txt`.
+In the Claude Code queue probe, the program handled Enter after the next write, and the Backspace in that write deleted the last letter of the earlier text.
+Fourteen later Backspaces in the empty box left the queued message intact.
+See `bs-claude.txt`, `bs-agy.txt`, `shell.txt`, `keys.txt`, and `queue-probe.txt`.
+
 ### E7
 
 **What is the first positive signal that a turn ended after Escape?**

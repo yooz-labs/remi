@@ -22,6 +22,7 @@ import {
   usesStructuredChat,
 } from '@/lib/legacy-composer';
 import type { ReplyContext } from '@/lib/reply-format';
+import type { ClearComputerDraft } from '@/lib/unified-composer';
 import type { UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
@@ -81,6 +82,7 @@ interface ChatViewProps {
   readonly codexNotice?: CodexVisibleNotice | null | undefined;
   readonly onDismissCodexNotice?: (() => void) | undefined;
   readonly sendRefusal?: string | null | undefined;
+  readonly clearComputerDraft?: ClearComputerDraft | undefined;
   /** The refused message can go again as soon as the agent is idle. A person taps it. */
   readonly offerSendAgain?: boolean | undefined;
   readonly onDismissSendRefusal?: (() => void) | undefined;
@@ -157,6 +159,7 @@ export function ChatView({
   codexNotice,
   onDismissCodexNotice,
   sendRefusal,
+  clearComputerDraft,
   offerSendAgain = false,
   onDismissSendRefusal,
   onDraftChange,
@@ -385,7 +388,7 @@ export function ChatView({
             onRefreshSession={onRefreshSession}
             onReconnectChat={onReconnectChat}
           />
-          {sendRefusal && (
+          {sendRefusal && !clearComputerDraft && (
             <div
               role="alert"
               className="flex items-center gap-2 border-t border-[var(--color-error)]/30 bg-[var(--color-error)]/10 px-4 py-2 text-xs text-[var(--color-error)]"
@@ -420,7 +423,10 @@ export function ChatView({
             />
           )}
           <InputArea
+            key={JSON.stringify([session.connectionId, session.id])}
             onSend={onSend}
+            clearComputerDraft={clearComputerDraft}
+            onCloseClearNotice={onDismissSendRefusal}
             onDraftChange={onDraftChange}
             onEmptyChange={setBoxEmpty}
             hasImageDraft={

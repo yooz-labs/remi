@@ -320,8 +320,9 @@ const PROMPT_UP_MESSAGE: Readonly<Record<PromptUp, string>> = {
 const CHAT_NOT_ACCEPTED_MESSAGE =
   'This session does not take typed messages from the app yet; type in the terminal.';
 
-const UNSENT_TEXT_MESSAGE =
-  'An earlier message is still in the terminal and was not sent. Send it there, or clear it with Ctrl-C.';
+const CLEARING_MESSAGE = 'The terminal message box is being cleared.';
+const UNSAFE_DRAFT_MESSAGE =
+  'Message was not submitted. Check the terminal for a draft or shell mode.';
 
 /** The `input_refused` trace record's reason, by source. */
 const PROMPT_UP_TRACE_REASON: Readonly<Record<PromptUp, string>> = {
@@ -1459,6 +1460,10 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     // observes (a subprocess `(y/n)` prompt is observed too, with options
     // "y"/"n", and it takes typed text, so it does not count). Null:
     // nothing is known to be up, so the text is typed as before.
+    if (snapshot.terminal.input.clearing) {
+      send(connectionId, createPromptWaitingError(session.sessionId, messageId, CLEARING_MESSAGE));
+      return;
+    }
     const up = promptUp?.(session.sessionId) ?? null;
     if (up !== null) {
       const screenValues = (observedPromptOptions?.(session.sessionId) ?? []).map((o) => o.value);
@@ -1544,6 +1549,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         if (acceptsTypedChat?.(session.sessionId) === false) {
           return refuse(PROMPT_WAITING_ERROR_CODE, CHAT_NOT_ACCEPTED_MESSAGE);
         }
+        if (terminal.input.clearing) return refuse(PROMPT_WAITING_ERROR_CODE, CLEARING_MESSAGE);
         const currentPrompt = promptUp?.(session.sessionId) ?? null;
         if (currentPrompt !== null) {
           return refuse(PROMPT_WAITING_ERROR_CODE, PROMPT_UP_MESSAGE[currentPrompt]);
@@ -1551,7 +1557,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         // Text of an earlier message would be sent with this one, perhaps for another person. An
         // inserted image is not that: it waits for this message.
         if (phase === 'text' && !terminal.input.mayWrite('appended')) {
-          return refuse('INPUT_NOT_DELIVERED', UNSENT_TEXT_MESSAGE);
+          return refuse('INPUT_NOT_DELIVERED', UNSAFE_DRAFT_MESSAGE);
         }
         // From this synchronous boundary onward, a failed write may have typed text.
         inputMayBePartial = true;
@@ -1700,6 +1706,13 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       const snapshot = chatSnapshot(session, connectionId);
       if (snapshot === null) {
         send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
+        return;
+      }
+      if (snapshot.terminal.input.clearing) {
+        send(
+          connectionId,
+          createPromptWaitingError(session.sessionId, messageId, CLEARING_MESSAGE),
+        );
         return;
       }
       if (humanInput !== undefined) {

@@ -6,6 +6,7 @@
 
 import type { ConnectionState } from '@/types';
 import {
+  COMPOSER_CLEAR_CAPABILITY,
   type ComposerBinding,
   type ComposerPath,
   type ComposerSupport,
@@ -13,6 +14,8 @@ import {
   type HelloAckMessage,
   type HubSupportAck,
   composerPath,
+  hubSupport,
+  sameComposerBinding,
 } from '@remi/shared';
 
 /** What the session's own daemon said about it on this socket. */
@@ -24,6 +27,7 @@ export interface ComposerRoute {
   readonly composer: ComposerSupport | null;
   readonly attachState: 'attached' | 'queued' | null;
   readonly binding: ComposerBinding;
+  readonly clear?: boolean;
 }
 
 /** The path of one session. One that no ack named waits. */
@@ -52,6 +56,7 @@ function supportOf(value: unknown): ComposerSupport | null {
 const MAX_ROUTES = 64;
 
 interface RouteEntry {
+  readonly attachment?: object;
   readonly ack: HubSupportAck;
   readonly route: ComposerRoute;
   /** The session ended, or this connection lost or left it. The next hello of it changes that. */
@@ -92,6 +97,11 @@ export class ComposerRoutes {
     return this.entries.get(sessionId)?.route ?? null;
   }
 
+  attachment(sessionId: string): object | undefined {
+    const entry = this.entries.get(sessionId);
+    return entry?.left ? undefined : entry?.attachment;
+  }
+
   path(sessionId: string): ComposerPath {
     return this.get(sessionId)?.path ?? 'wait';
   }
@@ -113,6 +123,7 @@ export class ComposerRoutes {
       return;
     }
     const previous = this.get(sessionId);
+    const attachment = message.attachState === 'attached' ? this.attachment(sessionId) ?? {} : undefined;
     if (!previous) this.makeRoom(owner);
     const route: ComposerRoute = {
       sessionId,
@@ -122,7 +133,7 @@ export class ComposerRoutes {
       binding,
     };
     this.entries.delete(sessionId); // To the end: opened last.
-    this.entries.set(sessionId, { ack, route: this.decided(ack, route) });
+    this.entries.set(sessionId, { ack, route: this.decided(ack, route), ...(attachment && { attachment }) });
   }
 
   private makeRoom(owner: RouteOwner | undefined): void {
@@ -143,19 +154,21 @@ export class ComposerRoutes {
     const id = message.details?.['sessionId'];
     if (message.code !== 'SESSION_NOT_FOUND' || typeof id !== 'string') return;
     const entry = this.entries.get(id);
-    if (entry) this.entries.set(id, { ...entry, left: true });
+    if (entry)
+      this.entries.set(id, { ...entry, route: { ...entry.route, clear: false }, left: true });
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {
     const entry = this.entries.get(sessionId);
-    if (entry) this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding } });
+    if (entry && !sameComposerBinding(entry.route.binding, binding))
+      this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding } });
   }
 
   /** The session ended, or this connection left it. Its path stays until a full table forgets it. */
   detach(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
-    const route = { ...entry.route, composer: null, attachState: null };
+    const route = { ...entry.route, composer: null, attachState: null, clear: false };
     this.entries.set(sessionId, { ack: entry.ack, route, left: true });
   }
 
@@ -170,7 +183,13 @@ export class ComposerRoutes {
    * until the session has said hello, nothing shows that this channel reaches it.
    */
   private decided(ack: HubSupportAck, route: ComposerRoute): ComposerRoute {
-    if (route.path !== 'wait' || (this.mode === 'relay' && !this.hub)) return route;
-    return { ...route, path: composerPath(this.mode, this.hub, ack) };
+    if (this.mode === 'relay' && !this.hub) return route;
+    const path = route.path === 'wait' ? composerPath(this.mode, this.hub, ack) : route.path;
+    const clear =
+      path === 'unified' &&
+      hubSupport(ack, [COMPOSER_CLEAR_CAPABILITY]).supported &&
+      (this.mode === 'direct' ||
+        (this.hub !== null && hubSupport(this.hub, [COMPOSER_CLEAR_CAPABILITY]).supported));
+    return { ...route, path, ...(clear || route.clear !== undefined ? { clear } : {}) };
   }
 }

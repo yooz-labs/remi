@@ -22,7 +22,7 @@ public enum ComposerCopy {
         case .starting: "The agent is still starting. Your message was not sent."
         case .bindingChanged: "The conversation has changed. Check it first. Your message was not sent."
         case .promptUp: "Answer the waiting prompt first. Your message was not sent."
-        case .tuiBusy: "There is unsent text in the terminal. Send or clear it there first. Your message was not sent."
+        case .tuiBusy: "There may be unsent text in the terminal. Clear it there, or send a short message there. Your message was not sent."
         case .busy: "The agent is working. Your message was not sent."
         case .queueFull: "Too many messages are waiting. Your message was not sent."
         case .queueExpired: "The message waited too long. Your message was not sent."

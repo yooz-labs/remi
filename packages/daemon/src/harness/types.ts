@@ -21,6 +21,7 @@ import type {
   ChatMediaType,
   CompactResultCode,
   CompactResultOutcome,
+  ComposerClearOutcome,
   ProtocolMessage,
   QuestionOption,
   TranscriptContentMessage,
@@ -256,6 +257,9 @@ export interface HarnessInputDriver {
    * for a queued one.
    */
   turn?(): 'idle' | 'running' | 'interrupted';
+  readonly clear?:
+    | ((context: object, admission: InputAdmission) => Promise<ComposerClearOutcome>)
+    | undefined;
   submit(
     input: {
       readonly id: string;

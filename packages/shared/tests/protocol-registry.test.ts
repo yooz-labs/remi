@@ -58,6 +58,8 @@ const GOLDEN_TYPES = [
   'chat_submit_result',
   'composer_submit_request',
   'composer_submit_result',
+  'composer_clear_request',
+  'composer_clear_result',
   'image_insert_request',
   'image_insert_result',
   'image_upload_begin',
@@ -144,12 +146,12 @@ const GOLDEN_TYPES = [
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 119 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(119);
-    expect(new Set(GOLDEN_TYPES).size).toBe(119);
+  test('GOLDEN_TYPES has exactly 121 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(121);
+    expect(new Set(GOLDEN_TYPES).size).toBe(121);
   });
 
-  test('MESSAGE_DIRECTION keys are exactly the golden 117 types, no more, no fewer', () => {
+  test('MESSAGE_DIRECTION keys are exactly the golden types, no more, no fewer', () => {
     const registryTypes = Object.keys(MESSAGE_DIRECTION).sort();
     const golden = [...GOLDEN_TYPES].sort();
     expect(registryTypes).toEqual(golden);
@@ -196,6 +198,7 @@ describe('protocol registry golden equality (#895)', () => {
     'image_upload_chunk',
     'image_upload_complete',
     'image_upload_cancel',
+    'composer_clear_request',
 
     'native_answer',
     'secure_push_register_request',

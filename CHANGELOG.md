@@ -23,6 +23,8 @@ All notable changes to Remi are documented here.
   A longer fault ends the connection, and the phone can reconnect after the store recovers.
   Taking a device's permission away still ends its connection at once.
 - **Readable in dark (Mac, iPhone and iPad):** "Yes" and Submit on a question card are dark text on solid lime, where they were near black on dark olive. A permission that lasts longer than one time is now neutral, like "No". The question count in the Mac session list has its lime capsule. Checkmarks, the working mark and warning marks have colors that can be seen in light and in dark, and dark surfaces are lighter. What each answer sends is unchanged.
+- **Claude Code and Antigravity shell mode:** Remi now resets an empty shell box before sending text.
+  Claude Code was also affected in 0.9.7, where an empty box still in shell mode could run an incoming message as a command without asking.
 - **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
   - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
   - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.
@@ -30,6 +32,9 @@ All notable changes to Remi are documented here.
   - **Stop never sends text that was left in the terminal.** When a message was typed and its Enter was not, Stop closes the session without typing `/exit`. Until that text is sent, or cleared with Ctrl-C in the terminal, an older app's message, a parent agent's message, `/compact` and an answer that Remi would type are refused. The last three are also refused while a person's own unsent text is in the terminal.
   - **A message whose sent text starts with `!` is refused** for Claude Code and Antigravity, because their message box would run it as a shell command without asking. A reply starts with the quoted text, so it is not refused for this.
   - **Restart the hub and your sessions after updating.** Until the session's daemon, and on the relay also the hub, runs this version, the apps keep using the older way for that session.
+- **Clear a Claude Code draft from the browser (#2008).** When unsent text at the computer blocks a message, choose **Clear it...** and confirm.
+  Remi keeps the browser draft for your next Send.
+  Clear requires an updated session daemon and, on Relay, an updated hub.
 - **Antigravity approvals (`#1982`):** For each command, write and edit that Remi does not already hold for an answer on the phone, a hook now notes the call. While such a call may have an approval open, a message from an app is refused and not typed into it. The hook adds no phone card and no extra prompt.
 - **Adding an agent (`#1986`):** The daemon starts, resumes and creates sessions from one table of agents.
 - **Your own images in your messages (web):** A message that you sent with images shows small previews of them, and a click opens one large. The browser makes the previews and keeps at most 64 MB of them in memory, never in its storage, so they show until you reload the page, and only in the browser that sent them. A new setting for each browser, "Images in chat", chooses "Small previews" (the default) or "One line".
@@ -38,6 +43,7 @@ All notable changes to Remi are documented here.
   The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
   The log names the kind of failure and the time it took.
 - **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
+- **Image check speed (for `#1993`):** Removed `BUN_JSC_useJIT: '0'` from the disposable image-decoder worker environment in `packages/daemon/src/tunnel/image-process.ts`. The setting dated from a Bun 1.3.11 macOS startup trap (`#1417`, `#1453`) that did not reproduce on Bun 1.4.2 or 1.5.0, and it forced a 4032 x 3024 JPEG to spend more than 8 s of CPU time against the 5 s decode limit. The worker environment stays private (`PATH`, `LANG`, `TMPDIR`), and limits and crash handling are unchanged.
 
 ## [0.9.8] - 2026-12-23
 

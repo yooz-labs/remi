@@ -17,6 +17,7 @@
  * - `interrupted`: two seconds later still nothing did. A person's Send is allowed again.
  */
 
+import { startsWithShellCommand } from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
@@ -35,9 +36,6 @@ const CONFIRM_MS = 2_000;
 const ESCAPE_MS = 2_000;
 /** Another process can hold the grant's lock for a moment, which is no revocation. */
 const ENTER_COMMIT_MS = 250;
-
-/** With this as its first visible character, a message can run as a shell command (E6). */
-const SHELL_COMMAND = /^[\s\p{Cf}]*!/u;
 
 /** The signal that chat and Stop read too, for the driver and for the terminal's own `input`. */
 export const isPromptUp = (decisions: DecisionChannel): boolean =>
@@ -71,6 +69,8 @@ export interface ManagedPtyOptions {
   readonly putBack?: () => Promise<boolean>;
   /** How this program's message names an image file. Left out for a program that takes none. */
   readonly imageReference?: (path: string) => string;
+  /** This adapter has established what Ctrl-C does at rest and can tell when it is at rest. */
+  readonly clearSignals?: { readonly atRest: () => boolean; readonly observed: () => object };
 }
 
 /** One submit that waits for the program to report its text. */
@@ -84,6 +84,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   readonly tier = 'managed_pty';
   readonly steers = false;
   readonly takesImages: boolean;
+  readonly clear: HarnessInputDriver['clear'];
 
   private state: Turn = 'idle';
   /** The program reported `working` or `blocked` since the last turn ended or was claimed. */
@@ -111,6 +112,16 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   constructor(private readonly options: ManagedPtyOptions) {
     const { pty } = options;
     this.takesImages = options.imageReference !== undefined;
+    const signals = options.clearSignals;
+    if (signals) {
+      this.clear = (context, admission) =>
+        pty.clearBox(
+          (effect) => admission.commit(effect),
+          signals.observed,
+          () => this.context() === context && options.started() && this.takesPaste(),
+          () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
+        );
+    }
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),
@@ -223,7 +234,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     const idleOnly = input.idleOnly === true;
     if (images !== undefined && imageReference === undefined) return refused('unsupported');
     if (images === undefined && input.text.trim() === '') return refused('malformed');
-    if (SHELL_COMMAND.test(input.text)) return refused('shell_text');
+    if (startsWithShellCommand(input.text)) return refused('shell_text');
     const references =
       imageReference === undefined ? [] : (images?.paths.map(imageReference) ?? []);
     const text = input.text + references.join('');
