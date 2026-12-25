@@ -1567,6 +1567,7 @@ extension MachineStore {
     public func retireImageAttachmentsForLifecycle() {
         cancelActiveImageAdmissions { _ in true }
         ownImages.discardAllStaged()
+        cancelOwnImageStripDecodes()
         releaseOwnImageViewerDisplay()
         for (key, runtime) in Array(imageAttachmentRuntimes) {
             runtime.cancelTasks()

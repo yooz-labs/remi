@@ -27,19 +27,32 @@ extension MachineStore {
         ownImages.requestPreview(presentationID: presentationID, session: session)
     }
 
+    /// Cancels in-flight strip preview decodes on concealment/background/lock while keeping their
+    /// budget charged until workers exit.
+    public func cancelOwnImageStripDecodes(session: MachineSessionKey? = nil) {
+        ownImages.cancelPendingStripDecodes(session: session)
+    }
+
     /// Decodes a bounded viewer surface (<= 2,048 px) off the main actor, charging the 64 MiB cap
-    /// before allocating. Returns nil if the row or viewer was closed, cleared, or evicted.
+    /// before allocating. Returns an explicit outcome for cancellation, budget refusal, or failure.
     public func loadOwnImageForViewer(
+        selectionID: UUID = UUID(),
         presentationID: String,
         token: UUID,
         session: MachineSessionKey
-    ) async -> CGImage? {
-        await ownImages.loadViewerImage(presentationID: presentationID, token: token, session: session)
+    ) async -> OwnSentImageViewerLoadResult {
+        await ownImages.loadViewerImage(
+            selectionID: selectionID,
+            presentationID: presentationID,
+            token: token,
+            session: session
+        )
     }
 
-    /// Releases any open own-image viewer surface and notifies session screens to close it.
-    public func releaseOwnImageViewerDisplay() {
-        ownImages.releaseViewerDisplay()
+    /// Releases viewer display state. Pass `forSelectionID` when a view disappears so a superseded
+    /// selection never clears a newly opened side-viewer image; omit for global background/lock close.
+    public func releaseOwnImageViewerDisplay(forSelectionID selectionID: UUID? = nil) {
+        ownImages.releaseViewerDisplay(forSelectionID: selectionID)
     }
 
     /// Current and peak in-memory byte accounting across encoded bytes, previews, viewer, and in-flight work.
@@ -118,6 +131,21 @@ extension MachineStore {
 
     func clearOwnImages(session: MachineSessionKey, keepingBinding: AttachedBinding? = nil) {
         ownImages.clear(session: session, keepingBinding: keepingBinding)
+    }
+
+    func handleOwnImageSessionRotated(
+        _ message: SessionRotatedMessage,
+        on endpoint: MachineEndpoint,
+        machineID: String
+    ) {
+        let key = MachineSessionKey(machineID: machineID, sessionID: message.sessionId)
+        guard routeBySession[key] == endpoint else { return }
+        let newID = message.newClaudeSessionId
+        ownImages.handleRotation(
+            session: key,
+            oldConversationID: message.oldClaudeSessionId,
+            newConversationID: newID.isEmpty ? nil : newID
+        )
     }
 
     func clearOwnImages(machineIDs: Set<String>, profileScopes: Set<OutgoingProfileScope> = []) {

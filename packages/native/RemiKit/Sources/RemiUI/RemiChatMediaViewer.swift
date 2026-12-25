@@ -81,6 +81,7 @@ private struct RemiChatMediaViewerImage: View {
     let move: (Int) -> Void
     let close: () -> Void
     @State private var image: CGImage?
+    @State private var ownFailureMessage: String?
     @State private var scale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @GestureState private var magnification: CGFloat?
@@ -123,7 +124,13 @@ private struct RemiChatMediaViewerImage: View {
                         RemiChatMediaSpinner(since: item.loadingSince)
                     }
                 } else if let presentationID = ownPresentationID {
-                    if let displayed = image ?? context.ownPreview(presentationID) {
+                    if let ownFailureMessage {
+                        Text(ownFailureMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(12)
+                    } else if let displayed = image ?? context.ownPreview(presentationID) {
                         Image(decorative: displayed, scale: 1)
                             .resizable().scaledToFit()
                             .frame(width: size.width, height: size.height)
@@ -188,19 +195,30 @@ private struct RemiChatMediaViewerImage: View {
                       current.historyImageError == nil else { return }
                 image = decoded
             case .own(let presentationID, let token):
-                let decoded = await context.store.loadOwnImageForViewer(
+                let result = await context.store.loadOwnImageForViewer(
+                    selectionID: selection.id,
                     presentationID: presentationID,
                     token: token,
                     session: context.key
                 )
-                guard !Task.isCancelled, let decoded else { return }
-                image = decoded
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .loaded(let decoded):
+                    image = decoded
+                    ownFailureMessage = nil
+                case .budgetRefused:
+                    ownFailureMessage = "Not enough memory to open this image right now."
+                case .failed:
+                    ownFailureMessage = "Could not open this image."
+                case .cancelled:
+                    break
+                }
             }
         }
         .onDisappear {
             if ownPresentationID != nil {
                 image = nil
-                context.store.releaseOwnImageViewerDisplay()
+                context.store.releaseOwnImageViewerDisplay(forSelectionID: selection.id)
             }
         }
     }

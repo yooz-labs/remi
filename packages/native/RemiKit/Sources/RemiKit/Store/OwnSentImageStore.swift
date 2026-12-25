@@ -8,10 +8,18 @@ public enum OwnSentImagePhase: Sendable, Equatable {
     case waiting
     /// The small strip preview (at most 640 px on the long side) is ready in memory.
     case ready
-    /// Decoding the preview failed; retained bytes were released and only the count remains.
+    /// Decoding failed; retained bytes were released and only the count remains.
     case failed
     /// Evicted under the 64 MiB app-wide cap; retained bytes were released and only the count remains.
     case evicted
+}
+
+/// Explicit outcome of loading a locally sent image for the viewer.
+public enum OwnSentImageViewerLoadResult: @unchecked Sendable {
+    case loaded(CGImage)
+    case cancelled
+    case budgetRefused
+    case failed
 }
 
 /// Immutable display snapshot for one outgoing row's locally sent image.
@@ -61,14 +69,22 @@ public struct OwnSentImageMemoryStats: Sendable, Equatable {
     public var totalBytes: Int { encodedBytes + previewBytes + viewerBytes + inFlightBytes }
 }
 
-/// Off-main-actor ImageIO decoder and conservative surface estimator for local sent images.
+/// Off-main-actor ImageIO decoder and conservative surface/workspace estimator for local sent images.
 enum OwnSentImageDecoder {
     static let stripMaxPixelSize = 640
     static let viewerMaxPixelSize = 2_048
 
-    /// Conservative upper bound of an 8-bit RGBA/BGRA CGImage surface charged BEFORE allocating.
-    nonisolated static func estimatedSurfaceBytes(width: Int, height: Int, maxSide: Int) -> Int {
+    /// Conservative upper bound of transformed decoded output (including EXIF 90/270-degree row
+    /// layout and >8-bit channel depth) plus ImageIO decoder scratch workspace, charged BEFORE
+    /// spawning any decode.
+    nonisolated static func estimatedDecodeReservation(
+        data: Data,
+        width: Int,
+        height: Int,
+        maxSide: Int
+    ) -> Int {
         guard width > 0, height > 0, maxSide > 0 else { return 0 }
+        let bytesPerPixel = metadataBytesPerPixel(data: data)
         let longest = max(width, height)
         let targetWidth: Int
         let targetHeight: Int
@@ -80,9 +96,36 @@ enum OwnSentImageDecoder {
             targetWidth = max(1, Int((Double(width) * scale).rounded(.up)))
             targetHeight = max(1, Int((Double(height) * scale).rounded(.up)))
         }
-        let bytesPerRow = ((targetWidth * 4) + 63) & ~63
-        let (total, overflow) = bytesPerRow.multipliedReportingOverflow(by: targetHeight)
+        // Account for both unrotated and 90/270-degree EXIF-rotated row strides.
+        let unrotated = alignedSurfaceBytes(width: targetWidth, height: targetHeight, bytesPerPixel: bytesPerPixel)
+        let rotated = alignedSurfaceBytes(width: targetHeight, height: targetWidth, bytesPerPixel: bytesPerPixel)
+        let outputBound = max(unrotated, rotated)
+        // Reserve decoder scratch workspace alongside the output surface.
+        let scratchBound = max(outputBound, data.count)
+        let (total, overflow) = outputBound.addingReportingOverflow(scratchBound)
         return overflow ? Int.max : total
+    }
+
+    private nonisolated static func alignedSurfaceBytes(width: Int, height: Int, bytesPerPixel: Int) -> Int {
+        let (rowRaw, rowOverflow) = width.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !rowOverflow else { return Int.max }
+        let (padded, padOverflow) = rowRaw.addingReportingOverflow(63)
+        guard !padOverflow else { return Int.max }
+        let bytesPerRow = padded & ~63
+        let (total, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        return totalOverflow ? Int.max : total
+    }
+
+    private nonisolated static func metadataBytesPerPixel(data: Data) -> Int {
+        let opts: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldAllowFloat: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, opts as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, opts as CFDictionary) as? [CFString: Any],
+              let depth = (props[kCGImagePropertyDepth] as? NSNumber)?.intValue
+        else { return 4 }
+        return depth > 8 ? 8 : 4
     }
 
     nonisolated static func surfaceBytes(of image: CGImage) -> Int {
@@ -118,9 +161,11 @@ enum OwnSentImageDecoder {
 
 /// Memory-only store for a person's own staged and sent images, bounded app-wide to 64 MiB.
 ///
-/// Accounts for retained encoded bytes, decoded strip previews (<= 640 px), the open viewer
-/// surface (<= 2,048 px), and reserved work in flight. Evicts oldest entries first while keeping
-/// a count on the outgoing row. Never writes to disk, journals, preferences, or logs.
+/// Accounts for each retained encoded buffer once until the last draft, outgoing row, or
+/// detached decode worker releases it, plus decoded strip previews (<= 640 px), the open viewer
+/// surface (<= 2,048 px), and conservative decode workspace reservations. Evicts oldest entries
+/// first while keeping a count on the outgoing row. Never writes to disk, journals, preferences,
+/// or logs.
 @MainActor
 final class OwnSentImageStore {
     static let defaultMaxBytes = 64 * 1024 * 1024
@@ -128,6 +173,27 @@ final class OwnSentImageStore {
     struct RowKey: Hashable {
         let groupID: OutgoingGroupID
         let requestID: String
+    }
+
+    private enum BufferOwner: Hashable {
+        case staged(UUID)
+        case bound(RowKey)
+        case job(UUID)
+
+        var isEntry: Bool {
+            switch self {
+            case .staged, .bound: true
+            case .job: false
+            }
+        }
+    }
+
+    private struct RetainedBuffer {
+        let id: UUID
+        let byteCount: Int
+        var owners: Set<BufferOwner>
+
+        var hasEntryOwner: Bool { owners.contains(where: \.isEntry) }
     }
 
     private final class StagedEntry {
@@ -138,6 +204,7 @@ final class OwnSentImageStore {
         let mediaType: ImageMediaType
         let pixelWidth: Int
         let pixelHeight: Int
+        var bufferID: UUID?
         var data: Data?
         var evicted: Bool
 
@@ -151,6 +218,7 @@ final class OwnSentImageStore {
             mediaType: ImageMediaType,
             pixelWidth: Int,
             pixelHeight: Int,
+            bufferID: UUID?,
             data: Data?,
             evicted: Bool
         ) {
@@ -161,6 +229,7 @@ final class OwnSentImageStore {
             self.mediaType = mediaType
             self.pixelWidth = pixelWidth
             self.pixelHeight = pixelHeight
+            self.bufferID = bufferID
             self.data = data
             self.evicted = evicted
         }
@@ -177,10 +246,12 @@ final class OwnSentImageStore {
         let pixelHeight: Int
         let isImageOnly: Bool
         var token: UUID?
+        var bufferID: UUID?
         var data: Data?
         var preview: CGImage?
         var previewBytes = 0
         var phase: OwnSentImagePhase
+        var stripPublicationEpoch: UInt64 = 0
         var previewJobID: UUID?
         var previewTask: Task<Void, Never>?
 
@@ -196,6 +267,7 @@ final class OwnSentImageStore {
             pixelWidth: Int,
             pixelHeight: Int,
             isImageOnly: Bool,
+            bufferID: UUID?,
             data: Data?,
             evicted: Bool
         ) {
@@ -208,6 +280,7 @@ final class OwnSentImageStore {
             self.pixelWidth = pixelWidth
             self.pixelHeight = pixelHeight
             self.isImageOnly = isImageOnly
+            self.bufferID = bufferID
             self.data = data
             self.token = data != nil ? UUID() : nil
             self.phase = evicted || data == nil ? .evicted : .waiting
@@ -228,6 +301,7 @@ final class OwnSentImageStore {
     }
 
     private struct ActiveViewer {
+        let selectionID: UUID
         let rowKey: RowKey
         let token: UUID
         let image: CGImage
@@ -236,11 +310,8 @@ final class OwnSentImageStore {
 
     private struct InFlightJob {
         let id: UUID
-        let reservedSurfaceBytes: Int
-        /// When an owning entry drops `data` while its detached decode still holds a copy,
-        /// keep those bytes accounted until the detached task exits.
-        var orphanedDataBytes = 0
-        var totalBytes: Int { reservedSurfaceBytes + orphanedDataBytes }
+        let bufferID: UUID
+        let reservedWorkspaceBytes: Int
     }
 
     var maxBytes: Int
@@ -250,10 +321,12 @@ final class OwnSentImageStore {
     private var nextSequence: UInt64 = 0
     private var globalEpoch: UInt64 = 0
     private var viewerEpoch: UInt64 = 0
+    private var retainedBuffers: [UUID: RetainedBuffer] = [:]
     private var staged: [UUID: StagedEntry] = [:]
     private var bound: [RowKey: BoundEntry] = [:]
     private var rowKeyByPresentationID: [String: RowKey] = [:]
     private var activeViewer: ActiveViewer?
+    private var activeViewerSelectionID: UUID?
     private var viewerJobID: UUID?
     private var viewerJobRowKey: RowKey?
     private var viewerTask: Task<CGImage?, Never>?
@@ -283,9 +356,9 @@ final class OwnSentImageStore {
         )
     }
 
+    /// Encoded bytes owned by live staged drafts or bound outgoing rows (counted once per buffer).
     var encodedBytes: Int {
-        staged.values.reduce(0) { $0 + $1.encodedBytes }
-            + bound.values.reduce(0) { $0 + $1.encodedBytes }
+        retainedBuffers.values.reduce(0) { $0 + ($1.hasEntryOwner ? $1.byteCount : 0) }
     }
 
     var previewBytes: Int {
@@ -296,8 +369,11 @@ final class OwnSentImageStore {
         activeViewer?.bytes ?? 0
     }
 
+    /// Active decode workspace reservations plus encoded buffers still retained solely by detached workers.
     var inFlightBytes: Int {
-        inFlightJobs.values.reduce(0) { $0 + $1.totalBytes }
+        let workspaces = inFlightJobs.values.reduce(0) { $0 + $1.reservedWorkspaceBytes }
+        let workerOnlyBuffers = retainedBuffers.values.reduce(0) { $0 + ($1.hasEntryOwner ? 0 : $1.byteCount) }
+        return workspaces + workerOnlyBuffers
     }
 
     var totalBytes: Int {
@@ -315,6 +391,33 @@ final class OwnSentImageStore {
         return result
     }
 
+    // MARK: - Buffer Ownership Helpers
+
+    private func registerNewBuffer(byteCount: Int, owner: BufferOwner) -> UUID {
+        let id = UUID()
+        retainedBuffers[id] = RetainedBuffer(id: id, byteCount: byteCount, owners: [owner])
+        return id
+    }
+
+    private func retainBuffer(_ id: UUID, owner: BufferOwner) {
+        retainedBuffers[id]?.owners.insert(owner)
+    }
+
+    private func releaseBuffer(_ id: UUID?, owner: BufferOwner) {
+        guard let id, var buffer = retainedBuffers[id] else { return }
+        buffer.owners.remove(owner)
+        if buffer.owners.isEmpty {
+            retainedBuffers.removeValue(forKey: id)
+        } else {
+            retainedBuffers[id] = buffer
+        }
+    }
+
+    private func bufferHasOnlyEntryOwner(_ id: UUID?) -> Bool {
+        guard let id, let buffer = retainedBuffers[id] else { return false }
+        return buffer.owners.allSatisfy(\.isEntry) && buffer.owners.count == 1
+    }
+
     // MARK: - Staging & Binding
 
     /// Offers normalized PNG/JPEG bytes from an admitted upload runtime before any send claims it.
@@ -327,9 +430,12 @@ final class OwnSentImageStore {
         pixelWidth: Int,
         pixelHeight: Int
     ) {
-        staged.removeValue(forKey: uploadID)
+        if let prior = staged.removeValue(forKey: uploadID) {
+            releaseBuffer(prior.bufferID, owner: .staged(uploadID))
+        }
         let seq = takeSequence()
         let fits = makeRoom(for: data.count, protectingStaged: uploadID, protectingRow: nil)
+        let bufferID = fits ? registerNewBuffer(byteCount: data.count, owner: .staged(uploadID)) : nil
         let entry = StagedEntry(
             sequence: seq,
             uploadID: uploadID,
@@ -338,6 +444,7 @@ final class OwnSentImageStore {
             mediaType: mediaType,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
+            bufferID: bufferID,
             data: fits ? data : nil,
             evicted: !fits
         )
@@ -348,13 +455,17 @@ final class OwnSentImageStore {
 
     /// Discards an unbound staged upload (cancelled, expired, dismissed, or replaced before send).
     func discardStaged(uploadID: UUID) {
-        guard staged.removeValue(forKey: uploadID) != nil else { return }
+        guard let removed = staged.removeValue(forKey: uploadID) else { return }
+        releaseBuffer(removed.bufferID, owner: .staged(uploadID))
         onChange?()
     }
 
     /// Discards every unbound staged upload (for example when background/lock retires upload runtimes).
     func discardAllStaged() {
         guard !staged.isEmpty else { return }
+        for (uploadID, entry) in staged {
+            releaseBuffer(entry.bufferID, owner: .staged(uploadID))
+        }
         staged.removeAll()
         onChange?()
     }
@@ -372,10 +483,17 @@ final class OwnSentImageStore {
         isImageOnly: Bool
     ) -> Bool {
         guard let stagedEntry = staged.removeValue(forKey: uploadID) else { return false }
-        guard stagedEntry.key == key, stagedEntry.binding == binding else { return false }
+        guard stagedEntry.key == key, stagedEntry.binding == binding else {
+            releaseBuffer(stagedEntry.bufferID, owner: .staged(uploadID))
+            return false
+        }
         let rowKey = RowKey(groupID: groupID, requestID: requestID)
         if let existing = bound.removeValue(forKey: rowKey) {
             retireBoundEntry(existing)
+        }
+        if let bufferID = stagedEntry.bufferID {
+            retainBuffer(bufferID, owner: .bound(rowKey))
+            releaseBuffer(bufferID, owner: .staged(uploadID))
         }
         let entry = BoundEntry(
             sequence: stagedEntry.sequence,
@@ -387,6 +505,7 @@ final class OwnSentImageStore {
             pixelWidth: stagedEntry.pixelWidth,
             pixelHeight: stagedEntry.pixelHeight,
             isImageOnly: isImageOnly,
+            bufferID: stagedEntry.bufferID,
             data: stagedEntry.data,
             evicted: stagedEntry.evicted
         )
@@ -404,9 +523,10 @@ final class OwnSentImageStore {
         guard let entry = bound.removeValue(forKey: rowKey) else { return }
         rowKeyByPresentationID.removeValue(forKey: entry.presentationID)
         if activeViewer?.rowKey == rowKey || viewerJobRowKey == rowKey {
-            releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: 0)
+            releaseViewerDisplay(forSelectionID: nil)
         }
         if let task = entry.previewTask {
+            entry.stripPublicationEpoch &+= 1
             task.cancel()
             entry.previewTask = nil
             entry.previewJobID = nil
@@ -414,6 +534,14 @@ final class OwnSentImageStore {
         entry.preview = nil
         entry.previewBytes = 0
         entry.token = nil
+
+        if let prior = staged.removeValue(forKey: uploadID) {
+            releaseBuffer(prior.bufferID, owner: .staged(uploadID))
+        }
+        if let bufferID = entry.bufferID {
+            retainBuffer(bufferID, owner: .staged(uploadID))
+            releaseBuffer(bufferID, owner: .bound(rowKey))
+        }
 
         let returned = StagedEntry(
             sequence: entry.sequence,
@@ -423,6 +551,7 @@ final class OwnSentImageStore {
             mediaType: entry.mediaType,
             pixelWidth: entry.pixelWidth,
             pixelHeight: entry.pixelHeight,
+            bufferID: entry.bufferID,
             data: entry.data,
             evicted: entry.data == nil
         )
@@ -460,26 +589,30 @@ final class OwnSentImageStore {
               entry.preview == nil,
               entry.previewJobID == nil,
               let data = entry.data,
+              let bufferID = entry.bufferID,
               let token = entry.token
         else { return }
 
-        let estimate = OwnSentImageDecoder.estimatedSurfaceBytes(
+        let reservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: data,
             width: entry.pixelWidth,
             height: entry.pixelHeight,
             maxSide: OwnSentImageDecoder.stripMaxPixelSize
         )
-        guard makeRoom(for: estimate, protectingStaged: nil, protectingRow: rowKey) else {
+        guard makeRoom(for: reservation, protectingStaged: nil, protectingRow: rowKey) else {
             evictBoundEntry(entry)
             onChange?()
             return
         }
 
         let jobID = UUID()
-        inFlightJobs[jobID] = InFlightJob(id: jobID, reservedSurfaceBytes: estimate)
+        inFlightJobs[jobID] = InFlightJob(id: jobID, bufferID: bufferID, reservedWorkspaceBytes: reservation)
+        retainBuffer(bufferID, owner: .job(jobID))
         recordPeak()
         entry.previewJobID = jobID
 
         let epoch = globalEpoch
+        let stripEpoch = entry.stripPublicationEpoch
         #if DEBUG
         let decoder = previewDecoder
         stripDecodeStartCount += 1
@@ -497,41 +630,62 @@ final class OwnSentImageStore {
                 decoded = OwnSentImageDecoder.decode(data: data, maxPixelSize: OwnSentImageDecoder.stripMaxPixelSize)
             }
             await MainActor.run { [weak self] in
-                self?.finishPreviewJob(jobID: jobID, rowKey: rowKey, token: token, epoch: epoch, image: decoded)
+                self?.finishPreviewJob(
+                    jobID: jobID,
+                    bufferID: bufferID,
+                    rowKey: rowKey,
+                    token: token,
+                    epoch: epoch,
+                    stripEpoch: stripEpoch,
+                    image: decoded
+                )
             }
         }
         entry.previewTask = task
     }
 
+    /// Cancels pending strip preview decodes and invalidates their publication tokens on
+    /// concealment/background/lock while keeping their buffer and workspace budget charged until
+    /// the detached workers exit.
+    func cancelPendingStripDecodes(session: MachineSessionKey? = nil) {
+        var changed = false
+        for entry in bound.values where session == nil || entry.key == session {
+            guard entry.previewJobID != nil || entry.previewTask != nil else { continue }
+            entry.stripPublicationEpoch &+= 1
+            entry.previewTask?.cancel()
+            entry.previewTask = nil
+            entry.previewJobID = nil
+            changed = true
+        }
+        if changed { onChange?() }
+    }
+
     private func finishPreviewJob(
         jobID: UUID,
+        bufferID: UUID,
         rowKey: RowKey,
         token: UUID,
         epoch: UInt64,
+        stripEpoch: UInt64,
         image: CGImage?
     ) {
         inFlightJobs.removeValue(forKey: jobID)
+        releaseBuffer(bufferID, owner: .job(jobID))
         guard globalEpoch == epoch,
               let entry = bound[rowKey],
               entry.token == token,
               entry.previewJobID == jobID,
+              entry.stripPublicationEpoch == stripEpoch,
               entry.phase == .waiting
         else {
+            onChange?()
             return
         }
         entry.previewJobID = nil
         entry.previewTask = nil
 
         guard let image else {
-            // Decode failed: release unopenable bytes and keep count fallback only.
-            if activeViewer?.rowKey == rowKey || viewerJobRowKey == rowKey {
-                releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: entry.encodedBytes)
-            }
-            entry.data = nil
-            entry.token = nil
-            entry.preview = nil
-            entry.previewBytes = 0
-            entry.phase = .failed
+            failBoundEntry(entry)
             onChange?()
             return
         }
@@ -552,32 +706,51 @@ final class OwnSentImageStore {
 
     // MARK: - Viewer Decode (<= 2,048 px, Charged Before Allocation)
 
-    func loadViewerImage(presentationID: String, token: UUID, session: MachineSessionKey) async -> CGImage? {
+    func loadViewerImage(
+        selectionID: UUID,
+        presentationID: String,
+        token: UUID,
+        session: MachineSessionKey
+    ) async -> OwnSentImageViewerLoadResult {
         guard let rowKey = rowKeyByPresentationID[presentationID],
               let entry = bound[rowKey],
               entry.key == session,
               entry.token == token,
-              let data = entry.data
-        else { return nil }
+              let data = entry.data,
+              let bufferID = entry.bufferID
+        else { return .cancelled }
 
         if let active = activeViewer, active.rowKey == rowKey, active.token == token {
-            return active.image
+            activeViewer = ActiveViewer(
+                selectionID: selectionID,
+                rowKey: rowKey,
+                token: token,
+                image: active.image,
+                bytes: active.bytes
+            )
+            activeViewerSelectionID = selectionID
+            return .loaded(active.image)
         }
 
-        // Release any previous viewer surface before charging the new one.
-        releaseViewerDisplay(bumpEpoch: false, transferOrphanedDataBytes: 0)
+        // Supersede any prior viewer surface/task before charging the new selection.
+        supersedeViewerState(for: selectionID)
 
-        let estimate = OwnSentImageDecoder.estimatedSurfaceBytes(
+        let reservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: data,
             width: entry.pixelWidth,
             height: entry.pixelHeight,
             maxSide: OwnSentImageDecoder.viewerMaxPixelSize
         )
-        guard makeRoom(for: estimate, protectingStaged: nil, protectingRow: rowKey) else {
-            return entry.preview
+        guard makeRoom(for: reservation, protectingStaged: nil, protectingRow: rowKey) else {
+            if let existingPreview = entry.preview {
+                return .loaded(existingPreview)
+            }
+            return .budgetRefused
         }
 
         let jobID = UUID()
-        inFlightJobs[jobID] = InFlightJob(id: jobID, reservedSurfaceBytes: estimate)
+        inFlightJobs[jobID] = InFlightJob(id: jobID, bufferID: bufferID, reservedWorkspaceBytes: reservation)
+        retainBuffer(bufferID, owner: .job(jobID))
         recordPeak()
 
         let epoch = globalEpoch
@@ -607,6 +780,7 @@ final class OwnSentImageStore {
         }
 
         inFlightJobs.removeValue(forKey: jobID)
+        releaseBuffer(bufferID, owner: .job(jobID))
         if viewerJobID == jobID {
             viewerJobID = nil
             viewerJobRowKey = nil
@@ -616,46 +790,76 @@ final class OwnSentImageStore {
         guard !Task.isCancelled,
               globalEpoch == epoch,
               viewerEpoch == currentViewerEpoch,
+              activeViewerSelectionID == selectionID,
               let current = bound[rowKey],
               current.key == session,
-              current.token == token,
-              let decoded
+              current.token == token
         else {
-            return nil
+            onChange?()
+            return .cancelled
+        }
+
+        guard let decoded else {
+            failBoundEntry(current)
+            onChange?()
+            return .failed
         }
 
         let actualBytes = OwnSentImageDecoder.surfaceBytes(of: decoded)
         guard makeRoom(for: actualBytes, protectingStaged: nil, protectingRow: rowKey) else {
-            return current.preview
+            onChange?()
+            return current.preview.map(OwnSentImageViewerLoadResult.loaded) ?? .budgetRefused
         }
 
-        activeViewer = ActiveViewer(rowKey: rowKey, token: token, image: decoded, bytes: actualBytes)
+        activeViewer = ActiveViewer(
+            selectionID: selectionID,
+            rowKey: rowKey,
+            token: token,
+            image: decoded,
+            bytes: actualBytes
+        )
         recordPeak()
         onChange?()
-        return decoded
+        return .loaded(decoded)
     }
 
-    func releaseViewerDisplay() {
-        releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: 0)
-    }
-
-    private func releaseViewerDisplay(bumpEpoch: Bool, transferOrphanedDataBytes: Int) {
-        let hadViewer = activeViewer != nil || viewerTask != nil
-        if bumpEpoch { viewerEpoch &+= 1 }
-        if let jobID = viewerJobID, transferOrphanedDataBytes > 0 {
-            inFlightJobs[jobID]?.orphanedDataBytes += transferOrphanedDataBytes
+    /// Releases viewer display state. When `forSelectionID` is provided, only releases if that
+    /// exact selection still owns the viewer (so a superseded view's `onDisappear` never affects
+    /// a newly selected side-viewer image). Pass `nil` for global close on background/lock/clear.
+    func releaseViewerDisplay(forSelectionID selectionID: UUID? = nil) {
+        if let selectionID {
+            guard activeViewerSelectionID == selectionID || activeViewer?.selectionID == selectionID else {
+                return
+            }
+            activeViewerSelectionID = nil
+            viewerTask?.cancel()
+            viewerTask = nil
+            viewerJobID = nil
+            viewerJobRowKey = nil
+            let hadViewer = activeViewer != nil
+            activeViewer = nil
+            if hadViewer { onChange?() }
+            return
         }
+        let hadViewer = activeViewer != nil || viewerTask != nil || activeViewerSelectionID != nil
+        viewerEpoch &+= 1
+        activeViewerSelectionID = nil
         viewerTask?.cancel()
         viewerTask = nil
         viewerJobID = nil
         viewerJobRowKey = nil
         activeViewer = nil
-        if bumpEpoch {
-            onViewerReleased?()
-        }
-        if hadViewer || bumpEpoch {
-            onChange?()
-        }
+        onViewerReleased?()
+        if hadViewer { onChange?() }
+    }
+
+    private func supersedeViewerState(for selectionID: UUID) {
+        activeViewerSelectionID = selectionID
+        viewerTask?.cancel()
+        viewerTask = nil
+        viewerJobID = nil
+        viewerJobRowKey = nil
+        activeViewer = nil
     }
 
     // MARK: - Forget & Clear
@@ -681,6 +885,7 @@ final class OwnSentImageStore {
         for (id, entry) in Array(staged)
         where entry.key == session && (keepingBinding == nil || entry.binding != keepingBinding) {
             staged.removeValue(forKey: id)
+            releaseBuffer(entry.bufferID, owner: .staged(id))
             changed = true
         }
         for (rowKey, entry) in Array(bound)
@@ -692,10 +897,42 @@ final class OwnSentImageStore {
         if changed { onChange?() }
     }
 
+    /// Handles a validated conversation rotation on `session`, clearing only entries tied to the
+    /// rotated-away conversation and preserving entries already bound to `newConversationID` or to
+    /// an unrelated conversation when `oldConversationID` does not match.
+    func handleRotation(
+        session: MachineSessionKey,
+        oldConversationID: String?,
+        newConversationID: String?
+    ) {
+        func shouldClear(_ binding: AttachedBinding) -> Bool {
+            if let newConversationID, WireGuards.same(binding.harnessSessionId, newConversationID) {
+                return false
+            }
+            if let oldConversationID {
+                return WireGuards.same(binding.harnessSessionId, oldConversationID)
+            }
+            return true
+        }
+        var changed = false
+        for (id, entry) in Array(staged) where entry.key == session && shouldClear(entry.binding) {
+            staged.removeValue(forKey: id)
+            releaseBuffer(entry.bufferID, owner: .staged(id))
+            changed = true
+        }
+        for (rowKey, entry) in Array(bound) where entry.key == session && shouldClear(entry.binding) {
+            bound.removeValue(forKey: rowKey)
+            retireBoundEntry(entry)
+            changed = true
+        }
+        if changed { onChange?() }
+    }
+
     func clear(machineIDs: Set<String>, profileScopes: Set<OutgoingProfileScope> = []) {
         var changed = false
         for (id, entry) in Array(staged) where machineIDs.contains(entry.key.machineID) {
             staged.removeValue(forKey: id)
+            releaseBuffer(entry.bufferID, owner: .staged(id))
             changed = true
         }
         for (rowKey, entry) in Array(bound)
@@ -709,14 +946,17 @@ final class OwnSentImageStore {
 
     func clearAll() {
         globalEpoch &+= 1
-        let hadAny = hasActiveEntries || !inFlightJobs.isEmpty
+        let hadAny = hasActiveEntries || !inFlightJobs.isEmpty || !retainedBuffers.isEmpty
+        for (id, entry) in staged {
+            releaseBuffer(entry.bufferID, owner: .staged(id))
+        }
         staged.removeAll()
         for entry in bound.values {
             retireBoundEntry(entry)
         }
         bound.removeAll()
         rowKeyByPresentationID.removeAll()
-        releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: 0)
+        releaseViewerDisplay(forSelectionID: nil)
         if hadAny { onChange?() }
     }
 
@@ -733,7 +973,7 @@ final class OwnSentImageStore {
     }
 
     /// Evicts oldest entries until `totalBytes + needed <= maxBytes`, or returns false when
-    /// remaining bytes belong to the protected entry or in-flight work.
+    /// remaining bytes belong to the protected entry or in-flight workers.
     private func makeRoom(for needed: Int, protectingStaged: UUID?, protectingRow: RowKey?) -> Bool {
         guard needed <= maxBytes else { return false }
         while totalBytes + needed > maxBytes {
@@ -749,20 +989,22 @@ final class OwnSentImageStore {
                 }
             }
 
-            // Prefer evicting items that immediately free bytes (no active detached task pinning `data`).
             var immediate: [Candidate] = []
-            var pinned: [Candidate] = []
-            for entry in staged.values where entry.uploadID != protectingStaged && entry.encodedBytes > 0 {
+            for entry in staged.values
+            where entry.uploadID != protectingStaged && entry.encodedBytes > 0 && bufferHasOnlyEntryOwner(entry.bufferID) {
                 immediate.append(.staged(entry))
             }
-            for entry in bound.values where entry.rowKey != protectingRow && (entry.encodedBytes > 0 || entry.previewBytes > 0) {
-                let freesNow = entry.previewBytes > 0 || (entry.encodedBytes > 0 && entry.previewJobID == nil && viewerJobRowKey != entry.rowKey)
-                if freesNow { immediate.append(.bound(entry)) } else { pinned.append(.bound(entry)) }
+            for entry in bound.values where entry.rowKey != protectingRow {
+                let freesNow = entry.previewBytes > 0
+                    || (entry.encodedBytes > 0 && bufferHasOnlyEntryOwner(entry.bufferID))
+                if freesNow { immediate.append(.bound(entry)) }
             }
 
             if let oldest = immediate.min(by: { $0.sequence < $1.sequence }) {
                 switch oldest {
                 case .staged(let entry):
+                    releaseBuffer(entry.bufferID, owner: .staged(entry.uploadID))
+                    entry.bufferID = nil
                     entry.data = nil
                     entry.evicted = true
                 case .bound(let entry):
@@ -772,16 +1014,8 @@ final class OwnSentImageStore {
             }
 
             if let active = activeViewer, active.rowKey != protectingRow {
-                releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: 0)
+                releaseViewerDisplay(forSelectionID: nil)
                 continue
-            }
-
-            if let oldestPinned = pinned.min(by: { $0.sequence < $1.sequence }) {
-                if case .bound(let entry) = oldestPinned {
-                    evictBoundEntry(entry)
-                    // Only continue if bytes actually decreased (otherwise avoid infinite loop).
-                    continue
-                }
             }
 
             return false
@@ -789,20 +1023,33 @@ final class OwnSentImageStore {
         return true
     }
 
+    private func failBoundEntry(_ entry: BoundEntry) {
+        releaseBuffer(entry.bufferID, owner: .bound(entry.rowKey))
+        if activeViewer?.rowKey == entry.rowKey {
+            activeViewer = nil
+        }
+        entry.stripPublicationEpoch &+= 1
+        entry.previewTask?.cancel()
+        entry.previewTask = nil
+        entry.previewJobID = nil
+        entry.bufferID = nil
+        entry.data = nil
+        entry.preview = nil
+        entry.previewBytes = 0
+        entry.token = nil
+        entry.phase = .failed
+    }
+
     private func evictBoundEntry(_ entry: BoundEntry) {
-        let dataCount = entry.encodedBytes
-        let transferredToViewer = (viewerJobRowKey == entry.rowKey && viewerJobID != nil)
         if activeViewer?.rowKey == entry.rowKey || viewerJobRowKey == entry.rowKey {
-            releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: transferredToViewer ? dataCount : 0)
+            releaseViewerDisplay(forSelectionID: nil)
         }
-        if let jobID = entry.previewJobID {
-            entry.previewTask?.cancel()
-            entry.previewTask = nil
-            entry.previewJobID = nil
-            if !transferredToViewer {
-                inFlightJobs[jobID]?.orphanedDataBytes += dataCount
-            }
-        }
+        entry.stripPublicationEpoch &+= 1
+        entry.previewTask?.cancel()
+        entry.previewTask = nil
+        entry.previewJobID = nil
+        releaseBuffer(entry.bufferID, owner: .bound(entry.rowKey))
+        entry.bufferID = nil
         entry.data = nil
         entry.preview = nil
         entry.previewBytes = 0
@@ -812,19 +1059,15 @@ final class OwnSentImageStore {
 
     private func retireBoundEntry(_ entry: BoundEntry) {
         rowKeyByPresentationID.removeValue(forKey: entry.presentationID)
-        let dataCount = entry.encodedBytes
-        let transferredToViewer = (viewerJobRowKey == entry.rowKey && viewerJobID != nil)
         if activeViewer?.rowKey == entry.rowKey || viewerJobRowKey == entry.rowKey {
-            releaseViewerDisplay(bumpEpoch: true, transferOrphanedDataBytes: transferredToViewer ? dataCount : 0)
+            releaseViewerDisplay(forSelectionID: nil)
         }
-        if let jobID = entry.previewJobID {
-            entry.previewTask?.cancel()
-            entry.previewTask = nil
-            entry.previewJobID = nil
-            if !transferredToViewer {
-                inFlightJobs[jobID]?.orphanedDataBytes += dataCount
-            }
-        }
+        entry.stripPublicationEpoch &+= 1
+        entry.previewTask?.cancel()
+        entry.previewTask = nil
+        entry.previewJobID = nil
+        releaseBuffer(entry.bufferID, owner: .bound(entry.rowKey))
+        entry.bufferID = nil
         entry.data = nil
         entry.preview = nil
         entry.previewBytes = 0

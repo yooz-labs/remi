@@ -132,12 +132,18 @@ struct RemiChatMediaScreen: ViewModifier {
 
     private var ownViewerEpoch: UInt64 { store?.ownImageViewerEpoch ?? 0 }
 
-    private var currentOwnToken: UUID? {
+    private var ownViewerRowValid: Bool {
         guard let store, let session, let selection,
-              case .own(let presentationID, _) = selection.source
-        else { return nil }
+              case .own(let presentationID, let token) = selection.source
+        else { return false }
         let key = store.sessionKey(machineID: session.machineID, sessionID: session.sessionID)
-        return store.ownImage(presentationID: presentationID, session: key)?.openToken
+        guard let state = store.ownImage(presentationID: presentationID, session: key) else {
+            return false
+        }
+        if state.openToken == token { return true }
+        // Keep the viewer open on a terminal decode failure so the user sees the unavailable
+        // message instead of a silent close or permanent spinner; still close on eviction/removal.
+        return state.phase == .failed
     }
 
     private var active: Bool { scenePhase == .active && !resigned }
@@ -145,7 +151,7 @@ struct RemiChatMediaScreen: ViewModifier {
         guard active, let selection else { return false }
         switch selection.source {
         case .history(let selectionOwner, _, _): return selectionOwner == owner
-        case .own(_, let token): return currentOwnToken == token
+        case .own: return ownViewerRowValid
         }
     }
     private var sideWidth: CGFloat? { allowsSideViewer && width >= 900 ? width * 0.48 : nil }
@@ -180,20 +186,28 @@ struct RemiChatMediaScreen: ViewModifier {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
                 resigned = true
-                if selection?.isOwn == true { close(session, restoreFocus: false) }
+                concealOwnImages()
             }
             #elseif os(macOS)
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
-                if selection?.isOwn == true { close(session, restoreFocus: false) }
+                resigned = true
+                concealOwnImages()
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)) { _ in
+                resigned = false
             }
             .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in
-                if selection?.isOwn == true { close(session, restoreFocus: false) }
+                resigned = true
+                concealOwnImages()
+            }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsUnlocked"))) { _ in
+                resigned = false
             }
             #endif
             .onAppear { enter(session) }
             .onChange(of: active) { _, isActive in
-                if !isActive, selection?.isOwn == true {
-                    close(session, restoreFocus: false)
+                if !isActive {
+                    concealOwnImages()
                 }
             }
             .onChange(of: session) { old, new in
@@ -206,8 +220,8 @@ struct RemiChatMediaScreen: ViewModifier {
                     returnFocus = nil
                 }
             }
-            .onChange(of: currentOwnToken) { _, current in
-                if let selection, case .own(_, let token) = selection.source, current != token {
+            .onChange(of: ownViewerRowValid) { _, valid in
+                if !valid, selection?.isOwn == true {
                     close(session, restoreFocus: false)
                 }
             }
@@ -249,7 +263,9 @@ struct RemiChatMediaScreen: ViewModifier {
 
     private func open(_ items: [ChatMediaItemState], _ position: Int, _ trigger: String) {
         guard active, let owner, items.indices.contains(position) else { return }
-        if selection?.isOwn == true { store?.releaseOwnImageViewerDisplay() }
+        if let current = selection, current.isOwn {
+            store?.releaseOwnImageViewerDisplay(forSelectionID: current.id)
+        }
         returnFocus = nil
         show(RemiChatMediaSelection(source: .history(owner: owner, refs: items.map(\.ref), position: position),
                                     trigger: trigger))
@@ -297,6 +313,17 @@ struct RemiChatMediaScreen: ViewModifier {
         store.setChatMediaDialogOpen(machineID: session.machineID, sessionID: session.sessionID, ref: refs[position])
     }
 
+    private func concealOwnImages() {
+        if let key = session {
+            store?.cancelOwnImageStripDecodes(session: key)
+        }
+        if selection?.isOwn == true {
+            selection = nil
+            returnFocus = nil
+            store?.releaseOwnImageViewerDisplay(forSelectionID: nil)
+        }
+    }
+
     private func close(_ key: MachineSessionKey?, restoreFocus: Bool) {
         guard let selection else { return }
         self.selection = nil
@@ -307,7 +334,7 @@ struct RemiChatMediaScreen: ViewModifier {
                 store.setChatMediaDialogOpen(machineID: key.machineID, sessionID: key.sessionID, ref: nil)
             }
         case .own:
-            store?.releaseOwnImageViewerDisplay()
+            store?.releaseOwnImageViewerDisplay(forSelectionID: selection.id)
         }
         returnFocus = restoreFocus ? selection.trigger : nil
     }
