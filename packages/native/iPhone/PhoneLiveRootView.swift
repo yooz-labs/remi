@@ -494,9 +494,16 @@ struct PhoneLiveRootView: View {
             onRemoveImage: { session in
                 Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
             },
+            usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
-        .remiListsSessionUsage(of: store)
+        .remiShowsSessionUsage(of: store)
+    }
+
+    private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
+        RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
+            present(.usage(machineID: machineID, profileID: profileID))
+        }
     }
 
     /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
@@ -544,6 +551,7 @@ struct PhoneLiveRootView: View {
             onResumeSession: resumeSession,
             onNewSessionHere: { present(.newSession(machineID: $0, repository: $1)) },
             onSelectBoard: { shell.select(.board) },
+            usageAction: usageAction,
             onSelectInbox: { shell.select(.inbox) },
             onSelectSession: selectSession,
             onNewSession: { present(.newSession(machineID: shell.filteredMachineKey, repository: nil)) },

@@ -2,7 +2,7 @@ import RemiKit
 import SwiftUI
 
 let remiMacProfileUsageWidth: CGFloat = 560
-let remiNearLimitSymbol = "gauge.with.dots.needle.67percent"
+public let remiNearLimitSymbol = "gauge.with.dots.needle.67percent"
 
 extension EnvironmentValues {
     @Entry var remiProfileUsageVisible = true

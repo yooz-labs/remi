@@ -19,6 +19,8 @@ struct PhoneDrawerView: View {
     let onManageMachines: () -> Void
     let onResumeSession: (String, String) -> Void
     let onNewSessionHere: (String, String) -> Void
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    let usageAction: (RemiSessionSummary) -> (() -> Void)?
     let onSelectBoard: () -> Void
     let onSelectInbox: () -> Void
     let onSelectSession: (RemiSessionSummary) -> Void
@@ -54,6 +56,7 @@ struct PhoneDrawerView: View {
         onManageMachines: @escaping () -> Void = {},
         onResumeSession: @escaping (String, String) -> Void = { _, _ in },
         onNewSessionHere: @escaping (String, String) -> Void = { _, _ in },
+        usageAction: @escaping (RemiSessionSummary) -> (() -> Void)? = { _ in nil },
         onSelectBoard: @escaping () -> Void,
         onSelectInbox: @escaping () -> Void,
         onSelectSession: @escaping (RemiSessionSummary) -> Void,
@@ -73,6 +76,7 @@ struct PhoneDrawerView: View {
         self.onManageMachines = onManageMachines
         self.onResumeSession = onResumeSession
         self.onNewSessionHere = onNewSessionHere
+        self.usageAction = usageAction
         self.onSelectBoard = onSelectBoard
         self.onSelectInbox = onSelectInbox
         self.onSelectSession = onSelectSession
@@ -479,7 +483,8 @@ struct PhoneDrawerView: View {
                     otherSessions: projects.others(than: session),
                     onSelectOther: { other in if !blocksTaps { onSelectSession(other) } },
                     onResume: { onResumeSession(session.machineID, session.id) },
-                    onNewSessionHere: { onNewSessionHere(session.machineID, session.projectPath) }
+                    onNewSessionHere: { onNewSessionHere(session.machineID, session.projectPath) },
+                    onShowUsage: usageAction(session)
                 )
             }
         }
@@ -538,6 +543,7 @@ private struct PhoneDrawerSessionRow: View {
     let onSelectOther: (RemiSessionSummary) -> Void
     let onResume: () -> Void
     let onNewSessionHere: () -> Void
+    let onShowUsage: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .center, spacing: RemiTheme.Spacing.s) {
@@ -602,7 +608,7 @@ private struct PhoneDrawerSessionRow: View {
             session: session, otherSessions: otherSessions, isLastKnown: isLastKnown,
             machineLabel: machineLabel, canRunOnMachine: canRunOnMachine,
             onSelectOther: onSelectOther, onResume: onResume, onNewSessionHere: onNewSessionHere,
-            close: close)
+            onShowUsage: onShowUsage, close: close)
         withAnimation(.snappy) {
             projectMenu.wrappedValue = PhoneProjectMenu(
                 id: "\(session.machineID)|\(session.id)", anchor: frame.rect,

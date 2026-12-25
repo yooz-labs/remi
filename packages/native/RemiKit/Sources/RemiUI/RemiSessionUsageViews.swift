@@ -72,6 +72,21 @@ public struct RemiSessionProfileUsage {
     }
 }
 
+extension RemiSessionProfileUsage {
+    /// For a menu of the session: opens the same usage as its badge.
+    public func action(_ open: @escaping (_ machineID: String, _ profileID: String) -> Void) -> () -> Void {
+        { open(machineID, profileID) }
+    }
+}
+
+public struct RemiShowUsageButton: View {
+    private let action: () -> Void
+
+    public init(action: @escaping () -> Void) { self.action = action }
+
+    public var body: some View { Button("Show Usage", systemImage: remiNearLimitSymbol, action: action) }
+}
+
 /// The profile badge as a control: a sheet at compact width, a popover elsewhere.
 struct RemiProfileUsageBadge<Label: View>: View {
     let usage: RemiSessionProfileUsage

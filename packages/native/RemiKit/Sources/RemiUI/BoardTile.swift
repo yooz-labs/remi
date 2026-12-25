@@ -88,6 +88,8 @@ public struct RemiBoardTileExtras {
     public var onPutBackOutgoing: ((String) -> Void)?
     /// Takes the image off the draft, as on the session screen.
     public var onRemoveImage: (() -> Void)?
+    /// Opens the usage of the session's profile, from the menu; nil where the badge opens none.
+    public var onShowUsage: (() -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -101,8 +103,10 @@ public struct RemiBoardTileExtras {
         onPrepareComposer: (() -> Void)? = nil,
         onReconnectComposer: (() -> Void)? = nil,
         onPutBackOutgoing: ((String) -> Void)? = nil,
-        onRemoveImage: (() -> Void)? = nil
+        onRemoveImage: (() -> Void)? = nil,
+        onShowUsage: (() -> Void)? = nil
     ) {
+        self.onShowUsage = onShowUsage
         self.onSubagentControl = onSubagentControl
         self.onPrepareComposer = onPrepareComposer
         self.onReconnectComposer = onReconnectComposer
@@ -632,6 +636,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     @ViewBuilder private var menu: some View {
         Button("Open conversation", systemImage: "arrow.up.forward.app", action: onOpen)
+        if let onShowUsage = extras.onShowUsage { RemiShowUsageButton(action: onShowUsage) }
         Divider()
         if !extras.sizeChoices.isEmpty {
             Picker("Size", selection: Binding(get: { size }, set: onSetSize)) {

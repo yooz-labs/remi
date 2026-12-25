@@ -163,7 +163,8 @@ struct MacLiveRootView: View {
                                 onRetryConnection: store.retryConnection,
                                 onNewSession: { presentNewSession() },
                                 onNewSessionHere: { presentNewSession(repository: $0) },
-                                onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) }
+                                onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) },
+                                usageAction: usageAction
                             )
                             .remiListsSessionUsage(of: store)
                         }
@@ -746,6 +747,12 @@ struct MacLiveRootView: View {
 
     private var boardDetail: some View {
         MacCommandCenter(
+    private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
+        RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
+            openedUsage = .init(machineID: machineID, profileID: profileID)
+        }
+    }
+
             sessions: allSessions,
             machines: machineSummaries,
             settledMachines: settledMachineIDs,
@@ -765,6 +772,7 @@ struct MacLiveRootView: View {
             },
             onSubagentControl: requestSubagentControl
         )
+            usageAction: usageAction,
         .remiListsSessionUsage(of: store)
         .navigationTitle("Board")
         .toolbar {
@@ -1467,6 +1475,8 @@ private struct MacSessionsColumn: View {
     let onTerminate: (RemiSessionSummary) -> Void
 
     var body: some View {
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
         Group {
             if let machine, shouldShowSessions(machine) {
                 if sessions.isEmpty {
@@ -1479,7 +1489,8 @@ private struct MacSessionsColumn: View {
                         selection: $selection,
                         onResume: onResume,
                         onNewSessionHere: onNewSessionHere,
-                        onTerminate: onTerminate
+                        onTerminate: onTerminate,
+                        usageAction: usageAction
                     )
                 }
             } else if let machine {
@@ -1510,6 +1521,7 @@ private struct MacSessionList: View {
     let onTerminate: (RemiSessionSummary) -> Void
     @State private var searchText = ""
     @State private var scope = RemiSessionScope.all
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     @State private var profileFilter = RemiProfileFilterState()
     @State private var expandedWorkspaces: Set<String> = []
     @State private var workspacesSeenNeedingYou: Set<String> = []
@@ -1739,6 +1751,7 @@ private struct MacSessionList: View {
                 }
                 Button("Copy directory", systemImage: "folder") {
                     NSPasteboard.general.clearContents()
+                if let showUsage = usageAction(session) { RemiShowUsageButton(action: showUsage) }
                     NSPasteboard.general.setString(session.projectPath, forType: .string)
                 }
                 Button("Copy session ID", systemImage: "doc.on.doc") {
