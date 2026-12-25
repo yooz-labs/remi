@@ -43,7 +43,9 @@ export function createProfileStatusHandlers(deps: {
   readonly profiles: () => Profiles;
   readonly remiProfileEnv?: string | undefined;
   readonly scheduler?: ProfileCheckScheduler;
-  readonly onCheckChanged?: ((profileId: string) => void) | undefined;
+  readonly onCheckChanged?:
+    | ((profileId: string, harness: ProfileStatusHarness['harness']) => void)
+    | undefined;
   readonly liveRegistry?: SessionRegistryFile;
   readonly sessionStore?: SessionStore;
   readonly send: SendToConnection;

@@ -35,15 +35,23 @@ export function createSessionChoices(deps: {
   readonly monotonicNow?: () => number;
 }) {
   const monotonicNow = deps.monotonicNow ?? (() => performance.now());
-  const cache = new Map<string, { profileId: string; expires: number; observation: Observation }>();
-  const pending = new Map<string, Promise<Observation>>();
+  type ProfileHarness = { profileId: string; harness: HarnessId };
+  const cache = new Map<string, ProfileHarness & { expires: number; observation: Observation }>();
+  const pending = new Map<
+    string,
+    ProfileHarness & { abort: AbortController; response: Promise<Observation> }
+  >();
   const profileTail = new Map<string, Promise<Observation>>();
   const active = new Set<Promise<void>>();
-  const generations = new Map<string, number>();
 
-  function noteProfileCheck(profileId: string) {
-    generations.set(profileId, (generations.get(profileId) ?? 0) + 1);
-    for (const [key, entry] of cache) if (entry.profileId === profileId) cache.delete(key);
+  function noteProfileCheck(profileId: string, harness: HarnessId) {
+    for (const [key, entry] of cache)
+      if (entry.profileId === profileId && entry.harness === harness) cache.delete(key);
+    for (const [key, entry] of pending) {
+      if (entry.profileId !== profileId || entry.harness !== harness) continue;
+      pending.delete(key);
+      entry.abort.abort();
+    }
   }
 
   async function choices(
@@ -60,27 +68,26 @@ export function createSessionChoices(deps: {
     const directory = configured?.['dir'];
     const spec = deps.harnesses.get(harness);
     const list = spec?.listSessionChoices;
+    if (!list || (profile && typeof directory !== 'string')) return empty('not_offered');
     const sidecar = deps.sidecar?.() ?? { ok: true, entries: {} };
     const timestamp = monotonicNow();
     for (const [key, entry] of cache) if (timestamp >= entry.expires) cache.delete(key);
-    const generation = () => generations.get(profileId) ?? 0;
-    const original = generation();
-    const key = JSON.stringify([profileId, harness, profile?.revision, original]);
+    const key = JSON.stringify([profileId, harness, profile?.revision]);
     const existing = cache.get(key);
     if (existing) return existing.observation;
     const inFlight = pending.get(key);
-    if (inFlight) return inFlight;
+    if (inFlight) return inFlight.response;
 
     const stillSelectable = () => {
       const latest = deps.profiles();
       return (
-        generation() === original &&
         !('error' in latest) &&
         isProfileSelectable(profileId, latest) &&
         latest.entries[profileId]?.revision === profile?.revision
       );
     };
-    const signal = AbortSignal.timeout(deps.timeoutMs ?? 10_000);
+    const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(deps.timeoutMs ?? 10_000)]);
     const { promise, resolve } = Promise.withResolvers<Observation>();
     const expire = () => resolve(empty('unavailable'));
     signal.addEventListener('abort', expire, { once: true });
@@ -88,7 +95,6 @@ export function createSessionChoices(deps: {
     const read = async (): Promise<Observation> => {
       try {
         signal.throwIfAborted();
-        if (!list || (profile && typeof directory !== 'string')) return empty('not_offered');
         if (typeof directory === 'string' && !existsSync(directory)) return empty('signed_out');
         if (
           configured &&
@@ -102,7 +108,6 @@ export function createSessionChoices(deps: {
           signal.throwIfAborted();
         }
         if (!stillSelectable()) return empty('unavailable');
-        if (typeof directory === 'string' && !existsSync(directory)) return empty('signed_out');
         const slot = Promise.withResolvers<void>();
         active.add(slot.promise);
         try {
@@ -152,16 +157,16 @@ export function createSessionChoices(deps: {
     profileTail.set(profileId, work);
     const response = Promise.race([work, promise])
       .then((observation) => {
-        if (generation() !== original) return empty('unavailable');
+        if (abort.signal.aborted) return empty('unavailable');
         const ttl = observation.status === 'listed' ? LISTED_MS : UNLISTED_MS;
-        cache.set(key, { profileId, expires: monotonicNow() + ttl, observation });
+        cache.set(key, { profileId, harness, expires: monotonicNow() + ttl, observation });
         return observation;
       })
       .finally(() => {
-        pending.delete(key);
+        if (pending.get(key)?.abort === abort) pending.delete(key);
         signal.removeEventListener('abort', expire);
       });
-    pending.set(key, response);
+    pending.set(key, { profileId, harness, abort, response });
     return response;
   }
   return Object.assign(choices, { noteProfileCheck });

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HARNESS_IDS, type ProtocolMessage, createSessionChoicesRequest } from '@remi/shared';
@@ -17,14 +18,15 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 appendFileSync(process.env.CODEX_HOME + "/probes", process.pid + "\\n");
 const config = await Bun.file(process.env.CODEX_HOME + "/config.toml").text();
-if (config === "# hang") {
+if (config === "# hang" || config === "# exit") {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "ignore"] });
   appendFileSync(process.env.CODEX_HOME + "/probes", child.pid + "\\n");
+  if (config === "# exit") process.exit(1);
   setInterval(() => {}, 1000);
 } else {
   const model = (id, hidden = false) => ({
     id, hidden, displayName: "\\u001b[1m" + id + "\\u001b[0m",
-    isDefault: id === "alpha", defaultReasoningEffort: "one",
+    isDefault: id === "alpha", defaultReasoningEffort: id === "beta" ? "absent" : "one",
     supportedReasoningEfforts: [{ reasoningEffort: "one" }, { reasoningEffort: "two" }],
   });
   for await (const line of createInterface({ input: process.stdin })) {
@@ -123,6 +125,7 @@ describe('hub session choices', () => {
         ['alpha', 'alpha', ['one', 'two']],
         ['beta', 'beta', ['one', 'two']],
       ]);
+      expect(first.models[1]?.defaultEffort).toBeNull();
       expect(await read('work', 'codex')).toBe(first);
       expect(await f.hub()('work', 'codex')).not.toBe(first);
       expect(readFileSync(join(f.home, 'probes'), 'utf8').trim().split('\n')).toHaveLength(2);
@@ -143,38 +146,51 @@ describe('hub session choices', () => {
     }
   }, 8000);
 
-  test('a hanging program is killed and the profile can answer again', async () => {
-    const f = fixture('hang', 1000);
-    try {
-      const read = f.hub();
-      const first = await read('work', 'codex');
-      expect(first.status).toBe('unavailable');
-      const pids = readFileSync(join(f.home, 'probes'), 'utf8').trim().split('\n').map(Number);
-      expect(pids).toHaveLength(2);
-      const deadline = performance.now() + 3000;
-      for (const pid of pids) {
-        for (;;) {
-          try {
-            process.kill(pid, 0);
-          } catch {
-            break;
+  test.each(['hang', 'exit'] as const)(
+    'ends the listing group on %s',
+    async (behavior) => {
+      const f = fixture(behavior, behavior === 'hang' ? 1000 : 10_000);
+      try {
+        const read = f.hub();
+        const pending = read('work', 'codex');
+        expect(await Promise.race([pending, read('work', 'agy')])).toMatchObject({
+          status: 'not_offered',
+        });
+        const first = await Promise.race([
+          pending,
+          Bun.sleep(3500).then(() => {
+            throw new Error('Listing did not finish');
+          }),
+        ]);
+        expect(first.status).toBe('unavailable');
+        const pids = readFileSync(join(f.home, 'probes'), 'utf8').trim().split('\n').map(Number);
+        expect(pids).toHaveLength(2);
+        const deadline = performance.now() + 3000;
+        for (const pid of pids) {
+          for (;;) {
+            try {
+              process.kill(pid, 0);
+            } catch {
+              break;
+            }
+            if (performance.now() >= deadline)
+              throw new Error('Hanging process group member survived');
+            await Bun.sleep(10);
           }
-          if (performance.now() >= deadline)
-            throw new Error('Hanging process group member survived');
-          await Bun.sleep(10);
         }
+        writeFileSync(f.config, '# gateway');
+        f.advance(14_999);
+        expect(await read('work', 'codex')).toBe(first);
+        f.advance(1);
+        expect((await read('work', 'codex')).status).toBe('listed');
+      } finally {
+        f.close();
       }
-      writeFileSync(f.config, '# gateway');
-      f.advance(14_999);
-      expect(await read('work', 'codex')).toBe(first);
-      f.advance(1);
-      expect((await read('work', 'codex')).status).toBe('listed');
-    } finally {
-      f.close();
-    }
-  }, 12000);
+    },
+    12000,
+  );
 
-  test('unknown choices are refused before probing or spawning', async () => {
+  test('creation validates choices and rechecks authority through workspace preparation', async () => {
     const f = fixture();
     try {
       const replies: ProtocolMessage[] = [];
@@ -233,17 +249,59 @@ describe('hub session choices', () => {
 
       replies.length = 0;
       let allowed = true;
+      const authority = { wait: () => allowed, current: () => allowed };
       const denied = handlers.onCreateSessionRequest(
         'fixture-peer',
         undefined,
         request.id,
         { harness: 'codex', profile: 'work', model: 'alpha', effort: 'two' },
-        () => allowed,
+        authority,
       );
-      const deniedList = handlers.onSessionChoicesRequest?.('fixture-peer', request, () => allowed);
+      const deniedList = handlers.onSessionChoicesRequest?.('fixture-peer', request, authority);
       allowed = false;
       await Promise.all([denied, deniedList]);
       expect(probes).toBe(1);
+      expect(replies).toEqual([]);
+
+      const repository = join(f.home, 'repo');
+      mkdirSync(repository);
+      const git = (...args: string[]) => execFileSync('/usr/bin/git', args, { cwd: repository });
+      git('init', '-qb', 'main');
+      git(
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.com',
+        '-c',
+        'commit.gpgSign=false',
+        'commit',
+        '-qm',
+        'fixture',
+        '--allow-empty',
+      );
+      const marker = join(f.home, 'workspace-prepared');
+      writeFileSync(
+        join(repository, '.git/hooks/post-checkout'),
+        `#!/bin/sh\ntouch '${marker}'\n`,
+        {
+          mode: 0o700,
+        },
+      );
+      await handlers.onCreateSessionRequest(
+        'fixture-peer',
+        undefined,
+        request.id,
+        {
+          harness: 'codex',
+          profile: 'work',
+          model: 'alpha',
+          effort: 'two',
+          workspace: { repository, worktree: { branch: 'owned-workspace' } },
+        },
+        { wait: () => !existsSync(marker), current: () => true },
+      );
+      expect(existsSync(marker)).toBe(true);
+      expect(selections).toHaveLength(1);
       expect(replies).toEqual([]);
     } finally {
       f.close();
@@ -337,6 +395,69 @@ describe('hub session choices', () => {
       await check();
       expect((await read('work', 'codex')).status).toBe('signed_out');
     } finally {
+      f.close();
+    }
+  });
+
+  test('only a subsequent check change for the listing harness aborts an in-flight listing', async () => {
+    const f = fixture();
+    const entered = Promise.withResolvers<AbortSignal>();
+    const release = new AbortController();
+    let calls = 0;
+    try {
+      const profile = {
+        ...f.profiles().entries.work,
+        claude: { dir: f.home, expects: 'subscription' },
+      };
+      const read = createSessionChoices({
+        profiles: () => ({ entries: { work: profile }, notices: [] }),
+        live: f.live,
+        sessions: new SessionStore(join(f.home, 'sessions.json')),
+        harnesses: new HarnessRegistry({
+          codex: {
+            command: process.execPath,
+            validateRemoteArgs: () => ({ ok: true, args: [] }),
+            listSessionChoices: async ({ signal }) => {
+              if (++calls === 1) {
+                entered.resolve(signal);
+                await new Promise<void>((done) => {
+                  AbortSignal.any([signal, release.signal]).addEventListener(
+                    'abort',
+                    () => done(),
+                    {
+                      once: true,
+                    },
+                  );
+                });
+              }
+              return { status: 'listed', models: [] };
+            },
+          },
+        }),
+      });
+      const login = { codex: 'signed_in', claude: 'signed_in' } as Record<
+        'codex' | 'claude',
+        'signed_in' | 'signed_out'
+      >;
+      const scheduler = createCheckScheduler({
+        runCheckLogin: async ({ harness }) => ({ login: login[harness] }),
+        onChanged: read.noteProfileCheck,
+      });
+      const check = () => scheduler.check('work', profile, { intervalMs: 0, timeoutMs: 1000 });
+      const first = read('work', 'codex');
+      const signal = await entered.promise;
+      await check();
+      expect(signal.aborted).toBe(false);
+      login.claude = 'signed_out';
+      await check();
+      expect(signal.aborted).toBe(false);
+      login.codex = 'signed_out';
+      await check();
+      expect(signal.aborted).toBe(true);
+      expect((await first).status).toBe('unavailable');
+      expect((await read('work', 'codex')).status).toBe('listed');
+    } finally {
+      release.abort();
       f.close();
     }
   });

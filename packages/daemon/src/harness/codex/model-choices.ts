@@ -61,11 +61,11 @@ async function readChoices(request: Request, signal: AbortSignal) {
           ]
         : [];
       const declared = model['defaultReasoningEffort'];
-      const defaultEffort = isSessionChoiceEffort(declared) ? declared : null;
+      const defaultEffort =
+        isSessionChoiceEffort(declared) && efforts.includes(declared) ? declared : null;
       const boundedEfforts = efforts.slice(0, SESSION_CHOICE_EFFORTS_MAX);
       if (defaultEffort !== null && !boundedEfforts.includes(defaultEffort)) {
-        if (boundedEfforts.length === SESSION_CHOICE_EFFORTS_MAX) boundedEfforts.pop();
-        boundedEfforts.push(defaultEffort);
+        boundedEfforts[SESSION_CHOICE_EFFORTS_MAX - 1] = defaultEffort;
       }
       models.set(id, {
         id,
@@ -121,11 +121,6 @@ async function withStdio(
     stdio: ['pipe', 'pipe', 'ignore'],
   });
   const { promise: exited, resolve: finished } = Promise.withResolvers<void>();
-  child.once('exit', () => finished());
-  child.once('error', () => {
-    finished();
-    child.stdout.destroy();
-  });
   child.stdin.on('error', () => child.stdout.destroy());
   let groupEnded = false;
   const killGroup = () => {
@@ -134,13 +129,19 @@ async function withStdio(
     try {
       process.kill(-child.pid, 'SIGKILL');
     } catch {
-      // The process group may already have ended.
+      child.kill('SIGKILL');
     }
   };
   const abort = () => {
     killGroup();
     child.stdout.destroy();
   };
+  const finish = () => {
+    abort();
+    finished();
+  };
+  child.once('exit', finish);
+  child.once('error', finish);
   signal.addEventListener('abort', abort, { once: true });
   const input = boundedLines(child.stdout);
   let id = 0;
