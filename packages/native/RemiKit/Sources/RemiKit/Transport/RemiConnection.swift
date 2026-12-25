@@ -1,5 +1,48 @@
 import CryptoKit
 import Foundation
+import os
+
+/// Outcome of attempting to write one `chat_media_*` frame on the wire (ADR 0054).
+public enum ChatMediaSendOutcome: Sendable, Equatable {
+    case sent
+    case deferredForPriority
+    case cancelled
+    case failed
+}
+
+/// Lock-based write-boundary priority gate for chat media on one connection.
+/// Checked right before sealing/writing so an in-flight answer, "No", or message goes first.
+final class ChatMediaWriteGate: @unchecked Sendable {
+    private struct State {
+        var priorityCount = 0
+        var onDrained: (@Sendable () -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var isPriorityActive: Bool {
+        lock.withLock { $0.priorityCount > 0 }
+    }
+
+    func beginPriority() {
+        lock.withLock { $0.priorityCount += 1 }
+    }
+
+    func endPriority() {
+        let callback = lock.withLock { state -> (@Sendable () -> Void)? in
+            state.priorityCount = max(0, state.priorityCount - 1)
+            return state.priorityCount == 0 ? state.onDrained : nil
+        }
+        callback?()
+    }
+
+    func setOnDrained(_ callback: (@Sendable () -> Void)?) {
+        lock.withLock { $0.onDrained = callback }
+    }
+}
+
+private struct ChatMediaDeferredForPriority: Error {}
+private struct ChatMediaCancelledAtWrite: Error {}
 
 /// The socket actor updates admission before any callback can be delayed.
 final class DirectParentHelloFence: @unchecked Sendable {
@@ -108,8 +151,8 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
     /// A secure profile's socket (#1641): only `wss://` is dialed, with the session's normal OS
     /// certificate and hostname validation, and admission needs a signed Hello on that socket.
     public let secureTransport: Bool
-    /// Explicit chat media capability opt-in; nil reads `ChatMediaFeature.isEnabled`.
-    public let advertiseChatMedia: Bool?
+    /// Explicit chat media capability opt-in; defaults to `ChatMediaFeature.enabled` (`false`).
+    public let advertiseChatMedia: Bool
 
     public init(
         url: URL,
@@ -127,7 +170,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         directHelloTimeout: Duration = .seconds(5),
         directRetryPolicy: DirectRetryPolicy = .runtime,
         secureTransport: Bool = false,
-        advertiseChatMedia: Bool? = nil
+        advertiseChatMedia: Bool = ChatMediaFeature.enabled
     ) {
         self.url = url
         self.clientVersion = clientVersion
@@ -195,6 +238,7 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case resumeSessionResponse(ResumeSessionResponseMessage)
     case killSessionResponse(KillSessionResponseMessage)
     case sessionUpdate(SessionUpdateMessage)
+    case sessionRotated(SessionRotatedMessage)
     case remiStatus(RemiStatusMessage)
     case error(ErrorMessage, chatOrigin: UUID? = nil)
     case relayReady
@@ -293,6 +337,7 @@ public actor RemiConnection {
     /// update it inside this actor before callbacks can be queued or delayed.
     nonisolated let directParentHelloFence = DirectParentHelloFence()
     nonisolated let secureNegotiation = SecureNegotiationNote()
+    nonisolated let chatMediaGate = ChatMediaWriteGate()
 
     private var configuration: RemiConnectionConfiguration
     private nonisolated let expectedMachineID: String?
@@ -905,24 +950,40 @@ public actor RemiConnection {
 
     /// Requests a relay child session's own `hello_ack` so chat media learns its capability and binding.
     func attachRelayChatMedia(sessionID: String, socket: UUID) async -> Bool {
-        guard configuration.relayPin != nil, chatMediaHubSupported,
+        guard configuration.advertiseChatMedia, configuration.relayPin != nil, chatMediaHubSupported,
               boardSocketID == socket, let generation = structuredChatGeneration else { return false }
         return await attachRelayStructuredChat(sessionID: sessionID, generation: generation)
     }
 
-    /// Sends one strictly validated `chat_media_*` request on the admitted socket `socket` names.
-    /// Never asks an older hub or session; leaves relay send headroom for answers, messages, and pongs.
-    func sendChatMedia(_ message: ChatMediaMessage, socket: UUID) async -> Bool {
-        guard applicationAdmitted, boardSocketID == socket, chatMediaHubSupported,
-              message.isRequest, chatMediaSessions.contains(message.sessionId),
+    /// Sends one strictly validated `chat_media_*` request on `socket`.
+    /// Checks priority and `shouldSend` right at the seal/write boundary so answers, "No",
+    /// and messages go first and cancelled transfers write zero bytes.
+    func sendChatMedia(
+        _ message: ChatMediaMessage,
+        socket: UUID,
+        shouldSend: @escaping @Sendable () -> Bool
+    ) async -> ChatMediaSendOutcome {
+        guard configuration.advertiseChatMedia, applicationAdmitted, boardSocketID == socket,
+              chatMediaHubSupported, message.isRequest, chatMediaSessions.contains(message.sessionId),
               let frame = try? message.encodedFrame()
-        else { return false }
-        if configuration.relayPin != nil, pendingSends >= 48 { return false }
+        else { return .failed }
+        if chatMediaGate.isPriorityActive { return .deferredForPriority }
+        if !shouldSend() { return .cancelled }
+        if configuration.relayPin != nil, pendingSends >= 48 { return .failed }
+        let gate = chatMediaGate
+        let boundaryCheck: @Sendable () throws -> Void = {
+            if gate.isPriorityActive { throw ChatMediaDeferredForPriority() }
+            if !shouldSend() { throw ChatMediaCancelledAtWrite() }
+        }
         do {
-            try await deliver(Data(frame.utf8), validateBeforeSend: nil, chatMedia: true)
-            return true
+            try await deliver(Data(frame.utf8), validateBeforeSend: boundaryCheck, chatMedia: true)
+            return .sent
+        } catch is ChatMediaDeferredForPriority {
+            return .deferredForPriority
+        } catch is ChatMediaCancelledAtWrite {
+            return .cancelled
         } catch {
-            return false
+            return .failed
         }
     }
 
@@ -999,8 +1060,11 @@ public actor RemiConnection {
     private func retireAttachments(_ sessionID: String) {
         publishStructuredAttachment(sessionID, nil)
         publishComposerAttachment(sessionID, nil)
-        if chatMediaSessions.remove(sessionID) != nil, let socket = boardSocketID {
-            eventHandler(.chatMediaSession(sessionID: sessionID, ack: nil, binding: nil, attachState: nil, socket: socket))
+        if configuration.advertiseChatMedia {
+            chatMediaSessions.remove(sessionID)
+            if let socket = boardSocketID {
+                eventHandler(.chatMediaSession(sessionID: sessionID, ack: nil, binding: nil, attachState: nil, socket: socket))
+            }
         }
     }
 
@@ -1692,7 +1756,7 @@ public actor RemiConnection {
                 // Scan the text frame's UTF-8 view before copying into Data so oversized image
                 // and pane frames are rejected without a wholesale Data copy (#1313).
                 let inboundClass = try Self.mapPreflight {
-                    try ImageIngressPreflight.classifyInbound(text)
+                    try ImageIngressPreflight.classifyInbound(text, chatMediaEnabled: configuration.advertiseChatMedia)
                 }
                 let data = Data(text.utf8)
                 try await handle(data, on: task, preclassified: inboundClass)
@@ -1747,7 +1811,7 @@ public actor RemiConnection {
             inboundClass = preclassified
         } else {
             inboundClass = try Self.mapPreflight {
-                try ImageIngressPreflight.classifyInbound(data)
+                try ImageIngressPreflight.classifyInbound(data, chatMediaEnabled: configuration.advertiseChatMedia)
             }
         }
         if inboundClass == .structuredChat {
@@ -1796,7 +1860,9 @@ public actor RemiConnection {
         }
         let envelope = try decoder.decode(Envelope.self, from: data)
         if ImageIngressPreflight.isStructuredChatType(envelope.type) { throw RemiConnectionError.structuredChatViolation }
-        if ImageIngressPreflight.isChatMediaType(envelope.type) { throw RemiConnectionError.chatMediaViolation }
+        if configuration.advertiseChatMedia, ImageIngressPreflight.isChatMediaType(envelope.type) {
+            throw RemiConnectionError.chatMediaViolation
+        }
         if configuration.relayPin != nil && ["auth_challenge", "auth_result", "raw_pty_output", "terminal_resize"].contains(envelope.type) {
             throw RelayFailure.type
         }
@@ -2068,6 +2134,9 @@ public actor RemiConnection {
             let message = try decoder.decode(SessionUpdateMessage.self, from: data)
             if message.session.endedAt != nil { retireAttachments(message.session.id) }
             eventHandler(.sessionUpdate(message))
+        case "session_rotated":
+            let message = try decoder.decode(SessionRotatedMessage.self, from: data)
+            eventHandler(.sessionRotated(message))
         case "detach_session_ack":
             let message = try decoder.decode(DetachSessionAckMessage.self, from: data)
             if message.success { retireAttachments(message.sessionId) }
@@ -2206,7 +2275,7 @@ public actor RemiConnection {
     /// still needs a signed direct route), plus `native_image_ingress` where the app may carry images.
     static func helloCapabilities(
         advertiseNativeImages: Bool,
-        advertiseChatMedia: Bool = ChatMediaFeature.isEnabled
+        advertiseChatMedia: Bool = ChatMediaFeature.enabled
     ) -> [String] {
         var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
@@ -2215,7 +2284,7 @@ public actor RemiConnection {
     }
 
     private var advertisesChatMedia: Bool {
-        configuration.advertiseChatMedia ?? ChatMediaFeature.isEnabled
+        configuration.advertiseChatMedia
     }
 
     /// `native_image_ingress` (#1313) says that this is a native caller, whose images need the owner's
@@ -2247,7 +2316,7 @@ public actor RemiConnection {
     }
 
     private func admitChatMedia(_ message: HelloAckMessage, authority: Data?, newSocket: Bool) {
-        guard let boardSocketID else { return }
+        guard configuration.advertiseChatMedia, let boardSocketID else { return }
         let relay = configuration.relayPin != nil
         if newSocket {
             let hub = relay ? HubSupportAck(message) : nil
@@ -2263,7 +2332,7 @@ public actor RemiConnection {
     }
 
     private func publishChatMediaSession(_ sessionID: String, _ message: HelloAckMessage) {
-        guard let boardSocketID else { return }
+        guard configuration.advertiseChatMedia, let boardSocketID else { return }
         let ack = HubSupportAck(message)
         let supported = chatMediaHubSupported && HubSupport.check(ack, needs: [.chatMedia]).isSupported
         if supported {

@@ -690,6 +690,17 @@ public struct SessionUpdateMessage: Decodable, Sendable, Equatable {
     public let session: SessionWireState
 }
 
+/// Atomic conversation rotation pushed when a session switches to a new conversation (#438).
+public struct SessionRotatedMessage: Decodable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let sessionId: String
+    public let oldClaudeSessionId: String?
+    public let newClaudeSessionId: String
+    public let reason: String
+}
+
 /// Ephemeral daemon activity, also sent immediately after Hello (#754).
 /// Only activity is consumed; discovery still owns membership and harness identity.
 public struct RemiStatusMessage: Decodable, Sendable, Equatable {

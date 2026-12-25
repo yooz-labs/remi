@@ -1,19 +1,10 @@
 import Foundation
-import os
 
 /// Single feature gate for the `chat_media` client capability (ADR 0054).
-/// Stays off until card I2c2 adds the UI; tests toggle it via the debug seam.
+/// Stays off until card I2c2 adds the UI.
 public enum ChatMediaFeature {
     public static let capability = HubCapability.chatMedia.rawValue
     public static let enabled = false
-
-    #if DEBUG
-    private static let overrideLock = OSAllocatedUnfairLock<Bool?>(initialState: nil)
-    static var isEnabled: Bool { overrideLock.withLock { $0 } ?? enabled }
-    static func setTestEnabled(_ value: Bool?) { overrideLock.withLock { $0 = value } }
-    #else
-    static var isEnabled: Bool { enabled }
-    #endif
 }
 
 /// Limits of ADR 0054, mirroring `CHAT_MEDIA_LIMITS` in `packages/shared/src/chat-media.ts`.

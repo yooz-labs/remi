@@ -5,10 +5,11 @@ import Foundation
 /// session identifier or image byte.
 public typealias ChatMediaLogSink = @Sendable (String) -> Void
 
+/// Per-image fetch state: nothing (`idle`), in progress (`loading`), or a refusal.
+/// Showability is determined by preview availability in `NSCache`, on disk, or via fetch.
 public enum ChatMediaPhase: String, Sendable, Equatable {
     case idle
     case loading
-    case ready
     case gone
     case unsupported
     case tooLarge = "too_large"
