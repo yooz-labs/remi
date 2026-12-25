@@ -91,6 +91,7 @@ import {
 } from './cli/subcommand-dispatch.ts';
 import { createWrapperTerminal, startWrapperRuntime } from './cli/wrapper-runtime.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
+import { listAgyModelChoices } from './harness/agy/agy-model-choices.ts';
 import {
   agyLaunchRefusal,
   agyOlderRemiNotice,
@@ -102,6 +103,7 @@ import {
   validateClaudeLocalArgs,
   validateClaudeRemoteArgs,
 } from './harness/claude-args.ts';
+import { claudeModelChoices } from './harness/claude-model-choices.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
 import {
@@ -239,6 +241,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     launchRefusal: claudeLaunchRefusal,
     remote: {
       validateRemoteArgs: validateClaudeRemoteArgs,
+      listSessionChoices: claudeModelChoices(remiConfig.claudeModels, log),
       // A resume of a Claude session a live remi session already holds would make two active records
       // of it (a wrapper and a child both claiming the id), so it is refused here, before a child is
       // spawned, whether or not the request names the harness. The requester is told that the session
@@ -345,6 +348,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     resumeCommand: agyResumeCommand,
     remote: {
       validateRemoteArgs: validateAgyRemoteArgs,
+      listSessionChoices: listAgyModelChoices,
       headlessNotice: ({ sessionId, port }) =>
         [
           'Antigravity was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at a startup or trust prompt, or may already have exited.',
@@ -1067,6 +1071,8 @@ function createCodexHarness(): CodexHarness {
 function createAgyHarness(): AgyHarness {
   return new AgyHarness({
     hooksDir: path.join(REMI_DIR, 'hooks'),
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
     sessionRegistry,
     sessionStore,
     bindingStore,
@@ -1101,6 +1107,8 @@ function createAgyHarness(): AgyHarness {
 function createClaudeHarness(): ClaudeHarness {
   const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
     usageFor: prepareClaudeUsage,
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
     ...(profileMetadata && { profileMetadata }),
     ...(launchEnvironment && { profileEnv: launchEnvironment }),
     sessionRegistry,

@@ -1,4 +1,5 @@
 import {
+  type HarnessId,
   type SessionModelChoice,
   createSessionChoicesRequest,
   createSessionChoicesResponse,
@@ -21,8 +22,17 @@ export const catalog = [
   { id: 'custom', label: 'Custom model', efforts: ['high'], defaultEffort: null, isDefault: false },
 ] satisfies SessionModelChoice[];
 
-export function readyChoiceSheet() {
-  const state = createInitialProfileSheetState(true, 'codex');
+export const claudeCatalog = [
+  { id: 'sonnet', label: 'Claude Sonnet', efforts: ['low', 'high'], defaultEffort: 'low', isDefault: false },
+] satisfies SessionModelChoice[];
+
+export const agyCatalog = [
+  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', efforts: [], defaultEffort: null, isDefault: false },
+  { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', efforts: [], defaultEffort: null, isDefault: false },
+] satisfies SessionModelChoice[];
+
+export function readyChoiceSheet(harness: HarnessId = 'codex') {
+  const state = createInitialProfileSheetState(true, harness);
   const requestId = generateId();
   return profileSheetReducer({
     ...state,
@@ -32,8 +42,8 @@ export function readyChoiceSheet() {
     type: 'lookup-response',
     response: createSessionProfilesResponse(requestId, [
       { id: 'work', label: 'Work', harnesses: ['claude', 'codex'] },
-      { id: 'default', label: 'Default sign-in', harnesses: ['codex'] },
-    ], { id: 'work', source: 'folder' }),
+      { id: 'default', label: 'Default sign-in', harnesses: ['codex', 'agy'] },
+    ], { id: harness === 'agy' ? 'default' : 'work', source: 'folder' }),
   });
 }
 

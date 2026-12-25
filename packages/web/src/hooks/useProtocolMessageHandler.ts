@@ -31,6 +31,7 @@ import {
 import { acknowledgeSend, rejectSend } from '@/lib/message-ack-tracker';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
 import { dismissDeliveredNotification } from '@/lib/notifications';
+import { sessionControlsHubSupport } from '@/lib/session-choices';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
   deriveProfileDisplay,
@@ -351,6 +352,9 @@ export function useProtocolMessageHandler({
     dispatchProfileSheet,
     choicesRequestsRef,
   } = profile;
+  const sessionControlsCapabilitiesRef = useRef(new Map<ConnectionId, boolean>());
+  // Relay children share the hub's connection id. Direct children get their own socket.
+  const directControlsHubRef = useRef(new Map<ConnectionId, ConnectionId>());
   const { deviceTokenRef, pushPrefsRef, ackWaitersRef } = push;
   const { pendingSendsRef, lastAnsweredIdRef } = chat;
   const { subagentBoardRef, subagentTimersRef, settleSubagentControlRef, subagentBoardChanged } =
@@ -362,6 +366,12 @@ export function useProtocolMessageHandler({
   // external caller (the connection manager's onMessage) always passes a LIVE
   // message and relies on the default.
   const handleMessage = useCallback((connectionId: ConnectionId, message: ProtocolMessage, inReplay = false) => {
+    const reportsModelForConnection = () => {
+      const hub = directControlsHubRef.current.get(connectionId);
+      return sessionControlsCapabilitiesRef.current.get(connectionId) ??
+        (hub !== undefined && Boolean(directConnectionUrlRef.current?.(hub)) &&
+          sessionControlsCapabilitiesRef.current.get(hub) === true);
+    };
     // Cancel and forget both resync timers for `sid`, if any -- shared by
     // flushResyncSurvivors (a trigger just fired) and discardResyncStash (the
     // session is gone, no trigger will ever fire).
@@ -497,6 +507,13 @@ export function useProtocolMessageHandler({
 
     switch (message.type) {
       case 'hello_ack': {
+        const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
+        const hubSupportsControls = sessionControlsHubSupport(message);
+        if (hubSupportsControls !== undefined) {
+          sessionControlsCapabilitiesRef.current.set(connectionId, hubSupportsControls);
+        } else if (!relayConnection) {
+          sessionControlsCapabilitiesRef.current.delete(connectionId);
+        }
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (shouldTrackProfileStatusHello(connectionModeRef.current?.(connectionId), message)) {
           connectionProtocolVersionsRef.current.set(connectionId, message.protocolVersion);
@@ -522,7 +539,6 @@ export function useProtocolMessageHandler({
           usageRef.current?.hello(connectionId, message, connectionLabel);
           profileStatusRef.current?.hello(connectionId, message, connectionLabel);
         }
-        const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
         const sessionProfilesEnabled = hubSupport(message, ['session_profiles']).supported;
         profileCapabilitiesRef.current.set(connectionId, sessionProfilesEnabled);
         profileAckCarriesRef.current.set(connectionId, message.profile !== undefined);
@@ -577,6 +593,7 @@ export function useProtocolMessageHandler({
         if (bindingRotated(prevClaudeSessionId, ackClaudeSessionId)) {
           clearSessionForRebind(sessionId);
         }
+        const reportsModel = reportsModelForConnection();
         setSessions((prev) =>
           applyHelloAckSession(prev, {
             connectionId,
@@ -585,6 +602,7 @@ export function useProtocolMessageHandler({
             claudeSessionId: ackClaudeSessionId,
             transcriptPath: ackTranscriptPath,
             profileDisplay,
+            reportsModel,
             message,
           }),
         );
@@ -943,12 +961,14 @@ export function useProtocolMessageHandler({
         profileSharingRef.current.set(connectionId, profileSources);
         const sessionProfilesEnabled = profileCapabilitiesRef.current.get(connectionId) ?? false;
         const profileDisplay = deriveProfileDisplay(sessionProfilesEnabled, profileSources);
+        const reportsModel = reportsModelForConnection();
         // Map, filter, and sort DiscoverableSession[] to UISession[]
         const discovered = discoveredSessions(message.sessions, {
           connectionId,
           activeSessionId: activeSessionIdRef.current,
           helloAckSessionId,
           profileDisplay,
+          reportsModel,
         });
 
         // Phantom eviction (#577 Fix A): drop long-dead sessions this daemon no
@@ -1018,7 +1038,7 @@ export function useProtocolMessageHandler({
 
         // Multi-daemon merge (lib/session-list-state).
         setSessions((prev) =>
-          mergeSessionList(prev, { connectionId, discovered, evicted: evictedSet, helloAckSessionId }),
+          mergeSessionList(prev, { connectionId, discovered, evicted: evictedSet, helloAckSessionId, reportsModel }),
         );
 
         // Auto-connect to other daemon ports on the same machine.
@@ -1030,7 +1050,11 @@ export function useProtocolMessageHandler({
             if (directConnectionUrlRef.current?.(connectionId) !== parentUrl) return;
             for (const port of ports) {
               const url = childDaemonUrl(parentUrl, port);
-              if (url) connectDirectRef.current?.(url);
+              if (!url) continue;
+              const child = connectDirectRef.current?.(url);
+              if (child !== undefined && sessionControlsCapabilitiesRef.current.has(connectionId)) {
+                directControlsHubRef.current.set(child, connectionId);
+              }
             }
           }, 100);
         }

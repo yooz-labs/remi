@@ -34,6 +34,8 @@
  * registered by `cli.ts` in `HarnessRegistry`.
  */
 
+import type { SessionChoiceSelection } from '@remi/shared';
+import { applyModelSelection } from './model-args.ts';
 import type { RemoteArgsResult } from './registry.ts';
 
 const NON_INTERACTIVE_FLAGS = new Set([
@@ -194,6 +196,13 @@ export function validateClaudeLocalArgs(args: readonly string[]): ClaudeLocalArg
     if (afterSeparator) break;
   }
   return { ok: true, args: [...args] };
+}
+
+export function claudeArgsWithSelection(
+  args: readonly string[],
+  selection: SessionChoiceSelection | undefined,
+): string[] {
+  return applyModelSelection(args, selection, SINGLE_VALUE_LOCAL_FLAGS);
 }
 
 export class ClaudeLaunchRefusal extends Error {

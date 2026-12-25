@@ -7,7 +7,7 @@ import {
   escapeUnsafeText,
   hubSupport,
 } from '@remi/shared';
-import type { SessionChoicesResponseMessage } from '@remi/shared/protocol.ts';
+import type { HelloAckMessage, SessionChoicesResponseMessage } from '@remi/shared/protocol.ts';
 
 export type SessionChoices =
   | { readonly status: 'loading'; readonly requestId: string; readonly deadline: number }
@@ -22,6 +22,11 @@ export function supportsSessionChoices(connection: {
   readonly capabilities?: readonly string[];
 }): boolean {
   return hubSupport(connection, [SESSION_CONTROLS_CAPABILITY]).supported;
+}
+
+/** Only the machine channel advertises this capability. Child acks carry the report. */
+export function sessionControlsHubSupport(ack: HelloAckMessage): boolean | undefined {
+  return ack.sessionId === null ? supportsSessionChoices(ack) : undefined;
 }
 
 export function sessionChoicesKey(connectionId: string, harness: HarnessId, profileId: string) {

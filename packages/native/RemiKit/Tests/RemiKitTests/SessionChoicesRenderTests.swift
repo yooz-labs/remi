@@ -29,7 +29,8 @@ struct SessionChoicesRenderTests {
             ["id": "gpt-6.1-terra", "label": "gpt-6.1-terra", "efforts": ["low", "high"], "defaultEffort": "low", "isDefault": false],
             ["id": "gpt-6-luna", "label": "GPT-6 Luna", "efforts": ["low", "medium", "high"], "defaultEffort": "medium", "isDefault": false],
         ],
-        choicesFixture: String = "session_choices_response"
+        choicesFixture: String = "session_choices_response",
+        harness: String = "codex"
     ) throws -> Bench {
         let store = MachineStore(
             endpoints: [Self.studio],
@@ -51,13 +52,13 @@ struct SessionChoicesRenderTests {
             "profile": nil,
             "sessionId": nil,
             "capabilities": capabilities,
-            "harnesses": ["claude", "codex"],
+            "harnesses": ["claude", "codex", "agy"],
             "machine": [
                 "id": try MachineIdentityVerifier.machineID(forPublicKey: Self.key),
                 "name": "Studio",
                 "platform": "darwin",
                 "remiVersion": "0.9.9",
-                "harnesses": ["claude", "codex"],
+                "harnesses": ["claude", "codex", "agy"],
                 "capabilities": [],
             ],
         ])
@@ -78,7 +79,7 @@ struct SessionChoicesRenderTests {
             preferredRepository: "/Users/test/atlas-web",
             store: store
         )
-        draft.harness = "codex"
+        draft.harness = harness
         draft.createsWorktree = true
         draft.branch = "feature/empty-list"
 
@@ -87,10 +88,10 @@ struct SessionChoicesRenderTests {
                 "requestId": lookupID,
                 "profiles": [
                     ["id": "work", "label": "Work", "harnesses": ["claude", "codex"]],
-                    ["id": "default", "label": "Default sign-in", "harnesses": ["claude", "codex"]],
+                    ["id": "default", "label": "Default sign-in", "harnesses": ["claude", "codex", "agy"]],
                     ["id": "lab", "label": "Lab", "harnesses": ["claude", "codex"]],
                 ],
-                "default": ["id": "work", "source": "folder"],
+                "default": ["id": harness == "agy" ? "default" : "work", "source": "folder"],
             ])
             store.receive(
                 .sessionProfiles(try JSONDecoder().decode(SessionProfilesResponseMessage.self, from: lookupData)),
@@ -124,11 +125,12 @@ struct SessionChoicesRenderTests {
             }
         }
 
-        if let choiceID = sent.last(where: { $0["type"] as? String == "session_choices_request" })?["id"] as? String {
+        if let choice = sent.last(where: { $0["type"] as? String == "session_choices_request" }),
+           let choiceID = choice["id"] as? String {
             var edits: [String: Any?] = [
                 "requestId": choiceID,
-                "profileId": "work",
-                "harness": "codex",
+                "profileId": choice["profileId"],
+                "harness": harness,
             ]
             if let models, choicesFixture == "session_choices_response" {
                 edits["models"] = models
@@ -427,14 +429,46 @@ struct SessionChoicesRenderTests {
         #expect(legacyCreate["effort"] == nil)
     }
 
+    @Test func claudeEffortAndAtomicAntigravityChoice() async throws {
+        let cases: [(String, String, String, String?, [String])] = [
+            ("claude", "sonnet", "Claude Sonnet", "high", ["low", "high"]),
+            ("agy", "gemini-4-neon-high", "Gemini Neon (High)", nil, []),
+        ]
+        for (harness, id, label, effort, efforts) in cases {
+            let bench = try makeBench(models: [
+                ["id": id, "label": label, "efforts": efforts, "defaultEffort": NSNull(), "isDefault": false],
+            ], harness: harness)
+            defer { bench.store.stop() }
+            #expect(bench.draft.choiceSelection == .defaultChoice)
+
+            for scheme in [ColorScheme.light, .dark] {
+                let theme = scheme == .dark ? "dark" : "light"
+                bench.draft.selectModelChoice(.defaultChoice)
+                let picker = RenderedView(
+                    RemiNewSessionModelPicker(draft: bench.draft, machineLabel: "Studio"),
+                    size: CGSize(width: 360, height: 400),
+                    scheme: scheme
+                )
+                defer { picker.close() }
+                try await picker.settle()
+                try saveShot(picker, name: "mac-\(harness)-default-\(theme)")
+                try await picker.press(label)
+                if effort != nil { try await picker.press("High") }
+                #expect(bench.draft.choiceSelection == .init(model: id, effort: effort))
+                #expect((picker.element("High") != nil) == (effort != nil))
+                try saveShot(picker, name: "mac-\(harness)-selected-\(theme)")
+            }
+        }
+    }
+
     @Test func sessionDetailsModelHeaderFormatsAndEscapes() async throws {
-        let reported = SessionControls(model: .init(id: "gpt-6-luna", label: "GPT-6 Luna"), effort: "high")
+        let reported = SessionControls(model: .init(id: "claude-sonnet-5-6"), effort: "high")
         let escaped = SessionControls(model: .init(id: "bad", label: "Model\u{202E}X\nline"), effort: "low")
-        #expect(RemiSessionModelHeader.displayText(for: reported) == "GPT-6 Luna · High")
-        #expect(RemiSessionModelHeader.displayText(for: nil) == "Model not reported")
+        #expect(RemiSessionModelHeader.displayText(for: reported) == "claude-sonnet-5-6 · High")
+        #expect(RemiSessionModelHeader.displayText(for: nil) == "Model unreported")
         #expect(RemiSessionModelHeader.displayText(for: escaped) == "Model\\u202EX\\u000Aline · Low")
-        #expect(RemiSessionModelHeader.accessibilityLabel(for: reported) == "Model GPT-6 Luna · High")
-        #expect(RemiSessionModelHeader.accessibilityLabel(for: nil) == "Model not reported")
+        #expect(RemiSessionModelHeader.accessibilityLabel(for: reported) == "Model claude-sonnet-5-6 · High")
+        #expect(RemiSessionModelHeader.accessibilityLabel(for: nil) == "Model unreported")
 
         for scheme in [ColorScheme.light, .dark] {
             let suffix = scheme == .dark ? "dark" : "light"
@@ -461,8 +495,8 @@ struct SessionChoicesRenderTests {
             defer { detail.close() }
             try await detail.settle()
             try saveShot(detail, name: "mac-session-details-\(suffix)")
-            #expect(detail.shows("Model GPT-6 Luna · High"))
-            #expect(detail.shows("Model not reported"))
+            #expect(detail.shows("Model claude-sonnet-5-6 · High"))
+            #expect(detail.shows("Model unreported"))
         }
     }
 }

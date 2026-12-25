@@ -5,6 +5,7 @@ import {
   createError,
   createHelloAck,
   createSessionChoicesResponse,
+  createSessionListResponse,
   createSessionProfilesResponse,
   deserialize,
   generateId,
@@ -13,6 +14,7 @@ import {
 } from '@remi/shared';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ChatHeader } from '../../src/components/chat/ChatHeader';
 import { NewSessionModal } from '../../src/components/session/NewSessionModal';
 import type { ProfileSheetAction } from '../../src/lib/profile-sheet-state';
 import { activeChoicesKey } from '../../src/lib/profile-sheet-state';
@@ -83,6 +85,57 @@ function hub(label: string) {
     close: () => server.stop(true),
   };
 }
+
+test('a direct child gets model-report support from its hub across acks and live lists', async () => {
+  const machine = hub('Studio');
+  const id = generateId();
+  const row = {
+    sessionId: id, projectPath: folder, lastActivity: now(), status: 'idle', source: 'daemon',
+    canAttach: true, canResume: false, messageCount: 0,
+  } as const;
+  let socket: Bun.ServerWebSocket<undefined> | undefined;
+  const child = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(request, server) {
+      return server.upgrade(request) ? undefined : new Response('Fixture');
+    },
+    websocket: {
+      open(peer: Bun.ServerWebSocket<undefined>) { socket = peer; },
+      message(peer, raw) {
+        const message = deserialize(String(raw));
+        if (message?.type === 'hello') {
+          peer.send(serialize(createHelloAck('fixture', id, {
+            harness: 'claude', attachState: 'attached',
+          })));
+        }
+      },
+    },
+  });
+  const app = await startAppClient();
+  try {
+    const hubId = app.direct(machine.port);
+    await app.until(() => app.connections.some((conn) => conn.connectionId === hubId && conn.status === 'connected'), 'hub hello');
+    if (child.port === undefined) throw Error('Child fixture is missing its TCP port');
+    machine.send(createSessionListResponse([row], generateId(), [child.port]));
+    const current = () => app.now().session.sessions.find((session) =>
+      session.id === id && session.connectionId !== hubId);
+    const attached = await app.until(current, 'child hello', 3000);
+    expect(renderToStaticMarkup(createElement(ChatHeader, { session: attached }))).toContain('Model unreported');
+    socket?.send(serialize(createSessionListResponse([{
+      ...row, controls: { model: { id: 'actual-sonnet' }, effort: 'high' },
+    }], generateId())));
+    const reported = await app.until(() => current()?.controls && current(), 'child model report');
+    expect(renderToStaticMarkup(createElement(ChatHeader, { session: reported }))).toContain('actual-sonnet · High');
+    socket?.send(serialize(createSessionListResponse([row], generateId())));
+    const cleared = await app.until(() => current()?.controls === undefined && current(), 'cleared report');
+    expect(renderToStaticMarkup(createElement(ChatHeader, { session: cleared }))).toContain('Model unreported');
+  } finally {
+    await app.stop();
+    await child.stop(true);
+    await machine.close();
+  }
+});
 
 test('real form hooks own one catalog per admitted hub and keep errors out of chat', async () => {
   const first = hub('Studio');

@@ -2,6 +2,24 @@
 
 Profiles are configured in `config.toml` under `[profiles.<id>]`, with a label and at least one `claude` or `codex` table. Each harness table declares `expects` and may adopt an absolute or `~/` directory. Without a directory, remi uses `<remi home>/p/<id>/<harness>`. A profile may also specify a default harness, arguments, folder matches and noncredential environment values. The optional `[profiles]` `default` names a configured profile. Invalid profile configuration disables profiles without disabling other configuration.
 
+The Claude Code model picker reads the machine's optional `[[claude.models]]` array in Remi's `config.toml`.
+Each row has a unique `id` and a `label`. Optional `efforts` list the supported values in order, and optional `default_effort` must be one of those values.
+
+```toml
+[[claude.models]]
+id = "sonnet"
+label = "Claude Sonnet"
+efforts = ["low", "medium", "high"]
+default_effort = "medium"
+```
+
+The list allows up to 64 models and 16 distinct efforts per model.
+IDs and efforts must be single argument values with no whitespace or leading hyphens. Labels, IDs and efforts are limited to 128 characters and must pass the protocol text guards.
+Restart the hub after editing the list.
+An empty or missing list offers only Default. Invalid rows make the list unavailable and produce a local diagnostic.
+Default uses the selected profile's ordinary launch arguments.
+Antigravity's built-in sign-in uses the catalog from its own `agy models` command.
+
 A configured harness directory, including an implicit one, is refused if it equals, contains, or is inside either built-in directory (`~/.claude` or `~/.codex`). The error names the `profiles.<id>.<harness>.dir` config field and disables `[profiles]` only; choose a separate directory.
 
 Local session launches select `--remi-profile <id>`, then `REMI_PROFILE`, then the longest matching folder, then the machine default, then the built-in `default`. Resolution uses the session directory. A hub checks the profile before spawning a child and, when profiles are configured, pins the choice for a create or a record-less transcript resume; its inherited `REMI_PROFILE` supplies its default for new children. An omitted remote harness still selects Claude. The built-in profile leaves the existing environment and login path unchanged. The `session_profiles` capability lets a device list and choose profiles for a new session.

@@ -409,7 +409,7 @@ public enum SessionChoicesCopy {
     public static let defaultModelMarker = "Default model"
     public static let searchPlaceholder = "Search models"
     public static let noMatchingModels = "No matching models."
-    public static let notReported = "Model not reported"
+    public static let notReported = "Model unreported"
 
     public static func signedOut(machineLabel: String) -> String {
         "This profile is signed out. Sign in on \(choiceText(machineLabel))."

@@ -45,6 +45,7 @@ import { normalizeProjectPath } from '../cli/path-resolver.ts';
 import { startTranscriptFallback } from '../cli/transcript-fallback.ts';
 import {
   type TranscriptMediaSink,
+  type WatcherControls,
   startTranscriptWatcher,
 } from '../cli/transcript-watcher-setup.ts';
 import { classifySessionEvent } from '../hooks/session-lock-classifier.ts';
@@ -108,6 +109,10 @@ export interface BinderDecision {
 export type BinderMode = 'shadow' | 'drive';
 
 export interface TranscriptBinderDeps {
+  onControlsChanged?: (
+    id: UUID,
+    controls: import('@remi/shared').SessionControls | undefined,
+  ) => void;
   withholdTranscriptPath: boolean;
   sessionRegistry: SessionRegistry;
   bindingStore: SessionBindingStore;
@@ -147,6 +152,7 @@ export class TranscriptBinder {
   // --- Owned binding state (the OWN pre-adopt copy is the snapshot source) ---
   /** Our currently-bound Claude session id, or null before first adopt. */
   private currentBoundId: string | null = null;
+  private controlsGeneration = 0;
   /** Set when main explicitly ended (SessionEnd id-match) or the SessionStart
    *  pre-empt fired; makes the classifier treat the next id as 'restart'. */
   private mainSessionEnded = false;
@@ -630,6 +636,23 @@ export class TranscriptBinder {
   // Watcher lifecycle.
   // =========================================================================
 
+  private watcherControls(fallbackId?: string): { controls?: WatcherControls } {
+    const publish = this.deps.onControlsChanged;
+    if (!publish) return {};
+    const generation = this.controlsGeneration;
+    const owner = this.currentBoundId ?? fallbackId;
+    return {
+      controls: {
+        binding: () => {
+          if (this.closed || this.controlsGeneration !== generation) return null;
+          const current = this.currentBoundId ?? fallbackId;
+          return current !== undefined && current === owner ? current : null;
+        },
+        publish,
+      },
+    };
+  }
+
   /**
    * Idempotent watcher ensure (subsumes old `ensureWatcher` + the init start).
    * No-op if a watcher exists; else cancel the fallback timer, replace a
@@ -654,6 +677,7 @@ export class TranscriptBinder {
     startTranscriptWatcher(
       {
         transcriptWatchers: this.deps.transcriptWatchers,
+        ...this.watcherControls(),
         ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
         ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
       },
@@ -689,6 +713,7 @@ export class TranscriptBinder {
       startTranscriptWatcher(
         {
           transcriptWatchers: this.deps.transcriptWatchers,
+          ...this.watcherControls(),
           ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
           ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
         },
@@ -707,8 +732,9 @@ export class TranscriptBinder {
    */
   private teardownWatcher(label: string): void {
     const watcher = this.deps.transcriptWatchers.get(this.sessionId);
-    if (!watcher) return;
     this.deps.transcriptWatchers.delete(this.sessionId); // Remove FIRST.
+    this.deps.onControlsChanged?.(this.sessionId, undefined);
+    if (!watcher) return;
     try {
       watcher.stop();
     } catch (stopErr) {
@@ -747,6 +773,7 @@ export class TranscriptBinder {
     previousId: string | null,
     isRotation: boolean,
   ): boolean {
+    this.controlsGeneration++;
     this.teardownWatcher('restart');
     // Injected: clear presence-tracker pending + sessionRegistry questions.
     this.deps.onRotation();
@@ -970,6 +997,7 @@ export class TranscriptBinder {
         transcriptDiscovery: this.deps.transcriptDiscovery,
         transcriptWatchers: this.deps.transcriptWatchers,
         transcriptFallbackTimers: this.deps.transcriptFallbackTimers,
+        ...this.watcherControls(claudeId),
         ...(this.deps.onQueuedCommand && { onQueuedCommand: this.deps.onQueuedCommand }),
         ...(this.deps.onMedia && { onMedia: this.deps.onMedia }),
       },
@@ -989,6 +1017,7 @@ export class TranscriptBinder {
    */
   close(): void {
     this.closed = true;
+    this.controlsGeneration++;
     this.teardownWatcher('close');
     this.cancelFallbackTimer();
     this.cancelRotationPoll();

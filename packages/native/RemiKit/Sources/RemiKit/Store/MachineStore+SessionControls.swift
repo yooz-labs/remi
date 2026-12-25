@@ -54,7 +54,7 @@ extension MachineStore {
     }
 
     /// The latest reported model and effort for a session, from its `hello_ack` or daemon row.
-    /// Nil means "Model not reported".
+    /// Nil means "Model unreported".
     public func sessionControls(machineID: String, sessionID: String) -> SessionControls? {
         guard let machine = machine(withIdentifier: machineID) else { return nil }
         let key = MachineSessionKey(machineID: machine.id, sessionID: sessionID)

@@ -14,9 +14,10 @@
  */
 
 import * as fs from 'node:fs';
-import type { ChatMediaItem, ProtocolMessage, UUID } from '@remi/shared';
+import type { ChatMediaItem, ProtocolMessage, SessionControls, UUID } from '@remi/shared';
 
 import type { MessageAPI } from '../api/message-api.ts';
+import { claudeAnswerControls } from '../transcript/claude-session-controls.ts';
 import {
   TranscriptMedia,
   TranscriptMessageBridge,
@@ -39,7 +40,13 @@ export type TranscriptMediaSink = (
   items: readonly ChatMediaItem[],
 ) => void;
 
+export type WatcherControls = {
+  readonly binding: () => string | null;
+  readonly publish: (id: UUID, controls: SessionControls) => void;
+};
+
 export interface StartTranscriptWatcherDeps {
+  controls?: WatcherControls;
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
   onMedia?: TranscriptMediaSink;
   onQueuedCommand?: (sessionId: UUID, prompt: string, timestamp: unknown, uuid: string) => void;
@@ -81,6 +88,9 @@ export function startTranscriptWatcher(
     },
   });
 
+  const controls = deps.controls;
+  let pendingReport: SessionControls | undefined;
+  let reportBinding: string | null = null;
   const watcher = new TranscriptWatcher(
     {
       filePath: transcriptPath,
@@ -89,6 +99,26 @@ export function startTranscriptWatcher(
     },
     {
       onAssistantMessage: (entry: AssistantEntry, line) => {
+        const binding = controls?.binding();
+        if (controls && binding) {
+          const report = claudeAnswerControls(entry, binding);
+          if (report) {
+            // A replay can contain many answers. Publish the latest in this read.
+            if (!pendingReport)
+              queueMicrotask(() => {
+                const latest = pendingReport;
+                pendingReport = undefined;
+                if (
+                  latest &&
+                  deps.transcriptWatchers.get(sessionId) === watcher &&
+                  controls.binding() === reportBinding
+                )
+                  controls.publish(sessionId, latest);
+              });
+            pendingReport = report;
+            reportBinding = binding;
+          }
+        }
         noteMedia(media.add(entry, line));
         const content: unknown = entry.message?.content;
         const blocks = Array.isArray(content) ? content.length : 0;
