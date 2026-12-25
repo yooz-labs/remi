@@ -9,19 +9,30 @@ public extension View {
     /// method that composes in the message box. `isOn` is false while a question waits, for which Escape is
     /// no answer.
     func remiEscapeReturnsToChat(_ isOn: Bool, action: @escaping () -> Void) -> some View {
-        background(RemiEscapeKey(isOn: isOn, action: action).accessibilityHidden(true))
+        background(RemiEscapeKey(isOn: isOn, allowOtherTextField: false, action: action).accessibilityHidden(true))
+    }
+
+    /// Cancels an inline confirmation when Escape is pressed in this window, unless a sheet is
+    /// attached or an input method is composing marked text (#2008).
+    func remiEscapeCancels(_ isOn: Bool, action: @escaping () -> Void) -> some View {
+        background(RemiEscapeKey(isOn: isOn, allowOtherTextField: true, action: action).accessibilityHidden(true))
     }
 }
 
 private struct RemiEscapeKey: NSViewRepresentable {
     let isOn: Bool
+    let allowOtherTextField: Bool
     let action: () -> Void
 
     func makeNSView(context: Context) -> KeyView { KeyView() }
-    func updateNSView(_ view: KeyView, context: Context) { view.action = isOn ? action : nil }
+    func updateNSView(_ view: KeyView, context: Context) {
+        view.allowOtherTextField = allowOtherTextField
+        view.action = isOn ? action : nil
+    }
 
     final class KeyView: NSView {
         var action: (() -> Void)?
+        var allowOtherTextField = false
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -45,7 +56,8 @@ private struct RemiEscapeKey: NSViewRepresentable {
         private func takes(_ event: NSEvent) -> Bool {
             guard let action, event.keyCode == 53, let window, event.window === window, window.attachedSheet == nil,
                   event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
-                  !isFocusInAnotherField(in: window), (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
+                  (allowOtherTextField || !isFocusInAnotherField(in: window)),
+                  (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
             action()
             return true
         }

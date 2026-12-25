@@ -38,12 +38,13 @@ struct RemiComposerClearNotice: View {
     let clear: ComposerClearPresentation
     let actions: RemiComposerClearActions
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var keyboardFocus: ClearFocus?
     @AccessibilityFocusState private var accessibilityFocus: ClearFocus?
 
     var body: some View {
         if let sentence = clear.sentence {
-            RemiClearWrapLayout(spacing: RemiTheme.Spacing.xs) {
+            RemiClearWrapLayout(spacing: RemiTheme.Spacing.xs, forceWrap: dynamicTypeSize.isAccessibilitySize) {
                 HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
                     leadingMark
                     Text(sentence)
@@ -71,6 +72,9 @@ struct RemiComposerClearNotice: View {
                     .stroke(RemiTheme.Color.hairline, lineWidth: 1)
                     .allowsHitTesting(false)
             }
+            #if os(macOS)
+            .remiEscapeCancels(clear.phase == .confirm, action: actions.onKeep)
+            #endif
             .onChange(of: clear.phase, initial: true) { _, phase in
                 guard phase == .confirm else { return }
                 keyboardFocus = .keep
@@ -115,6 +119,7 @@ struct RemiComposerClearNotice: View {
     private func clearButton(_ title: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
         Button(role: role, action: action) {
             Text(title)
+                .foregroundStyle(role == .destructive ? RemiTheme.Color.failure : .primary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.bordered)
@@ -132,6 +137,7 @@ struct RemiComposerClearNotice: View {
 /// and accessibility stay stable across width and Dynamic Type changes.
 private struct RemiClearWrapLayout: Layout {
     let spacing: CGFloat
+    var forceWrap = false
 
     private struct Row {
         var items: [(view: LayoutSubview, size: CGSize)] = []
@@ -176,7 +182,7 @@ private struct RemiClearWrapLayout: Layout {
         }
         let singleRowWidth = ideals.reduce(CGFloat(0)) { $0 + $1.size.width }
             + CGFloat(max(0, ideals.count - 1)) * spacing
-        if singleRowWidth <= maxWidth {
+        if !forceWrap && singleRowWidth <= maxWidth {
             return [Row(items: ideals, width: singleRowWidth, height: ideals.map(\.size.height).max() ?? 0)]
         }
         var rows: [Row] = [Row(items: [ideals[0]], width: ideals[0].size.width, height: ideals[0].size.height)]
