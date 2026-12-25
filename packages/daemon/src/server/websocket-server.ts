@@ -646,7 +646,10 @@ export class WebSocketServer {
     for (const connection of this.connections.values()) {
       if (clientCapability && !connection.connectionClientCapabilities.includes(clientCapability))
         continue;
-      if (connection.isConnected) {
+      if (
+        connection.isConnected &&
+        (message.type !== 'session_list_response' || connection.routeStillAuthorized())
+      ) {
         connection.send(message);
       }
     }

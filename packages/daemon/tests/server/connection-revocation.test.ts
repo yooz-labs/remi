@@ -80,7 +80,7 @@ async function fixture(
       },
       onSessionChoicesRequest: async (cid, request, allowed) => {
         await onChoice?.(request);
-        if (allowed())
+        if (await allowed.wait())
           server.sendTo(
             cid,
             createSessionChoicesResponse(request, {
@@ -156,6 +156,7 @@ async function fixture(
   return {
     dir,
     store,
+    server,
     client,
     connect,
     queries,
@@ -171,6 +172,32 @@ async function fixture(
     },
   };
 }
+
+test('choice requests before hello receive a correlated NOT_CONNECTED error', async () => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await server.start();
+  const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+  try {
+    const request = createSessionChoicesRequest('default', 'codex');
+    const messages: (ProtocolMessage | null)[] = [];
+    ws.onmessage = (event) => messages.push(deserialize(String(event.data)));
+    await until(() => ws.readyState === WebSocket.OPEN, 'pre-hello socket');
+    ws.send(serialize(request));
+    await until(
+      () =>
+        messages.some(
+          (m) =>
+            m?.type === 'error' &&
+            m.code === 'NOT_CONNECTED' &&
+            m.details?.['requestId'] === request.id,
+        ),
+      'pre-hello refusal',
+    );
+  } finally {
+    ws.close();
+    await server.stop();
+  }
+});
 
 const envelope = () => ({ id: generateId(), timestamp: now(), sessionId: generateId() });
 const typedFrames = [
@@ -407,6 +434,23 @@ test('revocation during a Direct listing closes without a reply', async () => {
     ).toBe(false);
   } finally {
     release.resolve();
+    await owned.cleanup();
+  }
+});
+
+test('a pushed session list reaches only Direct connections with current permission', async () => {
+  const owned = await fixture();
+  try {
+    const revoked = await owned.connect(undefined, false, [SESSION_CONTROLS_CAPABILITY]);
+    const allowed = await owned.connect(owned.client, true, [SESSION_CONTROLS_CAPABILITY]);
+    expect(owned.store.removeAuthorizedKey(owned.client.fingerprint)).toBe(true);
+    const pushed = createSessionListResponse([], generateId());
+    owned.server.broadcast(pushed, SESSION_CONTROLS_CAPABILITY);
+    await until(() => allowed.messages.some((m) => m.id === pushed.id), 'pushed list received');
+    await until(() => revoked.ws.readyState === WebSocket.CLOSED, 'revoked connection closed');
+    await revoked.settled();
+    expect(revoked.messages.some((m) => m.id === pushed.id)).toBe(false);
+  } finally {
     await owned.cleanup();
   }
 });

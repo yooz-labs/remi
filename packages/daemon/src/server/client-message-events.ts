@@ -109,6 +109,11 @@ export function createSessionExtra(
  * args added later to carry structured AskUserQuestion answers and
  * message-id echoing without breaking existing positional callers.
  */
+export interface SessionChoiceAuthority {
+  wait(): boolean | Promise<boolean>;
+  current(): boolean;
+}
+
 export interface ClientMessageEventArgs {
   onTerminalView: [ingress: TerminalIngress];
   /** ADR 0054: a strictly decoded request, or what its refusal needs; authority stays on the host. */
@@ -162,7 +167,7 @@ export interface ClientMessageEventArgs {
   /** The repositories of the machine's recent sessions (#1236 phase C). */
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
-  onSessionChoicesRequest: [request: SessionChoicesRequestMessage, allowed: () => boolean];
+  onSessionChoicesRequest: [request: SessionChoicesRequestMessage, allowed: SessionChoiceAuthority];
   onProfileStatusRequest: [requestId: UUID];
   onProfileCheckRequest: [requestId: UUID, profileId: string];
   onProfileSettingsRequest: [requestId: UUID, profileId: string];
@@ -181,7 +186,7 @@ export interface ClientMessageEventArgs {
     directory: string | undefined,
     requestId: UUID,
     extra?: CreateSessionExtra,
-    allowed?: () => boolean,
+    allowed?: SessionChoiceAuthority,
   ];
 
   /** Terminal resize from attached CLI client. */

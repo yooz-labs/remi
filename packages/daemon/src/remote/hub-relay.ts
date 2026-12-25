@@ -1071,7 +1071,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       },
       {
         skipHelloAck: true,
-        sessionChoicesRelayCurrent: () => this.current(peer),
+        sessionChoicesRelayAuthority: {
+          wait: () => this.waitForAuthority(peer),
+          current: () => this.current(peer),
+        },
         profileUsageRelayCurrent: () => peer.scope === 'full' && this.canQueue(peer),
       },
       peer.cid,

@@ -38,7 +38,10 @@ import type { Profiles } from '../../profiles/profile-config.ts';
 import { type ReadSessionChoices, selectionIsListed } from '../../profiles/session-choices.ts';
 import type { ProfilePolicySnapshot, ProfileSidecar } from '../../profiles/session-owner.ts';
 import { deviceDefault, isProfileHidden, isProfileSelectable } from '../../profiles/visibility.ts';
-import type { CreateSessionExtra } from '../../server/client-message-events.ts';
+import type {
+  CreateSessionExtra,
+  SessionChoiceAuthority,
+} from '../../server/client-message-events.ts';
 import type { SessionRegistryFile } from '../../session/index.ts';
 import { findAvailableTcpPort as defaultFindAvailableTcpPort } from '../../session/port-utils.ts';
 import {
@@ -84,7 +87,7 @@ export type StartChildSession = (
   extra?: CreateSessionExtra,
   policy?: ProfilePolicySnapshot,
   delegated?: DelegatedSpawn,
-  allowed?: () => boolean,
+  allowed?: SessionChoiceAuthority,
 ) => Promise<StartSessionOutcome>;
 
 /** What a requester is told when the child could not be started: the cause is in the host's log (G8). */
@@ -303,7 +306,9 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
   // Only serialize the snapshot/probe/reserve step. Child preparation and startup can take much
   // longer, and must be allowed to proceed concurrently once each port is reserved.
   let portSelectionTail: Promise<void> = Promise.resolve();
-  const reserveChildPort = async (allowed?: () => boolean): Promise<number | null> => {
+  const reserveChildPort = async (
+    allowed?: SessionChoiceAuthority,
+  ): Promise<number | null | undefined> => {
     let releaseSelection!: () => void;
     const previousSelection = portSelectionTail;
     portSelectionTail = new Promise<void>((resolve) => {
@@ -311,7 +316,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
     });
     await previousSelection;
     try {
-      if (allowed && !allowed()) return null;
+      if (allowed && !(await allowed.wait())) return undefined;
       // Take this snapshot only after the previous caller reserved its candidate.
       const liveUsed = new Set([
         ...liveSessionsRegistry.listLive().map((entry) => entry.wsPort),
@@ -319,7 +324,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         basePort,
       ]);
       const freePort = await findAvailableTcpPort(basePort, portRange, liveUsed, bindHost);
-      if (allowed && !allowed()) return null;
+      if (allowed && !(await allowed.wait())) return undefined;
       if (freePort !== null) spawningPorts.add(freePort);
       return freePort;
     } finally {
@@ -496,6 +501,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       // Reserve before yielding to workspace preparation or child startup. The per-handler queue
       // keeps concurrent requests from selecting the same probed candidate (#1213).
       const freePort = await reserveChildPort(allowed);
+      if (freePort === undefined) return { ok: false, error: START_FAILED_TEXT };
       if (freePort === null) {
         const rangeEnd = basePort + portRange - 1;
         return {
@@ -507,7 +513,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       try {
         // The worktree is made only once a port is held, so a request that cannot start makes
         // none (#1236). The port stays reserved while git runs.
-        if (allowed && !allowed()) return { ok: false, error: START_FAILED_TEXT };
+        if (allowed && !(await allowed.wait())) return { ok: false, error: START_FAILED_TEXT };
         let workspace: SessionWorkspace | undefined;
         let workspaceNotice: string | undefined;
         if (workspaceRequest.workspace !== undefined) {
@@ -538,12 +544,12 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             : 'entries' in profiles && Object.keys(profiles.entries).length > 0
               ? chosen
               : undefined;
-        if (allowed && !allowed()) return { ok: false, error: START_FAILED_TEXT };
+        if (allowed && !(await allowed.wait())) return { ok: false, error: START_FAILED_TEXT };
         const launchOptions: [
           delegated?: DelegatedSpawn | undefined,
           selection?: SessionChoiceSelection,
           allowed?: (() => boolean) | undefined,
-        ] = selection ? [undefined, selection, allowed] : delegated ? [delegated] : [];
+        ] = selection ? [undefined, selection, allowed?.current] : delegated ? [delegated] : [];
         const result = await spawnDaemon(
           freePort,
           resolvedDirectory,
@@ -611,10 +617,11 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       onSessionChoicesRequest: async (
         connectionId: UUID,
         request: SessionChoicesRequestMessage,
-        allowed: () => boolean,
+        allowed: SessionChoiceAuthority,
       ): Promise<void> => {
         const observation = await readChoices(request.profileId, request.harness);
-        if (allowed()) send(connectionId, createSessionChoicesResponse(request, observation));
+        if (await allowed.wait())
+          send(connectionId, createSessionChoicesResponse(request, observation));
       },
       noteChoiceProfileCheck: readChoices.noteProfileCheck,
     }),
@@ -623,11 +630,11 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       directory: string | undefined,
       requestId: UUID,
       extra?: CreateSessionExtra,
-      allowed?: () => boolean,
+      allowed?: SessionChoiceAuthority,
     ): Promise<void> => {
       log(`Create session request from ${connectionId}, spawning new daemon`);
       const outcome = await startSession(directory, extra, undefined, undefined, allowed);
-      if (allowed && !allowed()) return;
+      if (allowed && !(await allowed.wait())) return;
       send(
         connectionId,
         outcome.ok

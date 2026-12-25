@@ -107,7 +107,11 @@ import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import { terminalIngress } from '../terminal/ingress.ts';
 import type { NativeTerminalTransport } from '../terminal/send-slot.ts';
 import { AnswerResults } from './answer-results.ts';
-import { type ClientMessageEvents, createSessionExtra } from './client-message-events.ts';
+import {
+  type ClientMessageEvents,
+  type SessionChoiceAuthority,
+  createSessionExtra,
+} from './client-message-events.ts';
 import { type ClientMessageHandlers, routeClientMessage } from './route-client-message.ts';
 
 /** Internal actual listener provenance, never a client assertion or wire field. */
@@ -172,7 +176,7 @@ export interface ConnectionConfig {
   readonly skipHelloAck?: boolean;
   /** Full peer grant, supplied only by the authenticated hub relay. */
   readonly profileUsageRelayCurrent?: () => boolean;
-  readonly sessionChoicesRelayCurrent?: () => boolean;
+  readonly sessionChoicesRelayAuthority?: SessionChoiceAuthority;
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
@@ -240,12 +244,12 @@ export class Connection {
     | 'authenticator'
     | 'profileUsageRelayCurrent'
     | 'nativeImageIngressEnabled'
-    | 'sessionChoicesRelayCurrent'
+    | 'sessionChoicesRelayAuthority'
   > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
     profileUsageRelayCurrent?: () => boolean;
-    sessionChoicesRelayCurrent?: () => boolean;
+    sessionChoicesRelayAuthority?: SessionChoiceAuthority;
     nativeImageIngressEnabled?: boolean | undefined;
   };
   private readonly events: Partial<ConnectionEvents>;
@@ -283,8 +287,8 @@ export class Connection {
         (config.authenticator ? DEFAULT_AUTH_CONNECTION_TIMEOUT : DEFAULT_CONNECTION_TIMEOUT),
       skipHelloAck: config.skipHelloAck ?? false,
       authenticator: config.authenticator,
-      ...(config.sessionChoicesRelayCurrent && {
-        sessionChoicesRelayCurrent: config.sessionChoicesRelayCurrent,
+      ...(config.sessionChoicesRelayAuthority && {
+        sessionChoicesRelayAuthority: config.sessionChoicesRelayAuthority,
       }),
       ...(config.profileUsageRelayCurrent && {
         profileUsageRelayCurrent: config.profileUsageRelayCurrent,
@@ -604,7 +608,7 @@ export class Connection {
           application.pending = this.runSessionChoice(
             m.id,
             this.events.onSessionChoicesRequest &&
-              (() => this.events.onSessionChoicesRequest?.(m, this.sessionChoiceAllowed)),
+              (() => this.events.onSessionChoicesRequest?.(m, this.sessionChoiceAuthority)),
           );
         },
         profile_status_request: (m) => {
@@ -1452,11 +1456,16 @@ export class Connection {
     this.events.onTranscriptLoadRequest?.(message.sessionId, message.id);
   }
 
-  private readonly sessionChoiceAllowed = () =>
-    this.isConnected &&
-    this.ws.readyState === WebSocket.OPEN &&
-    this.checkAuthorization(true) &&
-    (this.config.sessionChoicesRelayCurrent?.() ?? true);
+  private readonly sessionChoiceConnected = () =>
+    this.isConnected && this.ws.readyState === WebSocket.OPEN && this.checkAuthorization(true);
+
+  private readonly sessionChoiceAuthority: SessionChoiceAuthority = {
+    wait: () =>
+      this.sessionChoiceConnected() && (this.config.sessionChoicesRelayAuthority?.wait() ?? true),
+    current: () =>
+      this.sessionChoiceConnected() &&
+      (this.config.sessionChoicesRelayAuthority?.current() ?? true),
+  };
 
   private choiceWindowUntil = 0;
   private choicesInWindow = 0;
@@ -1465,7 +1474,10 @@ export class Connection {
     requestId: UUID,
     handle?: () => void | Promise<void>,
   ): Promise<void> {
-    if (!this.sessionChoiceAllowed()) return;
+    if (!this.isConnected) {
+      this.send(createError('NOT_CONNECTED', 'Connection not established', { requestId }));
+      return;
+    }
     if (!handle || !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)) {
       this.send(createError('UNSUPPORTED', 'Session choices are unavailable', { requestId }));
       return;
@@ -1485,7 +1497,7 @@ export class Connection {
       await handle();
     } catch (error) {
       this.events.onError?.(error instanceof Error ? error : new Error(String(error)));
-      if (this.sessionChoiceAllowed())
+      if (await this.sessionChoiceAuthority.wait())
         this.send(createError('INTERNAL_ERROR', 'Session choices are unavailable', { requestId }));
     }
   }
@@ -1501,7 +1513,7 @@ export class Connection {
               message.directory,
               message.id,
               extra,
-              this.sessionChoiceAllowed,
+              this.sessionChoiceAuthority,
             )),
       );
     }

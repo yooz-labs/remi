@@ -375,6 +375,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,
                               chatMode: sessionChatModeFor,
+                              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
                               terminalUnavailable: (sid) =>
