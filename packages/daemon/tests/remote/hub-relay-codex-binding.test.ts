@@ -972,6 +972,20 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       8000,
       'live configured controls in an aggregate list',
     );
+    const acksBeforeReopen = peer1.received.length;
+    await peer1.send(createHello('relay-attached', '2.0.0', { resumeSessionId: codexSessionId }));
+    await pollUntil(
+      () =>
+        peer1.received
+          .slice(acksBeforeReopen)
+          .some((m) => isAck(m) && m.sessionId === codexSessionId),
+      8000,
+      'hello_ack of the reopened child',
+    );
+    const reopenedAck = peer1.received
+      .slice(acksBeforeReopen)
+      .find((m): m is HelloAckMessage => isAck(m) && m.sessionId === codexSessionId);
+    expect(reopenedAck?.controls).toEqual({ model: { id: 'configured' }, effort: 'low' });
     const oldListAfterControls = createSessionListRequest(false);
     await peer2.send(oldListAfterControls);
     await pollUntil(

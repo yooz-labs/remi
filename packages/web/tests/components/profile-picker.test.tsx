@@ -330,7 +330,6 @@ describe('profile picker', () => {
         open
         directories={[directory]}
         harnesses={['claude', 'codex', 'agy']}
-        selectedHarness="agy"
         profilesEnabled
         profileState={{
           ...createInitialProfileSheetState(true, 'agy'),

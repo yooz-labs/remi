@@ -18,16 +18,17 @@ import {
 import { dedupeConnectionUrls } from '@/lib/connection-id';
 import { getIdentityRevision, loadIdentity, unlockStoredIdentity } from '@/lib/identity-client';
 import { nativeHubUrlToConnect } from '@/lib/native-host';
-import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
-  PROFILE_CONNECTION_CLOSED,
   PROFILE_LOOKUP_FAILURE,
-  runProfileCreateIfAllowed,
+  activeChoicesKey,
+  canStartCreate,
+  defaultSessionHarness,
 } from '@/lib/profile-sheet-state';
 import { legacyPushPreferences } from '@/lib/push-preferences';
 import { type PendingFollow } from '@/lib/resume-follow';
+import { launchChoice } from '@/lib/session-choices';
 import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
-import { type HarnessId } from '@remi/shared';
+import { hubSupport } from '@remi/shared';
 import {
   createDetachSession,
   createKillSessionRequest,
@@ -328,8 +329,8 @@ export function useSessionLifecycleActions({
     | 'setRecentDirectories'
     | 'historyTimeoutRef'
     | 'setHistoryLoading'
+    | 'profileSheetRef'
     | 'profileSheetState'
-    | 'connectionProtocolVersionsRef'
   >;
   protocol: Pick<ReturnType<typeof useProtocolRefs>, 'connectionsRef'>;
   chat: Pick<ReturnType<typeof useChatState>, 'setReplyContexts'>;
@@ -374,8 +375,8 @@ export function useSessionLifecycleActions({
     setRecentDirectories,
     historyTimeoutRef,
     setHistoryLoading,
+    profileSheetRef,
     profileSheetState,
-    connectionProtocolVersionsRef,
   } = profile;
   const { connectionsRef } = protocol;
   const { setReplyContexts } = chat;
@@ -645,11 +646,14 @@ export function useSessionLifecycleActions({
   // and shows a loading state so an empty list isn't confused with "still
   // loading"; a fallback timer ends the loading state if no response arrives.
   const handleOpenNewSession = useCallback(() => {
-    const conn = connections.find((c) => c.status === 'connected');
+    const conn = connections.find((c) => c.status === 'connected' && c.capabilities !== undefined);
     if (!conn) return;
     const advertised = connectionHarnesses[conn.connectionId] ?? [];
-    const defaultHarness = advertised.includes('claude') ? 'claude' : (advertised[0] ?? 'claude');
-    dispatchProfileSheet({ type: 'open', defaultHarness });
+    dispatchProfileSheet({
+      type: 'open',
+      connectionId: conn.connectionId,
+      defaultHarness: defaultSessionHarness(advertised),
+    });
     setRecentDirectories([]);
     if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
     const sent = requestSessionHistory(conn.connectionId);
@@ -664,133 +668,51 @@ export function useSessionLifecycleActions({
     }
   }, [connections, connectionHarnesses, requestSessionHistory]);
 
-  const handleRequestSessionProfiles = useCallback(
-    (directory: string) => {
-      const conn = connections.find((c) => c.status === 'connected');
-      if (!conn) {
-        dispatchProfileSheet({
-          type: 'lookup-failed',
-          directory,
-          message: PROFILE_CONNECTION_CLOSED,
-        });
+  useEffect(() => {
+    const { lookup, selectedDirectory: directory, connectionId } = profileSheetRef.current;
+    if (lookup.status !== 'idle' || directory === null) return;
+    const conn = connections.find((c) => c.connectionId === connectionId && c.status === 'connected');
+    if (!conn || !hubSupport(conn, ['session_profiles']).supported) return;
+    const requestId = requestSessionProfiles(conn.connectionId, directory.trim() || undefined);
+    dispatchProfileSheet(requestId
+      ? { type: 'lookup-started', directory, requestId, connectionId: conn.connectionId }
+      : { type: 'lookup-failed', directory, message: PROFILE_LOOKUP_FAILURE });
+  }, [connections, profileSheetState.lookup, profileSheetState.selectedDirectory, requestSessionProfiles]);
+
+  const handleStartSessionInDir = useCallback(
+    (directory: string, profileId?: string) => {
+      const state = profileSheetRef.current;
+      if (!state.open || state.create.status === 'pending') return;
+      if (profileId !== undefined && !canStartCreate(state, directory, profileId)) {
+        dispatchProfileSheet({ type: 'create-start-rejected' });
         return;
       }
-      const requestId = requestSessionProfiles(conn.connectionId, directory.trim() || undefined);
-      if (!requestId) {
-        dispatchProfileSheet({
-          type: 'lookup-failed',
-          directory,
-          message: PROFILE_LOOKUP_FAILURE,
-        });
-        return;
-      }
+      const conn = connections.find(
+        (c) => c.connectionId === state.connectionId && c.status === 'connected' && c.capabilities !== undefined,
+      );
+      if (!conn) return;
+      const key = activeChoicesKey(state);
+      const choice = launchChoice(key === undefined ? undefined : state.choices[key], state.selection);
+      const requestId = requestNewSession(conn.connectionId, directory.trim() || undefined, {
+        profile: profileId,
+        harness: state.selectedHarness,
+        ...choice,
+      });
+      if (!requestId) return;
       dispatchProfileSheet({
-        type: 'lookup-started',
-        directory,
+        type: 'create-started',
         requestId,
+        directory,
+        profileId,
         connectionId: conn.connectionId,
       });
-    },
-    [connections, requestSessionProfiles],
-  );
-
-  // Start a session in the chosen directory. RecentProjects passes '' for the
-  // home/cwd default; map that to undefined so the daemon uses its own default.
-  // Close the sheet only when the request was actually sent.
-  const handleStartSessionInDir = useCallback(
-    (directory: string, profileId?: string, harness?: HarnessId) => {
-      let conn: ConnectionState | null = null;
-      let requestId: UUID | null = null;
-      const chosenHarness = harness ?? profileSheetState.selectedHarness;
-      if (profileId !== undefined) {
-        const profileStart = runProfileCreateIfAllowed(
-          profileSheetState,
-          directory,
-          profileId,
-          () => {
-            const profileLookupConnectionId =
-              profileSheetState.lookup.status === 'ready'
-                ? profileSheetState.lookup.connectionId
-                : null;
-            conn = profileLookupConnectionId
-              ? (connections.find(
-                  (connection) =>
-                    connection.connectionId === profileLookupConnectionId &&
-                    connection.status === 'connected',
-                ) ?? null)
-              : null;
-            if (!conn) {
-              dispatchProfileSheet({
-                type: 'lookup-failed',
-                directory,
-                message: PROFILE_CONNECTION_CLOSED,
-              });
-              return null;
-            }
-            const targetConn = conn;
-            if (chosenHarness !== 'claude') {
-              return sendNewSessionRequest(
-                {
-                  protocolVersion: connectionProtocolVersionsRef.current.get(
-                    targetConn.connectionId,
-                  ),
-                  capabilities: targetConn.capabilities,
-                },
-                (message) => cmSendMessage(targetConn.connectionId, message),
-                directory.trim() || undefined,
-                { profile: profileId, harness: chosenHarness },
-              );
-            }
-            return requestNewSession(targetConn.connectionId, directory.trim() || undefined, {
-              profile: profileId,
-            });
-          },
-          chosenHarness,
-        );
-        if (!profileStart.allowed) {
-          dispatchProfileSheet({ type: 'create-start-rejected' });
-          return;
-        }
-        requestId = profileStart.result;
-      } else {
-        conn = connections.find((connection) => connection.status === 'connected') ?? null;
-        if (!conn) return;
-        const targetConn = conn;
-        requestId =
-          chosenHarness !== 'claude'
-            ? sendNewSessionRequest(
-                {
-                  protocolVersion: connectionProtocolVersionsRef.current.get(
-                    targetConn.connectionId,
-                  ),
-                  capabilities: targetConn.capabilities,
-                },
-                (message) => cmSendMessage(targetConn.connectionId, message),
-                directory.trim() || undefined,
-                { harness: chosenHarness },
-              )
-            : requestNewSession(targetConn.connectionId, directory.trim() || undefined);
-      }
-      if (!conn) return;
-      if (!requestId) return;
       pendingCreateRequestsRef.current = trackPendingCreateRequest(
         pendingCreateRequestsRef.current,
         requestId,
         conn.connectionId,
       );
-      if (profileId !== undefined) {
-        dispatchProfileSheet({
-          type: 'create-started',
-          directory,
-          profileId,
-          requestId,
-          connectionId: conn.connectionId,
-        });
-      } else {
-        dispatchProfileSheet({ type: 'close' });
-      }
     },
-    [cmSendMessage, connections, profileSheetState, requestNewSession],
+    [connections, requestNewSession],
   );
 
   // Surface a system message in a specific session's thread.
@@ -939,7 +861,6 @@ export function useSessionLifecycleActions({
     handleBulletExpand,
     handleResumeSession,
     handleOpenNewSession,
-    handleRequestSessionProfiles,
     handleStartSessionInDir,
     handleKillSession,
     handleEndSession,

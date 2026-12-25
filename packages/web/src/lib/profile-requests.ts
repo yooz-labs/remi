@@ -4,7 +4,8 @@ import {
   createSessionProfilesRequest,
 } from '@remi/shared/protocol.ts';
 import type { ProtocolMessage } from '@remi/shared/protocol.ts';
-import type { HarnessId, UUID } from '@remi/shared';
+import { supportsSessionChoices } from '@/lib/session-choices';
+import type { HarnessId, SessionChoiceSelection, UUID } from '@remi/shared';
 
 type CapabilitySnapshot = {
   readonly protocolVersion?: unknown;
@@ -24,23 +25,29 @@ export function sendSessionProfilesRequest(
   return send(request) ? request.id : null;
 }
 
+export interface NewSessionOptions extends SessionChoiceSelection {
+  readonly profile?: string | undefined;
+  readonly harness?: HarnessId | undefined;
+}
+
 /** Preserve legacy create frames unless the profile capability authorizes a profile choice or a non-Claude harness is selected. */
 export function sendNewSessionRequest(
   connection: CapabilitySnapshot,
   send: SendProtocolMessage,
   directory?: string,
-  options?: { readonly profile?: string | undefined; readonly harness?: HarnessId | undefined },
+  options?: NewSessionOptions,
 ): UUID | null {
   const supportsProfiles = hubSupport(connection, ['session_profiles']).supported;
   const harness = options?.harness;
   const hasExplicitHarness = harness !== undefined && harness !== 'claude';
-  const request = createCreateSessionRequest(
-    directory,
-    supportsProfiles && options?.profile !== undefined
-      ? { harness: harness ?? 'claude', profile: options.profile }
-      : hasExplicitHarness
-        ? { harness }
-        : {},
-  );
+  const profile = supportsProfiles ? options?.profile : undefined;
+  const choice = profile !== undefined && supportsSessionChoices(connection) && options?.model !== undefined
+    ? { model: options.model, effort: options.effort }
+    : {};
+  const request = createCreateSessionRequest(directory, {
+    harness: profile !== undefined ? (harness ?? 'claude') : hasExplicitHarness ? harness : undefined,
+    profile,
+    ...choice,
+  });
   return send(request) ? request.id : null;
 }

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { selectableProfileIds } from '@/lib/profile-sheet-state';
 import type { ProfileLookupState } from '@/lib/profile-sheet-state';
 import { type ProfileStatusMachine, claudeProfileSignInWarning } from '@/lib/profile-status';
@@ -13,6 +14,8 @@ interface ProfilePickerProps {
   readonly creating: boolean;
   readonly error: string | null;
   readonly profileStatusMachine?: ProfileStatusMachine | undefined;
+  readonly usage?: ReactNode;
+  readonly controls?: ReactNode;
   readonly onSelectProfile: (profileId: string) => void;
   readonly onStart: (profileId: string) => void;
 }
@@ -64,6 +67,8 @@ export function ProfilePicker({
   creating,
   error,
   profileStatusMachine,
+  usage,
+  controls,
   onSelectProfile,
   onStart,
 }: ProfilePickerProps) {
@@ -172,6 +177,9 @@ export function ProfilePicker({
               : 'Chosen by you'}
         </p>
       )}
+
+      {usage}
+      {controls}
 
       {signInWarning && (
         <p role="alert" className="pt-2 text-sm text-[var(--color-error)]">
