@@ -376,14 +376,33 @@ struct OwnImageSourceTests {
             #expect(store.ownImage(presentationID: row2.presentationID, session: key)?.phase == .ready)
 
             // Drive a real second pick replacing an earlier staged image before sending:
-            // the sent row must render only the replacement (green), never the discarded first pick (red).
+            // the replaced first upload and its staged-byte charge must disappear, and the sent row
+            // must render only the replacement (green), never the discarded first pick (red).
             try await runner.until("chip clears after image-only send") { fixture.box(harness)?.image == ComposerImage.none }
             try await fixture.run(harness, "idle")
-            await fixture.stage(redPNG, .png, on: harness)
+            let encodedBeforeReplace = store.ownImageMemoryStats.encodedBytes
+            let firstPickPNG = try OwnImageTestArtwork.noisyPNG(width: 720, height: 540, seed: 42)
+            let normFirstPick = try RemiImageNormalizer.normalize(data: firstPickPNG, sourceContentType: .png)
+            let greenPNG = try OwnImageTestArtwork.solidPNG(red: 0.14, green: 0.78, blue: 0.24, width: 520, height: 380)
+            let normGreen = try RemiImageNormalizer.normalize(data: greenPNG, sourceContentType: .png)
+            try #require(normFirstPick.data.count != normGreen.data.count)
+
+            await fixture.stage(firstPickPNG, .png, on: harness)
             try #require(fixture.box(harness)?.image == .ready)
-            let greenPNG = try OwnImageTestArtwork.solidPNG(red: 0.14, green: 0.78, blue: 0.24, width: 600, height: 450)
+            let firstUploadID = try #require(store.imageAttachmentRuntimes[key]?.id)
+            #expect(store.ownImages.hasStaged(uploadID: firstUploadID))
+            #expect(store.ownImageMemoryStats.encodedBytes == encodedBeforeReplace + normFirstPick.data.count)
+
             await fixture.stage(greenPNG, .png, on: harness)
             try #require(fixture.box(harness)?.image == .ready)
+            let secondUploadID = try #require(store.imageAttachmentRuntimes[key]?.id)
+            #expect(secondUploadID != firstUploadID)
+            #expect(!store.ownImages.hasStaged(uploadID: firstUploadID),
+                    "Replacing the draft image must discard the earlier staged upload")
+            #expect(store.ownImages.hasStaged(uploadID: secondUploadID))
+            #expect(store.ownImageMemoryStats.encodedBytes == encodedBeforeReplace + normGreen.data.count,
+                    "Replaced first upload's staged-byte charge must be gone after the second pick")
+
             #expect(await fixture.send("after replacing draft image", to: harness))
             let row3 = try #require(fixture.rows(harness).last)
             try await runner.until("replacement image preview ready") {
@@ -758,13 +777,14 @@ struct OwnImageViewAndMemoryTests {
         func trackSent(
             text: String,
             png: Data,
+            sourceContentType: UTType = .png,
             delivery: OutgoingMessage.Delivery = .composer(.accepted(.started, turnID: nil)),
             isImageOnly: Bool = false,
             requestID: String = UUID().uuidString.lowercased(),
             binding overrideBinding: AttachedBinding? = nil,
             unsent: UnsentMessage? = nil
         ) throws -> OutgoingMessage {
-            let normalized = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png)
+            let normalized = try RemiImageNormalizer.normalize(data: png, sourceContentType: sourceContentType)
             let uploadID = UUID()
             let usedBinding = overrideBinding ?? binding
             store.offerStagedOwnImage(uploadID: uploadID, key: key, binding: usedBinding, normalized: normalized)
@@ -943,7 +963,7 @@ struct OwnImageViewAndMemoryTests {
         let renderedButtons = view.elements
             .filter { $0.text == "Your image" && $0.role == NSAccessibility.Role.button.rawValue }
             .sorted { $0.frame.maxY > $1.frame.maxY }
-        #expect(renderedButtons.count == 2)
+        try #require(renderedButtons.count == 2)
         let topRGB = try OwnImageTestArtwork.sampledRGB(in: view, screenFrame: renderedButtons[0].frame)
         let bottomRGB = try OwnImageTestArtwork.sampledRGB(in: view, screenFrame: renderedButtons[1].frame)
         #expect(topRGB.b > 0.6 && topRGB.r < 0.35, "Top row (entry-1) must render blue hist-ref-1, got \(topRGB)")
@@ -1140,42 +1160,88 @@ struct OwnImageViewAndMemoryTests {
     }
 
     @Test func decodeReservationAccountsForExifRotationAndWorkspaceAndDeclinesWhenOverBudget() async throws {
-        // EXIF orientation 6 (90-degree CW rotation) on a 1600x400 image swaps width and height after transform.
+        // EXIF orientation 6 (90-degree CW rotation) on a 2400x600 JPEG swaps width and height after transform,
+        // and ImageIO may materialize source-resolution working buffers even for a 640 px strip thumbnail.
         let rotatedJPEG = try OwnImageTestArtwork.rotatedJPEG(
-            red: 0.3, green: 0.5, blue: 0.8, width: 1600, height: 400, exifOrientation: 6
+            red: 0.3, green: 0.5, blue: 0.8, width: 2400, height: 600, exifOrientation: 6
         )
-        let naiveUnrotated = 1600 * 400 * 4
-        let reservation = OwnSentImageDecoder.estimatedDecodeReservation(
+        let normRotated = try RemiImageNormalizer.normalize(data: rotatedJPEG, sourceContentType: .jpeg)
+        try #require(normRotated.mediaType == .jpeg)
+        try #require(normRotated.data == rotatedJPEG)
+
+        let naiveStripOutput = 640 * 160 * 4
+        let oldStripGuess = naiveStripOutput + max(naiveStripOutput, rotatedJPEG.count)
+        let stripReservation = OwnSentImageDecoder.estimatedDecodeReservation(
             data: rotatedJPEG,
-            width: 1600,
-            height: 400,
+            width: 2400,
+            height: 600,
+            maxSide: OwnSentImageDecoder.stripMaxPixelSize
+        )
+        #expect(stripReservation > oldStripGuess,
+                "Strip reservation must cover source-resolution working buffers, not just 2x thumbnail size")
+        #expect(stripReservation > 2400 * 600 * 4,
+                "Strip reservation must exceed full source-resolution raster alone")
+
+        let naiveViewerOutput = 2048 * 512 * 4
+        let oldViewerGuess = naiveViewerOutput + max(naiveViewerOutput, rotatedJPEG.count)
+        let viewerReservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: rotatedJPEG,
+            width: 2400,
+            height: 600,
             maxSide: OwnSentImageDecoder.viewerMaxPixelSize
         )
-        #expect(reservation > naiveUnrotated, "Reservation must exceed naive unrotated 4bpp output to cover transform + ImageIO scratch")
+        #expect(viewerReservation > oldViewerGuess,
+                "Viewer reservation must cover transformed output plus source-resolution working buffers")
 
-        // Budget larger than naive unrotated output + encoded bytes, but smaller than the conservative reservation,
-        // must decline viewer decode cleanly instead of overshooting the budget.
-        let tightBudget = rotatedJPEG.count + naiveUnrotated + 16_384
-        try #require(rotatedJPEG.count + reservation > tightBudget)
-        let h = StoreHarness(maxBytes: tightBudget)
-        defer { h.cleanup() }
-        let msg = try h.trackSent(text: "EXIF rotated tight budget", png: try OwnImageTestArtwork.solidPNG(red: 0.3, green: 0.5, blue: 0.8, width: 1600, height: 400))
-        let tok = try #require(h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.openToken)
-        let outcome = await h.store.loadOwnImageForViewer(
+        // Exercise the budget gate with the actual rotated JPEG input:
+        // 1) A cap above oldStripGuess (which previously allowed strip decode) but below stripReservation
+        //    must decline strip decode cleanly without exceeding the cap.
+        let stripCap = rotatedJPEG.count + oldStripGuess + 16_384
+        try #require(rotatedJPEG.count + stripReservation > stripCap)
+        let hStrip = StoreHarness(maxBytes: stripCap)
+        defer { hStrip.cleanup() }
+        let stripMsg = try hStrip.trackSent(
+            text: "EXIF rotated JPEG tight strip budget",
+            png: rotatedJPEG,
+            sourceContentType: .jpeg
+        )
+        hStrip.store.requestOwnImagePreview(presentationID: stripMsg.presentationID, session: hStrip.key)
+        #expect(hStrip.store.ownImage(presentationID: stripMsg.presentationID, session: hStrip.key)?.phase == .evicted)
+        #expect(hStrip.store.ownImageMemoryStats.peakBytes <= stripCap)
+
+        // 2) A cap above oldViewerGuess (which previously allowed viewer decode) but below viewerReservation
+        //    must decline viewer decode on the actual rotated JPEG with `.budgetRefused`.
+        let viewerCap = rotatedJPEG.count + oldViewerGuess + 16_384
+        try #require(rotatedJPEG.count + viewerReservation > viewerCap)
+        let hViewer = StoreHarness(maxBytes: viewerCap)
+        defer { hViewer.cleanup() }
+        let viewerMsg = try hViewer.trackSent(
+            text: "EXIF rotated JPEG tight viewer budget",
+            png: rotatedJPEG,
+            sourceContentType: .jpeg
+        )
+        let tok = try #require(hViewer.store.ownImage(presentationID: viewerMsg.presentationID, session: hViewer.key)?.openToken)
+        let outcome = await hViewer.store.loadOwnImageForViewer(
             selectionID: UUID(),
-            presentationID: msg.presentationID,
+            presentationID: viewerMsg.presentationID,
             token: tok,
-            session: h.key
+            session: hViewer.key
         )
         if case .budgetRefused = outcome {} else {
             Issue.record("Expected .budgetRefused when conservative reservation exceeds cap, got \(outcome)")
         }
-        #expect(h.store.ownImageMemoryStats.peakBytes <= tightBudget)
+        #expect(hViewer.store.ownImageMemoryStats.peakBytes <= viewerCap)
     }
 
     @Test func dismissSessionMachineAndSignOutDuringPendingJobsReleaseBytesAndBlockLateRepublish() async throws {
         let png = try OwnImageTestArtwork.solidPNG(red: 0.7, green: 0.3, blue: 0.2, width: 800, height: 600)
-        let normalizedByteCount = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png).data.count
+        let normalized = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png)
+        let stripReservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: normalized.data,
+            width: normalized.pixelWidth,
+            height: normalized.pixelHeight,
+            maxSide: OwnSentImageDecoder.stripMaxPixelSize
+        )
 
         for action in ["dismiss", "session", "machine", "signout"] {
             let h = StoreHarness()
@@ -1236,14 +1302,16 @@ struct OwnImageViewAndMemoryTests {
             #expect(h.store.ownImagePreview(presentationID: msg.presentationID, session: h.key) == nil)
 
             // Release viewer FIRST while strip preview worker is STILL holding the encoded buffer:
-            // budget MUST still charge the encoded bytes for the live strip worker!
+            // budget MUST equal the exact sum of strip workspace reservation + encoded buffer bytes!
             await viewerGate.releaseAll()
             let lateViewer = await viewerTask.value
             if case .cancelled = lateViewer {} else {
                 Issue.record("Late viewer completion must be cancelled after \(action), got \(lateViewer)")
             }
-            #expect(h.store.ownImageMemoryStats.inFlightBytes >= normalizedByteCount,
-                    "Encoded bytes must remain charged while strip worker is still running after \(action)")
+            let midStats = h.store.ownImageMemoryStats
+            #expect(midStats.encodedBytes == 0)
+            #expect(midStats.inFlightBytes == stripReservation + normalized.data.count,
+                    "Expected exact remaining strip reservation + encoded bytes after \(action), got \(midStats.inFlightBytes)")
 
             // Now release the strip worker -> all bytes drop to 0 and nothing republishes.
             await previewGate.releaseAll()
@@ -1269,6 +1337,12 @@ struct OwnImageViewAndMemoryTests {
 
         let png1 = try OwnImageTestArtwork.solidPNG(red: 0.85, green: 0.2, blue: 0.2, width: 800, height: 600)
         let norm1 = try RemiImageNormalizer.normalize(data: png1, sourceContentType: .png)
+        let stripReservation1 = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: norm1.data,
+            width: norm1.pixelWidth,
+            height: norm1.pixelHeight,
+            maxSide: OwnSentImageDecoder.stripMaxPixelSize
+        )
         let png2 = try OwnImageTestArtwork.solidPNG(red: 0.2, green: 0.75, blue: 0.3, width: 640, height: 480)
         let norm2 = try RemiImageNormalizer.normalize(data: png2, sourceContentType: .png)
 
@@ -1298,11 +1372,12 @@ struct OwnImageViewAndMemoryTests {
         h.store.discardStagedOwnImage(uploadID: upload1)
         h.store.offerStagedOwnImage(uploadID: upload2, key: h.key, binding: h.binding, normalized: norm2)
 
-        // Buffer 1 is no longer owned by any row or draft, yet it MUST stay charged in inFlightBytes until the worker exits!
+        // Buffer 1 is no longer owned by any row or draft, yet inFlightBytes MUST equal
+        // stripReservation1 + norm1.data.count until the canceled worker exits!
         let midStats = h.store.ownImageMemoryStats
         #expect(midStats.encodedBytes == norm2.data.count)
-        #expect(midStats.inFlightBytes >= norm1.data.count,
-                "Replaced buffer must remain charged while canceled strip decode still holds it")
+        #expect(midStats.inFlightBytes == stripReservation1 + norm1.data.count,
+                "Expected exact strip reservation + replaced encoded buffer bytes while worker is running, got \(midStats.inFlightBytes)")
 
         await previewGate.releaseAll()
         try await until { h.store.ownImageMemoryStats.inFlightBytes == 0 }
@@ -1432,11 +1507,72 @@ struct OwnImageViewAndMemoryTests {
         try await tightView.press("Close")
     }
 
+    @Test func stripFailureWhileViewerIsDecodingShowsTerminalUnavailableStateWithoutSpinning() async throws {
+        let h = StoreHarness()
+        defer { h.cleanup() }
+        let png = try OwnImageTestArtwork.solidPNG(red: 0.3, green: 0.4, blue: 0.8, width: 640, height: 480)
+        let previewGate = DecodeGate()
+        let viewerGate = DecodeGate()
+
+        h.store.ownImages.previewDecoder = { _, _ in
+            await previewGate.arrive()
+            return nil
+        }
+        h.store.ownImages.viewerDecoder = { data, maxSide in
+            await viewerGate.arrive()
+            return OwnSentImageDecoder.decode(data: data, maxPixelSize: maxSide)
+        }
+
+        let msg = try h.trackSent(text: "Strip fails while viewer decodes", png: png)
+        let view = RenderedView(
+            LiveOwnImageChat(store: h.store, key: h.key, oneLineOverride: false),
+            size: size
+        )
+        defer { view.close() }
+
+        // Strip decode starts while tile is openable; user taps tile before strip finishes.
+        try await previewGate.waitUntilStarted(count: 1)
+        try await view.press("Your image")
+        try await viewerGate.waitUntilStarted(count: 1)
+        try await view.settle()
+        #expect(view.element("Close") != nil)
+        #expect(view.shows("Loading image"))
+
+        // Failing strip worker finishes FIRST while viewer decode is still in flight.
+        await previewGate.releaseAll()
+        try await until { h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.phase == .failed }
+        try await view.settle()
+        #expect(view.element("Close") != nil)
+        #expect(view.shows("Could not open this image."),
+                "Viewer must surface terminal row failure immediately when concurrent strip decode fails")
+        #expect(!view.shows("Loading image"),
+                "Viewer must not stay on Loading image after concurrent strip failure")
+
+        // Release viewer worker -> completes cleanly with zero leaked bytes and keeps terminal failure message.
+        await viewerGate.releaseAll()
+        try await until { h.store.ownImageMemoryStats.inFlightBytes == 0 }
+        try await view.settle()
+        #expect(view.shows("Could not open this image."))
+        #expect(!view.shows("Loading image"))
+        #expect(h.store.ownImageMemoryStats.totalBytes == 0)
+
+        try await view.press("Close")
+        #expect(view.element("Close") == nil)
+        #expect(view.shows("1 image"))
+        #expect(view.element("1 image", role: .button) == nil)
+    }
+
     @Test func backgroundConcealmentCancelsPendingStripDecodeAndRequestsFreshPreviewOnActive() async throws {
         let h = StoreHarness()
         defer { h.cleanup() }
         let png = try OwnImageTestArtwork.solidPNG(red: 0.2, green: 0.45, blue: 0.85, width: 800, height: 600)
-        let normBytes = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png).data.count
+        let norm = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png)
+        let stripReservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: norm.data,
+            width: norm.pixelWidth,
+            height: norm.pixelHeight,
+            maxSide: OwnSentImageDecoder.stripMaxPixelSize
+        )
 
         let firstGate = DecodeGate()
         let attemptCounter = AttemptCounter()
@@ -1456,8 +1592,9 @@ struct OwnImageViewAndMemoryTests {
         try await firstGate.waitUntilStarted(count: 1)
         phaseBox.phase = .background
         try await view.settle()
-        #expect(h.store.ownImageMemoryStats.inFlightBytes >= normBytes,
-                "Cancelled strip decode must keep its buffer charged until the worker exits")
+        #expect(h.store.ownImageMemoryStats.encodedBytes == norm.data.count)
+        #expect(h.store.ownImageMemoryStats.inFlightBytes == stripReservation,
+                "Cancelled strip decode must keep its exact workspace reservation charged until the worker exits")
 
         // Release worker 1 while still backgrounded -> must NOT publish decoded surface!
         await firstGate.releaseAll()
@@ -1474,11 +1611,65 @@ struct OwnImageViewAndMemoryTests {
         #expect(h.store.ownImageMemoryStats.previewBytes > 0)
     }
 
+    @Test func foregroundingBeforeCanceledStripWorkerDrainsKeepsRowOpenableAndRetriesAfterDrain() async throws {
+        let png = try OwnImageTestArtwork.solidPNG(red: 0.2, green: 0.6, blue: 0.85, width: 1200, height: 900)
+        let norm = try RemiImageNormalizer.normalize(data: png, sourceContentType: .png)
+        let stripReservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: norm.data,
+            width: norm.pixelWidth,
+            height: norm.pixelHeight,
+            maxSide: OwnSentImageDecoder.stripMaxPixelSize
+        )
+        // Tight budget that fits ONE strip decode reservation + encoded bytes, but NOT TWO concurrently!
+        let tightCap = norm.data.count + stripReservation + 65_536
+        try #require(norm.data.count + stripReservation * 2 > tightCap)
+
+        let h = StoreHarness(maxBytes: tightCap)
+        defer { h.cleanup() }
+
+        let firstGate = DecodeGate()
+        let attemptCounter = AttemptCounter()
+        h.store.ownImages.previewDecoder = { data, maxSide in
+            let attempt = await attemptCounter.next()
+            if attempt == 1 {
+                await firstGate.arrive()
+            }
+            return OwnSentImageDecoder.decode(data: data, maxPixelSize: maxSide)
+        }
+
+        let msg = try h.trackSent(text: "Foreground while canceled worker drains", png: png)
+        let phaseBox = OwnImageScenePhaseBox()
+        let view = RenderedView(OwnImagePhaseChat(store: h.store, key: h.key, box: phaseBox), size: size)
+        defer { view.close() }
+
+        try await firstGate.waitUntilStarted(count: 1)
+        phaseBox.phase = .background
+        try await view.settle()
+
+        // Return to active BEFORE the old canceled strip worker exits:
+        // must NOT self-evict this row under the tight cap, and must keep the row openable!
+        phaseBox.phase = .active
+        try await view.settle()
+        let stateWhileDraining = try #require(h.store.ownImage(presentationID: msg.presentationID, session: h.key))
+        #expect(stateWhileDraining.phase == .waiting, "Foregrounding before drain must not evict its own row")
+        #expect(stateWhileDraining.canOpen)
+        #expect(await attemptCounter.count == 1)
+        #expect(h.store.ownImageMemoryStats.peakBytes <= tightCap)
+
+        // Release old worker -> deferred retry automatically runs and publishes the fresh preview!
+        await firstGate.releaseAll()
+        try await until { h.store.ownImage(presentationID: msg.presentationID, session: h.key)?.phase == .ready }
+        #expect(await attemptCounter.count == 2)
+        #expect(h.store.ownImageMemoryStats.previewBytes > 0)
+        #expect(h.store.ownImageMemoryStats.peakBytes <= tightCap)
+    }
+
     @Test func staleSessionRotationDoesNotClearCurrentBindingOwnImages() async throws {
         let h = StoreHarness()
         defer { h.cleanup() }
         let bluePNG = try OwnImageTestArtwork.solidPNG(red: 0.1, green: 0.3, blue: 0.85)
         let redPNG = try OwnImageTestArtwork.solidPNG(red: 0.85, green: 0.2, blue: 0.2)
+        let greenPNG = try OwnImageTestArtwork.solidPNG(red: 0.15, green: 0.78, blue: 0.25)
 
         let msgConv1 = try h.trackSent(text: "on conv-1", png: bluePNG)
 
@@ -1520,11 +1711,17 @@ struct OwnImageViewAndMemoryTests {
         #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) != nil,
                 "Rotation with mismatched old binding must not clear current own images")
 
-        // 3. Matching rotation clears conv-1 entries while preserving any entry already bound to newClaudeSessionId.
+        // 3. Omitted oldClaudeSessionId resolves the prior route binding (conv-1), clearing ONLY conv-1
+        //    and preserving both conv-2 AND an unrelated/newer conv-3 entry!
         let msgConv2 = try h.trackSent(
             text: "already on conv-2",
             png: redPNG,
             binding: AttachedBinding(harness: .claude, harnessSessionId: "conv-2")
+        )
+        let msgConv3 = try h.trackSent(
+            text: "newer conv-3",
+            png: greenPNG,
+            binding: AttachedBinding(harness: .claude, harnessSessionId: "conv-3")
         )
         h.store.receive(
             .sessionRotated(SessionRotatedMessage(
@@ -1532,7 +1729,7 @@ struct OwnImageViewAndMemoryTests {
                 id: UUID().uuidString.lowercased(),
                 timestamp: WireTimestamp.string(),
                 sessionId: h.key.sessionID,
-                oldClaudeSessionId: "conv-1",
+                oldClaudeSessionId: nil,
                 newClaudeSessionId: "conv-2",
                 reason: "clear"
             )),
@@ -1541,7 +1738,46 @@ struct OwnImageViewAndMemoryTests {
         )
         #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) == nil)
         #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) != nil,
-                "Entries bound to the new conversation must survive rotation cleanup")
+                "Entries bound to the new conversation must survive omitted-ID rotation")
+        #expect(h.store.ownImage(presentationID: msgConv3.presentationID, session: h.key) != nil,
+                "Omitted-ID rotation must NOT wildcard-clear entries from newer/unrelated conversations")
+
+        // 4. A delayed omitted-ID rotation arriving after the route already moved to conv-2 must not
+        //    clear conv-2 or conv-3!
+        h.store.receive(
+            .sessionRotated(SessionRotatedMessage(
+                type: "session_rotated",
+                id: UUID().uuidString.lowercased(),
+                timestamp: WireTimestamp.string(),
+                sessionId: h.key.sessionID,
+                oldClaudeSessionId: nil,
+                newClaudeSessionId: "conv-2",
+                reason: "clear"
+            )),
+            from: h.endpoint,
+            generation: h.generation
+        )
+        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) != nil,
+                "Delayed omitted-ID rotation must not clear current conv-2 entries")
+        #expect(h.store.ownImage(presentationID: msgConv3.presentationID, session: h.key) != nil,
+                "Delayed omitted-ID rotation must not clear newer conv-3 entries")
+
+        // 5. Explicit matching rotation from conv-2 -> conv-3 clears conv-2 and preserves conv-3.
+        h.store.receive(
+            .sessionRotated(SessionRotatedMessage(
+                type: "session_rotated",
+                id: UUID().uuidString.lowercased(),
+                timestamp: WireTimestamp.string(),
+                sessionId: h.key.sessionID,
+                oldClaudeSessionId: "conv-2",
+                newClaudeSessionId: "conv-3",
+                reason: "clear"
+            )),
+            from: h.endpoint,
+            generation: h.generation
+        )
+        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) == nil)
+        #expect(h.store.ownImage(presentationID: msgConv3.presentationID, session: h.key) != nil)
     }
 
     @Test func oneLineSettingRestoredPerformsZeroDisplayDecodesBeforeTap() async throws {
