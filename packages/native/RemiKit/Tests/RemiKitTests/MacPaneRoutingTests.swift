@@ -452,6 +452,7 @@ import AppKit
         }
     }
 
+    #if os(macOS)
     @Test func productionCoordinatorSwitchBetweenTwoMachinesWithSameSessionIDBlocksLateProviderCompletion() async throws {
         let harness = try MachineHarness()
         defer { harness.cleanup() }
@@ -557,6 +558,7 @@ import AppKit
         #expect(harness.store.imageAttachment(machineID: harness.machineA, sessionID: Self.sharedSession).phase == .idle)
         #expect(harness.store.imageAttachment(machineID: harness.machineB, sessionID: Self.sharedSession).phase != .idle)
     }
+    #endif
 
     @Test func productionLeaveSessionPathRevokesAdmissionsAndRetiresOnlyPreInsertionStaging() async {
         #expect(RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .preparing))
