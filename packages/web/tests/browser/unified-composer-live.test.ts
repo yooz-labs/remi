@@ -192,9 +192,14 @@ async function startSession(harness: HarnessId): Promise<{ sessionId: string; po
   return { sessionId: answer.sessionId, port: answer.port };
 }
 
+/** The marked answer of the last list on the screen. */
+const marked = (screen: string) => screen.match(/[❯›]\s*(?:\d\.\s*)?([^\n❯›]*)[^❯›]*$/u)?.[1] ?? '';
+
 /**
- * Confirm the program's question about the new folder, as a person would in the terminal. The test
- * reads the screen for that. Remi never does. Any other question is left alone, and the test fails.
+ * Answer the program's question about the new folder with yes, and leave an offered update out, as a
+ * person would in the terminal. The test reads the screen for that. Remi never does. What is marked at
+ * first differs between programs and versions: "No, exit" in Claude Code 2.1.358, "Update now" in
+ * Codex. So Enter goes only to a marked yes. Any other question is left alone, and the test fails.
  */
 async function trustFolder(sessionId: string, port: number): Promise<void> {
   const client = await connectDirect({ ca: undefined }, sessionAt(port, sessionId), {
@@ -207,14 +212,24 @@ async function trustFolder(sessionId: string, port: number): Promise<void> {
       .map((each) => (each.type === 'raw_pty_output' ? Buffer.from(each.data, 'base64') : ''))
       .join('')
       // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal sequences
+      .replace(/\x1b\[[0-9;]*H|\x1b\[\d*[BE]|\r/g, '\n')
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal sequences
       .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, ' ');
+  const press = async (key: string) => {
+    from = client.received.length;
+    await client.send(createUserInput(sessionId as never, key, true));
+  };
   try {
-    const quietUntil = () => Date.now() + 8_000;
+    const quietUntil = () => Date.now() + 12_000;
+    let moves = 0;
     for (let end = quietUntil(); Date.now() < end; await Bun.sleep(250)) {
-      if (!/\btrust\b/i.test(screen())) continue;
+      const update = /\bUpdate now\b/i.test(screen());
+      if (!update && !/\btrust\b/i.test(screen())) continue;
       await Bun.sleep(500);
-      from = client.received.length;
-      await client.send(createUserInput(sessionId as never, '\r', true));
+      if (update) await press('\x1b');
+      else if (/^(Yes|Trust)\b/i.test(marked(screen()))) await press('\r');
+      else if (moves++ < 3) await press('\x1b[B');
+      else throw new Error(`No way to trust the folder: ${screen().slice(-600)}`);
       end = quietUntil();
     }
   } finally {
