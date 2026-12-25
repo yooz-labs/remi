@@ -252,11 +252,12 @@ describe('an older client of this daemon', () => {
       for (const need of ['image_staging', 'image_insertion', 'chat_acceptance'])
         expect(shared.hubSupport(ack, [need])).toEqual({ supported: true });
       // Nothing but the additions differs.
-      const { composer, capabilities = [], ...rest } = JSON.parse(plain(text));
+      const { composer, terminalUnavailable, capabilities = [], ...rest } = JSON.parse(plain(text));
       const previous = JSON.parse(
         plain(old.texts.find((each) => typeOf(each) === 'hello_ack') ?? ''),
       );
       expect(composer).toEqual({ input: true, attachments: true });
+      expect(terminalUnavailable).toBe('off');
       const added = ['unified_composer', 'chat_media'];
       expect(capabilities.filter((name: string) => !added.includes(name))).toEqual(
         previous.capabilities,

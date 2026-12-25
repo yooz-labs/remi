@@ -176,8 +176,11 @@ describe('a Claude daemon on the wire (#1179)', () => {
           'acceptsTypedChat',
           'chatMode',
           'composer',
+          'terminalUnavailable',
         ]),
       ).toEqual(LEGACY_HELLO_ACK);
+      // T1b: terminal viewing is off by default, and the session says so.
+      expect(ack.terminalUnavailable).toBe('off');
       // ADR 0053: a local peer of a daemon without authentication sends text, and no images.
       expect(ack.composer).toEqual({ input: true, attachments: false });
       expect(ack.claudeSessionId).toBe(d.claudeSessionId);
