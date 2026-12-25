@@ -49,6 +49,10 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     case chatMedia = "chat_media"
     /// ADR 0056: list model/effort choices for a profile and report configured session controls.
     case sessionControls = "session_controls"
+    case handoffBrief = "handoff_brief"
+    case sessionActionsRelay = "session_actions_relay"
+    case sessionContextUsage = "session_context_usage"
+    case sessionCompaction = "session_compaction"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -76,6 +80,10 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .composerClear: "clear unsent text at the computer"
         case .chatMedia: "show the images of the attached session"
         case .sessionControls: "list launch choices and report session model and effort"
+        case .handoffBrief: "read a handoff brief for the attached session"
+        case .sessionActionsRelay: "forward actions to an attached session"
+        case .sessionContextUsage: "report the context used by a session"
+        case .sessionCompaction: "compact the attached session on its current account"
         }
     }
 

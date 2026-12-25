@@ -200,7 +200,8 @@ struct ChatMediaSourceTests {
         let process = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: [mode, identity.publicKeyBase64] + flags,
-            environment: ["TMPDIR": ProcessInfo.processInfo.environment["TMPDIR"] ?? "/private/tmp"],
+            // The staging service opens each ancestor without following symlinks.
+            environment: ["TMPDIR": "/private/tmp"],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
             directory: own,
             standardError: errors,

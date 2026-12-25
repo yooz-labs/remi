@@ -3,6 +3,7 @@
  * that fails the way a real child can, and the proxy reads its real registry.
  */
 import { afterEach, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,8 @@ import {
   type ProtocolMessage,
   createAnswer,
   createAnswerResult,
+  createCompactRequest,
+  createError,
   createHello,
   createHelloAck,
   createIdentity,
@@ -27,6 +30,7 @@ import {
 import { CAPABILITY_HEADER, loadOrCreateCapabilityToken } from '../../src/auth/capability-token.ts';
 import { ChildProxy } from '../../src/remote/child-proxy.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
+import { newAuthorityEpoch } from '../../src/storage/authority-epoch.ts';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -38,7 +42,8 @@ type ChildBehavior =
   | 'ack-then-hold'
   | 'ack-then-answer'
   | 'reject-first-hello'
-  | 'context-observation';
+  | 'context-observation'
+  | 'session-actions';
 
 async function fixture(behavior: ChildBehavior, delayMs: number) {
   const dir = mkdtempSync(join(tmpdir(), 'remi-child-native-'));
@@ -75,6 +80,13 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
                 serialize(
                   createHelloAck('2.0.0', id, {
                     attachState: 'attached',
+                    ...(behavior === 'session-actions' && {
+                      capabilities: ['session_compaction'],
+                      binding: {
+                        identity: { harness: 'codex', harnessSessionId: 'fixture-thread' },
+                        transcriptPath: null,
+                      },
+                    }),
                     ...(behavior === 'context-observation' && {
                       binding: {
                         identity: { harness: 'claude', harnessSessionId: 'previous-binding' },
@@ -98,6 +110,15 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
             ),
           );
         }
+        if (message.type === 'compact_request' && message.instructions !== 'hold') {
+          ws.send(
+            serialize(
+              createError('REQUEST_REFUSED', 'Fixture refusal', {
+                requestId: message.id,
+              }),
+            ),
+          );
+        }
       },
     },
   });
@@ -116,15 +137,35 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
   };
   registry.register(entry);
   const lost: string[] = [];
+  const device = await unlockIdentity(await createIdentity());
+  const authority =
+    behavior === 'session-actions'
+      ? {
+          publicKey: device.publicKeyRaw,
+          fingerprint: createHash('sha256')
+            .update(Buffer.from(device.publicKeyRaw, 'base64'))
+            .digest('hex')
+            .slice(0, 16),
+          authorizationEpoch: newAuthorityEpoch(),
+          enrollmentEpoch: newAuthorityEpoch(),
+        }
+      : undefined;
   const proxy = new ChildProxy(
     registry,
     'owned-device',
     (message) => downstream.push(message),
     (id, stateOwnerLost) => stateOwnerLost && lost.push(id),
     () => true,
-    undefined,
+    authority,
     undefined,
     dir,
+    undefined,
+    authority
+      ? async (send) => {
+          send();
+          return true;
+        }
+      : undefined,
   );
   cleanups.push(() => {
     proxy.close();
@@ -133,7 +174,6 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
     else process.env['REMI_HOME'] = previous;
     rmSync(dir, { recursive: true, force: true });
   });
-  const device = await unlockIdentity(await createIdentity());
   const signer = await relayV2.signerFromKey(
     device.privateKey,
     new Uint8Array(Buffer.from(device.publicKeyRaw, 'base64')),
@@ -328,3 +368,30 @@ test.each(['rotation', 'detach'])(
     if (retirement === 'rotation') expect(downstream.at(-1)).not.toHaveProperty('harnessSessionId');
   },
 );
+
+test('relay actions settle child errors and evict older settled IDs while preserving in-flight IDs', async () => {
+  const { proxy, entry, downstream } = await fixture('session-actions', 0);
+  await proxy.send(entry.sessionId, createHello(generateId(), 'test'));
+  const held = createCompactRequest(entry.sessionId, 'hold');
+  expect(await proxy.sendSessionAction(held)).toBe(true);
+  const oldest = createCompactRequest(entry.sessionId);
+  const recent = createCompactRequest(entry.sessionId);
+  const sendAndSettle = async (request: typeof oldest) => {
+    const start = downstream.length;
+    expect(await proxy.sendSessionAction(request)).toBe(true);
+    for (let n = 0; n < 100 && downstream.length === start; n++) await Bun.sleep(1);
+    expect(downstream.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'REQUEST_REFUSED',
+      details: { requestId: request.id },
+    });
+    expect(downstream.length).toBe(start + 1);
+  };
+  await sendAndSettle(oldest);
+  for (let n = 2; n < 511; n++) await sendAndSettle(createCompactRequest(entry.sessionId));
+  await sendAndSettle(recent);
+  await sendAndSettle(createCompactRequest(entry.sessionId));
+  expect(await proxy.sendSessionAction(held)).toBe(false);
+  expect(await proxy.sendSessionAction(recent)).toBe(false);
+  await sendAndSettle(oldest);
+}, 10000);

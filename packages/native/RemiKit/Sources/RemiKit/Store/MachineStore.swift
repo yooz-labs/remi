@@ -1094,6 +1094,7 @@ public final class MachineStore {
             if message.session.endedAt != nil {
                 endBoardAttachment(message.session.id, on: endpoint)
                 let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id)
+                forgetSessionActionState(endedKey)
                 drafts.end(endedKey)
                 dropAcceptedOutgoing(for: endedKey)
                 clearOwnImages(session: endedKey)
@@ -1417,8 +1418,7 @@ public final class MachineStore {
                     }
                     noteSubagentChanges(from: rowsBeforeRetire, machineIndex: index)
                     for key in retiredChildren {
-                        sessionControlsBySession[key] = nil
-                        firstSessionHelloControlsBySession[key] = nil
+                        forgetSessionActionState(key)
                         forgetChatMediaForSession(key)
                         clearOwnImages(session: key)
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
@@ -1541,6 +1541,8 @@ public final class MachineStore {
                                             machineIndex: index)
         case .sessionActionResult(let result, let socket):
             receiveSessionAction(result, endpoint: endpoint, socket: socket)
+        case .sessionActionError(let error, let socket):
+            receiveSessionActionError(error, endpoint: endpoint, socket: socket)
         case .sessionContextUsage(let sessionID, let usage):
             sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = usage
         case .sessionControls(let sessionID, let controls):
@@ -1579,8 +1581,7 @@ public final class MachineStore {
                     ?? routeBySession[killedKey]?.id
                 machines[index].sessions.removeAll { $0.sessionId == sessionId }
                 sessionProfileRecords[killedKey] = nil
-                sessionControlsBySession[killedKey] = nil
-                firstSessionHelloControlsBySession[killedKey] = nil
+                forgetSessionActionState(killedKey)
                 machines[index].sessionActivity[sessionId] = nil
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
@@ -1631,6 +1632,7 @@ public final class MachineStore {
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)
                 let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: attached)
+                forgetSessionActionState(endedKey)
                 drafts.end(endedKey)
                 clearOwnImages(session: endedKey)
                 composerClearStates[endedKey] = nil
@@ -1650,6 +1652,7 @@ public final class MachineStore {
             }
             finishTranscriptLoadFailed(by: error, machineID: machines[index].id)
             if error.code == "AUTH_REQUIRED" {
+                forgetSessionActionState(machineIDs: [machines[index].id])
                 clearOwnImages(machineIDs: [machines[index].id])
                 let requestIDs = resumeAttemptsByRequest.compactMap { requestID, attempt in
                     attempt.parent == endpoint ? requestID : nil

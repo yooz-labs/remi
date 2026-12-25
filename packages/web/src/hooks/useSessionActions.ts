@@ -1,5 +1,6 @@
 import {
   type CompactResultMessage,
+  type ErrorMessage,
   type HandoffBriefRequest,
   type HandoffBriefResult,
   type HandoffOmission,
@@ -152,6 +153,24 @@ export function useSessionActions(
     }
   }
 
+  function receiveError(
+    connectionId: string,
+    error: ErrorMessage,
+    currentAttachment: (sessionId: string) => object | undefined,
+  ): boolean {
+    const { requestId, sessionId } = error.details ?? {};
+    if (typeof requestId !== 'string') return false;
+    const request = pending.current.get(requestId);
+    if (!request || request.connectionId !== connectionId ||
+        (sessionId !== undefined && sessionId !== request.sessionId) ||
+        request.attachment !== currentAttachment(request.sessionId)) return false;
+    if (settle(request)) {
+      if (request.kind === 'compact') setNotice('The session could not compact.');
+      else setSheet({ title: 'Handoff brief', requestId, status: 'The handoff brief is unavailable.' });
+    }
+    return true;
+  }
+
   const visible = active.current?.attachment === scope?.attachment;
   return {
     compact: scope?.compact ? () => start('compact') : undefined,
@@ -162,6 +181,7 @@ export function useSessionActions(
     notice: visible ? notice : undefined,
     dismiss,
     receive,
+    receiveError,
   };
 }
-export type SessionActionsView = Omit<ReturnType<typeof useSessionActions>, 'receive'>;
+export type SessionActionsView = Omit<ReturnType<typeof useSessionActions>, 'receive' | 'receiveError'>;

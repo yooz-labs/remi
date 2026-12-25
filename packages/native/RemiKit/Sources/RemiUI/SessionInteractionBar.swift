@@ -351,7 +351,7 @@ public struct RemiSessionInteractionBar: View {
                         onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting),
                         onSend: sendDraft,
                         onInterrupt: onInterrupt,
-                        controlsBelowField: true
+                        controlsBelowField: controls != nil || modelActions?.target != nil
                     ) {
                         HStack(spacing: RemiTheme.Spacing.xxs) {
                             attachControl

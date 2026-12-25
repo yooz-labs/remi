@@ -45,13 +45,15 @@ For next-message model selection (ADR 0056), an attached Unified Composer ack ca
 Direct takes its mode from that ack, while Relay also requires `"relay"` on the current hub ack.
 The verified hub serves the fixed profile's catalog under `session_controls`.
 A selected `composer_submit_request` adds `modelSelection: {model, effort?}` to the content counted by the existing sequence.
-Its `started` result can carry `observedModelSelection` only when the bound agent reports the chosen model for that send.
+An `accepted` result with `delivery: "started"` can carry `observedModelSelection` only when the bound agent reports the chosen model for that send.
 Antigravity offers `"message"` with the effort embedded in the model ID.
 
 
 - `unified_composer` means that the daemon speaks the contract. It is listed also by a hub and for a session that takes no message.
 - `composer: {input, attachments}` says what a session takes, on each session row and each session-bearing `hello_ack`. On the ack it is also about that connection.
 - A client chooses the path with `composerPath(route, hub, session)`. On the relay both the hub's own ack and the session's must list the capability, because an older hub ends the channel at a message type that it does not know.
+- `queued` is provisional: one later result with the same request id and sequence settles it. No shipped session queues.
+- A code that is not in the lists needs a new capability.
 
 #### Clear the terminal draft (#2008)
 
@@ -64,8 +66,6 @@ Use this pair only when the attached session ack lists `composer_clear` and, on 
 An uncertain result can mean that Ctrl-C reached the terminal.
 The next clear or Send is a new action by the person.
 The web client and the Mac, iPhone and iPad apps offer it.
-- `queued` is provisional: one later result with the same request id and sequence settles it. No shipped session queues.
-- A code that is not in the lists needs a new capability.
 
 `session_profiles_request` accepts an optional `directory`. The response has `requestId`, `profiles` (id, label and harnesses), optional `default` (id and source), and optional `refused` (`directory_invalid` or `profiles_invalid`). `create_session_request.profile` chooses a profile. A visible configured session can carry `{id, label, state?}` as `profile` on `hello_ack`, `create_session_response`, and session list entries; those additive fields are sent without a capability check. An absent profile denotes the built-in default or an older daemon; clients check the capability to distinguish them. The `removed` state remains reserved but this build does not emit it.
 

@@ -105,6 +105,7 @@ import {
 import type { Authenticator } from '../auth/authenticator.ts';
 import { composerClearResult, composerResult } from '../harness/submission-sequence.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
+import { ActionRequestIds } from '../session/action-request-ids.ts';
 import { terminalIngress } from '../terminal/ingress.ts';
 import type { NativeTerminalTransport } from '../terminal/send-slot.ts';
 import { AnswerResults } from './answer-results.ts';
@@ -1347,8 +1348,8 @@ export class Connection {
     });
   }
 
-  private readonly compactRequests = new Set<string>();
-  private readonly handoffRequests = new Set<string>();
+  private readonly compactRequests = new ActionRequestIds(256);
+  private readonly handoffRequests = new ActionRequestIds(256);
 
   private handleCompactRequest(message: CompactRequestMessage): void {
     if (!this.isConnected) {
@@ -1365,11 +1366,7 @@ export class Connection {
       );
       return;
     }
-    if (
-      message.id.length > 128 ||
-      this.compactRequests.has(message.id) ||
-      this.compactRequests.size >= 256
-    ) {
+    if (message.id.length > 128 || !this.compactRequests.claim(message.id)) {
       this.send(
         createError('REQUEST_REFUSED', 'Compaction request already used or capacity reached', {
           requestId: message.id,
@@ -1377,7 +1374,6 @@ export class Connection {
       );
       return;
     }
-    this.compactRequests.add(message.id);
     this.sendAck(message.id, 'delivered');
     const handle = this.events.onCompactRequest;
     void Promise.resolve()
@@ -1387,7 +1383,8 @@ export class Connection {
         this.send(
           createCompactResult(message.id, message.sessionId, 'failed', { code: 'unavailable' }),
         );
-      });
+      })
+      .finally(() => this.compactRequests.settle(message.id));
   }
 
   private handleHandoffBrief(message: HandoffBriefRequest): void {
@@ -1407,11 +1404,7 @@ export class Connection {
       });
       return;
     }
-    if (
-      message.id.length > 128 ||
-      this.handoffRequests.has(message.id) ||
-      this.handoffRequests.size >= 256
-    ) {
+    if (message.id.length > 128 || !this.handoffRequests.claim(message.id)) {
       this.send(
         createError('REQUEST_REFUSED', 'Handoff request already used or capacity reached', {
           requestId: message.id,
@@ -1419,7 +1412,6 @@ export class Connection {
       );
       return;
     }
-    this.handoffRequests.add(message.id);
     this.sendAck(message.id, 'delivered');
     const handle = this.events.onHandoffBrief;
     void Promise.resolve()
@@ -1435,7 +1427,8 @@ export class Connection {
           outcome: 'refused',
           code: 'unavailable',
         });
-      });
+      })
+      .finally(() => this.handoffRequests.settle(message.id));
   }
 
   private async handleNativeAnswer(message: NativeAnswerMessage): Promise<void> {

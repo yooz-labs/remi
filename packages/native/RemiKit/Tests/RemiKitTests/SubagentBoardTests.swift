@@ -81,8 +81,8 @@ struct SubagentBoardTests {
 
     @Test func helloOptsIntoTheBoardWire() {
         #expect(RemiConnection.helloCapabilities(advertiseNativeImages: false)
-            == ["chat_acceptance", "subagent_board", "session_controls"])
-        #expect(RemiConnection.helloCapabilities(advertiseNativeImages: true).contains("subagent_board"))
+            == [HubCapability.chatAcceptance, .subagentBoard, .sessionControls, .sessionContextUsage].map(\.rawValue))
+        #expect(RemiConnection.helloCapabilities(advertiseNativeImages: true).contains(HubCapability.subagentBoard.rawValue))
         #expect(SubagentBoard.capability == HubCapability.subagentBoard.rawValue)
     }
 

@@ -53,7 +53,7 @@ public enum SessionActionKind: String, Sendable, Hashable {
     case compact, brief
 
     var requestType: String { self == .compact ? "compact_request" : "handoff_brief_request" }
-    var capability: String { self == .compact ? "session_compaction" : "handoff_brief" }
+    var capability: HubCapability { self == .compact ? .sessionCompaction : .handoffBrief }
 }
 
 struct SessionActionRequest: Encodable, Sendable {
