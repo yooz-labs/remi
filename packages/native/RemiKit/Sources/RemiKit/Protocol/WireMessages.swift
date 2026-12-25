@@ -115,6 +115,9 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// Explicit remote chat mode (additive under `protocolVersion = 1`). Unknown wire strings
     /// decode to `nil` so callers fall back through `effectiveChatMode`.
     public let chatMode: SessionChatMode?
+    /// What this connection may send to the session through the composer (ADR 0053); nil when the
+    /// ack does not say or this app cannot read it.
+    public let composer: ComposerSupport?
     /// The ack's session's visible delegating parent and `human_active` latch (M2), as on its
     /// session-list entry; absent for an ordinary session, a session-less ack and an older daemon.
     public let parentSessionId: String?
@@ -137,7 +140,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case type, id, timestamp, serverVersion, protocolVersion, capabilities, sessionId
-        case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode
+        case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode, composer
         case parentSessionId, humanActive, transcriptPath, isResume, replayCount, nextBulletId
         case attachState, daemonVersion, machine, profile
     }
@@ -158,6 +161,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         acceptsTypedChat = try values.decodeIfPresent(Bool.self, forKey: .acceptsTypedChat)
         chatMode = try values.decodeIfPresent(String.self, forKey: .chatMode)
             .flatMap(SessionChatMode.init(rawValue:))
+        composer = try? values.decodeIfPresent(ComposerSupport.self, forKey: .composer)
         parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)
         humanActive = try values.decodeIfPresent(Bool.self, forKey: .humanActive)
         transcriptPath = try values.decodeIfPresent(String.self, forKey: .transcriptPath)

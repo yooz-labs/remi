@@ -2,10 +2,19 @@ import { expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { type SessionProfilesResponseMessage, generateId, serialize } from '@remi/shared';
+import {
+  type HarnessId,
+  type SessionProfilesResponseMessage,
+  generateId,
+  serialize,
+} from '@remi/shared';
 import { createCreateSessionHandlers } from '../../../src/cli/handlers/create-session-events.ts';
 import { createSessionProfilesHandlers } from '../../../src/cli/handlers/session-profiles-events.ts';
-import { HarnessRegistry } from '../../../src/harness/registry.ts';
+import {
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+  HarnessRegistry,
+} from '../../../src/harness/registry.ts';
 import { currentProfilesStrict } from '../../../src/profiles/current-profiles.ts';
 import { parseProfiles } from '../../../src/profiles/profile-config.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
@@ -72,6 +81,27 @@ test('profile picker lists selectable profiles and fails closed', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the default sign-in offers every harness of the launch table, in its order', () => {
+  const offered = (launchTable?: readonly HarnessLaunchRow<HarnessId>[]) => {
+    let harnesses: readonly string[] | undefined;
+    createSessionProfilesHandlers({
+      profiles: () => parseProfiles({}),
+      ...(launchTable && { launchTable }),
+      send: (_id, message) => {
+        if (message.type === 'session_profiles_response')
+          harnesses = message.profiles.find(({ id }) => id === 'default')?.harnesses;
+        return true;
+      },
+    }).onSessionProfilesRequest(generateId(), generateId(), undefined);
+    return harnesses;
+  };
+  expect(offered()).toEqual(HARNESS_LAUNCH.map(({ id }) => id));
+  const [claude, codex, agy] = HARNESS_LAUNCH;
+  expect(offered([agy, claude, codex])).toEqual(['agy', 'claude', 'codex']);
+  // The default sign-in is not `harness.default`: a row that cannot be the default is offered.
+  expect(offered([claude, { ...codex, configurableDefault: false }])).toEqual(['claude', 'codex']);
 });
 
 test('a relative directory has the same default in the picker and create path', async () => {

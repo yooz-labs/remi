@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { formatCommandHelp, formatHelp } from '../../src/cli/help.ts';
+import { HARNESS_LAUNCH } from '../../src/harness/registry.ts';
+
+test('help generates a page for a harness alias named constructor', () => {
+  const row = { ...HARNESS_LAUNCH[1], subcommand: 'constructor' };
+  expect(formatCommandHelp('constructor', [...HARNESS_LAUNCH, row])).toContain(
+    'remi constructor --dir <path>',
+  );
+  expect(formatCommandHelp('constructor')).toBe(
+    "No help available for 'constructor'. Run 'remi --help' for all commands.",
+  );
+});
 
 test('help describes configured CLI default and explicit Claude/Codex overrides', () => {
   expect(formatHelp('0.0.0')).toContain('remi claude');

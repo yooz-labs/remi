@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { HarnessId } from '@remi/shared';
 import {
   type MachineDescriptor,
   type UnlockedIdentity,
@@ -33,7 +34,6 @@ import {
   loadConfigWithNotices,
 } from '../config/index.ts';
 import { configPathForDisplay, isRemiHomeOverridden } from '../config/remi-home.ts';
-import type { claudeLaunchRefusal } from '../harness/claude-args.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
@@ -93,6 +93,7 @@ import type { ParsedArgs } from './arg-parser.ts';
 import { detectAutostartState } from './autostart-state.ts';
 import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from './capabilities.ts';
 import { PID_FILE, readPidFileLive } from './daemon-manager.ts';
+import { SessionComposerService } from './handlers/composer-events.ts';
 import type { InputHandlers } from './handlers/input-events.ts';
 import type { PromptUpDeps } from './handlers/prompt-up.ts';
 import type { PtyMessageFanout } from './handlers/pty-message-fanout.ts';
@@ -312,7 +313,7 @@ export function createHookLifecycle(): HookLifecycle {
 
 interface RegisterExitCleanupDeps {
   readonly awakeWiring: AwakeWiring;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly outerRawOutput: TtyRawOutput;
   readonly hooks: { readonly hookConfigManager: HookConfigManager | null };
@@ -373,6 +374,7 @@ interface CreateNetworkObserversDeps {
   readonly subagentBoardFor: (sessionId: string) => SubagentBoardFields | undefined;
   readonly transcriptDiscovery: TranscriptDiscovery;
   readonly network: { readonly PORT: number };
+  readonly endpoints: { readonly composerService: SessionComposerService | undefined };
 }
 
 export function createNetworkObservers(deps: CreateNetworkObserversDeps) {
@@ -472,6 +474,7 @@ export function createNetworkObservers(deps: CreateNetworkObserversDeps) {
         limitWait: deps.currentProfileLimitWait,
         acceptsTypedChat: sessionAcceptsChat,
         chatMode: sessionChatModeFor,
+        composer: (id) => deps.endpoints.composerService?.supportOf(id),
         subagentBoard: subagentBoardFor,
         withholdTranscriptPaths: selectedProfile !== undefined,
       },
@@ -866,7 +869,7 @@ interface RegisterNetworkAdaptersDeps {
   readonly cliPushSecret: string | undefined;
   readonly cliSignalingUrl: string | undefined;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly hubRelay: HubRelay | undefined;
   readonly inputHandlers: InputHandlers;
@@ -924,7 +927,9 @@ interface RegisterNetworkAdaptersDeps {
     nativeAnswerLedger: NativeAnswerLedger | undefined;
     notificationHostService: NotificationHostService | undefined;
     structuredChatService: StructuredChatService | undefined;
+    composerService: SessionComposerService | undefined;
   };
+  readonly mayUploadImages: (connectionId: string) => boolean;
   readonly delegation: {
     readonly delegatedSession: DelegatedSession | null;
     subagentControlService: SubagentControlService | undefined;
@@ -982,8 +987,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
     authenticator,
     allowedOrigins: remiConfig.daemon.allowed_origins,
     capabilityToken: localCapabilityToken,
-    nativeImageIngressEnabled:
-      nativeImagesEnabled && !serveMode && authEnabled && harnessId === 'claude',
+    nativeImageIngressEnabled: nativeImagesEnabled && !serveMode && authEnabled,
     ...(localRelayControl && { relayControl: localRelayControl }),
     ...(daemonTls && { tls: daemonTls, localControl: { home: REMI_DIR } }),
   });
@@ -1027,11 +1031,11 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
   );
   registry.register(wsAdapter);
 
-  // Only an authenticated Claude host owns the direct staging lifecycle (#1170).
+  // Staged images need authentication and a harness whose messages carry them (#1170, ADR 0053).
   if (
     !serveMode &&
     authEnabled &&
-    harnessId === 'claude' &&
+    (harnessId === 'claude' || harnessId === 'codex') &&
     ((process.platform === 'darwin' && process.arch === 'arm64') ||
       (process.platform === 'linux' && ['arm64', 'x64'].includes(process.arch)))
   ) {
@@ -1045,16 +1049,47 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
           const adapter = registry.getAdapter('websocket');
           return adapter instanceof WebSocketAdapter ? adapter : undefined;
         },
+        takesImages: (id) => harnessSessions.get(id)?.input?.takesImages === true,
+        relayAuthority: relayChildAuthority,
       });
-      deps.endpoints.imageInsertionCoordinator = new ImageInsertionCoordinator(
-        deps.endpoints.imageStagingService,
-        (id) => promptUpWiring.promptUp(id) !== null,
-      );
+      // `image_insertion` stays what v0.9.x knows: Claude, over a signed direct connection.
+      if (harnessId === 'claude')
+        deps.endpoints.imageInsertionCoordinator = new ImageInsertionCoordinator(
+          deps.endpoints.imageStagingService,
+          (id) => promptUpWiring.promptUp(id) !== null,
+        );
     } catch (error) {
       console.error(
         `Image uploads are unavailable on this host: ${boundedEscape(errorToString(error), 500)}`,
       );
     }
+  }
+
+  // M1: a delegated worker's human chat goes through its inbox, latch first.
+  const humanChat = async <T>(
+    effect: () => Promise<T>,
+  ): Promise<T | { outcome: 'refused'; code: 'busy' }> => {
+    const inbox = deps.delegation.delegatedSession?.inbox;
+    if (!inbox) return effect();
+    // A full inbox refuses `busy`, which is already one of each codec's outcomes.
+    return inbox.runHuman(effect);
+  };
+  if (!serveMode) {
+    deps.endpoints.composerService = new SessionComposerService({
+      authEnabled,
+      identityStore: relayTrust,
+      relayAuthority: relayChildAuthority,
+      sessions: sessionRegistry,
+      bindings: bindingStore,
+      harnessFor: (id) => harnessSessions.get(id),
+      directAdapter: () => {
+        const adapter = registry.getAdapter('websocket');
+        return adapter instanceof WebSocketAdapter ? adapter : undefined;
+      },
+      images: () => deps.endpoints.imageStagingService,
+      mayUpload: deps.mayUploadImages,
+      humanChat,
+    });
   }
 
   if (!serveMode && authEnabled && harnessId === 'codex') {
@@ -1068,13 +1103,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
         const adapter = registry.getAdapter('websocket');
         return adapter instanceof WebSocketAdapter ? adapter : undefined;
       },
-      // M1: a delegated worker's human chat goes through its inbox, latch first.
-      humanChat: async (effect) => {
-        const inbox = deps.delegation.delegatedSession?.inbox;
-        if (!inbox) return effect();
-        // A full inbox refuses `busy`, which is already one of the codec's outcomes.
-        return inbox.runHuman(effect);
-      },
+      humanChat,
     });
   }
 
@@ -1249,6 +1278,7 @@ interface CreateCleanupRunnerDeps {
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
     readonly structuredChatService: StructuredChatService | undefined;
+    readonly composerService: SessionComposerService | undefined;
   };
   readonly delegation: {
     readonly delegatedSession: DelegatedSession | null;
@@ -1314,6 +1344,7 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
     terminalViewService.current?.close();
     deps.endpoints.imageInsertionCoordinator?.close();
     deps.endpoints.structuredChatService?.close();
+    deps.endpoints.composerService?.close();
     deps.delegation.subagentControlService?.close();
     deps.delegation.delegatedSession?.close('the session daemon is stopping');
     try {
@@ -1473,18 +1504,13 @@ export interface HubRuntimeDeps {
     readonly probeDaemonSessionPort: typeof probeDaemonSessionPort;
     readonly startSessionPort: typeof startSessionPort;
   };
-  readonly agyLaunchArgs: string[];
-  readonly agyLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly authenticator: Authenticator | undefined;
   readonly awakeHoldEntry: (sessionId: string) => { awakeHold?: AwakeHoldObservation };
   readonly bindDelegation: (sessionId: string, launch: LaunchFrame) => Promise<boolean>;
   readonly bindHost: string;
-  readonly claudeLaunchRefusal: typeof claudeLaunchRefusal;
   readonly cleanup: () => Promise<void>;
   readonly cleanupStatusFile: () => void;
   readonly cliSignalingUrl: string | undefined;
-  readonly codexLaunchArgs: string[];
-  readonly codexLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly collectLiveSessionsUpdate: () => LiveSessionsCollectResult | null;
   readonly createNewSession: (
     sessionId: string,
@@ -1500,12 +1526,14 @@ export interface HubRuntimeDeps {
   readonly delegatedMessageFanout: (sessionId: string, message: ProtocolMessage) => void;
   readonly fatalTlsStartup: () => Promise<never>;
   readonly forceReleaseAllSessions: () => void;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly launchArgs: string[] | undefined;
+  readonly launchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
+  readonly harnessId: HarnessId;
   readonly hubBasePort: number;
   readonly hubClientTracker: HubClientTracker | null;
   hubRelay: HubRelay | undefined;
   readonly launchEnvironment: Record<string, string | undefined> | undefined;
-  readonly liveEntryHarness: () => { harness?: 'codex' | 'claude' | 'agy' | 'opencode' };
+  readonly liveEntryHarness: () => { harness?: HarnessId };
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
   readonly MAX_BULLET_LENGTH: number;
@@ -1553,24 +1581,21 @@ export interface HubRuntimeDeps {
 
 export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   const {
-    agyLaunchArgs,
-    agyLaunchRefusal,
     authenticator,
     awakeHoldEntry,
     bindDelegation,
     bindHost,
-    claudeLaunchRefusal,
     cleanup,
     cleanupStatusFile,
     cliSignalingUrl,
-    codexLaunchArgs,
-    codexLaunchRefusal,
     collectLiveSessionsUpdate,
     createNewSession,
     daemonTls,
     delegatedMessageFanout,
     fatalTlsStartup,
     forceReleaseAllSessions,
+    launchArgs,
+    launchRefusal,
     harnessId,
     hubBasePort,
     hubClientTracker,
@@ -1959,6 +1984,9 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
             {
               permissionRequestTimeout: permissionHoldPolicy(false, remiConfig.prompts)
                 .permissionRequestTimeoutSec,
+              // A delegated worker keeps `http` hooks only: its launch check
+              // (`delegation-posture.ts`) refuses every `command` hook, and stays that strict.
+              sessionStart: delegatedLaunch?.role !== 'child',
             },
           );
           await deps.hooks.hookConfigManager.install();
@@ -2013,11 +2041,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
         sessionId,
         workingDirectory,
         delegatedLaunch === null ? ptyMessageFanout : delegatedMessageFanout,
-        harnessId === 'codex'
-          ? codexLaunchArgs
-          : harnessId === 'agy'
-            ? agyLaunchArgs
-            : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
+        launchArgs ?? [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
         false,
         0,
         delegatedLaunch?.hostArgs,
@@ -2031,7 +2055,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       liveSessionsRegistry.unregister(sessionId);
       await registry.stopAll();
       // A harness refusal after preflight keeps its own exit code.
-      const refusal = codexLaunchRefusal(err) ?? agyLaunchRefusal(err) ?? claudeLaunchRefusal(err);
+      const refusal = launchRefusal(err);
       process.exit(refusal?.exitCode ?? 1);
     }
 

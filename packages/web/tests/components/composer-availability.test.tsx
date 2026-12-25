@@ -42,11 +42,8 @@ import {
   beginCodexComposerSend,
   composerDraftAfterSend,
 } from '../../src/lib/codex-composer-send';
-import {
-  StructuredChatController,
-  codexReadinessRefusal,
-  projectCodexComposerReadiness,
-} from '../../src/lib/structured-chat';
+import { codexReadinessRefusal, projectCodexComposerReadiness } from '../../src/lib/legacy-composer';
+import { StructuredChatController } from '../../src/lib/structured-chat';
 import type { ConnectionId, ConnectionState, UISession } from '../../src/types';
 
 const ID = '11111111-1111-4111-8111-111111111111' as UISession['id'];
@@ -85,6 +82,14 @@ const codexConnection = (overrides: Partial<ConnectionState> = {}): ConnectionSt
   imageUploadEnabled: false,
   structuredChatNeedsReconnect: false,
   structuredChatPending: null,
+  // A daemon older than the composer: every session here has its ack, and takes the legacy path.
+  composerRoutes: [ID, goldenAck.sessionId].map((sessionId) => ({
+    sessionId,
+    path: 'legacy',
+    composer: null,
+    attachState: 'attached',
+    binding: { harness: 'claude', harnessSessionId: null },
+  })),
   ...overrides,
 });
 
@@ -170,7 +175,8 @@ describe('chatUnavailableReason', () => {
       chatUnavailableReason(session('codex', true), codexConnection({ capabilities: ['workspaces'] })),
     ).toContain('not available');
     expect(chatUnavailableReason(session('codex'), codexConnection({ capabilities: undefined }))).toContain('Connecting to Codex');
-    expect(chatUnavailableReason(session('codex'), undefined)).toContain('Codex connection is offline');
+    // Without a connection there is no ack, so nothing says yet that this daemon is an older one.
+    expect(chatUnavailableReason(session('codex'), undefined)).toBe('Not connected.');
   });
 });
 

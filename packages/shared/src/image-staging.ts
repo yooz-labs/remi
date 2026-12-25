@@ -42,7 +42,8 @@ export type ImageStagingOperation =
   | 'image_upload_complete'
   | 'image_upload_cancel';
 export interface ImageStagingBinding {
-  harness: 'claude';
+  /** An open set since ADR 0053; v0.9.x clients send only `claude`. */
+  harness: string;
   harnessSessionId: string;
 }
 interface Envelope<T extends string> {

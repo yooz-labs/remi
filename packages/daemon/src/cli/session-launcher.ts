@@ -1,4 +1,5 @@
 import * as os from 'node:os';
+import type { HarnessId } from '@remi/shared';
 import { type ProtocolMessage, type UUID, createSessionUpdate, errorToString } from '@remi/shared';
 import type { MachineDescriptor } from '@remi/shared';
 import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
@@ -37,6 +38,7 @@ import { BrowserLinkSessionHost } from '../tunnel/browser-link-session-host.ts';
 import { FileDownloadSessionHost, launchDownloadRoots } from '../tunnel/file-download-session-host';
 import type { FileDownloadSessionHost as FileDownloadSessionHostType } from '../tunnel/file-download-session-host.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
+import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
 import type { AuthorizationEpochAcquirer } from './handlers/structured-chat-events.ts';
@@ -49,7 +51,7 @@ interface CreateSessionHostsDeps {
   readonly authEnabled: boolean;
   readonly bindingStore: SessionBindingStore;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly publishDownloadReadiness: (sessionId: string) => void;
   readonly publishSessionReadiness: (
@@ -427,6 +429,7 @@ interface CreateReadinessPublisherDeps {
   readonly terminalViewEnabled: boolean;
   readonly terminalViewService: { current?: TerminalViewService };
   readonly endpoints: {
+    readonly composerService: SessionComposerService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
   };
@@ -573,6 +576,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             harnesses: () => harnessRegistry.available(),
             acceptsTypedChat: sessionAcceptsChat,
             chatMode: sessionChatModeFor,
+            composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
             subagentBoard: subagentBoardFor,
           },
           id,

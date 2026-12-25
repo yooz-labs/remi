@@ -7,6 +7,7 @@ import type { ProtocolMessage, Question } from '@remi/shared';
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { createInputHandlers, trackerScreenDeps } from '../../src/cli/handlers/input-events.ts';
+import { promptUpFor } from '../../src/cli/handlers/prompt-up.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -40,6 +41,8 @@ async function pipeline(submitDelay?: () => Promise<void>) {
       command: '/bin/sh',
       args: ['-c', 'stty raw -echo; printf __ready__; exec /bin/cat'],
       cwd: home,
+      // As the harness wires it. No hook holds a prompt here.
+      promptUp: () => promptUpFor(undefined, tracker) !== null,
     },
     {
       onData: (data) => {
@@ -93,8 +96,27 @@ async function pipeline(submitDelay?: () => Promise<void>) {
     await until(() => output.includes('__boundary__'));
     return output;
   };
-  return { registry, sid, tracker, pty, question, cancel, drain, resolutions, frames };
+  const answer = (value: string) => handlers.onAnswer(cid, sid, question.id, value);
+  return { registry, sid, tracker, pty, question, answer, cancel, drain, resolutions, frames };
 }
+
+test('a typed dialog answer does not take the submit signal of the next message', async () => {
+  const p = await pipeline();
+  const option = p.question.options[0];
+  if (!option) throw new Error('Captured Claude dialog has no option');
+  await p.answer(option.value);
+  expect(p.resolutions).toEqual([p.question.id]);
+  expect(p.pty.input.state).toBe('clean');
+
+  // The dialog is gone. Then a person sends a message at the terminal, and Claude reports that one only.
+  p.tracker.onStatusChange('thinking');
+  await p.pty.write('hello', undefined, 'local');
+  await p.pty.write('\r', undefined, 'local');
+  expect(p.pty.input.state).toBe('draft');
+  p.pty.input.noteHarnessSubmit();
+  expect(p.pty.input.state).toBe('clean');
+  expect(await p.drain()).toBe(`${option.value}\rhello\r__boundary__`);
+});
 
 test('a still-visible captured Claude prompt takes one Cancel Esc', async () => {
   const p = await pipeline();

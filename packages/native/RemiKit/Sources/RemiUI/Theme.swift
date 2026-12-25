@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Draws the message box without glass, as Reduce Transparency does. That system value cannot be
+    /// set from code, and glass leaves nothing in a picture that is taken without a window on screen.
+    @Entry var remiOpaqueSurfaces = false
+}
+
 /// Shared visual tokens for Remi's native apps.
 ///
 /// The attention color is reserved for moments where an agent needs the person.

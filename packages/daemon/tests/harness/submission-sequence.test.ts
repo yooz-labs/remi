@@ -176,6 +176,35 @@ test('a pending record remains pinned while later busy receipts fill the bounded
   }
 });
 
+test('what is recorded is told without waiting, and never as refused while the writer runs', async () => {
+  const f = fixture();
+  try {
+    const first = request(1);
+    expect(f.sequence.recorded(first)).toBeNull();
+    const pending = f.submit(first);
+    const running = { outcome: 'uncertain', code: 'delivery_unknown', requestId: first.id, seq: 1 };
+    expect(f.sequence.recorded(first)).toMatchObject(running);
+    expect(f.sequence.recorded({ ...first, content: 'different' })).toMatchObject({
+      outcome: 'uncertain',
+      code: 'conflict',
+    });
+    expect(f.sequence.recorded(request(2))).toBeNull();
+    const receipt = await pending;
+    expect(f.sequence.recorded(first)).toBe(receipt);
+    f.sequence.invalidateReceipts();
+    expect(f.sequence.recorded(first)).toMatchObject({
+      outcome: 'uncertain',
+      code: 'receipt_expired',
+    });
+    // Asking took no sequence and wrote nothing.
+    expect(f.calls).toHaveLength(1);
+    await f.submit(request(2));
+    expect(f.calls).toHaveLength(2);
+  } finally {
+    f.close();
+  }
+});
+
 test('closing before the scheduled writer call prevents it; malformed requests never enter', async () => {
   const f = fixture();
   try {

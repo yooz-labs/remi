@@ -294,6 +294,10 @@ export function isStructuredChatCandidate(input: string | Uint8Array): boolean {
   return imageOperationCandidate(input, 'chat_submit_');
 }
 
+export function isComposerCandidate(input: string | Uint8Array): boolean {
+  return imageOperationCandidate(input, 'composer_submit_');
+}
+
 /** Optional browser service raw routing only; no registry or availability claim. */
 export function isBrowserLinkCandidate(input: string | Uint8Array): boolean {
   return imageOperationCandidate(input, 'browser_link_');
@@ -315,6 +319,7 @@ function imageOperationCandidate(
     | 'image_upload_'
     | 'image_insert_'
     | 'chat_submit_'
+    | 'composer_submit_'
     | 'browser_link_'
     | 'file_fetch_'
     | 'session_terminal_',

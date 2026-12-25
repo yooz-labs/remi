@@ -88,6 +88,12 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   image_insertion: 'add an image to the attached Claude draft',
   structured_chat: 'send chat to the attached Codex session',
   /**
+   * `composer_submit_request` / `composer_submit_result` (ADR 0053): this daemon speaks the
+   * contract. Listed on every ack, also for a session that takes no message, which the ack's and
+   * the session row's `composer` say.
+   */
+  unified_composer: 'take a message through the shared message box',
+  /**
    * `user_input_result`: a Claude session with the hook bridge (#1818) reports, per chat message,
    * that Claude Code submitted the prompt the message typed (its `UserPromptSubmit` hook carried
    * the same text). Sent only to the connection that sent the message. Absence of a result never

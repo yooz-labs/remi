@@ -8,13 +8,10 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../../auth/relay-chat-authority';
+import { type SessionComposer, composerOf } from '../../composer/index';
 import type { AnswerCommit, AnswerCommitResult } from '../../harness/decision';
 import { SubmissionSequence } from '../../harness/submission-sequence';
-import type {
-  HarnessStructuredChat,
-  RegisteredHarnessSession,
-  SessionRuntime,
-} from '../../harness/types';
+import type { InputOutcome, RegisteredHarnessSession, SessionRuntime } from '../../harness/types';
 import type { SecurePushAuthority, SecurePushStore } from '../../notifications/secure-push-store';
 import type { Connection } from '../../server/connection';
 import type { SessionBindingStore } from '../../session/session-binding-store';
@@ -51,7 +48,8 @@ interface Authority {
    */
   readonly sessionRuntime: SessionRuntime;
   readonly attachment: object;
-  readonly writer: HarnessStructuredChat;
+  readonly composer: SessionComposer;
+  /** The composer's context at admission: another link, thread or runtime has another one. */
   readonly runtime: object;
   readonly threadId: string;
   readonly proxy: SecurePushAuthority | null;
@@ -75,7 +73,7 @@ function same(a: Authority | null, b: Authority | null): boolean {
       a.session === b.session &&
       a.sessionRuntime === b.sessionRuntime &&
       a.attachment === b.attachment &&
-      a.writer === b.writer &&
+      a.composer === b.composer &&
       a.runtime === b.runtime &&
       a.threadId === b.threadId
     )
@@ -91,6 +89,32 @@ function response(request: ChatSubmitRequest, outcome: ChatSubmitOutcome): ChatS
     requestId: request.id,
     seq: request.seq,
   };
+}
+
+/** The composer's outcome in this frame's older codes. Codex has no others: it steers. */
+function chatOutcome(result: InputOutcome | { readonly outcome: 'queued' }): ChatSubmitOutcome {
+  switch (result.outcome) {
+    case 'accepted':
+      return result.turnId === undefined || result.delivery === 'pty_submitted'
+        ? { outcome: 'uncertain', code: 'delivery_unknown' }
+        : {
+            outcome: 'accepted',
+            method: result.delivery === 'started' ? 'turn/start' : 'turn/steer',
+            turnId: result.turnId,
+          };
+    case 'refused':
+      switch (result.code) {
+        case 'malformed':
+        case 'binding_changed':
+        case 'prompt_up':
+        case 'busy':
+          return { outcome: 'refused', code: result.code };
+        default:
+          return refused();
+      }
+    default:
+      return { outcome: 'uncertain', code: 'delivery_unknown' };
+  }
 }
 
 export class StructuredChatService {
@@ -126,8 +150,8 @@ export class StructuredChatService {
     const attachment = this.host.sessions.getAttachmentToken(id);
     const identity = this.host.bindings.getIdentity(sessionId);
     const harnessSession = this.host.harnessFor(sessionId);
-    const writer = harnessSession?.structuredChat;
-    const runtime = writer?.context();
+    const composer = harnessSession?.structuredChat ? composerOf(harnessSession) : undefined;
+    const runtime = composer?.context();
     const actor = connection ? this.identity(connection, grant) : null;
     if (
       !connection ||
@@ -139,7 +163,7 @@ export class StructuredChatService {
       !attachment ||
       identity?.harness !== 'codex' ||
       !identity.harnessSessionId ||
-      !writer ||
+      !composer ||
       !runtime
     )
       return null;
@@ -150,7 +174,7 @@ export class StructuredChatService {
       session,
       sessionRuntime: session.runtime,
       attachment,
-      writer,
+      composer,
       runtime,
       threadId: identity.harnessSessionId,
     };
@@ -283,12 +307,19 @@ export class StructuredChatService {
       if (!authority || !this.own(authority, () => {})) return refused();
       if (authority.threadId !== value.binding.harnessSessionId)
         return { outcome: 'refused', code: 'binding_changed' };
-      const submit = (): Promise<ChatSubmitOutcome> =>
-        authority.writer.submit(
-          value,
-          () => this.own(authority, () => {}),
-          (send) => this.own(authority, send),
-        );
+      const submit = async (): Promise<ChatSubmitOutcome> => {
+        const outcome = await authority.composer.send({
+          id: value.id,
+          text: value.content,
+          context: authority.runtime,
+          conversationId: authority.threadId,
+          admission: {
+            current: () => this.own(authority, () => {}),
+            commit: (send) => this.own(authority, send),
+          },
+        });
+        return chatOutcome(outcome);
+      };
       return this.host.humanChat ? this.host.humanChat(submit) : submit();
     });
     // Receipt reuse and fresh writes have the same delivery authority. A changed

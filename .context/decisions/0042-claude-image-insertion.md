@@ -1,6 +1,6 @@
 # ADR 0042: Explicit Claude image-reference insertion
 
-**Status:** accepted; signed direct Claude host, web caller and gated signed-direct-WSS iOS/iPadOS native caller implemented (#1313); Mac UI (M1), relay (R2), OG-VIS and physical-device OG-DIRECT-IMAGE pending
+**Status:** accepted; signed direct Claude host, web caller and gated signed-direct-WSS iOS/iPadOS native caller implemented (#1313); Mac UI (M1), OG-VIS and physical-device OG-DIRECT-IMAGE pending; kept for v0.9.x clients on signed Direct, while [ADR 0053](0053-unified-composer.md) sends images with a message and shares this ADR's path rules and artifact record
 **Date:** 2026-10-13
 **Owner:** Yahya
 

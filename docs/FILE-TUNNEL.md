@@ -22,7 +22,7 @@ Current chat checks `promptUp` before enqueue and then calls `PTYSession.submitI
 |---|---|
 | [`protocol.ts`](../packages/shared/src/protocol.ts), [`protocol-version.ts`](../packages/shared/src/protocol-version.ts), ADR 0035 | Additive messages need typed validation, golden fixtures and an advertised capability. Older clients and hubs keep their present behavior. |
 | [`input-events.ts`](../packages/daemon/src/cli/handlers/input-events.ts), [`prompt-up.ts`](../packages/daemon/src/cli/handlers/prompt-up.ts) | `promptUpDeps` combines held, terminal and observed menu states. Attachment insertion must use the same signal at the actual queued write. A `user_input` currently appends Enter; an attachment reference must not use that operation. |
-| [`harness/types.ts`](../packages/daemon/src/harness/types.ts), ADRs 0032 and 0033 | Keep upload storage neutral and put harness delivery behind the seam. Codex sets `acceptsTypedChat = false`; it has no shipped attachment-delivery operation. Do not send a file reference as raw Codex keystrokes. |
+| [`harness/types.ts`](../packages/daemon/src/harness/types.ts), ADRs 0032 and 0033 | Keep upload storage neutral and put harness delivery behind the seam. Codex sets `acceptsTypedChat = false` and takes staged images as `localImage` items of a structured turn (ADR 0053). Do not send a file reference as raw Codex keystrokes. |
 | [`pty/child-env.ts`](../packages/daemon/src/pty/child-env.ts) | Preserve removal of remi's secret environment variables when installing a browser shim. This does not isolate processes running as the daemon's user. |
 | [`storage/interprocess-file-lock.ts`](../packages/daemon/src/storage/interprocess-file-lock.ts) | Serialize a durable per-home transfer reservation ledger across hubs, child daemons and manually started wrappers. In-memory per-process counters cannot enforce a per-home budget. |
 | `shared/src/relay/channel.ts`, `constants.ts`, `remote/hub-relay.ts`, `remote/child-proxy.ts`, ADR 0034 | Reuse the authenticated, counter-checked channel and session routing now in develop. Its maximum plaintext is 524,288 bytes, its frame overhead is 25 bytes, and its pending-send bound is 64. These are channel limits, not a transfer budget. Relay v2 remains opt-in. |
@@ -298,13 +298,15 @@ Intel Mac and Rosetta execution are outside product scope.
 | Bounded image decode | Compare explicitly declared decoder candidates and their license/distribution requirements. Miniflare's transitive `sharp` is not a daemon runtime implementation. Before choosing, prove full PNG/JPEG decode, dimension/pixel admission before excessive allocation, finite CPU/memory/deadline/concurrency budgets, cancellation and malformed/truncated/decompression cases on all three supported compiled targets. Decoder work must not stall a real held approval. Failure leaves staging unavailable. |
 | Claude insertion and lifetime | Record the installed version; use owned scratch paths including spaces and quoting cases. Measure actual bytes/no Enter and no reference write for held, terminal, observed-menu and queued-prompt controls. Trace when image contents are consumed and whether session exit/resume still needs the file. Prove one effect with lost-receipt, revoke/regrant and changed-binding controls. Unproven quoting, prompt protection or reference lifetime leaves insertion unavailable. |
 
+The first four rows below describe the state at the preparation of 2026-10-09 and are kept as history. The last row is current: images now go out with a message through the composer of ADR 0053, to Claude Code and, as `localImage` items, to Codex.
+
 | Xcode operation | Availability after this docs-only preparation |
 |---|---|
 | Picker/upload progress | No runnable capability yet. X5 may consume frozen staging frames only after handler, production caller and TypeScript/Swift conformance gates pass. |
 | Agent attachment insertion | Separate from staged upload; signed direct Claude host/web caller under ADR0042, native independently gated; Codex unavailable until #1207 and structured-operation proof. |
 | File download/preview | Unavailable until fetch fields, portable confinement, validated private-copy semantics and inert preview gates pass. |
 | Open agent link | Unavailable until explicit selected-client forwarding/launch gates pass; no automatic open or host fetch. |
-| Relay attachment bytes | Unavailable until accepted v2 transport and real Worker/hub/client ciphertext-only controls; no APNs/HTTP-answer/legacy fallback. |
+| Relay attachment bytes | [ADR 0053](../.context/decisions/0053-unified-composer.md): the host side ships. `image_upload_*` frames cross the v2 channel to the session that the device is attached to; the hub passes their original text on and stores nothing. Tested with the source Worker, HubRelay and ChildProxy: exact digests, revocation, loss of the child, and a 10 MiB upload beside an answer and a message. For one PNG of 4,774 bytes and one JPEG of 36,027 bytes, the test records every text and binary frame that the device's socket and the hub's sockets send to the Worker and get from it, checks that record against what the Worker's room says it received, and finds in no frame 32 bytes in a row of an image or of a chunk's base64url text. The scan covers those two uploads and that encoding only, and says nothing about sizes, times and routing data, which the Worker does see. Web, Mac and iPhone send them; a deployed Worker, a phone and a signed app are untested. No APNs, HTTP-answer or legacy fallback. |
 
 ## Implementation order and gates
 
@@ -716,7 +718,8 @@ capability was added at this milestone.
 The controller retains owned input, its single busy slot, 4,096-byte output cap,
 at-most-5,000-ms deadline, SIGKILL cancellation and awaited child exit before
 slot release. Its child environment still admits PATH, LANG and TMPDIR plus the
-fixed interpreter policy; the parent environment remains unchanged. Worker input
+fixed interpreter policy (removed on 2026-12-24; see the end of this document);
+the parent environment remains unchanged. Worker input
 bounds, normalized refusal, scalar pixel result and repeated proof mode retain
 their measured behavior.
 
@@ -759,7 +762,8 @@ until its child is reaped. The factory check does not protect against later
 mutation by the owning user. The controller added only an optional cwd and two
 spawn properties. Omitting cwd kept the original proof callers working until
 those callers were retired.
-Child environment, JIT policy, bounds, input ownership, cancellation and awaited
+Child environment, JIT policy (removed on 2026-12-24; see the end of this
+document), bounds, input ownership, cancellation and awaited
 exit remain unchanged. Normal CLI runtime configuration behavior is preserved;
 the private worker cwd prevents loading a repository's runtime configuration.
 
@@ -976,3 +980,20 @@ chat/approval paths continue working. Source and iOS Simulator protection suites
 establish fail-closed code paths; `OG-VIS`, Mac UI (M1), encrypted relay (R2)
 and physical Release device `OG-DIRECT-IMAGE` (real Claude image consumption
 and hardware protected-data lock behavior) remain separate owner gates.
+
+## Decoder worker JIT policy removed (2026-12-24)
+
+`decoderWorkerEnvironment()` in `packages/daemon/src/tunnel/image-process.ts`
+no longer sets `BUN_JSC_useJIT: '0'`. The worker keeps the same private
+environment (`PATH`, `LANG`, `TMPDIR`) so no parent `BUN_JSC_*` variable,
+credential or application configuration reaches it. The 5-second decode limit,
+size and pixel limits, and lack of crash retries are unchanged.
+
+That setting (#1417, #1453) worked around a macOS 27.0.1 startup trap in
+`pthread_jit_write_protect_np` seen on 1 of 100 starts under Bun 1.3.11;
+100 of 100 succeeded on Bun 1.4.2, which Remi adopted in #1273. With JIT off,
+a 4032 x 3024 JPEG needed 8.2 to 13.5 s of CPU time on Bun 1.4.2 (8.5 to
+11.6 s on Bun 1.5.0), past the 5-second limit (#1993). On macOS 27.3
+(2026-12-24) with JIT on, 250 of 250 compiled starts succeeded on each of
+Bun 1.4.2 and 1.5.0, and the photo decoded in 0.68 to 0.91 s of CPU time on
+1.4.2 and 0.53 to 0.85 s on 1.5.0.

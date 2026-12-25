@@ -144,8 +144,7 @@ struct ComposerAvailabilityTests {
         var sent = false
         let started = controller.submit(
             state: .liveReadOnly(harness: "agy"),
-            currentDraft: { "hello" },
-            clearDraft: {},
+            draft: SessionDraft("hello"),
             hasConfirmedImageDraft: false,
             onSend: { _ in sent = true; return true }
         )

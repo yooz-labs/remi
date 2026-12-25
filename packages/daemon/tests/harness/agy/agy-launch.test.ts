@@ -1383,14 +1383,17 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       readonly extraArgs: string[];
       readonly passThrough: boolean;
       readonly expectedMatchers: string[];
+      /** The matcher whose calls are only observed; every other one but `ask_question` holds. */
+      readonly observed?: string;
       readonly expectLocalNotice: boolean;
     }> = [
       {
-        label: 'auto + local + no mode omits held matcher with startup notice',
+        label: 'auto + local + no mode observes all three with startup notice',
         permissionCards: 'auto',
         extraArgs: [],
         passThrough: true,
-        expectedMatchers: ['ask_question'],
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        observed: 'run_command|write_file|edit_file',
         expectLocalNotice: true,
       },
       {
@@ -1402,27 +1405,30 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
         expectLocalNotice: false,
       },
       {
-        label: 'auto + headless + --mode auto omits held matcher without local notice',
+        label: 'auto + headless + --mode auto observes all three without local notice',
         permissionCards: 'auto',
         extraArgs: ['--mode', 'auto'],
         passThrough: false,
-        expectedMatchers: ['ask_question'],
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        observed: 'run_command|write_file|edit_file',
         expectLocalNotice: false,
       },
       {
-        label: 'auto + headless + --mode=auto omits held matcher',
+        label: 'auto + headless + --mode=auto observes all three',
         permissionCards: 'auto',
         extraArgs: ['--mode=auto'],
         passThrough: false,
-        expectedMatchers: ['ask_question'],
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        observed: 'run_command|write_file|edit_file',
         expectLocalNotice: false,
       },
       {
-        label: 'auto + headless + --dangerously-skip-permissions omits held matcher',
+        label: 'auto + headless + --dangerously-skip-permissions observes all three',
         permissionCards: 'auto',
         extraArgs: ['--dangerously-skip-permissions'],
         passThrough: false,
-        expectedMatchers: ['ask_question'],
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        observed: 'run_command|write_file|edit_file',
         expectLocalNotice: false,
       },
       {
@@ -1430,7 +1436,8 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
         permissionCards: 'auto',
         extraArgs: ['--mode', 'accept-edits'],
         passThrough: true,
-        expectedMatchers: ['run_command', 'ask_question'],
+        expectedMatchers: ['run_command', 'write_file|edit_file', 'ask_question'],
+        observed: 'write_file|edit_file',
         expectLocalNotice: false,
       },
       {
@@ -1450,11 +1457,12 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
         expectLocalNotice: false,
       },
       {
-        label: 'never + headless + --mode plan omits held matcher',
+        label: 'never + headless + --mode plan observes all three',
         permissionCards: 'never',
         extraArgs: ['--mode', 'plan'],
         passThrough: false,
-        expectedMatchers: ['ask_question'],
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        observed: 'run_command|write_file|edit_file',
         expectLocalNotice: false,
       },
     ];
@@ -1520,7 +1528,7 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       ) as Record<
         string,
         {
-          PreToolUse: Array<{ matcher: string }>;
+          PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }>;
           PostToolUse: Array<{ matcher: string }>;
           SessionStart: unknown[];
           PreInvocation: unknown[];
@@ -1533,6 +1541,12 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
         spec.PreToolUse.map((g) => g.matcher),
         c.label,
       ).toEqual(c.expectedMatchers);
+      expect(
+        spec.PreToolUse.filter((g) => g.hooks[0]?.command.endsWith(' --observe')).map(
+          (g) => g.matcher,
+        ),
+        c.label,
+      ).toEqual(c.observed === undefined ? [] : [c.observed]);
       expect(spec.PostToolUse.map((g) => g.matcher)).toEqual([
         'run_command|write_file|edit_file|ask_question',
       ]);
@@ -2404,13 +2418,17 @@ describe('cli.ts agy integration paths', () => {
       await until(() => fs.existsSync(hooksPath), 'cli.ts to install .agents/hooks.json');
       const doc = JSON.parse(fs.readFileSync(hooksPath, 'utf8')) as Record<
         string,
-        { PreToolUse: Array<{ matcher: string }> }
+        { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> }
       >;
       const remiKey = mustItem(
         Object.keys(doc).find((k) => k.startsWith('remi-bridge-')),
         'remi hook key',
       );
-      expect(doc[remiKey]?.PreToolUse.map((g) => g.matcher)).toEqual(['ask_question']);
+      expect(doc[remiKey]?.PreToolUse.map((g) => g.matcher)).toEqual([
+        'run_command|write_file|edit_file',
+        'ask_question',
+      ]);
+      expect(doc[remiKey]?.PreToolUse[0]?.hooks[0]?.command).toEndWith(' --observe');
       fs.writeFileSync(path.join(fakeDir, 'release'), '1');
       const code = await Promise.race([
         proc.exited,

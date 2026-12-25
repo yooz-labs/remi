@@ -1,5 +1,6 @@
+import type { InputAttachments } from '../types.ts';
 /**
- * #1207 RPC writer used by CodexSession.structuredChat on admitted chat routes.
+ * #1207 RPC writer behind CodexSession.input, on admitted chat routes.
  *
  * StructuredChatService owns device/session authority, sequencing and correlated
  * delivery, including the original grant lock around this writer's commit callback.
@@ -21,7 +22,10 @@ export interface CodexTextContext {
 export interface CodexTextRequest {
   readonly id: string;
   readonly threadId: string;
+  /** May be blank only with images, and is then left out of the input. */
   readonly text: string;
+  /** Sent as `localImage` items (E9) to `threadId`, never to a thread found by its folder. */
+  readonly images?: InputAttachments;
 }
 
 /** Synchronous authority decision owning the send itself, not only a prior boolean check. */
@@ -42,6 +46,12 @@ export type CodexTextResult =
       readonly code: 'malformed' | 'unavailable' | 'binding_changed' | 'prompt_up' | 'busy';
     }
   | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' };
+
+/** Only a request with images can be refused like this. */
+export interface CodexImagesLost {
+  readonly outcome: 'refused';
+  readonly code: 'attachment_unavailable';
+}
 
 export interface CodexTextWriterDeps {
   readonly client: AppServerClient;
@@ -69,7 +79,7 @@ function valid(request: CodexTextRequest): boolean {
     !uuid(request.threadId) ||
     typeof request.text !== 'string' ||
     request.text.length > CODEX_CHAT_TEXT_BYTES ||
-    request.text.trim().length === 0 ||
+    (request.images === undefined && request.text.trim().length === 0) ||
     request.text.includes('\0')
   )
     return false;
@@ -113,13 +123,29 @@ export class CodexTextWriter {
     this.closed = true;
   }
 
+  send(
+    request: CodexTextRequest & { readonly images?: never },
+    guard: () => boolean,
+    commit?: CodexTextCommit,
+  ): Promise<CodexTextResult>;
+  send(
+    request: CodexTextRequest,
+    guard: () => boolean,
+    commit?: CodexTextCommit,
+  ): Promise<CodexTextResult | CodexImagesLost>;
   async send(
     request: CodexTextRequest,
     guard: () => boolean,
     commit: CodexTextCommit = immediateCommit,
-  ): Promise<CodexTextResult> {
+  ): Promise<CodexTextResult | CodexImagesLost> {
     // Capture caller-owned values before any await; later mutation cannot retarget a call.
-    const captured = { id: request.id, threadId: request.threadId, text: request.text };
+    const { images } = request;
+    const captured = {
+      id: request.id,
+      threadId: request.threadId,
+      text: request.text,
+      ...(images && { images }),
+    };
     if (!valid(captured)) return refused('malformed');
     if (this.sending) return refused('busy');
     let context: CodexTextContext | null;
@@ -191,16 +217,26 @@ export class CodexTextWriter {
       let pending: Promise<unknown> | undefined;
       let commitOpen = true;
       let allowed: boolean;
+      let imagesLost = false;
       try {
         allowed =
           commit(() => {
             // A host callback can neither schedule a later send nor invoke it twice.
-            if (!commitOpen || possibleEffect) return;
+            if (!commitOpen || possibleEffect || imagesLost) return;
+            if (images?.retire() === false) {
+              imagesLost = true;
+              return;
+            }
             possibleEffect = true;
             pending = this.deps.client.request(method, {
               threadId: captured.threadId,
               clientUserMessageId: captured.id,
-              input: [{ type: 'text', text: captured.text }],
+              input: [
+                ...(images === undefined || captured.text.trim() !== ''
+                  ? [{ type: 'text', text: captured.text }]
+                  : []),
+                ...(images?.paths ?? []).map((path) => ({ type: 'localImage', path })),
+              ],
               ...(turnId ? { expectedTurnId: turnId } : {}),
             });
             // A host may throw/refuse after sending. Observe the owned response even
@@ -210,6 +246,7 @@ export class CodexTextWriter {
       } finally {
         commitOpen = false;
       }
+      if (imagesLost) return { outcome: 'refused', code: 'attachment_unavailable' };
       if (!possibleEffect) return refused('unavailable');
       if (!allowed || !pending) return { outcome: 'uncertain', code: 'delivery_unknown' };
       const response = record(await pending);

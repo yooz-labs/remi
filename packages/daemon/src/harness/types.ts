@@ -103,6 +103,8 @@ export interface DecisionChannel {
   hasMainHold(): boolean;
   /** Is a hook-backed dialog on screen, or possibly so (held or waiting in the terminal)? */
   hasOpenHookPrompt(): boolean;
+  /** Does the program itself report a prompt, or may its terminal show one? Part of `promptUpFor`. */
+  readonly reportsBlocked?: (() => boolean) | undefined;
   /** A bare Escape reached the terminal through remi: resolve the main agent's waiting prompts. */
   noteTerminalEscape(): void;
   /** The `remi unstick` escape: resolve and dismiss every open escalation. */
@@ -145,6 +147,102 @@ export interface HarnessStructuredChat {
     guard: () => boolean,
     commit: (send: () => void) => boolean,
   ): Promise<ChatSubmitOutcome>;
+}
+
+/**
+ * Whether a session takes a message now. `busy` is a turn that a message may not join, `prompt_up` a
+ * question that waits for an answer, and `tui_busy` text that a person left in the message box.
+ */
+export type InputReadiness =
+  | 'ready'
+  | 'starting'
+  | 'busy'
+  | 'prompt_up'
+  | 'tui_busy'
+  | 'unavailable';
+
+/** The sender's authority, held by the caller. A driver never learns who the sender is. */
+export interface InputAdmission {
+  /** A cheap early exit. It never authorizes an effect. */
+  current(): boolean;
+  /**
+   * Runs `effect` synchronously while the sender's original authority is held, or does not run it.
+   * Returns whether it ran.
+   */
+  commit(effect: () => void): boolean;
+}
+
+/** Why nothing was written. */
+export type InputRefusal =
+  | 'malformed'
+  | 'unavailable'
+  | 'starting'
+  | 'binding_changed'
+  | 'prompt_up'
+  | 'tui_busy'
+  | 'busy'
+  | 'queue_full'
+  | 'queue_expired'
+  | 'conflict'
+  | 'unsupported'
+  | 'attachment_unavailable'
+  | 'shell_text';
+
+/**
+ * `pty_submitted`: the text and its Enter were written, and no signal said which turn took them.
+ * `partial_input`: the text was written and its Enter was not.
+ */
+export type InputOutcome =
+  | {
+      readonly outcome: 'accepted';
+      readonly delivery: 'started' | 'steered' | 'pty_submitted';
+      readonly turnId?: string;
+    }
+  | { readonly outcome: 'refused'; readonly code: InputRefusal }
+  | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' | 'partial_input' };
+
+/** The staged images of one message, reserved for it. The paths are the daemon's own files. */
+export interface InputAttachments {
+  readonly paths: readonly string[];
+  /**
+   * Check every image again and use all of them up, or none. A driver calls it inside `commit`,
+   * after its own checks and right before the write, and writes nothing when it says no.
+   */
+  retire(): boolean;
+}
+
+/**
+ * How a message reaches one harness. `SessionComposer` is its only caller. Every effect (a paste, an
+ * Enter, a request) runs inside `admission.commit`; a yes from `current()` alone writes nothing.
+ */
+export interface HarnessInputDriver {
+  readonly tier: 'structured' | 'managed_pty';
+  /** True when a send during a turn joins that turn and the harness says so (Codex). */
+  readonly steers: boolean;
+  /** Whether a message to this harness can carry staged images (D6). */
+  readonly takesImages: boolean;
+  /** Replaced on runtime, link or main-conversation change; null while unavailable. */
+  context(): object | null;
+  readiness(): InputReadiness;
+  /**
+   * What is known of the turn, for a driver that does not steer. `idle` rests on a positive signal.
+   * `interrupted` is only the guess that an Escape ended the turn: enough for a person's Send, never
+   * for a queued one.
+   */
+  turn?(): 'idle' | 'running' | 'interrupted';
+  submit(
+    input: {
+      readonly id: string;
+      readonly text: string;
+      /** The conversation that the sender was admitted for. See `ComposerSend.conversationId`. */
+      readonly conversationId?: string;
+      /** Write only while `turn()` is `idle`, so that the text never joins a running turn. */
+      readonly idleOnly?: boolean;
+      /** Only for a driver that `takesImages`. The text may then be blank. */
+      readonly attachments?: InputAttachments;
+    },
+    admission: InputAdmission,
+  ): Promise<InputOutcome>;
 }
 
 /** Sanitized usage travels across the harness seam; identity never leaves the host. */
@@ -237,7 +335,13 @@ export interface HarnessSession {
    * file.
    */
   readonly chat?: HarnessChat | undefined;
-  readonly structuredChat?: HarnessStructuredChat | undefined;
+  /**
+   * Set when the session takes structured chat (Codex). It only says so, and which context a sender
+   * was admitted against: the text goes through `input`.
+   */
+  readonly structuredChat?: Pick<HarnessStructuredChat, 'context'> | undefined;
+  /** How the composer sends a message. Absent: the composer refuses every send as `unavailable`. */
+  readonly input?: HarnessInputDriver | undefined;
   /**
    * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
    * on an idle thread and refuses `busy` while one runs, never steering it.

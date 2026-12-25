@@ -9,6 +9,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DAEMON_BASE_PORT, DAEMON_PORT_RANGE, errorToString } from '@remi/shared';
 import { parse as parseToml } from 'smol-toml';
+import {
+  type ConfiguredHarnessDefault,
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+} from '../harness/registry.ts';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
 import {
   type Profiles,
@@ -224,7 +229,7 @@ export interface FeaturesConfig {
 
 /** #1473: the CLI's session launch default; wire/store omission still means Claude. */
 export interface HarnessConfig {
-  readonly default: 'claude' | 'codex' | 'agy';
+  readonly default: ConfiguredHarnessDefault;
 }
 
 /** Antigravity (`agy`) permission card installation policy (#1881). */
@@ -530,7 +535,11 @@ function validateAwake(cfg: AwakeConfig, configPath: string): void {
 }
 
 /** Validate before merging: scalar/array tables and unknown keys must not disappear. */
-function validateHarnessTable(table: unknown, configPath: string): void {
+export function validateHarnessTable(
+  table: unknown,
+  configPath: string,
+  launchTable: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): void {
   if (table === undefined) return;
   if (typeof table !== 'object' || table === null || Array.isArray(table)) {
     throw new Error(`Invalid harness in ${configPath}: expected a table with default`);
@@ -543,10 +552,11 @@ function validateHarnessTable(table: unknown, configPath: string): void {
     throw new Error(`Invalid harness in ${configPath}: only default is supported`);
   }
   const value = (table as Record<string, unknown>)['default'];
-  if (value !== undefined && value !== 'claude' && value !== 'codex' && value !== 'agy') {
-    throw new Error(
-      `Invalid harness.default in ${configPath}: expected "claude", "codex" or "agy"`,
-    );
+  const defaults = launchTable.filter((row) => row.configurableDefault);
+  if (value !== undefined && !defaults.some((row) => row.id === value)) {
+    const names = defaults.map((row) => JSON.stringify(row.id));
+    const expected = [names.slice(0, -1).join(', '), names.at(-1)].filter(Boolean).join(' or ');
+    throw new Error(`Invalid harness.default in ${configPath}: expected ${expected}`);
   }
 }
 
@@ -924,7 +934,7 @@ export function generateDefaultConfig(): string {
 # expects = "subscription"
 
 [harness]
-# CLI session launches only; remi claude/remi codex/remi agy and --harness override this.
+# CLI session launches only; ${HARNESS_LAUNCH.map((row) => `remi ${row.subcommand}`).join('/')} and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
 
 [agy]

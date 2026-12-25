@@ -9,6 +9,7 @@ import type { ErrorMessage, ProtocolMessage, UUID } from '@remi/shared';
 import { generateId } from '@remi/shared';
 import type { MessageAPI } from '../../../src/api/message-api.ts';
 import { parseQuestion } from '../../../src/parser/question-parser.ts';
+import { WrapperInputArbitrator } from '../../../src/pty/input-arbitrator.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { WRAPPED_DIRECTORY_DIALOG } from '../../parser/fixtures/claude-dialogs.ts';
 
@@ -29,6 +30,8 @@ export function fakePTY(capture: PtyCapture): PTYSession {
       if (capture.writeError) throw capture.writeError;
       capture.writes.push(content);
     },
+    // The real reading of the message box, which is empty here.
+    input: new WrapperInputArbitrator(),
     submitInput: async (content: string) => {
       capture.submits.push(content);
     },

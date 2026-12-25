@@ -9,7 +9,9 @@
     // (ADR 0014), and those files use constructor parameter properties.
     // `src` keeps this on for Vite/esbuild's transpile-only dev pipeline;
     // tests run under `bun test`, which has no such constraint.
-    "erasableSyntaxOnly": false
+    "erasableSyntaxOnly": false,
+    // The same imports reach daemon files that are checked without this rule by their own config.
+    "noUnusedLocals": false
   },
   "include": ["tests"]
 }

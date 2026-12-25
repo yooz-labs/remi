@@ -38,6 +38,26 @@ public struct OutgoingMessageGroup: Identifiable, Sendable {
     public let remainingSessionCapacity: Int
 }
 
+/// A refused message as it was written, kept on its row because the draft was changed in the meantime.
+/// Only a person puts it back, into an empty draft. The image is held by the attachment runtime.
+public struct UnsentMessage: Sendable, Equatable {
+    public enum Image: Sendable, Equatable {
+        case none, kept
+        /// Another image took its place, or the connection that held it is gone.
+        case dropped
+    }
+
+    public let text: String
+    public internal(set) var image: Image
+}
+
+/// Whether a refused message can go back into the message box.
+public enum PutBackState: Sendable, Equatable {
+    case offered
+    /// The box holds a newer draft, which nothing replaces.
+    case draftInTheWay
+}
+
 /// An explicit message intent. Transport handoff never proves agent acceptance.
 public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     public enum Delivery: Sendable, Equatable {
@@ -51,15 +71,27 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
         case uncertain
         case structuredPending
         case structured(StructuredChatOutcome)
+        /// The composer contract (ADR 0053): waiting for the daemon's result, then what it said.
+        /// `queued` is followed by exactly one other outcome.
+        case composerPending
+        case composer(ComposerOutcome)
+        /// The connection ended while the message waited in the harness, so nobody can say.
+        case composerLostWhileQueued
+        /// This app did not write it, and why.
+        case notSent(ComposerNotice)
 
         var isAccepted: Bool {
-            if case .structured(.accepted) = self { return true }
-            return self == .accepted
+            switch self {
+            case .accepted, .structured(.accepted): true
+            case .composer(.accepted(let delivery, _)): delivery != .queued
+            default: false
+            }
         }
 
+        /// Settled only by the controller that sent it, never by a deadline or a lost connection here.
         var isStructured: Bool {
             switch self {
-            case .structuredPending, .structured: true
+            case .structuredPending, .structured, .composerPending, .composer, .composerLostWhileQueued, .notSent: true
             default: false
             }
         }
@@ -78,6 +110,10 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     /// How many user transcript entries of this session had arrived when the message was tracked,
     /// before it was sent. Only an entry that arrives after that can be this message's own (#1818).
     public let arrivalAtSend: Int
+    /// An image went out with the text, which the transcript then shows inside a longer entry.
+    public let hasImage: Bool
+    /// Set with a refusal that could not go back into the draft by itself.
+    public internal(set) var unsent: UnsentMessage?
 
     /// An opaque UI identity, including the immutable group. Never parsed as routing authority.
     public var presentationID: String {
@@ -88,8 +124,8 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
 
 /// Bounded, memory-only intent history for one machine/session. Text matches, ACKs, age and
 /// reconnects prove no per-message outcome, so an unsettled or refused intent leaves only by
-/// explicit dismissal. An intent with a daemon-confirmed acceptance (Claude #1818 or a Codex
-/// `accepted` result, #1207) is the exception. It also leaves once the transcript shows the message
+/// explicit dismissal. An intent with a daemon-confirmed acceptance (Claude #1818, or an `accepted`
+/// result of #1207 or ADR 0053) is the exception. It also leaves once the transcript shows the message
 /// (`removeAccepted`) and is evicted first when the bounds below would otherwise refuse a new send.
 public struct OutgoingMessages: Sendable, Equatable {
     public static let limit = 50
@@ -99,10 +135,11 @@ public struct OutgoingMessages: Sendable, Equatable {
 
     @discardableResult
     public mutating func add(id: String, content: String, origin: OutgoingOrigin, groupID: OutgoingGroupID? = nil,
-                             awaitsAcceptance: Bool = false, structured: Bool = false, arrivalAtSend: Int = 0, now: Date = Date()) -> Bool {
+                             awaitsAcceptance: Bool = false, delivery: OutgoingMessage.Delivery = .sending, arrivalAtSend: Int = 0,
+                             hasImage: Bool = false, now: Date = Date()) -> Bool {
         guard items.count < Self.limit, !items.contains(where: { $0.id == id }) else { return false }
-        items.append(OutgoingMessage(id: id, content: content, delivery: structured ? .structuredPending : .sending, createdAt: now, origin: origin,
-                                     groupID: groupID, awaitsAcceptance: awaitsAcceptance, arrivalAtSend: arrivalAtSend))
+        items.append(OutgoingMessage(id: id, content: content, delivery: delivery, createdAt: now, origin: origin,
+                                     groupID: groupID, awaitsAcceptance: awaitsAcceptance, arrivalAtSend: arrivalAtSend, hasImage: hasImage))
         return true
     }
 
@@ -161,6 +198,43 @@ public struct OutgoingMessages: Sendable, Equatable {
     mutating func settleStructured(id: String, origin: OutgoingOrigin, outcome: StructuredChatOutcome) {
         guard let index = index(id: id, origin: origin), items[index].delivery == .structuredPending else { return }
         items[index].delivery = .structured(outcome)
+    }
+
+    /// By request id, session group and socket, as above. A queued row takes one more outcome.
+    mutating func settleComposer(id: String, origin: OutgoingOrigin, settlement: UnifiedComposerController.Settlement) {
+        guard let index = index(id: id, origin: origin) else { return }
+        switch items[index].delivery {
+        case .composerPending, .composer(.accepted(.queued, _)): break
+        default: return
+        }
+        items[index].delivery = switch settlement {
+        case .result(let outcome): .composer(outcome)
+        case .lostWhileQueued: .composerLostWhileQueued
+        case .deviceKeyUnproven: .notSent(.deviceKeyUnproven)
+        }
+    }
+
+    /// The same for a message of the older structured path, which left the draft when it was handed over.
+    mutating func refuseStructured(id: String, origin: OutgoingOrigin, _ notice: ComposerNotice) {
+        guard let index = index(id: id, origin: origin), items[index].delivery == .structuredPending else { return }
+        items[index].delivery = .notSent(notice)
+        items[index].unsent = UnsentMessage(text: items[index].content, image: .none)
+    }
+
+    /// Keeps the whole refused message on its row. False when a person has dismissed that row.
+    mutating func keepUnsent(id: String, origin: OutgoingOrigin, _ message: UnsentMessage) -> Bool {
+        guard let index = index(id: id, origin: origin) else { return false }
+        switch items[index].delivery {
+        case .composer(.refused), .notSent: items[index].unsent = message
+        default: return false
+        }
+        return true
+    }
+
+    /// The image that a row kept is gone, and the row says so.
+    mutating func dropUnsentImage(id: String) {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.unsent?.image == .kept }) else { return }
+        items[index].unsent?.image = .dropped
     }
 
     /// Drops accepted messages the caller decided the transcript shows. Display reconciliation only:

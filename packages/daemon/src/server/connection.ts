@@ -30,6 +30,7 @@ import {
   createSecurePushRegisterResponse,
   createSecurePushUnregisterResponse,
   createSubagentControlResult,
+  decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageInsertionIngress,
   decodeImageStagingIngress,
@@ -38,6 +39,7 @@ import {
   extractImageInsertionRefusalCorrelation,
   extractImageStagingRefusalCorrelation,
   generateId,
+  isComposerCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -54,6 +56,7 @@ import type {
   AuthResponseMessage,
   BulletExpandRequestMessage,
   CompactRequestMessage,
+  ComposerSubmitOutcome,
   ConfigReadRequestMessage,
   ConfigWriteRequestMessage,
   CreateSessionRequestMessage,
@@ -91,6 +94,7 @@ import {
   encodeFileDownloadFrame,
 } from '@remi/shared';
 import type { Authenticator } from '../auth/authenticator.ts';
+import { composerResult } from '../harness/submission-sequence.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import { terminalIngress } from '../terminal/ingress.ts';
 import type { NativeTerminalTransport } from '../terminal/send-slot.ts';
@@ -373,11 +377,21 @@ export class Connection {
     );
   }
 
+  /**
+   * Where a native caller may upload an image: the signed public TLS socket above, or a relay child
+   * that its hub proved at the upgrade (ADR 0053).
+   */
+  get allowsNativeImageUpload(): boolean {
+    return (
+      this.allowsNativeImageIngressTransport ||
+      (this.isConnected && this.relayChatAuthority !== null)
+    );
+  }
+
   /** True when an opted-in native caller is blocked at the connection boundary (#1313). */
-  private isNativeImageIngressRefused(): boolean {
+  private isNativeImageIngressRefused(allowed: boolean): boolean {
     if (!this.requestsNativeImageIngress) return false;
-    if (this.config.nativeImageIngressEnabled !== true) return true;
-    return !this.allowsNativeImageIngressTransport;
+    return this.config.nativeImageIngressEnabled !== true || !allowed;
   }
 
   /** Check if connection is active */
@@ -406,6 +420,10 @@ export class Connection {
     }
     if (isStructuredChatCandidate(data)) {
       this.handleStructuredChatFrame(data);
+      return;
+    }
+    if (isComposerCandidate(data)) {
+      this.handleComposerFrame(data);
       return;
     }
     if (isImageInsertionCandidate(data)) {
@@ -502,6 +520,7 @@ export class Connection {
         file_fetch_cancel: () => this.close('Invalid file download route'),
         browser_link_receiver_request: () => this.close('Invalid browser link route'),
         chat_submit_request: () => this.close('Invalid structured chat route'),
+        composer_submit_request: () => this.close('Invalid composer route'),
         image_insert_request: () => this.close('Invalid image insertion route'),
         // Dedicated raw ingress above owns these, before ordinary deduplication.
         image_upload_begin: () => this.close('Invalid image staging route'),
@@ -834,6 +853,36 @@ export class Connection {
     }
   }
 
+  /** Strict original input (ADR 0053); the host owns admission, sequencing and the result. */
+  handleComposerFrame(data: string | Uint8Array): void {
+    if (!this.checkAuthorization()) return;
+    if (this.state === 'authenticating') {
+      // Still challenged: nothing of the frame is read.
+      this.sendError('AUTH_REQUIRED', 'Authentication required before other messages');
+      return;
+    }
+    const request = decodeComposerFrame(data);
+    if (request?.type !== 'composer_submit_request' || !this.isConnected) {
+      this.close('Invalid composer frame');
+      return;
+    }
+    this.missedPongs = 0;
+    const reply = (outcome: ComposerSubmitOutcome) => {
+      try {
+        this.send(composerResult(request, outcome));
+      } catch {
+        this.close('Composer unavailable');
+      }
+    };
+    const failed = () => reply({ outcome: 'uncertain', code: 'delivery_unknown' });
+    try {
+      if (!this.events.onComposerSubmit) reply({ outcome: 'refused', code: 'unavailable' });
+      else void Promise.resolve(this.events.onComposerSubmit(request)).catch(failed);
+    } catch {
+      failed();
+    }
+  }
+
   /**
    * Hub settings (#1805, ADR 0052). The frame was decoded strictly by `deserialize`; the installed
    * host decides the route and the grant. Without a host (a session daemon, a standalone process)
@@ -902,7 +951,10 @@ export class Connection {
         this.close('Image insertion unavailable');
       }
     };
-    if (this.isNativeImageIngressRefused() || !this.events.onImageInsert) {
+    if (
+      this.isNativeImageIngressRefused(this.allowsNativeImageIngressTransport) ||
+      !this.events.onImageInsert
+    ) {
       const correlation = extractImageInsertionRefusalCorrelation(data);
       if (!correlation) {
         this.close('Invalid image insertion frame');
@@ -961,7 +1013,10 @@ export class Connection {
         this.close('Image staging unavailable');
       }
     };
-    if (this.isNativeImageIngressRefused() || !this.events.onImageUpload) {
+    if (
+      this.isNativeImageIngressRefused(this.allowsNativeImageUpload) ||
+      !this.events.onImageUpload
+    ) {
       const correlation = extractImageStagingRefusalCorrelation(data);
       if (!correlation) {
         this.close('Invalid image staging frame');
