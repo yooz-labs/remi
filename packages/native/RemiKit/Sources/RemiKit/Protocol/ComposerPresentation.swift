@@ -66,7 +66,7 @@ public enum ComposerCopy {
 /// What the message box says after a send that did not go out. The draft is still there.
 public enum ComposerNotice: Sendable, Equatable {
     case refused(ComposerRefusal)
-    case connecting, stillSending, clearing, tooLong, historyFull
+    case connecting, stillSending, tooLong, historyFull
     case imageNotReady, imageFailed, imageExpired
     /// The stored device key is not the one that this connection was made with, or cannot be read.
     case deviceKeyUnproven
@@ -76,7 +76,6 @@ public enum ComposerNotice: Sendable, Equatable {
         case .refused(let code): ComposerCopy.sentence(code)
         case .connecting: "Still connecting to this session. Your message was not sent."
         case .stillSending: "Another message is still being sent. Your message was not sent."
-        case .clearing: "The message box is being cleared. Your message was not sent."
         case .tooLong: "A message can have at most 16 KB of text. Your message was not sent."
         case .historyFull: MachineStore.outgoingCapacityMessage
         case .imageNotReady: "The image is not ready yet. Your message was not sent."
@@ -91,23 +90,23 @@ public enum ComposerNotice: Sendable, Equatable {
 public struct ComposerClearPresentation: Sendable, Equatable {
     public enum Phase: Sendable, Equatable {
         case offer
-        case confirm
         case waiting
         case finished(ComposerClearOutcome)
     }
 
     public let id: UUID
     public let phase: Phase
+    public let allowsRetry: Bool
 
-    public init(id: UUID = UUID(), phase: Phase) {
+    public init(id: UUID = UUID(), phase: Phase, allowsRetry: Bool = true) {
         self.id = id
         self.phase = phase
+        self.allowsRetry = allowsRetry
     }
 
     public var sentence: String? {
         switch phase {
         case .offer: ComposerCopy.computerDraft
-        case .confirm: ComposerCopy.clearConfirm
         case .waiting: ComposerCopy.clearingComputerDraft
         case .finished(let outcome): ComposerCopy.sentence(outcome)
         }
@@ -115,11 +114,12 @@ public struct ComposerClearPresentation: Sendable, Equatable {
 
     /// Whether "Clear it..." stays available in this state.
     public var canRetry: Bool {
+        guard allowsRetry else { return false }
         switch phase {
-        case .offer, .finished(.uncertain): true
+        case .offer, .finished(.uncertain): return true
         case .finished(.refused(let code)):
-            code == .busy || code == .promptUp || code == .tooSoon
-        case .confirm, .waiting, .finished(.cleared): false
+            return code == .busy || code == .promptUp || code == .tooSoon
+        case .waiting, .finished(.cleared): return false
         }
     }
 

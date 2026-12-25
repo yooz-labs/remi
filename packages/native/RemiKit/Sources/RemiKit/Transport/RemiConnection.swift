@@ -1196,8 +1196,10 @@ public actor RemiConnection {
         if let clear = attempt.composerClear {
             let session = clear.request.header.sessionId
             guard !configuration.terminalOnly, boardSocketID == attempt.origin,
-                  composerPaths?.supportsClear(for: session, attachment: composerAttachments[session]) == true,
-                  composerAttachments[session]?.sendBinding == clear.request.binding else { throw RelayFailure.closed }
+                  let attachment = composerAttachments[session],
+                  attachment.id == clear.attachmentID,
+                  composerPaths?.supportsClear(for: session, attachment: attachment) == true,
+                  attachment.sendBinding == clear.request.binding else { throw RelayFailure.closed }
             try validateDeviceKey()
             guard clear.permit.claim() else { throw RelayFailure.closed }
             return
