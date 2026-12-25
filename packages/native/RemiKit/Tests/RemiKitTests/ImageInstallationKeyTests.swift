@@ -69,12 +69,14 @@ final class TestImageKeychainBackend: @unchecked Sendable {
                 guard let data = storage[key] else { return errSecItemNotFound }
                 let meta = metadata[key]
                 let wantsAttrs = (dict[kSecReturnAttributes as String] as? Bool) == true
+                // Like the system: only what the query asks for.
+                let wantsData = (dict[kSecReturnData as String] as? Bool) == true
                 if wantsAttrs {
-                    var out: [String: Any] = [kSecValueData as String: data]
+                    var out: [String: Any] = wantsData ? [kSecValueData as String: data] : [:]
                     if let g = meta?.accessGroup { out[kSecAttrAccessGroup as String] = g }
                     if let acc = meta?.accessible { out[kSecAttrAccessible as String] = acc }
                     result?.pointee = out as CFDictionary
-                } else {
+                } else if wantsData {
                     result?.pointee = data as CFData
                 }
                 return errSecSuccess
