@@ -96,7 +96,7 @@ export async function startAppClient(
   const { useProtocolMessageHandler, useProtocolRefs, useSubagentBoardState } = await import(
     '../../src/hooks/useProtocolMessageHandler'
   );
-  const { usePushState } = await import('../../src/hooks/useSecurePushEffects');
+  const { usePushState, useRelayAnswerOutcome } = await import('../../src/hooks/useSecurePushEffects');
   const { useConnectModalState, useSessionConnectionEffects, useSessionState } = await import(
     '../../src/hooks/useSessionLifecycleActions'
   );
@@ -118,9 +118,11 @@ export async function startAppClient(
     const modal = useConnectModalState();
     const board = useSubagentBoardState(session.setSessions, protocol.requestSessionListRef);
     const onMessage = useProtocolMessageHandler({ session, protocol, profile, push, chat: state, board });
+    const onAnswerOutcome = useRelayAnswerOutcome({ session });
     useChatRefMirrors({ session, chat: state });
     const manager = useConnectionManager({
       onMessage,
+      onAnswerOutcome,
       unlockedIdentity: identity,
       autoReconnect,
       imagePreviews: push.settings.imagesInChat === 'previews',
