@@ -160,26 +160,16 @@ extension MachineStore {
     ) {
         let key = MachineSessionKey(machineID: machineID, sessionID: message.sessionId)
         guard routeBySession[key] == endpoint else { return }
-        let newID = message.newClaudeSessionId.isEmpty ? nil : message.newClaudeSessionId
-        let explicitOld = message.oldClaudeSessionId.flatMap { $0.isEmpty ? nil : $0 }
-        let effectiveOld: String
-        if let explicitOld {
-            if let previousBinding, !WireGuards.same(previousBinding, explicitOld) {
-                return
-            }
-            effectiveOld = explicitOld
-        } else {
-            // When oldClaudeSessionId is omitted, resolve the prior conversation from the current
-            // route before rotation so a delayed omitted-ID rotation never erases newer bindings.
-            guard let previousBinding else { return }
-            if let newID, WireGuards.same(previousBinding, newID) {
-                return
-            }
-            effectiveOld = previousBinding
+        // Skip own-image cleanup when oldClaudeSessionId is omitted so a delayed event targeting
+        // an earlier conversation can never clear entries on a newer active conversation.
+        guard let explicitOld = message.oldClaudeSessionId, !explicitOld.isEmpty else { return }
+        if let previousBinding, !WireGuards.same(previousBinding, explicitOld) {
+            return
         }
+        let newID = message.newClaudeSessionId.isEmpty ? nil : message.newClaudeSessionId
         ownImages.handleRotation(
             session: key,
-            oldConversationID: effectiveOld,
+            oldConversationID: explicitOld,
             newConversationID: newID
         )
     }

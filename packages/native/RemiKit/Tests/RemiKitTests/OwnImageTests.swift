@@ -81,7 +81,8 @@ private enum OwnImageTestArtwork {
         blue: CGFloat,
         width: Int,
         height: Int,
-        exifOrientation: Int = 6
+        exifOrientation: Int = 6,
+        progressive: Bool = false
     ) throws -> Data {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(
@@ -100,10 +101,13 @@ private enum OwnImageTestArtwork {
         guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw OwnImageTestError.renderFailed
         }
-        let props: [CFString: Any] = [
+        var props: [CFString: Any] = [
             kCGImagePropertyOrientation: exifOrientation,
             kCGImageDestinationLossyCompressionQuality: 0.9,
         ]
+        if progressive {
+            props[kCGImagePropertyJFIFDictionary] = [kCGImagePropertyJFIFIsProgressive: true]
+        }
         CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw OwnImageTestError.renderFailed }
         return out as Data
@@ -1231,6 +1235,49 @@ struct OwnImageViewAndMemoryTests {
             Issue.record("Expected .budgetRefused when conservative reservation exceeds cap, got \(outcome)")
         }
         #expect(hViewer.store.ownImageMemoryStats.peakBytes <= viewerCap)
+
+        // 3) 4032x3024 rotated progressive JPEG: ImageIO peak RSS exceeds 78 MiB during viewer decode,
+        //    so its verified reservation MUST exceed the 64 MiB default cap and decline cleanly
+        //    before ImageIO runs (both strip and viewer)!
+        let progressive4032 = try OwnImageTestArtwork.rotatedJPEG(
+            red: 0.35, green: 0.45, blue: 0.65, width: 4032, height: 3024, exifOrientation: 6, progressive: true
+        )
+        try #require(OwnSentImageDecoder.scanJPEGIsProgressive(progressive4032),
+                     "Fixture must emit a real progressive JPEG (SOF2 marker)")
+        let progViewerReservation = OwnSentImageDecoder.estimatedDecodeReservation(
+            data: progressive4032,
+            width: 4032,
+            height: 3024,
+            maxSide: OwnSentImageDecoder.viewerMaxPixelSize
+        )
+        #expect(progViewerReservation > 80 * 1024 * 1024,
+                "4032x3024 rotated progressive JPEG reservation must bound observed 78.8 MiB RSS peak")
+        #expect(progViewerReservation > OwnSentImageStore.defaultMaxBytes)
+
+        let hDefault = StoreHarness(maxBytes: OwnSentImageStore.defaultMaxBytes)
+        defer { hDefault.cleanup() }
+        let viewerAttempts = AttemptCounter()
+        hDefault.store.ownImages.viewerDecoder = { _, _ in
+            _ = await viewerAttempts.next()
+            return nil
+        }
+        let progMsg = try hDefault.trackSent(
+            text: "4032x3024 rotated progressive JPEG",
+            png: progressive4032,
+            sourceContentType: .jpeg
+        )
+        let progTok = try #require(hDefault.store.ownImage(presentationID: progMsg.presentationID, session: hDefault.key)?.openToken)
+        let progOutcome = await hDefault.store.loadOwnImageForViewer(
+            selectionID: UUID(),
+            presentationID: progMsg.presentationID,
+            token: progTok,
+            session: hDefault.key
+        )
+        if case .budgetRefused = progOutcome {} else {
+            Issue.record("Expected .budgetRefused for 4032x3024 rotated progressive JPEG under 64 MiB cap, got \(progOutcome)")
+        }
+        #expect(await viewerAttempts.count == 0, "Budget gate must decline before invoking ImageIO decode")
+        #expect(hDefault.store.ownImageMemoryStats.peakBytes <= OwnSentImageStore.defaultMaxBytes)
     }
 
     @Test func dismissSessionMachineAndSignOutDuringPendingJobsReleaseBytesAndBlockLateRepublish() async throws {
@@ -1711,15 +1758,42 @@ struct OwnImageViewAndMemoryTests {
         #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) != nil,
                 "Rotation with mismatched old binding must not clear current own images")
 
-        // 3. Omitted oldClaudeSessionId resolves the prior route binding (conv-1), clearing ONLY conv-1
-        //    and preserving both conv-2 AND an unrelated/newer conv-3 entry!
+        // 3. Explicit matching rotation from conv-1 -> conv-2 clears conv-1 while preserving entries
+        //    already bound to conv-2.
         let msgConv2 = try h.trackSent(
             text: "already on conv-2",
             png: redPNG,
             binding: AttachedBinding(harness: .claude, harnessSessionId: "conv-2")
         )
+        h.store.receive(
+            .sessionRotated(SessionRotatedMessage(
+                type: "session_rotated",
+                id: UUID().uuidString.lowercased(),
+                timestamp: WireTimestamp.string(),
+                sessionId: h.key.sessionID,
+                oldClaudeSessionId: "conv-1",
+                newClaudeSessionId: "conv-2",
+                reason: "clear"
+            )),
+            from: h.endpoint,
+            generation: h.generation
+        )
+        #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) == nil)
+        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) != nil,
+                "Entries bound to the new conversation must survive explicit rotation cleanup")
+
+        // 4. Omitted oldClaudeSessionId skips own-image cleanup completely so a delayed event
+        //    targeting an earlier conversation (conv-2) cannot erase entries when the owning route
+        //    is already on a newer conversation (conv-3)!
+        h.store.receive(.chatMediaSession(
+            sessionID: h.key.sessionID,
+            ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["chat_media"]),
+            binding: .init(harness: "claude", harnessSessionId: "conv-3"),
+            attachState: "attached",
+            socket: h.socket
+        ), from: h.endpoint, generation: h.generation)
         let msgConv3 = try h.trackSent(
-            text: "newer conv-3",
+            text: "active on conv-3",
             png: greenPNG,
             binding: AttachedBinding(harness: .claude, harnessSessionId: "conv-3")
         )
@@ -1736,48 +1810,8 @@ struct OwnImageViewAndMemoryTests {
             from: h.endpoint,
             generation: h.generation
         )
-        #expect(h.store.ownImage(presentationID: msgConv1.presentationID, session: h.key) == nil)
-        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) != nil,
-                "Entries bound to the new conversation must survive omitted-ID rotation")
         #expect(h.store.ownImage(presentationID: msgConv3.presentationID, session: h.key) != nil,
-                "Omitted-ID rotation must NOT wildcard-clear entries from newer/unrelated conversations")
-
-        // 4. A delayed omitted-ID rotation arriving after the route already moved to conv-2 must not
-        //    clear conv-2 or conv-3!
-        h.store.receive(
-            .sessionRotated(SessionRotatedMessage(
-                type: "session_rotated",
-                id: UUID().uuidString.lowercased(),
-                timestamp: WireTimestamp.string(),
-                sessionId: h.key.sessionID,
-                oldClaudeSessionId: nil,
-                newClaudeSessionId: "conv-2",
-                reason: "clear"
-            )),
-            from: h.endpoint,
-            generation: h.generation
-        )
-        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) != nil,
-                "Delayed omitted-ID rotation must not clear current conv-2 entries")
-        #expect(h.store.ownImage(presentationID: msgConv3.presentationID, session: h.key) != nil,
-                "Delayed omitted-ID rotation must not clear newer conv-3 entries")
-
-        // 5. Explicit matching rotation from conv-2 -> conv-3 clears conv-2 and preserves conv-3.
-        h.store.receive(
-            .sessionRotated(SessionRotatedMessage(
-                type: "session_rotated",
-                id: UUID().uuidString.lowercased(),
-                timestamp: WireTimestamp.string(),
-                sessionId: h.key.sessionID,
-                oldClaudeSessionId: "conv-2",
-                newClaudeSessionId: "conv-3",
-                reason: "clear"
-            )),
-            from: h.endpoint,
-            generation: h.generation
-        )
-        #expect(h.store.ownImage(presentationID: msgConv2.presentationID, session: h.key) == nil)
-        #expect(h.store.ownImage(presentationID: msgConv3.presentationID, session: h.key) != nil)
+                "Delayed omitted-ID rotation targeting conv-2 must NOT clear entries while route is on conv-3")
     }
 
     @Test func oneLineSettingRestoredPerformsZeroDisplayDecodesBeforeTap() async throws {

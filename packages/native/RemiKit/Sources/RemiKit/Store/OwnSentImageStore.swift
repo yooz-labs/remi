@@ -74,9 +74,9 @@ enum OwnSentImageDecoder {
     static let stripMaxPixelSize = 640
     static let viewerMaxPixelSize = 2_048
 
-    /// Conservative upper bound of transformed decoded output (including EXIF 90/270-degree row
-    /// layout and >8-bit channel depth) plus ImageIO source-resolution working buffers, charged
-    /// BEFORE spawning any decode.
+    /// Conservative per-format upper bound of transformed decoded output (including EXIF
+    /// 90/270-degree row layout and >8-bit channel depth) plus ImageIO source-resolution,
+    /// progressive-JPEG, and EXIF-transform working buffers, charged BEFORE spawning any decode.
     nonisolated static func estimatedDecodeReservation(
         data: Data,
         width: Int,
@@ -105,11 +105,21 @@ enum OwnSentImageDecoder {
         let rotatedOut = alignedSurfaceBytes(width: targetHeight, height: targetWidth, bytesPerPixel: bytesPerPixel)
         let outputBound = max(unrotatedOut, rotatedOut)
 
-        // Reserve source-resolution ImageIO working buffers (both orientations) for PNG/JPEG decode
-        // and EXIF transform alongside the compressed input.
+        // Reserve full source-resolution ImageIO working buffers (both orientations), plus
+        // progressive-JPEG multi-scan coefficient buffers and EXIF rotation scratch when present.
         let unrotatedSource = alignedSurfaceBytes(width: sourceWidth, height: sourceHeight, bytesPerPixel: bytesPerPixel)
         let rotatedSource = alignedSurfaceBytes(width: sourceHeight, height: sourceWidth, bytesPerPixel: bytesPerPixel)
-        let sourceWorkBound = max(max(unrotatedSource, rotatedSource), data.count)
+        let baseSourceWork = max(unrotatedSource, rotatedSource)
+        var scratchWork = baseSourceWork
+        if meta.isProgressiveJPEG {
+            let (withProgressive, overflow) = scratchWork.addingReportingOverflow(baseSourceWork)
+            scratchWork = overflow ? Int.max : withProgressive
+        }
+        if meta.hasExifTransform {
+            let (withRotate, overflow) = scratchWork.addingReportingOverflow(baseSourceWork / 2)
+            scratchWork = overflow ? Int.max : withRotate
+        }
+        let sourceWorkBound = max(scratchWork, data.count)
 
         let (total, overflow) = outputBound.addingReportingOverflow(sourceWorkBound)
         return overflow ? Int.max : total
@@ -125,18 +135,54 @@ enum OwnSentImageDecoder {
         return totalOverflow ? Int.max : total
     }
 
-    private nonisolated static func metadataProperties(data: Data) -> (width: Int, height: Int, bytesPerPixel: Int) {
+    private nonisolated static func metadataProperties(
+        data: Data
+    ) -> (width: Int, height: Int, bytesPerPixel: Int, hasExifTransform: Bool, isProgressiveJPEG: Bool) {
         let opts: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceShouldAllowFloat: false,
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, opts as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, opts as CFDictionary) as? [CFString: Any]
-        else { return (0, 0, 4) }
+        else { return (0, 0, 4, false, scanJPEGIsProgressive(data)) }
         let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         let depth = (props[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8
-        return (max(0, width), max(0, height), depth > 8 ? 8 : 4)
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let jfifProgressive = ((props[kCGImagePropertyJFIFDictionary] as? [CFString: Any])?[kCGImagePropertyJFIFIsProgressive] as? NSNumber)?.boolValue ?? false
+        let isProgressive = jfifProgressive || scanJPEGIsProgressive(data)
+        return (max(0, width), max(0, height), depth > 8 ? 8 : 4, orientation != 1, isProgressive)
+    }
+
+    /// Scans JPEG segment markers for a progressive Start-of-Frame marker (SOF2/6/10/14) before SOS.
+    nonisolated static func scanJPEGIsProgressive(_ data: Data) -> Bool {
+        let count = data.count
+        guard count >= 4, data[0] == 0xFF, data[1] == 0xD8 else { return false }
+        var index = 2
+        while index + 1 < count {
+            // Skip any fill 0xFF bytes before marker code.
+            guard data[index] == 0xFF else { return false }
+            while index < count, data[index] == 0xFF { index += 1 }
+            guard index < count else { return false }
+            let marker = data[index]
+            index += 1
+            // Standalone markers with no length field (SOI, EOI, RST0..RST7, TEM).
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0...0xD7).contains(marker) {
+                if marker == 0xD9 { return false }
+                continue
+            }
+            // Start of Scan: image entropy data begins, no SOF markers follow.
+            if marker == 0xDA { return false }
+            // Progressive DCT SOF markers (SOF2, SOF6, SOF10, SOF14).
+            if marker == 0xC2 || marker == 0xC6 || marker == 0xCA || marker == 0xCE {
+                return true
+            }
+            guard index + 1 < count else { return false }
+            let length = (Int(data[index]) << 8) | Int(data[index + 1])
+            guard length >= 2, index + length <= count else { return false }
+            index += length
+        }
+        return false
     }
 
     nonisolated static func surfaceBytes(of image: CGImage) -> Int {
