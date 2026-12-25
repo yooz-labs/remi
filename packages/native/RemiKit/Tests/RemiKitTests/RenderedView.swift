@@ -110,6 +110,22 @@ import Testing
         #expect(window.firstResponder is NSTextView)
     }
 
+    /// Focuses the editable text field whose placeholder or accessibility label matches `prompt`,
+    /// replaces its text through the AppKit field editor, and commits the edit into SwiftUI.
+    func type(intoPrompt prompt: String, text: String) throws {
+        func find(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable,
+               field.placeholderString == prompt || field.accessibilityLabel() == prompt {
+                return field
+            }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        let field = try #require(find(host), "No editable field matching \(prompt)")
+        #expect(window.makeFirstResponder(field))
+        let editor = try #require(window.firstResponder as? NSTextView)
+        editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+    }
+
     /// The focus goes to something at the top of the window that takes no text, as after a click on a
     /// session in the sidebar.
     func focusList() {

@@ -3,6 +3,47 @@ import Observation
 import RemiKit
 import SwiftUI
 
+#if DEBUG
+/// Reports laid-out interactive target frames in global coordinates for headless simulator verification.
+private struct RemiTargetFrameReporterKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String, CGRect) -> Void)? = nil
+}
+
+public extension EnvironmentValues {
+    var remiTargetFrameReporter: (@MainActor (String, CGRect) -> Void)? {
+        get { self[RemiTargetFrameReporterKey.self] }
+        set { self[RemiTargetFrameReporterKey.self] = newValue }
+    }
+}
+
+private struct RemiTargetFrameProbe: ViewModifier {
+    @Environment(\.remiTargetFrameReporter) private var reporter
+    let name: String
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let reporter {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { reporter(name, proxy.frame(in: .global)) }
+                        .onChange(of: proxy.frame(in: .global)) { _, frame in reporter(name, frame) }
+                }
+            }
+        }
+    }
+}
+#endif
+
+private extension View {
+    func remiReportTarget(_ name: String) -> some View {
+        #if DEBUG
+        modifier(RemiTargetFrameProbe(name: name))
+        #else
+        self
+        #endif
+    }
+}
+
 // Calm two-group new-session sheet shared across iPhone, iPad and Mac (ADR 0056).
 // Compact width pushes Folder, Profile and Model inside the sheet's NavigationStack;
 // regular width (iPad) and Mac open them in calm popovers.
@@ -63,12 +104,9 @@ public struct RemiNewSessionSheet: View {
     #if os(iOS)
     private var iosBody: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                statusNotices
                 formContent
-                    .onChange(of: draft.profileCreateResultRevision) { _, _ in
-                        withAnimation { proxy.scrollTo(RemiProfileCreateResultPresentation.anchorID, anchor: .top) }
-                        RemiProfileCreateResult.announce(draft)
-                    }
             }
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
@@ -81,12 +119,15 @@ public struct RemiNewSessionSheet: View {
                         .buttonStyle(.borderedProminent)
                         .tint(RemiTheme.Color.accentFill)
                         .disabled(!draft.canCreate)
+                        .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
+                        .remiReportTarget("Start")
                 }
             }
         }
         .onChange(of: draft.liveAdmittedRoute) { _, _ in draft.profileRouteChanged() }
         .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
         .onChange(of: draft.profileCreated) { _, created in if created { onDismiss() } }
+        .onChange(of: draft.profileCreateResultRevision) { _, _ in RemiProfileCreateResult.announce(draft) }
         .onDisappear { draft.closeProfileFlow() }
     }
     #endif
@@ -102,6 +143,20 @@ public struct RemiNewSessionSheet: View {
             .padding(.horizontal, RemiTheme.Spacing.l)
             .padding(.top, RemiTheme.Spacing.m)
             .padding(.bottom, RemiTheme.Spacing.s)
+
+            if draft.isConnectionLost || draft.choiceResetMessage != nil {
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    if draft.isConnectionLost {
+                        connectionLostNotice
+                    }
+                    if let resetMessage = draft.choiceResetMessage {
+                        choiceResetNotice(resetMessage)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, RemiTheme.Spacing.l)
+                .padding(.bottom, RemiTheme.Spacing.xs)
+            }
 
             formContent
                 .formStyle(.grouped)
@@ -142,25 +197,61 @@ public struct RemiNewSessionSheet: View {
     }
     #endif
 
-    private var formContent: some View {
-        Form {
-            #if os(iOS)
-            if draft.profileCreateMessage != nil {
-                Section {
-                    RemiProfileCreateResult(draft: draft)
-                }
-            }
-            #endif
-
-            if draft.isConnectionLost {
-                Section {
+    @ViewBuilder private var statusNotices: some View {
+        if draft.isConnectionLost || draft.profileCreateMessage != nil || draft.choiceResetMessage != nil {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
+                if draft.isConnectionLost {
                     connectionLostNotice
                 }
+                if draft.profileCreateMessage != nil {
+                    RemiProfileCreateResult(draft: draft)
+                }
+                if let resetMessage = draft.choiceResetMessage {
+                    choiceResetNotice(resetMessage)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, RemiTheme.Spacing.m)
+            .padding(.vertical, RemiTheme.Spacing.s)
+            .background(RemiTheme.Color.surface)
+            Divider()
+        }
+    }
 
+    private var formContent: some View {
+        Form {
             whereSection
             agentSection
         }
+    }
+
+    private func choiceResetNotice(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+            Label {
+                Text(verbatim: RemiDisplayText.escape(message))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(RemiTheme.Color.caution)
+            }
+            .font(.callout)
+            .accessibilityElement(children: .combine)
+            if draft.choiceResetNeedsConfirmation {
+                useDefaultChoiceButton
+            }
+        }
+    }
+
+    @ViewBuilder private var useDefaultChoiceButton: some View {
+        let button = Button("Use default") {
+            draft.acknowledgeChoiceReset()
+        }
+        #if os(iOS)
+        button.buttonStyle(RemiSmallTouchButtonStyle(minimumSize: RemiTheme.Size.minimumTapTarget))
+        #else
+        button.buttonStyle(.bordered).controlSize(.small)
+        #endif
     }
 
     private var connectionLostNotice: some View {
@@ -226,6 +317,7 @@ public struct RemiNewSessionSheet: View {
             }
             .accessibilityLabel("Folder")
             .accessibilityValue(Text(verbatim: display))
+            .remiReportTarget("Folder")
         } else {
             Button {
                 showingFolderPopover = true
@@ -235,6 +327,7 @@ public struct RemiNewSessionSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Folder")
             .accessibilityValue(Text(verbatim: display))
+            .remiReportTarget("Folder")
             .popover(isPresented: $showingFolderPopover) {
                 RemiNewSessionFolderPicker(draft: draft, onDone: { showingFolderPopover = false })
                     .frame(minWidth: 320, idealWidth: 360, minHeight: 260, idealHeight: 340)
@@ -366,6 +459,7 @@ public struct RemiNewSessionSheet: View {
             }
             .accessibilityLabel("Profile")
             .accessibilityValue(Text(verbatim: spokenValue))
+            .remiReportTarget("Profile")
         } else {
             Button {
                 showingProfilePopover = true
@@ -375,6 +469,7 @@ public struct RemiNewSessionSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Profile")
             .accessibilityValue(Text(verbatim: spokenValue))
+            .remiReportTarget("Profile")
             .popover(isPresented: $showingProfilePopover) {
                 RemiNewSessionProfilePicker(
                     draft: draft,
@@ -407,6 +502,7 @@ public struct RemiNewSessionSheet: View {
                 .autocorrectionDisabled()
                 .submitLabel(.done)
                 .onSubmit(start)
+                .accessibilityLabel("Model (optional)")
         } else {
             modelPickerTrigger
         }
@@ -425,6 +521,7 @@ public struct RemiNewSessionSheet: View {
             }
             .accessibilityLabel("Model")
             .accessibilityValue(Text(verbatim: spokenValue))
+            .remiReportTarget("Model")
         } else {
             Button {
                 showingModelPopover = true
@@ -434,6 +531,7 @@ public struct RemiNewSessionSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Model")
             .accessibilityValue(Text(verbatim: spokenValue))
+            .remiReportTarget("Model")
             .popover(isPresented: $showingModelPopover) {
                 RemiNewSessionModelPicker(draft: draft, machineLabel: selectedMachineLabel)
                     .frame(minWidth: 300, idealWidth: 340, minHeight: 240, idealHeight: 380)
@@ -878,56 +976,92 @@ public struct RemiNewSessionModelPicker: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
-                if searchable {
-                    searchField
-                }
-
-                if let statusMessage {
-                    HStack(spacing: RemiTheme.Spacing.xs) {
-                        if case .loading = draft.currentChoices {
-                            ProgressView().controlSize(.small)
-                        }
-                        Text(verbatim: statusMessage)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, RemiTheme.Spacing.xs)
-                    .accessibilityElement(children: .combine)
-                }
-
-                RemiPickerGroup(title: "Model") {
-                    VStack(spacing: 0) {
-                        defaultOptionRow
-                            .padding(.horizontal, RemiTheme.Spacing.s)
-                            .padding(.vertical, RemiTheme.Spacing.xs)
-                        ForEach(filtered.visible) { model in
-                            Divider().padding(.leading, 36)
-                            modelOptionRow(model)
-                                .padding(.horizontal, RemiTheme.Spacing.s)
-                                .padding(.vertical, RemiTheme.Spacing.xs)
-                        }
-                    }
-                }
-
-                if let chosen = chosenModel, !chosen.efforts.isEmpty {
-                    VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-                        Text("Effort")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, RemiTheme.Spacing.xs)
-                        effortControl(for: chosen)
-                    }
-                }
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+            if searchable {
+                searchField
+                    .layoutPriority(1)
             }
-            .padding(RemiTheme.Spacing.m)
+
+            if let statusMessage {
+                HStack(spacing: RemiTheme.Spacing.xs) {
+                    if case .loading = draft.currentChoices {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(verbatim: statusMessage)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, RemiTheme.Spacing.xs)
+                .accessibilityElement(children: .combine)
+                .layoutPriority(1)
+            }
+
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                Text("Model")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, RemiTheme.Spacing.xs)
+                ViewThatFits(in: .vertical) {
+                    modelListContent
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            modelListContent
+                        }
+                        .onAppear {
+                            if let id = chosenModel?.id {
+                                proxy.scrollTo(id, anchor: .top)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
+                .clipShape(RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
+            }
+
+            if let chosen = chosenModel, !chosen.efforts.isEmpty {
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    Text("Effort")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, RemiTheme.Spacing.xs)
+                    ViewThatFits(in: .vertical) {
+                        effortControl(for: chosen)
+                        ScrollView {
+                            effortControl(for: chosen)
+                        }
+                        .frame(maxHeight: effortListMaxHeight)
+                    }
+                }
+                .layoutPriority(1)
+            }
         }
+        .padding(RemiTheme.Spacing.m)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         #if os(iOS)
         .navigationTitle("Model")
         .navigationBarTitleDisplayMode(.inline)
         #endif
+    }
+
+    private var modelListContent: some View {
+        VStack(spacing: 0) {
+            defaultOptionRow
+                .padding(.horizontal, RemiTheme.Spacing.s)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+            ForEach(filtered.visible) { model in
+                Divider().padding(.leading, 36)
+                modelOptionRow(model)
+                    .id(model.id)
+                    .padding(.horizontal, RemiTheme.Spacing.s)
+                    .padding(.vertical, RemiTheme.Spacing.xs)
+            }
+        }
+    }
+
+    private var effortListMaxHeight: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 240 : 180
     }
 
     private var searchField: some View {
@@ -1028,6 +1162,7 @@ public struct RemiNewSessionModelPicker: View {
         .buttonStyle(.plain)
         .accessibilityLabel(Text(verbatim: spoken))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .remiReportTarget(label)
     }
 
     @ViewBuilder private func effortControl(for model: SessionModelChoice) -> some View {
@@ -1053,6 +1188,7 @@ public struct RemiNewSessionModelPicker: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: title))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .remiReportTarget(title)
                 }
             }
             .padding(RemiTheme.Spacing.xxs)
@@ -1083,6 +1219,7 @@ public struct RemiNewSessionModelPicker: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: title))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .remiReportTarget(title)
                 }
             }
             .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))

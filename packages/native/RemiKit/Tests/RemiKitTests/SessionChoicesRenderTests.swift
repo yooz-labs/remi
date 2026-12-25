@@ -251,6 +251,50 @@ struct SessionChoicesRenderTests {
         }
     }
 
+    @Test func formKeepsOnlyWhereAndAgentSectionsOnDisconnectAndRefusal() async throws {
+        // Disconnect state: notices stay outside the grouped Form.
+        let lostBench = try makeBench()
+        defer { lostBench.store.stop() }
+        lostBench.store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: lostBench.generation)
+        lostBench.draft.profileRouteChanged()
+        let lostView = RenderedView(
+            RemiNewSessionSheet(
+                draft: lostBench.draft,
+                fixedNow: Self.fixedNow,
+                onCreate: { _, _, _, _, _ in },
+                onDismiss: {}
+            ),
+            size: CGSize(width: 520, height: 600),
+            scheme: .light
+        )
+        defer { lostView.close() }
+        try await lostView.settle()
+        #expect(lostView.shows("The connection to Studio was lost."))
+        #expect(lostView.shows("Where"))
+        #expect(lostView.shows("Agent"))
+
+        // Refusal state: refusal banner stays outside the grouped Form.
+        let refusedBench = try makeBench()
+        defer { refusedBench.store.stop() }
+        refusedBench.draft.profileCreateMessage = SessionChoicesCopy.choiceRefusal
+        refusedBench.draft.profileCreateResultRevision += 1
+        let refusedView = RenderedView(
+            RemiNewSessionSheet(
+                draft: refusedBench.draft,
+                fixedNow: Self.fixedNow,
+                onCreate: { _, _, _, _, _ in },
+                onDismiss: {}
+            ),
+            size: CGSize(width: 520, height: 600),
+            scheme: .light
+        )
+        defer { refusedView.close() }
+        try await refusedView.settle()
+        #expect(refusedView.shows(SessionChoicesCopy.choiceRefusal))
+        #expect(refusedView.shows("Where"))
+        #expect(refusedView.shows("Agent"))
+    }
+
     @Test func macModelPickerEffortsManyModelsAndLegacyFallback() async throws {
         for scheme in [ColorScheme.light, .dark] {
             let suffix = scheme == .dark ? "dark" : "light"
@@ -274,8 +318,8 @@ struct SessionChoicesRenderTests {
             try await picker.press("Low")
             #expect(bench.draft.choiceSelection == .init(model: "gpt-6-luna", effort: "low"))
 
-            // Picker with > 8 models shows search field and keeps chosen model visible.
-            let tenModels: [[String: Any]] = (1...10).map { idx in
+            // Picker with > 8 models shows search field and keeps chosen model and Effort reachable.
+            let twentyModels: [[String: Any]] = (1...20).map { idx in
                 [
                     "id": "model-\(idx)",
                     "label": "Model \(idx)",
@@ -284,9 +328,9 @@ struct SessionChoicesRenderTests {
                     "isDefault": idx == 1,
                 ]
             }
-            let manyBench = try makeBench(models: tenModels)
+            let manyBench = try makeBench(models: twentyModels)
             defer { manyBench.store.stop() }
-            manyBench.draft.selectModelChoice(.init(model: "model-9", effort: "high"))
+            manyBench.draft.selectModelChoice(.init(model: "model-15", effort: "high"))
             let manyView = RenderedView(
                 RemiNewSessionModelPicker(draft: manyBench.draft, machineLabel: "Studio"),
                 size: CGSize(width: 340, height: 460),
@@ -296,10 +340,53 @@ struct SessionChoicesRenderTests {
             try await manyView.settle()
             try saveShot(manyView, name: "mac-picker-many-\(suffix)")
             #expect(manyView.shows("Search models") || manyView.elements.contains { $0.role == NSAccessibility.Role.textField.rawValue })
-            #expect(manyView.shows("Model 9"))
+            #expect(manyView.shows("Model 15"))
+            let lowEffort = try #require(manyView.element("Low"))
+            let highEffort = try #require(manyView.element("High"))
+            let bounds = manyView.onScreen(CGRect(origin: .zero, size: manyView.size))
+            #expect(lowEffort.frame.minY >= bounds.minY - 2 && lowEffort.frame.maxY <= bounds.maxY + 2)
+            #expect(highEffort.frame.minY >= bounds.minY - 2 && highEffort.frame.maxY <= bounds.maxY + 2)
+            try await manyView.press("Low")
+            #expect(manyBench.draft.choiceSelection == .init(model: "model-15", effort: "low"))
         }
 
-        // Hub without session_controls keeps legacy "Model (optional)" text field.
+        // Search excluding the selected model still keeps chosen model + Effort reachable,
+        // including at largest accessibility text size.
+        let twentyModels: [[String: Any]] = (1...20).map { idx in
+            [
+                "id": "model-\(idx)",
+                "label": "Model \(idx)",
+                "efforts": ["low", "high"],
+                "defaultEffort": "low",
+                "isDefault": idx == 1,
+            ]
+        }
+        let searchBench = try makeBench(models: twentyModels)
+        defer { searchBench.store.stop() }
+        searchBench.draft.selectModelChoice(.init(model: "model-15", effort: "high"))
+        let searchView = RenderedView(
+            RemiNewSessionModelPicker(draft: searchBench.draft, machineLabel: "Studio")
+                .environment(\.dynamicTypeSize, .accessibility5),
+            size: CGSize(width: 380, height: 640),
+            scheme: .light
+        )
+        defer { searchView.close() }
+        try await searchView.settle()
+        try searchView.type(intoPrompt: SessionChoicesCopy.searchPlaceholder, text: "zzz-no-match")
+        try await searchView.settle()
+        #expect(searchView.shows(SessionChoicesCopy.noMatchingModels))
+        let chosenRow = try #require(searchView.element("Model 15"))
+        let axLow = try #require(searchView.element("Low"))
+        let axHigh = try #require(searchView.element("High"))
+        let axBounds = searchView.onScreen(CGRect(origin: .zero, size: searchView.size))
+        #expect(chosenRow.frame.minY >= axBounds.minY - 2 && chosenRow.frame.maxY <= axBounds.maxY + 2)
+        #expect(axLow.frame.minY >= axBounds.minY - 2 && axLow.frame.maxY <= axBounds.maxY + 2)
+        #expect(axHigh.frame.minY >= axBounds.minY - 2 && axHigh.frame.maxY <= axBounds.maxY + 2)
+        try await searchView.press("Low")
+        #expect(searchBench.draft.choiceSelection == .init(model: "model-15", effort: "low"))
+
+        // Hub without session_controls keeps exact "Model (optional)" field, distinct from
+        // "Base (optional)", and sends the typed model via legacy create args.
         let legacyBench = try makeBench(capabilities: ["workspaces", "session_profiles"])
         defer { legacyBench.store.stop() }
         let legacyView = RenderedView(
@@ -309,14 +396,28 @@ struct SessionChoicesRenderTests {
                 onCreate: { _, _, _, _, _ in },
                 onDismiss: {}
             ),
-            size: CGSize(width: 520, height: 500),
+            size: CGSize(width: 520, height: 540),
             scheme: .light
         )
         defer { legacyView.close() }
         try await legacyView.settle()
         #expect(legacyBench.draft.showsLegacyModelField)
         #expect(legacyView.element("Model") == nil)
-        #expect(legacyView.elements.contains { $0.role == NSAccessibility.Role.textField.rawValue && ($0.text.contains("Model") || $0.value.isEmpty) })
+        let exactModelField = try #require(
+            legacyView.element("Model (optional)", role: .textField)
+                ?? legacyView.elements.first {
+                    $0.role == NSAccessibility.Role.textField.rawValue && $0.text == "Model (optional)"
+                }
+        )
+        #expect(exactModelField.text == "Model (optional)")
+        try legacyView.type(intoPrompt: "Model (optional)", text: "o3")
+        try await legacyView.settle()
+        #expect(legacyBench.draft.model == "o3")
+        try await legacyView.press("Start")
+        let legacyCreate = try #require(legacyBench.frames().last { $0["type"] as? String == "create_session_request" })
+        #expect(legacyCreate["args"] as? [String] == ["--model", "o3"])
+        #expect(legacyCreate["model"] == nil)
+        #expect(legacyCreate["effort"] == nil)
     }
 
     @Test func sessionDetailsModelHeaderFormatsAndEscapes() async throws {
