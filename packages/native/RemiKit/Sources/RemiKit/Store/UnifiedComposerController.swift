@@ -23,6 +23,17 @@ struct ComposerPaths: Sendable, Equatable {
         .choose(route: route, hub: hub, session: sessions[sessionID])
     }
 
+    func modelSelection(for sessionID: String, attachment: ComposerAttachment) -> ComposerModelSelectionMode? {
+        guard path(for: sessionID) == .unified, attachment.sendBinding?.harnessSessionID != nil,
+              HubSupport.check(attachment.ack, needs: [.unifiedComposer]).isSupported,
+              let mode = attachment.ack.composerModelSelection, mode != .relay else { return nil }
+        if route == .relay {
+            guard let hub, hub.composerModelSelection == .relay,
+                  HubSupport.check(hub, needs: [.sessionControls, .unifiedComposer]).isSupported else { return nil }
+        }
+        return mode
+    }
+
     func supportsClear(for sessionID: String, attachment: ComposerAttachment?) -> Bool {
         guard path(for: sessionID) == .unified, let attachment, attachment.sendBinding != nil else { return false }
         return ComposerClearFrame.isSupported(route: route, hub: hub, session: attachment.ack)
@@ -116,6 +127,8 @@ final class UnifiedComposerController {
         let sessionID: String
         let sequence: UInt32
         let permit: StructuredChatSendPermit
+        let selection: ComposerModelSelection?
+        let observed: @MainActor (ComposerModelSelection) -> Void
         let settled: @MainActor (Settlement) -> Void
 
         func isAnswered(by result: ComposerResult) -> Bool {
@@ -159,7 +172,8 @@ final class UnifiedComposerController {
     /// handoff; a failure up to there leaves the sequence as it was.
     func submit(
         _ content: String, attachments: [String]? = nil, sessionID: String, binding: ComposerBinding,
-        timeout: Duration = .seconds(15),
+        timeout: Duration = .seconds(15), modelSelection: ComposerModelSelection? = nil,
+        observed: @escaping @MainActor (ComposerModelSelection) -> Void = { _ in },
         track: (ComposerRequest) -> Bool,
         send: @escaping @Sendable (Submission) async -> RemiConnection.ChatSendResult,
         settled: @escaping @MainActor (Settlement) -> Void
@@ -176,12 +190,13 @@ final class UnifiedComposerController {
         let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
                                 sessionId: sessionID)
         let request = ComposerRequest(header: header, sequence: last + 1, binding: binding, content: content,
-                                      attachments: attachments)
+                                      attachments: attachments, modelSelection: modelSelection)
         guard let frame = try? ComposerFrame.request(request).encode() else { return .refused(.malformed) }
         guard track(request) else { return .historyFull }
         watermarks[sessionID] = request.sequence
         let permit = StructuredChatSendPermit()
-        pending = Request(id: header.id, sessionID: sessionID, sequence: request.sequence, permit: permit, settled: settled)
+        pending = Request(id: header.id, sessionID: sessionID, sequence: request.sequence, permit: permit,
+                          selection: modelSelection, observed: observed, settled: settled)
         timeoutTask = Task { [weak self] in
             do { try await Task.sleep(for: timeout) } catch { return }
             self?.settle(header.id, .result(.uncertain(.deliveryUnknown)))
@@ -202,6 +217,10 @@ final class UnifiedComposerController {
     func receive(_ result: ComposerResult, socket: UUID) {
         guard socket == self.socket else { return }
         if let pending, pending.id == result.requestID {
+            if pending.isAnswered(by: result), let observed = result.observedModelSelection,
+               pending.selection == observed {
+                pending.observed(observed)
+            }
             settle(pending.id, pending.isAnswered(by: result) ? .result(result.outcome) : .result(.uncertain(.deliveryUnknown)))
         } else if let waiting = queued.removeValue(forKey: result.requestID) {
             // One result settles a queued message. Another `queued`, or a result that names another

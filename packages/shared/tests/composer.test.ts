@@ -77,3 +77,54 @@ test('a frame of this family never reaches another decoder', () => {
   ])
     expect(isComposerCandidate(other)).toBe(false);
 });
+
+test('model selection is bounded and strict at both levels of the frame', () => {
+  const selected = { ...request, modelSelection: { model: 'gpt-probe-b', effort: 'high' } };
+  const frame = encodeComposerFrame(selected);
+  expect(decodeComposerFrame(frame)).toEqual(selected);
+  expect(
+    decodeComposerFrame(frame.replace('"model":"gpt-probe-b"', '"model":"one","model":"two"')),
+  ).toBeNull();
+  for (const modelSelection of [
+    { model: 'one', profileId: 'other' },
+    { model: 'one', effort: null },
+    { model: 'one\n' },
+    { model: 'x'.repeat(129) },
+    { effort: 'high' },
+    null,
+  ])
+    expect(decodeComposerFrame(JSON.stringify({ ...request, modelSelection }))).toBeNull();
+  const result = {
+    type: 'composer_submit_result',
+    id: request.id,
+    timestamp: request.timestamp,
+    sessionId: request.sessionId,
+    seq: request.seq,
+    requestId: request.id,
+    outcome: 'accepted',
+    delivery: 'started',
+    observedModelSelection: { model: 'gpt-probe-b' },
+  } as const;
+  expect(decodeComposerFrame(encodeComposerFrame(result))).toEqual(result);
+  expect(decodeComposerFrame(JSON.stringify({ ...result, delivery: 'pty_submitted' }))).toBeNull();
+  const { delivery: _delivery, ...withoutDelivery } = result;
+  for (const outcome of [
+    { outcome: 'refused', code: 'unavailable' },
+    { outcome: 'uncertain', code: 'conflict' },
+  ]) {
+    const { observedModelSelection, ...base } = withoutDelivery;
+    expect(decodeComposerFrame(JSON.stringify({ ...base, ...outcome }))).not.toBeNull();
+    expect(
+      decodeComposerFrame(JSON.stringify({ ...base, ...outcome, observedModelSelection })),
+    ).toBeNull();
+  }
+  for (const effort of [null, '-high', 'x'.repeat(129)]) {
+    const observedModelSelection = { ...result.observedModelSelection, effort };
+    expect(decodeComposerFrame(JSON.stringify({ ...result, observedModelSelection }))).toBeNull();
+  }
+  const duplicated = encodeComposerFrame(result).replace(
+    '"model":"gpt-probe-b"',
+    '"model":"gpt-probe-a","model":"gpt-probe-b"',
+  );
+  expect(decodeComposerFrame(duplicated)).toBeNull();
+});

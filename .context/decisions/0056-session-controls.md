@@ -90,3 +90,25 @@ The review probe also listed 12 models through the private socket with a session
 It issued two socket requests and started no stdio process.
 After restarting Codex 0.179.0, Remi attached to a named, empty thread and changed its effort from low to high.
 The thread still had no turns, the fake provider received no requests, and the configuration was unchanged.
+
+## Next-message selection in a running session
+
+The composer chip shows the reported model and effort, or “Model unreported”.
+On an admitted Antigravity route, the chip opens the catalog for the running session's fixed profile.
+A choice stays staged for later sends until the user chooses “Use session model” or loses that route, conversation, or profile revision.
+“Next:” marks a staged choice or a send awaiting the agent's report.
+A confirmed choice appears under its model label once the exact first root invocation for the prompt reports that model.
+“Unconfirmed:” marks an uncertain send, and “Reselect:” marks a choice that must be replaced or cleared before sending.
+The session header continues to show the last model reported by the agent.
+
+The attached session advertises `composerModelSelection: "message"` in its Unified Composer hello.
+A relay route also needs `"relay"` on the current machine hello.
+The machine hub supplies the fixed profile's catalog through `session_choices_request`.
+The submit request carries optional `modelSelection` containing a required `model` and optional `effort`. The running session owns the profile.
+Antigravity accepts a listed id with any effort already embedded and writes `/model <id> <prompt>` as one guarded paste followed by Enter.
+A profile revision change, an unavailable id, or a busy runtime prevents the selected write.
+An interrupted paste uses the existing composer uncertainty path.
+
+The Codex `"thread"` mode stays unadvertised because the S0 and S5 isolated app-server traces returned the competing turn's ID and changed the configured pair when a selected `turn/start` reached a newly active thread.
+The production writer reads idle status in a separate RPC from `turn/start`, so it cannot close that race.
+Claude Code exposes its reported model as text.

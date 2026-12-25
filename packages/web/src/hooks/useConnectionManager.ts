@@ -415,7 +415,8 @@ function createComposer(
       const attachment = route?.clear ? mc.composerRoutes.attachment(sessionId) : undefined;
       return alive() && generation && mc.status === 'connected' && route?.path === 'unified' &&
         route.attachState === 'attached' && route.composer?.input
-        ? { generation, binding: route.binding, ...(attachment && { clearAttachment: attachment }) } : null;
+        ? { generation, binding: route.binding, ...(attachment && { clearAttachment: attachment }),
+          ...(route.modelSelection && { modelEpoch: route.modelSelection.epoch }) } : null;
     },
   });
 }
@@ -583,6 +584,7 @@ export interface UseConnectionManagerReturn {
     content: string,
     id: UUID,
     report: (outcome: ComposerOutcome, images: TakenImages) => void,
+    model?: Parameters<UnifiedComposerController['begin']>[5],
   ) => ComposerHandoff;
   clearComputerDraft: (connectionId: ConnectionId, sessionId: string) => ClearComputerDraft | undefined;
   /** Validate resolved chatMode and readiness on the live connection before starting a structured send. */
@@ -2235,6 +2237,7 @@ export function useConnectionManager(
     content: string,
     id: UUID,
     report: (outcome: ComposerOutcome, taken: TakenImages) => void,
+    model?: Parameters<UnifiedComposerController['begin']>[5],
   ): ComposerHandoff => {
     const mc = connectionsMapRef.current.get(connectionId);
     if (!mc?.composer) return { started: false, code: 'unavailable', message: 'Not connected.' };
@@ -2262,7 +2265,7 @@ export function useConnectionManager(
         sendToConnection(connectionId, createSessionListRequest(true));
       syncState();
       report(outcome, taken);
-    }, id);
+    }, id, model);
     if (!handoff.started) {
       release?.();
       taken.giveBack(false);

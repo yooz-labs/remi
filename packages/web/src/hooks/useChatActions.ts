@@ -1,3 +1,9 @@
+export interface ComposerModelIntent {
+  readonly selection: import('@remi/shared').ComposerModelSelection;
+  readonly epoch: object;
+  readonly report: (outcome: import('@/lib/unified-composer').ComposerOutcome) => void;
+}
+
 import type { UseConnectionManagerReturn } from '@/hooks/useConnectionManager';
 import type { useProtocolRefs } from '@/hooks/useProtocolMessageHandler';
 import type { useSessionState } from '@/hooks/useSessionLifecycleActions';
@@ -611,7 +617,7 @@ export function useChatActions({
    * puts it back.
    */
   const sendUnified = useCallback(
-    (session: UISession, content: string): boolean => {
+    (session: UISession, content: string, model?: ComposerModelIntent): boolean => {
       const sessionId = session.id;
       const clearAtComputer = clearComputerDraft(session.connectionId, sessionId);
       const clear: ClearComputerDraft | undefined = clearAtComputer && (async () => {
@@ -643,6 +649,7 @@ export function useChatActions({
       const key = draftKeyOf(sessionId);
       let revision = -1;
       const report: Parameters<typeof submitComposer>[4] = (outcome: ComposerOutcome, images) => {
+        model?.report(outcome);
         const label = composerOutcomeText(outcome, session.harness);
         if (outcome.outcome === 'accepted') {
           const queued = outcome.delivery === 'queued';
@@ -685,7 +692,7 @@ export function useChatActions({
         if (outcome.code === 'tui_busy' && clear)
           setSendRefusal({ sessionId, message: COMPUTER_DRAFT, kind: 'local', clear });
       };
-      const handoff = submitComposer(session.connectionId, session, wireContent, id, report);
+      const handoff = submitComposer(session.connectionId, session, wireContent, id, report, model);
       if (!handoff.started) {
         // Why the box could not send, so it goes when the box is ready.
         setSendRefusal({ sessionId, message: handoff.message, kind: 'route' });
@@ -740,7 +747,7 @@ export function useChatActions({
   // Codex sends validate formatted wire text and live readiness synchronously before
   // claiming the draft/reply or adding an optimistic row; Claude/agy keep legacy paths (#401).
   const handleSend = useCallback(
-    (content: string): boolean => {
+    (content: string, model?: ComposerModelIntent): boolean => {
       if (!activeSessionId) return false;
       // Subagent views are read-only monitoring: their id is an agentId, not a
       // real daemon session, so input would route nowhere. Block the send
@@ -752,7 +759,8 @@ export function useChatActions({
         connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
       const readiness = selected ? projectComposerReadiness(selected, selectedConnection) : null;
       // Also while nothing decided the path yet: the composer refuses it, and no older frame goes out.
-      if (selected && readiness?.path) return sendUnified(selected, content);
+      if (selected && readiness?.path) return sendUnified(selected, content, model);
+      if (model) return false;
       // The older path cannot send the images of this draft, and the text never goes out without
       // them unasked. The box says to remove them.
       if (composerImages.get(activeSessionId)?.length) return false;

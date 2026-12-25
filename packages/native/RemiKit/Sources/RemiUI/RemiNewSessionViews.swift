@@ -1003,19 +1003,36 @@ public struct RemiNewSessionProfilePicker: View {
 // MARK: - Model and effort picker
 
 public struct RemiNewSessionModelPicker: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Bindable private var draft: NewSessionDraft
+    private let draft: NewSessionDraft
     private let machineLabel: String
-    @State private var search = ""
 
     public init(draft: NewSessionDraft, machineLabel: String) {
         self.draft = draft
         self.machineLabel = machineLabel
     }
 
-    private var models: [SessionModelChoice] { draft.listedModels }
+    public var body: some View {
+        RemiModelPicker(models: draft.listedModels, chosenModel: draft.selectedModelChoice,
+                        selectedEffort: draft.effectiveEffort, status: draft.modelStatusMessage(machineLabel: machineLabel),
+                        choices: draft.currentChoices, select: draft.selectModelChoice)
+    }
+}
+
+struct RemiModelPicker: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var search = ""
+    let models: [SessionModelChoice]
+    let chosenModel: SessionModelChoice?
+    let selectedEffort: String?
+    let status: String?
+    let choices: SessionChoicesState?
+    var inSession = false
+    var selectedModelID: String? = nil
+    let select: (SessionChoiceSelection) -> Void
+
     private var searchable: Bool { models.count > 8 }
-    private var chosenModel: SessionModelChoice? { draft.selectedModelChoice }
+    private var defaultTitle: String { inSession ? "Use session model" : SessionChoicesCopy.defaultTitle }
+    private var defaultSubtitle: String { inSession ? "Send without a model choice" : SessionChoicesCopy.defaultSubtitle }
 
     /// Mirrors web `ModelPicker.tsx`: when searchable (> 8 models), filter by label and keep
     /// the currently chosen model pinned at the top so it stays in sight.
@@ -1032,7 +1049,7 @@ public struct RemiNewSessionModelPicker: View {
     }
 
     private var statusMessage: String? {
-        if let status = draft.modelStatusMessage(machineLabel: machineLabel) { return status }
+        if let status { return status }
         if searchable, filtered.matches.isEmpty { return SessionChoicesCopy.noMatchingModels }
         return nil
     }
@@ -1046,7 +1063,7 @@ public struct RemiNewSessionModelPicker: View {
 
             if let statusMessage {
                 HStack(spacing: RemiTheme.Spacing.xs) {
-                    if case .loading = draft.currentChoices {
+                    if case .loading = choices {
                         ProgressView().controlSize(.small)
                     }
                     Text(verbatim: statusMessage)
@@ -1153,9 +1170,9 @@ public struct RemiNewSessionModelPicker: View {
     }
 
     private var defaultOptionRow: some View {
-        let isSelected = chosenModel == nil
+        let isSelected = inSession ? selectedModelID == nil : chosenModel == nil
         return Button {
-            draft.selectModelChoice(.defaultChoice)
+            select(.defaultChoice)
         } label: {
             HStack(alignment: .top, spacing: RemiTheme.Spacing.s) {
                 Image(systemName: "checkmark")
@@ -1164,10 +1181,10 @@ public struct RemiNewSessionModelPicker: View {
                     .padding(.top, 2)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                    Text(verbatim: SessionChoicesCopy.defaultTitle)
+                    Text(verbatim: defaultTitle)
                         .font(.body.weight(isSelected ? .semibold : .regular))
                         .foregroundStyle(.primary)
-                    Text(verbatim: SessionChoicesCopy.defaultSubtitle)
+                    Text(verbatim: defaultSubtitle)
                         .font(.footnote)
                         .foregroundStyle(RemiTheme.Color.answerDetail)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1177,7 +1194,7 @@ public struct RemiNewSessionModelPicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(SessionChoicesCopy.defaultTitle), \(SessionChoicesCopy.defaultSubtitle)")
+        .accessibilityLabel("\(defaultTitle), \(defaultSubtitle)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
@@ -1186,7 +1203,7 @@ public struct RemiNewSessionModelPicker: View {
         let label = RemiDisplayText.escape(SessionChoicesCopy.choiceText(item.label))
         let spoken = item.isDefault ? "\(label), \(SessionChoicesCopy.defaultModelMarker)" : label
         return Button {
-            draft.selectModelChoice(SessionChoiceSelection(model: item.id, effort: nil))
+            select(SessionChoiceSelection(model: item.id, effort: nil))
         } label: {
             HStack(alignment: .center, spacing: RemiTheme.Spacing.s) {
                 Image(systemName: "checkmark")
@@ -1228,14 +1245,13 @@ public struct RemiNewSessionModelPicker: View {
     }
 
     @ViewBuilder private func effortControl(for model: SessionModelChoice) -> some View {
-        let selectedEffort = draft.effectiveEffort
         if model.efforts.count <= 4 && !dynamicTypeSize.isAccessibilitySize {
             HStack(spacing: RemiTheme.Spacing.xxs) {
                 ForEach(model.efforts, id: \.self) { effort in
                     let isSelected = selectedEffort == effort
                     let title = RemiDisplayText.escape(SessionChoicesCopy.effortLabel(effort))
                     Button {
-                        draft.selectModelChoice(SessionChoiceSelection(model: model.id, effort: effort))
+                        select(SessionChoiceSelection(model: model.id, effort: effort))
                     } label: {
                         Text(verbatim: title)
                             .font(.subheadline.weight(isSelected ? .semibold : .regular))
@@ -1262,7 +1278,7 @@ public struct RemiNewSessionModelPicker: View {
                     let isSelected = selectedEffort == effort
                     let title = RemiDisplayText.escape(SessionChoicesCopy.effortLabel(effort))
                     Button {
-                        draft.selectModelChoice(SessionChoiceSelection(model: model.id, effort: effort))
+                        select(SessionChoiceSelection(model: model.id, effort: effort))
                     } label: {
                         HStack(spacing: RemiTheme.Spacing.s) {
                             Image(systemName: "checkmark")

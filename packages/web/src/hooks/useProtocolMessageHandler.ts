@@ -297,6 +297,7 @@ export function useProtocolMessageHandler({
     | 'setRecentDirectories'
     | 'dispatchProfileSheet'
     | 'choicesRequestsRef'
+    | 'composerChoicesRef'
   >;
   push: Pick<ReturnType<typeof usePushState>, 'deviceTokenRef' | 'pushPrefsRef' | 'ackWaitersRef'>;
   chat: Pick<ReturnType<typeof useChatState>, 'pendingSendsRef' | 'lastAnsweredIdRef'>;
@@ -351,6 +352,7 @@ export function useProtocolMessageHandler({
     setRecentDirectories,
     dispatchProfileSheet,
     choicesRequestsRef,
+    composerChoicesRef,
   } = profile;
   const sessionControlsCapabilitiesRef = useRef(new Map<ConnectionId, boolean>());
   // Relay children share the hub's connection id. Direct children get their own socket.
@@ -1957,7 +1959,13 @@ export function useProtocolMessageHandler({
       case 'session_choices_request':
         break;
 
-      case 'session_choices_response':
+      case 'session_choices_response': {
+        const composer = composerChoicesRef.current.get(message.requestId);
+        if (composer?.connectionId === connectionId) {
+          composerChoicesRef.current.delete(message.requestId);
+          composer.receive(message);
+          break;
+        }
         if (choicesRequestsRef.current.get(message.requestId) === connectionId) {
           choicesRequestsRef.current.delete(message.requestId);
         }
@@ -1968,6 +1976,7 @@ export function useProtocolMessageHandler({
           receivedAt: performance.now(),
         });
         break;
+      }
 
       case 'session_profiles_request':
       case 'profile_status_request':

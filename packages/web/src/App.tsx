@@ -1,3 +1,5 @@
+import { ComposerModelChip } from '@/components/chat/ComposerModelChip';
+import { useComposerModel } from '@/hooks/useComposerModel';
 import { type SessionActionResult, useSessionActions } from '@/hooks/useSessionActions';
 /**
  * Remi App - Claude Code Session Monitor
@@ -390,15 +392,37 @@ function App() {
   );
 
   const actionRoute = activeSession && composerRouteOf(activeConnection, activeSession.id);
-  const actionScope = activeSession && activeConnection?.status === 'connected' &&
-    actionRoute?.actionScope && (actionRoute.compact || actionRoute.brief) ? {
-      sessionId: activeSession.id, connectionId: activeSession.connectionId,
-      attachment: actionRoute.actionScope, compact: !!actionRoute.compact, brief: !!actionRoute.brief,
-    } : undefined;
-  const sessionActions = useSessionActions(actionScope, (id, attachment, message) =>
-    manager.sendSessionAction(id as ConnectionId, attachment, message), activeSession?.id);
+  const actionScope =
+    activeSession &&
+    activeConnection?.status === 'connected' &&
+    actionRoute?.actionScope &&
+    (actionRoute.compact || actionRoute.brief)
+      ? {
+          sessionId: activeSession.id,
+          connectionId: activeSession.connectionId,
+          attachment: actionRoute.actionScope,
+          compact: !!actionRoute.compact,
+          brief: !!actionRoute.brief,
+        }
+      : undefined;
+  const sessionActions = useSessionActions(
+    actionScope,
+    (id, attachment, message) => manager.sendSessionAction(id as ConnectionId, attachment, message),
+    activeSession?.id,
+  );
   sessionActionResult.current = (id, result) =>
     sessionActions.receive(id, result, manager.sessionActionScope(id as ConnectionId, result.sessionId));
+
+  const composerModel = useComposerModel({
+    session: activeSession,
+    connection: activeConnection,
+    connections,
+    sendMessage: manager.sendMessage,
+    requests: profile.composerChoicesRef,
+    usage: usageMachines,
+    send: handleSend,
+    openNewSession: handleOpenNewSession,
+  });
 
   // Main content
   const main = activeSession ? (
@@ -408,7 +432,10 @@ function App() {
       messages={sessionMessages}
       questions={sessionQuestions}
       error={chatError}
-      onSend={handleSend}
+      onSend={composerModel.send}
+      modelChip={<ComposerModelChip key={JSON.stringify([activeSession.connectionId, activeSession.id])} controls={activeSession.controls} picker={composerModel.picker} />}
+      modelNotice={composerModel.notice}
+      onDismissModelNotice={composerModel.dismissNotice}
       composerReadiness={activeComposerReadiness}
       codexNotice={activeCodexNotice}
       onDismissCodexNotice={() =>

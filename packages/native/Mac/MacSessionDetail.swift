@@ -32,6 +32,7 @@ struct MacSessionDetail: View {
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
     let profileUsage: RemiSessionProfileUsage?
+    let modelActions: RemiComposerModelActions?
 
     /// Only where no session store gives one, as in a preview.
     @State private var ownDraft = SessionDraft()
@@ -88,12 +89,14 @@ struct MacSessionDetail: View {
         onComposerReconnect: (() -> Void)? = nil,
         clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
-        profileUsage: RemiSessionProfileUsage? = nil
+        profileUsage: RemiSessionProfileUsage? = nil,
+        modelActions: RemiComposerModelActions? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
         self.profileUsage = profileUsage
+        self.modelActions = modelActions
         sessionDraft = draft
         self.onPutBackOutgoing = onPutBackOutgoing
         self.route = route
@@ -190,6 +193,9 @@ struct MacSessionDetail: View {
                         atLatest: atLatest || !showsConversation,
                         onJumpToLatest: jumpToLatestActivity,
                         imageAttachment: imageAttachmentActions,
+                        controls: session.controls,
+                        modelActions: modelActions,
+                        profileUsage: profileUsage,
                         sendController: sendController,
                         onSend: onSend,
                         onInterrupt: nil

@@ -68,6 +68,7 @@ import type { TurnTimer } from '../notifications/turn-timer.ts';
 import type { AwakeWiring } from '../power/awake-wiring.ts';
 import { currentProfilesStrict } from '../profiles/current-profiles.ts';
 import type { Profile } from '../profiles/profile-config.ts';
+import { composerCatalogOwner, createSessionChoices } from '../profiles/session-choices.ts';
 import type { RemotePolicyScope } from '../profiles/session-owner.ts';
 import type { ProfileSidecar } from '../profiles/session-owner.ts';
 import type { PTYSession } from '../pty/pty-session.ts';
@@ -871,6 +872,9 @@ interface RegisterNetworkAdaptersDeps {
   readonly cliSignalingUrl: string | undefined;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessId: HarnessId;
+  readonly harnessRegistry: HarnessRegistry;
+  readonly remotePolicy: RemotePolicyScope;
+  readonly sessionStore: SessionStore;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly hubRelay: HubRelay | undefined;
   readonly inputHandlers: InputHandlers;
@@ -1078,8 +1082,22 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
     return inbox.runHuman(effect);
   };
   if (!serveMode) {
+    const catalog = {
+      profiles: deps.remotePolicy.profiles,
+      sidecar: deps.remotePolicy.sidecar,
+      sessions: deps.sessionStore,
+    };
     deps.endpoints.composerService = new SessionComposerService({
       authEnabled,
+      modelCatalog: {
+        owner: (id, harness, conversation) =>
+          composerCatalogOwner(catalog, id, harness, conversation),
+        choices: createSessionChoices({
+          ...catalog,
+          harnesses: deps.harnessRegistry,
+          live: liveSessionsRegistry,
+        }),
+      },
       identityStore: relayTrust,
       relayAuthority: relayChildAuthority,
       sessions: sessionRegistry,

@@ -9,12 +9,14 @@
 
 import { ManagedPtyWrapperDriver } from '../managed-pty-driver.ts';
 import type { ManagedPtyOptions } from '../managed-pty-driver.ts';
+import { isModelArg } from '../model-args.ts';
 
 /** Makes agy report its state although no terminal answered its query. */
 export const AGY_STATE_REPORTS_ENV = { AGY_CLI_OSC7501: 'on' } as const;
 
 export function createAgyInput(
   options: Pick<ManagedPtyOptions, 'pty' | 'decisions' | 'conversation'>,
+  slashCommands = true,
 ): ManagedPtyWrapperDriver {
   const { pty } = options;
   let idleReported = false;
@@ -24,6 +26,17 @@ export function createAgyInput(
   });
   return new ManagedPtyWrapperDriver({
     ...options,
+    ...(slashCommands && {
+      modelPrompt: ({ model, effort }, text) =>
+        effort === undefined &&
+        isModelArg(model) &&
+        !text.trimStart().startsWith('/') &&
+        !/[\r\p{Cf}\p{Zl}\p{Zp}]/u.test(text) &&
+        text.split('\n', 1)[0]?.trim() !== ''
+          ? `/model ${model} ${text}`
+          : undefined,
+      modelPromptIdle: () => pty.agentState.state === 'idle' || pty.agentState.state === 'done',
+    }),
     // The trust dialog is drawn on the alternate screen (E2), where an `idle` does not count.
     started: () => idleReported && !pty.modes.alternateScreen,
     blocked: (phase) => {

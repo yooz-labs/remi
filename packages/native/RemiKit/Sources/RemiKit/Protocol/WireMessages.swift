@@ -118,6 +118,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// What this connection may send to the session through the composer (ADR 0053); nil when the
     /// ack does not say or this app cannot read it.
     public let composer: ComposerSupport?
+    public let composerModelSelection: ComposerModelSelectionMode?
     /// Why the ack's session offers no `terminal_view`, where its daemon can say; nil when it offers it,
     /// when it gives no reason and when this app does not know the reason.
     public let terminalUnavailable: TerminalUnavailable?
@@ -148,7 +149,7 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case type, id, timestamp, serverVersion, protocolVersion, capabilities, sessionId
         case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode, composer
-        case terminalUnavailable
+        case terminalUnavailable, composerModelSelection
         case parentSessionId, humanActive, transcriptPath, isResume, replayCount, nextBulletId
         case attachState, daemonVersion, machine, profile, controls, contextUsage
     }
@@ -170,6 +171,8 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         chatMode = try values.decodeIfPresent(String.self, forKey: .chatMode)
             .flatMap(SessionChatMode.init(rawValue:))
         composer = try? values.decodeIfPresent(ComposerSupport.self, forKey: .composer)
+        composerModelSelection = (try? values.decodeIfPresent(String.self, forKey: .composerModelSelection))
+            .flatMap(ComposerModelSelectionMode.init(rawValue:))
         terminalUnavailable = (try? values.decodeIfPresent(String.self, forKey: .terminalUnavailable))
             .flatMap(TerminalUnavailable.init(rawValue:))
         parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)

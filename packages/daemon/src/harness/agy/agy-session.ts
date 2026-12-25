@@ -390,19 +390,21 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onPreInvocation: (payload) => {
-      if (
+      const root =
         !disposed &&
         boundConversationId !== null &&
         normalizeConversationId(payload.conversationId) === boundConversationId &&
-        normalizeConversationId(payload.rootConversationId) === boundConversationId &&
-        isModelArg(payload.modelName)
-      )
+        normalizeConversationId(payload.rootConversationId) === boundConversationId;
+      if (root && isModelArg(payload.modelName))
         deps.onControlsChanged?.(sessionId, { model: { id: payload.modelName } });
       // agy fires this before every model call. Only the first one of a turn (number 0, seen on
       // 1.6.3) means that it took a message; a later one says nothing about a new draft.
       if (payload.invocationNum === 0 || turnStartedAtMs === null) {
         pty.input.noteHarnessSubmit(payload.lastUserInput);
-        input.turnStarted(payload.lastUserInput);
+        input.turnStarted(
+          payload.lastUserInput,
+          root && payload.invocationNum === 0 ? { id: payload.modelName } : undefined,
+        );
       } else {
         input.turnContinued();
       }
@@ -549,7 +551,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   // It reports a dialog that no hook announced, and hides its cursor while it draws one.
   decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
-  const input = createAgyInput({ pty, decisions, conversation: () => boundConversationId });
+  const separator = launchArgs.indexOf('--');
+  const options = separator === -1 ? launchArgs : launchArgs.slice(0, separator);
+  const input = createAgyInput(
+    { pty, decisions, conversation: () => boundConversationId },
+    !options.some(
+      (arg) => arg === '--disable-slash-commands' || arg.startsWith('--disable-slash-commands='),
+    ),
+  );
 
   // agy fires no hook when Escape ends a turn; these two are what remains
   // (`docs/unified-composer-characterization.md`, E7).

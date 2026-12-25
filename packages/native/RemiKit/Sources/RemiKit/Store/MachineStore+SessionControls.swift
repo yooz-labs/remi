@@ -125,6 +125,12 @@ extension MachineStore {
         )
     }
 
+    public func cancelSessionChoices(_ ticket: SessionChoicesTicket) {
+        guard let pending = pendingSessionChoices[ticket.requestID], pending.route == ticket.route else { return }
+        pendingSessionChoices[ticket.requestID] = nil
+        pending.timeout?.cancel()
+    }
+
     private func isCurrentSessionControlsRoute(_ route: AccountProfileRoute) -> Bool {
         sessionControlsSupport(machineID: route.machineID) == .capable(route)
     }

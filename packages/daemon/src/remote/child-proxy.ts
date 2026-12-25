@@ -1,5 +1,3 @@
-import { HANDOFF_BRIEF_CAPABILITY, SESSION_COMPACTION_CAPABILITY } from '@remi/shared';
-import type { CompactRequestMessage, HandoffBriefRequest } from '@remi/shared';
 /** A remote device chooses a session id; only a live local registry chooses its port. */
 import {
   type AnswerMessage,
@@ -7,14 +5,19 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   CHAT_MEDIA_CAPABILITY,
   type ChatMediaMessage,
+  type CompactRequestMessage,
+  HANDOFF_BRIEF_CAPABILITY,
+  type HandoffBriefRequest,
   type HelloAckMessage,
   MESSAGE_DIRECTION,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
   type NativeAnswerMessage,
   type ProtocolMessage,
+  SESSION_COMPACTION_CAPABILITY,
   type SessionListResponseMessage,
   type TerminalReadRequest,
   type TerminalViewRequest,
+  UNIFIED_COMPOSER_CAPABILITY,
   createHello,
   createPong,
   createSessionListRequest,
@@ -479,12 +482,13 @@ export class ChildProxy {
   async sendOriginal(
     sessionId: string,
     original: string,
-    options: { readonly image?: boolean } = {},
+    options: { readonly image?: boolean; readonly modelSelection?: boolean } = {},
   ): Promise<void> {
     return this.sendToChild(sessionId, {
       kind: 'original',
       original,
       image: options.image === true,
+      modelSelection: options.modelSelection === true,
     });
   }
   private readonly sendTails = new Map<string, Promise<void>>();
@@ -497,7 +501,12 @@ export class ChildProxy {
           readonly message: ProtocolMessage;
           readonly stillPending?: () => boolean;
         }
-      | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
+      | {
+          readonly kind: 'original';
+          readonly original: string;
+          readonly image: boolean;
+          readonly modelSelection: boolean;
+        },
   ): Promise<void> {
     const before = this.sendTails.get(sessionId) ?? Promise.resolve();
     // Charge authority waits during both the hello and the request to one budget.
@@ -533,7 +542,12 @@ export class ChildProxy {
           readonly message: ProtocolMessage;
           readonly stillPending?: () => boolean;
         }
-      | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
+      | {
+          readonly kind: 'original';
+          readonly original: string;
+          readonly image: boolean;
+          readonly modelSelection: boolean;
+        },
     useAuthority: (effect: () => void) => Promise<boolean>,
   ): Promise<void> {
     if (input.kind === 'message' && input.stillPending?.() === false) return;
@@ -798,8 +812,9 @@ export class ChildProxy {
             const child = this.children.get(sessionId);
             if (child?.hello) {
               child.actionDetached = true;
+              const { composerModelSelection: _selection, ...hello } = child.hello;
               child.hello = {
-                ...child.hello,
+                ...hello,
                 capabilities: child.hello.capabilities?.filter(
                   (name) =>
                     name !== 'terminal_view' &&
@@ -976,6 +991,17 @@ export class ChildProxy {
         throw new Error('CHILD_UNAVAILABLE');
       }
       if (input.kind === 'original') {
+        if (
+          input.modelSelection &&
+          (!child.helloDelivered ||
+            child.hello?.attachState !== 'attached' ||
+            !child.hello.harnessSessionId ||
+            child.hello.composer?.input !== true ||
+            (child.hello.composerModelSelection !== 'thread' &&
+              child.hello.composerModelSelection !== 'message') ||
+            !hubSupport(child.hello, [UNIFIED_COMPOSER_CAPABILITY]).supported)
+        )
+          throw new Error('CHILD_MODEL_SELECTION_UNAVAILABLE');
         // The child applies the owner's opt-in by the one hello it got, perhaps before this client's
         // own. A child that was told otherwise takes no image on this channel.
         if (input.image && child.nativeImages !== this.nativeImages)

@@ -221,6 +221,10 @@ extension MachineStore {
         if case .disconnectedUncertain = composerClearStates[key] {
             composerClearStates[key] = nil
         }
+        if intent.modelChoice != nil && composerPath(for: key, machine: machine) != .unified {
+            reconcileComposerModel(machineID: key.machineID, sessionID: key.sessionID)
+            return refuseToSend(intent, .refused(.unsupported))
+        }
         switch composerPath(for: key, machine: machine) {
         case .legacy: return await sendLegacyChat(intent, machine: machine, claudeSessionId: claudeSessionId)
         case .unified: return await sendComposer(intent)

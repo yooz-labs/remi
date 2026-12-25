@@ -231,6 +231,8 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     contextUsage: (sid) => deps.sessionRegistry.getSession(sid)?.contextUsage,
     controls: (sid) => deps.sessionRegistry.getSession(sid)?.controls,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+    composerModelSelection: (connId, sid) =>
+      deps.endpoints.composerService?.modelSelectionFor(connId, sid),
     terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
     subagentBoard: subagentBoardFor,
     // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
@@ -748,6 +750,8 @@ export function createResumeHandlers(deps: CreateResumeHandlersDeps) {
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+    composerModelSelection: (connId, sid) =>
+      deps.endpoints.composerService?.modelSelectionFor(connId, sid),
     terminalUnavailable: (sid) => deps.terminalViewService.current?.whyUnavailable(sid),
     // `remi serve` is session-less and must never run Claude (#1124): a resume there starts a child
     // session daemon with `--resume` through the create-session path (#1129). Every other process

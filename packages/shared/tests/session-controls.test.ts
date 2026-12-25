@@ -5,6 +5,7 @@ import {
   forSessionControlsClient,
   serialize,
 } from '../src/index.ts';
+import { createHelloAck } from '../src/protocol.ts';
 import { FIXTURE_BUILDERS, FIXTURE_VARIANTS } from './fixtures/protocol/builders.ts';
 
 const listed = FIXTURE_BUILDERS.session_choices_response();
@@ -117,7 +118,10 @@ describe('session controls decoding', () => {
       throw new Error('Expected controls fixtures');
     expect(forSessionControlsClient(listed, [])).toBeUndefined();
     expect(forSessionControlsClient(listed, [SESSION_CONTROLS_CAPABILITY])).toBe(listed);
-    const oldAck = forSessionControlsClient(ack, []);
+    const selectedAck = { ...ack, composerModelSelection: 'message' as const };
+    expect(forSessionControlsClient(selectedAck, [SESSION_CONTROLS_CAPABILITY])).toBe(selectedAck);
+    const oldAck = forSessionControlsClient(selectedAck, []);
+    expect(oldAck).not.toHaveProperty('composerModelSelection');
     expect(oldAck).not.toHaveProperty('controls');
     const refusal = FIXTURE_VARIANTS['create_session_response_choice_unavailable']?.build();
     if (!refusal) throw new Error('Expected a create failure fixture');
@@ -128,4 +132,15 @@ describe('session controls decoding', () => {
     );
     expect(deserialize(serialize(FIXTURE_BUILDERS.hello_ack()))).not.toHaveProperty('controls');
   });
+});
+
+test('hello acknowledges model selection only at the corresponding scope', () => {
+  for (const mode of ['relay', 'thread', 'message'] as const) {
+    for (const sessionId of [null, '00112233-4455-7677-8899-aabbccddeeff']) {
+      const ack = createHelloAck('fixture', sessionId, { composerModelSelection: mode });
+      if ((sessionId === null) === (mode === 'relay'))
+        expect(ack.composerModelSelection).toBe(mode);
+      else expect(ack).not.toHaveProperty('composerModelSelection');
+    }
+  }
 });

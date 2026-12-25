@@ -12,6 +12,8 @@ import {
   SESSION_COMPACTION_CAPABILITY,
   type ComposerBinding,
   type ComposerPath,
+  SESSION_CONTROLS_CAPABILITY,
+  UNIFIED_COMPOSER_CAPABILITY,
   type ComposerSupport,
   type ErrorMessage,
   type HelloAckMessage,
@@ -34,6 +36,9 @@ export interface ComposerRoute {
   readonly actionScope?: object | undefined;
   readonly compact?: boolean;
   readonly brief?: boolean;
+  readonly modelSelection?:
+    | { readonly mode: 'message' | 'thread'; readonly epoch: object }
+    | undefined;
 }
 
 /** The path of one session. One that no ack named waits. */
@@ -63,7 +68,7 @@ const MAX_ROUTES = 64;
 
 interface RouteEntry {
   readonly attachment?: object;
-  readonly ack: HubSupportAck;
+  readonly ack: HubSupportAck & Pick<HelloAckMessage, 'composerModelSelection'>;
   readonly route: ComposerRoute;
   /** The session ended, or this connection lost or left it. The next hello of it changes that. */
   readonly left?: boolean;
@@ -88,7 +93,7 @@ export interface RouteOwner {
 export class ComposerRoutes {
   private readonly mode: 'direct' | 'relay';
   /** Relay only: the hub's own ack on the channel. */
-  private hub: HubSupportAck | null = null;
+  private hub: RouteEntry['ack'] | null = null;
   private readonly entries = new Map<string, RouteEntry>();
 
   constructor(mode: 'direct' | 'relay') {
@@ -113,9 +118,10 @@ export class ComposerRoutes {
   }
 
   hello(message: HelloAckMessage, binding: ComposerBinding, owner?: RouteOwner): void {
-    const ack: HubSupportAck = {
+    const ack: RouteEntry['ack'] = {
       protocolVersion: message.protocolVersion,
       capabilities: message.capabilities,
+      composerModelSelection: message.composerModelSelection,
     };
     const { sessionId } = message;
     // A direct socket is attached to one session at a time.
@@ -125,7 +131,7 @@ export class ComposerRoutes {
       if (this.mode === 'direct') return;
       this.hub = ack;
       for (const [id, entry] of this.entries)
-        this.entries.set(id, { ...entry, route: this.decided(entry.ack, entry.route) });
+        if (!entry.left) this.entries.set(id, { ...entry, route: this.decided(entry.ack, entry.route) });
       return;
     }
     const previous = this.get(sessionId);
@@ -142,7 +148,8 @@ export class ComposerRoutes {
       actionScope: attachment,
     };
     this.entries.delete(sessionId); // To the end: opened last.
-    this.entries.set(sessionId, { ack, route: this.decided(ack, route), ...(attachment && { attachment }) });
+    this.entries.set(sessionId, { ack, route: this.decided(ack, route,
+      previous && sameComposerBinding(previous.binding, binding) ? previous.modelSelection : undefined), ...(attachment && { attachment }) });
   }
 
   private makeRoom(owner: RouteOwner | undefined): void {
@@ -164,20 +171,50 @@ export class ComposerRoutes {
     if (message.code !== 'SESSION_NOT_FOUND' || typeof id !== 'string') return;
     const entry = this.entries.get(id);
     if (entry)
-      this.entries.set(id, { ...entry, route: { ...entry.route, actionScope: undefined, clear: false, compact: false, brief: false }, left: true });
+      this.entries.set(id, {
+        ...entry,
+        route: {
+          ...entry.route,
+          actionScope: undefined,
+          clear: false,
+          compact: false,
+          brief: false,
+          modelSelection: undefined,
+        },
+        left: true,
+      });
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {
     const entry = this.entries.get(sessionId);
-    if (entry && !sameComposerBinding(entry.route.binding, binding))
-      this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding, actionScope: undefined, compact: false, brief: false } });
+    if (entry && !entry.left && !sameComposerBinding(entry.route.binding, binding))
+      this.entries.set(sessionId, {
+        ...entry,
+        route: this.decided(entry.ack, {
+          ...entry.route,
+          binding,
+          actionScope: undefined,
+          compact: false,
+          brief: false,
+          modelSelection: undefined,
+        }),
+      });
   }
 
   /** The session ended, or this connection left it. Its path stays until a full table forgets it. */
   detach(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
-    const route = { ...entry.route, composer: null, attachState: null, clear: false, compact: false, brief: false, actionScope: undefined };
+    const route = {
+      ...entry.route,
+      composer: null,
+      attachState: null,
+      clear: false,
+      compact: false,
+      brief: false,
+      actionScope: undefined,
+      modelSelection: undefined,
+    };
     this.entries.set(sessionId, { ack: entry.ack, route, left: true });
   }
 
@@ -191,7 +228,11 @@ export class ComposerRoutes {
    * `composerPath` can answer `legacy` from one older end alone. This waits for the other end too:
    * until the session has said hello, nothing shows that this channel reaches it.
    */
-  private decided(ack: HubSupportAck, route: ComposerRoute): ComposerRoute {
+  private decided(
+    ack: RouteEntry['ack'],
+    route: ComposerRoute,
+    previous = route.modelSelection,
+  ): ComposerRoute {
     if (this.mode === 'relay' && !this.hub) return route;
     const path = route.path === 'wait' ? composerPath(this.mode, this.hub, ack) : route.path;
     const clear =
@@ -199,10 +240,34 @@ export class ComposerRoutes {
       hubSupport(ack, [COMPOSER_CLEAR_CAPABILITY]).supported &&
       (this.mode === 'direct' ||
         (this.hub !== null && hubSupport(this.hub, [COMPOSER_CLEAR_CAPABILITY]).supported));
-    const actions = route.attachState === 'attached' && route.actionScope &&
-      (this.mode === 'direct' || (this.hub && hubSupport(this.hub, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported));
-    return { ...route, path,
+    const actions =
+      route.attachState === 'attached' &&
+      route.actionScope &&
+      (this.mode === 'direct' ||
+        (this.hub && hubSupport(this.hub, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported));
+    const mode = ack.composerModelSelection;
+    const modelSelection =
+      path === 'unified' &&
+      route.attachState === 'attached' &&
+      route.composer?.input &&
+      route.binding.harnessSessionId != null &&
+      hubSupport(ack, [UNIFIED_COMPOSER_CAPABILITY]).supported &&
+      (mode === 'thread' || mode === 'message') &&
+      (this.mode === 'direct' ||
+        (this.hub?.composerModelSelection === 'relay' &&
+          hubSupport(this.hub, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY])
+            .supported))
+        ? previous?.mode === mode
+          ? previous
+          : { mode, epoch: {} }
+        : undefined;
+    return {
+      ...route,
+      path,
       compact: !!actions && hubSupport(ack, [SESSION_COMPACTION_CAPABILITY]).supported,
-      brief: !!actions && hubSupport(ack, [HANDOFF_BRIEF_CAPABILITY]).supported, ...(clear || route.clear !== undefined ? { clear } : {}) };
+      brief: !!actions && hubSupport(ack, [HANDOFF_BRIEF_CAPABILITY]).supported,
+      ...(clear || route.clear !== undefined ? { clear } : {}),
+      modelSelection,
+    };
   }
 }

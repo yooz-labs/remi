@@ -65,6 +65,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
     private let onPasteImage: (() -> Void)?
+    private let controlsBelowField: Bool
     private let leadingAccessory: LeadingAccessory
 
     public init(
@@ -78,6 +79,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         onPasteImage: (() -> Void)? = nil,
         onSend: @escaping () -> Void,
         onInterrupt: (() -> Void)?,
+        controlsBelowField: Bool = false,
         @ViewBuilder leadingAccessory: () -> LeadingAccessory
     ) {
         _text = text
@@ -90,6 +92,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         self.onPasteImage = onPasteImage
         self.onSend = onSend
         self.onInterrupt = onInterrupt
+        self.controlsBelowField = controlsBelowField
         self.leadingAccessory = leadingAccessory()
     }
 
@@ -103,11 +106,9 @@ public struct RemiComposer<LeadingAccessory: View>: View {
             }
 
             GlassEffectContainer(spacing: RemiTheme.Spacing.xs) {
-                // Field and button share one height, so a single line is centered on the button
-                // and a growing field keeps the button on its last line.
-                // At the accessibility sizes the buttons alone would fill the line, so the field has its own.
-                let isLarge = dynamicTypeSize.isAccessibilitySize
-                let layout = isLarge ? AnyLayout(RemiComposerRows(spacing: RemiTheme.Spacing.xs))
+                // Give the field its own line when the controls include a model chip or use large text.
+                let layout = controlsBelowField || dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(RemiComposerRows(spacing: RemiTheme.Spacing.xs))
                     : AnyLayout(HStackLayout(alignment: .bottom, spacing: RemiTheme.Spacing.xs))
                 layout {
                     leadingAccessory
@@ -290,11 +291,15 @@ struct RemiComposerRows: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width ?? 320
         let field = height(of: subviews.filter { $0[Key.self] == .field }, width: width)
-        let buttons = height(of: subviews.filter { $0[Key.self] != .field }, width: width)
+        let leading = height(of: subviews.filter { $0[Key.self] == .leading },
+                             width: leadingWidth(width, subviews: subviews))
+        let trailing = height(of: subviews.filter { $0[Key.self] == .trailing }, width: nil)
+        let buttons = max(leading, trailing)
         return CGSize(width: width, height: field + (buttons > 0 && field > 0 ? spacing : 0) + buttons)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let leading = leadingWidth(bounds.width, subviews: subviews)
         for view in subviews {
             let place = view[Key.self]
             let point: (CGPoint, UnitPoint) = switch place {
@@ -302,12 +307,22 @@ struct RemiComposerRows: Layout {
             case .leading: (CGPoint(x: bounds.minX, y: bounds.maxY), .bottomLeading)
             case .trailing: (CGPoint(x: bounds.maxX, y: bounds.maxY), .bottomTrailing)
             }
-            view.place(at: point.0, anchor: point.1, proposal: ProposedViewSize(width: place == .field ? bounds.width : nil, height: nil))
+            let width: CGFloat? = switch place {
+            case .field: bounds.width
+            case .leading: leading
+            case .trailing: nil
+            }
+            view.place(at: point.0, anchor: point.1, proposal: ProposedViewSize(width: width, height: nil))
         }
     }
 
-    private func height(of views: [LayoutSubview], width: CGFloat) -> CGFloat {
-        views.map { $0.sizeThatFits(ProposedViewSize(width: $0[Key.self] == .field ? width : nil, height: nil)).height }.max() ?? 0
+    private func leadingWidth(_ width: CGFloat, subviews: Subviews) -> CGFloat {
+        let trailingWidth = subviews.first { $0[Key.self] == .trailing }?.sizeThatFits(.unspecified).width
+        return max(0, width - (trailingWidth.map { $0 + spacing } ?? 0))
+    }
+
+    private func height(of views: [LayoutSubview], width: CGFloat?) -> CGFloat {
+        views.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }.max() ?? 0
     }
 }
 

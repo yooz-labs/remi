@@ -12,13 +12,14 @@ interface ModelPickerProps {
   readonly machineLabel: string;
   readonly selection: SessionChoiceSelection;
   readonly disabled: boolean;
+  readonly inSession?: boolean;
   readonly onSelect: (selection: SessionChoiceSelection) => void;
 }
 
-export function ModelPicker({ choices, machineLabel, selection, disabled, onSelect }: ModelPickerProps) {
+export function ModelPicker({ choices, machineLabel, selection, disabled, inSession = false, onSelect }: ModelPickerProps) {
   const name = useId();
   const [search, setSearch] = useState('');
-  if (choices?.status === 'not_offered') return null;
+  if (!inSession && choices?.status === 'not_offered') return null;
   const models = choices?.status === 'listed' ? choices.models : [];
   const model = selectedModel(choices, selection);
   const effort = selection.effort ?? model?.defaultEffort;
@@ -34,7 +35,8 @@ export function ModelPicker({ choices, machineLabel, selection, disabled, onSele
   const message = {
     loading: 'Asking for the models...',
     signed_out: `This profile is signed out. Sign in on ${choiceText(machineLabel)}.`,
-    unavailable: 'The models could not be read. You can start with the default.',
+    unavailable: inSession ? 'The models could not be read.' : 'The models could not be read. You can start with the default.',
+    not_offered: 'No choices are offered for this profile.',
     listed: searchable && matches.length === 0 ? 'No matching models.' : null,
   }[status];
 
@@ -59,15 +61,15 @@ export function ModelPicker({ choices, machineLabel, selection, disabled, onSele
               className={RADIO}
               type="radio"
               name={name}
-              aria-label="Default"
+              aria-label={inSession ? 'Use session model' : 'Default'}
               aria-describedby={`${name}-default`}
-              checked={!model}
+              checked={inSession ? !selection.model : !model}
               onChange={() => onSelect({})}
             />
             <span>
-              Default
+              {inSession ? 'Use session model' : 'Default'}
               <span id={`${name}-default`} className="block text-xs text-[var(--color-text-muted)]">
-                The model this profile starts with
+                {inSession ? 'Send without a model choice' : 'The model this profile starts with'}
               </span>
             </span>
           </label>

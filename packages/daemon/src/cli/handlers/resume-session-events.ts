@@ -169,6 +169,12 @@ export interface ResumeSessionHandlerDeps {
   acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
+  composerModelSelection?:
+    | ((
+        connectionId: UUID,
+        sessionId: UUID,
+      ) => import('@remi/shared').ComposerModelSelectionMode | undefined)
+    | undefined;
   terminalUnavailable?: ((sessionId: UUID) => TerminalUnavailable | undefined) | undefined;
   currentOwnedSession?: () => CurrentOwnedSession | null;
   profileForSession?: (id: UUID) => SessionProfileRef | undefined;
@@ -484,6 +490,10 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               chatMode: deps.chatMode?.(targetSessionId as UUID),
               controls: deps.sessionRegistry.getSession(targetSessionId as UUID)?.controls,
               composer: deps.composer?.(connectionId, targetSessionId as UUID),
+              composerModelSelection: deps.composerModelSelection?.(
+                connectionId,
+                targetSessionId as UUID,
+              ),
               terminalUnavailable: deps.terminalUnavailable?.(targetSessionId as UUID),
               attachState: result.attachState,
               binding: (() => {
@@ -596,6 +606,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               chatMode: deps.chatMode?.(newSessionId),
               controls: deps.sessionRegistry.getSession(newSessionId)?.controls,
               composer: deps.composer?.(connectionId, newSessionId),
+              composerModelSelection: deps.composerModelSelection?.(connectionId, newSessionId),
               terminalUnavailable: deps.terminalUnavailable?.(newSessionId),
               attachState: result.attachState,
               binding: (() => {

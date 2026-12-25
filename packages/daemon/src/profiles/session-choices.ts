@@ -11,7 +11,7 @@ import {
 import type { HarnessRegistry } from '../harness/registry.ts';
 import { withoutRemiSecrets } from '../pty/child-env.ts';
 import type { SessionRegistryFile } from '../session/session-registry-file.ts';
-import type { SessionStore } from '../session/session-store.ts';
+import { type SessionStore, storedHarness } from '../session/session-store.ts';
 import type { Profiles } from './profile-config.ts';
 import { profileLaunchEnvironment } from './profile-env.ts';
 import { type ProfileSidecar, sessionProfileOwner } from './session-owner.ts';
@@ -189,4 +189,43 @@ export function selectionIsListed(
   // model configured on the machine, so choosing it implicitly would be a guess.
   const listed = observation.models.find((choice) => choice.id === model);
   return listed !== undefined && (effort === undefined || listed.efforts.includes(effort));
+}
+
+/** The running session's catalog owner. Re-read this at each selected write. */
+export function composerCatalogOwner(
+  deps: {
+    readonly profiles: () => Profiles;
+    readonly sidecar: () => ProfileSidecar;
+    readonly sessions: Pick<SessionStore, 'findByRemiSessionId'>;
+  },
+  sessionId: string,
+  harness: HarnessId,
+  conversationId: string | null,
+): { readonly id: string; readonly revision: string | undefined } | undefined {
+  const session = deps.sessions.findByRemiSessionId(sessionId);
+  if (
+    !session ||
+    session.exitedAt !== null ||
+    storedHarness(session) !== harness ||
+    session.harnessSessionId !== conversationId
+  )
+    return undefined;
+  const profiles = deps.profiles();
+  if ('error' in profiles) return undefined;
+  const owner = sessionProfileOwner(session, deps.sidecar(), profiles);
+  if (owner.owner === 'hidden') return undefined;
+  if (owner.owner === 'default') {
+    return session.profile === undefined && session.profileSnapshot === undefined
+      ? { id: 'default', revision: undefined }
+      : undefined;
+  }
+  const revision = profiles.entries[owner.id]?.revision;
+  if (
+    !revision ||
+    session.profile !== owner.id ||
+    session.profileSnapshot?.revision !== revision ||
+    !isProfileSelectable(owner.id, profiles)
+  )
+    return undefined;
+  return { id: owner.id, revision };
 }

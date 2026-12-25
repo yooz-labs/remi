@@ -13,9 +13,12 @@ import Testing
         let text: String
         /// What a toggle says of its state.
         let value: String
+        /// The accessibility hint, if any.
+        let hint: String
         let frame: CGRect
         let isEnabled: Bool
         let isFocused: Bool
+        let isSelected: Bool
         fileprivate let node: NSObject
 
         @MainActor func press() { _ = node.perform(NSSelectorFromString("accessibilityPerformPress")) }
@@ -66,14 +69,17 @@ import Testing
     var elements: [Element] {
         func collect(_ node: NSObject) -> [Element] {
             let label = Self.value(node, "accessibilityLabel") as? String ?? ""
+            let title = Self.value(node, "accessibilityTitle") as? String ?? ""
             let own = Element(
                 role: Self.value(node, "accessibilityRole") as? String ?? "",
-                text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
+                text: !label.isEmpty ? label : !title.isEmpty ? title : Self.value(node, "accessibilityValue") as? String ?? "",
                 value: Self.value(node, "accessibilityValue").map { "\($0)" }
                     ?? Self.value(node, "accessibilityValueDescription") as? String ?? "",
+                hint: Self.value(node, "accessibilityHelp") as? String ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true,
-                isFocused: Self.value(node, "isAccessibilityFocused") as? Bool ?? false, node: node)
+                isFocused: Self.value(node, "isAccessibilityFocused") as? Bool ?? false,
+                isSelected: Self.value(node, "isAccessibilitySelected") as? Bool ?? false, node: node)
             let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
             return [own] + children.compactMap { $0 as? NSObject }.flatMap(collect)
         }
