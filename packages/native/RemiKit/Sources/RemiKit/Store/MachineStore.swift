@@ -39,6 +39,7 @@ public final class MachineStore {
     @ObservationIgnored var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
     /// The relay channel for pictures beside a plain direct connection, by machine.
     @ObservationIgnored var terminalLinks: [String: TerminalRelayLink] = [:]
+    @ObservationIgnored var terminalCloseTask: Task<Void, Never>?
     @ObservationIgnored var terminalLinkMayStartAt: [String: TimeInterval] = [:]
     /// Monotonic seconds, for how long a terminal waits.
     @ObservationIgnored var terminalClock: () -> TimeInterval = { MachineStore.monotonicNow }
@@ -1075,6 +1076,10 @@ public final class MachineStore {
                     ? previousHello?.localHubStatus : nil,
                 attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
             )
+            // The session itself can name another conversation before the list does.
+            if let sessionID = acknowledgment.sessionId {
+                terminalFactsChanged(MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
+            }
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
             // A Hello does not settle a takeover in flight (M2): the daemon sends another
             // `hello_ack` on the same socket when its readiness changes, while the request may

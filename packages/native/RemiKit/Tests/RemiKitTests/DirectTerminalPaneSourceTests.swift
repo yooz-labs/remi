@@ -798,7 +798,7 @@ struct DirectTerminalPaneSourceTests {
             // Its last picture stays ten seconds at most, and then nowhere.
             try #require(await pumpReadsUntil(30, store: store) {
                 store.terminalView(machineID: machineID, sessionID: sessionID)?.screen == nil
-                    && store.terminalWatches[store.sessionKey(machineID: machineID, sessionID: sessionID)]?.lastPicture == nil
+                    && store.terminalWatches[store.sessionKey(machineID: machineID, sessionID: sessionID)]?.picture == nil
             })
             try #require(await waitUntil(20) { store.terminalReason(machineID: machineID, sessionID: newSessionID) == .viewingOff })
             #expect(store.openTerminal(machineID: machineID, sessionID: newSessionID) == .blocked(.viewingOff))

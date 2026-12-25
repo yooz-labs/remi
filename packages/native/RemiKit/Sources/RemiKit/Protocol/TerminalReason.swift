@@ -128,7 +128,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .notCaptured: "Its screen was not recorded in full. A new session can show its own."
         case .noTerminal: "The agent runs without one."
         case .allPlacesTaken: "End a session there, then start this one again."
-        case .busy: "\(machine) shows as many as it can right now."
+        case .busy: "\(machine) is busy with other terminals. Try again in a moment."
         case .unsupportedScreen: "Something on it is not safe to show here. Look at it on \(machine)."
         case .conversationChanged: "Open the terminal again for the new one."
         case .stopped: "No picture came for a while."

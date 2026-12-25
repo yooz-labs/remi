@@ -23,8 +23,17 @@ struct TerminalWatch: Equatable {
     var waitingFor: TerminalReason?
     var mayOpenAt: TimeInterval = 0
     var askedAgainAfterMalformed = false
-    var lastPicture: SessionTerminalSnapshot?
-    var lastAnswerAt = Date.distantPast
+    var picture: TerminalPicture?
+}
+
+/// The last picture, with what it is a picture of. Only `MachineStore.shownPicture` shows it.
+struct TerminalPicture: Equatable {
+    let screen: SessionTerminalSnapshot
+    let binding: AttachedBinding
+    /// Monotonic, for its life.
+    let answeredAt: TimeInterval
+    /// For the age that a person reads.
+    let date: Date
 }
 
 struct TerminalRoute {
@@ -51,9 +60,9 @@ struct TerminalRoute {
 /// last one closes it at once, and between them `tickPanes` keeps it going: it reads again, waits for a
 /// connection to come back and opens a new view on it. Nothing is asked for while nobody looks.
 ///
-/// **What is shown** is `terminalPane`: a picture, or one closed reason. The last picture stays for ten
-/// seconds while a connection comes back. It goes at once when the authority, the route or the
-/// conversation is another one. No picture is stored or logged.
+/// **What is shown** is `terminalPane`: a picture, or one closed reason. `shownPicture` alone decides about
+/// a picture: ten seconds at most after its answer, and only of the conversation of now. It goes at once
+/// when the authority, the route or the conversation is another one. No picture is stored or logged.
 extension MachineStore {
     public enum TerminalStart: Sendable, Equatable {
         case started
@@ -69,8 +78,12 @@ extension MachineStore {
         case blocked(TerminalReason)
     }
 
-    /// How long the last picture stays while a connection comes back.
+    /// How long a picture stays without another answer.
     static let terminalPictureLife: TimeInterval = 10
+    /// From here on a picture without another answer says how old it is.
+    static let terminalPictureIsStale: TimeInterval = 4
+    /// The hub asks for the pong of a picture right behind it, and takes no other read before it has that.
+    static let terminalReadGap: TimeInterval = 0.25
     /// How long a connection may be on its way before its place says so.
     static let terminalPatience: TimeInterval = 15
     /// Neither of these two is a connection on its way: one comes with the conversation, the other in a
@@ -120,7 +133,7 @@ extension MachineStore {
         guard var watch = terminalWatches[key], watch.viewers.remove(viewer) != nil else { return }
         terminalWatches[key] = watch
         guard watch.viewers.isEmpty else { return }
-        terminalWatches[key]?.lastPicture = nil
+        terminalWatches[key]?.picture = nil
         terminalPanes[key] = nil
         if var controller = terminalViews[key] {
             let actions = controller.handle(.leave, now: terminalClock(), date: Date())
@@ -128,6 +141,7 @@ extension MachineStore {
             sendTerminal(actions, for: key)
         }
         forgetSettledTerminal(key)
+        followTerminalCloses()
         closeUnusedTerminalLink(key.machineID)
     }
 
@@ -135,8 +149,26 @@ extension MachineStore {
         terminalViews[sessionKey(machineID: machineID, sessionID: sessionID)]
     }
 
+    /// The read that is due first goes first, so that no session waits for another one for long.
     func tickTerminals() {
-        for key in Array(terminalWatches.keys) { advanceTerminal(key) }
+        for key in terminalWatches.keys.sorted(by: { readIsDue($0) < readIsDue($1) }) { advanceTerminal(key) }
+    }
+
+    private func readIsDue(_ key: MachineSessionKey) -> TimeInterval { terminalViews[key]?.nextReadAt ?? 0 }
+
+    /// Nobody looks any more, so no pane ticks: a Close still has to get its answer.
+    private func followTerminalCloses() {
+        guard terminalCloseTask == nil, terminalWatches.contains(where: { $0.value.viewers.isEmpty }) else { return }
+        terminalCloseTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self else { return }
+                let unseen = self.terminalWatches.filter { $0.value.viewers.isEmpty }.keys
+                guard !unseen.isEmpty, !Task.isCancelled else { break }
+                for key in unseen { self.advanceTerminal(key) }
+            }
+            self?.terminalCloseTask = nil
+        }
     }
 
     /// One step: end what the present route no longer carries, open what is missing, read what is due.
@@ -161,33 +193,41 @@ extension MachineStore {
             if let old = watch.route, old != route.id {
                 endTerminalView(key, keepingPicture: old.endpoint == route.id.endpoint && old.binding == route.id.binding)
             }
-            guard var controller = terminalViews[key], !controller.isSettled else {
-                openTerminalView(key, on: route, now: now)
-                return
-            }
-            // A connection has one read at a time, whichever sessions it carries.
-            let taken = terminalViews.contains { other, view in
-                other != key && view.isReading && terminalWatches[other]?.route.map {
-                    $0.connection == route.id.connection && $0.socket == route.id.socket
-                } == true
-            }
+            if terminalViews[key]?.isActive != true, openTerminalView(key, on: route, now: now) { return }
+            guard var controller = terminalViews[key], !controller.isSettled else { break }
             let wasActive = controller.isActive
-            let actions = controller.handle(taken ? .wait : .tick, now: now, date: Date())
+            let waits = wasActive && readLaneIsTaken(by: key, on: route.id, now: now)
+            let actions = controller.handle(waits ? .wait : .tick, now: now, date: Date())
             setTerminalView(key, controller)
             sendTerminal(actions, for: key)
             if wasActive, !controller.isActive { settleTerminalView(key, controller) }
-        }
-        if let last = terminalWatches[key]?.lastAnswerAt, terminalWatches[key]?.lastPicture != nil,
-           !isTerminalLive(key), Date().timeIntervalSince(last) >= Self.terminalPictureLife {
-            terminalWatches[key]?.lastPicture = nil
-            // The view that is over holds the same picture.
-            if terminalViews[key]?.isSettled == true { terminalViews[key] = nil }
+            if controller.closeIsUnconfirmed { retireTerminalLink(of: key, on: route.id) }
         }
         forgetSettledTerminal(key)
     }
 
-    private func openTerminalView(_ key: MachineSessionKey, on route: TerminalRoute, now: TimeInterval) {
-        guard var watch = terminalWatches[key], !watch.viewers.isEmpty, watch.issue == nil, now >= watch.mayOpenAt else { return }
+    /// A connection has one read at a time, whichever sessions it carries, and the hub's lane is free
+    /// only once the picture before it has its pong.
+    private func readLaneIsTaken(by key: MachineSessionKey, on route: TerminalRoute.ID, now: TimeInterval) -> Bool {
+        terminalWatches.contains { other, watch in
+            guard other != key, let its = watch.route, its.connection == route.connection, its.socket == route.socket else { return false }
+            return terminalViews[other]?.isReading == true
+                || watch.picture.map { now - $0.answeredAt < Self.terminalReadGap } == true
+        }
+    }
+
+    /// The host never confirmed a Close, so it may hold the view. A channel that is there for pictures
+    /// alone goes, and the host ends its views with it; another look opens a new one. A connection that
+    /// chat uses stays: there the view ends with its lease, five minutes after it was opened, or with the
+    /// next Open of the same session.
+    private func retireTerminalLink(of key: MachineSessionKey, on route: TerminalRoute.ID) {
+        guard terminalLinks[key.machineID]?.id == route.connection else { return }
+        stopTerminalLink(key.machineID)
+    }
+
+    /// Whether a view was opened now.
+    private func openTerminalView(_ key: MachineSessionKey, on route: TerminalRoute, now: TimeInterval) -> Bool {
+        guard var watch = terminalWatches[key], !watch.viewers.isEmpty, watch.issue == nil, now >= watch.mayOpenAt else { return false }
         var controller = TerminalViewController(sessionId: key.sessionID)
         let actions = controller.handle(.open, now: now, date: Date())
         watch.route = route.id
@@ -196,6 +236,7 @@ extension MachineStore {
         terminalWatches[key] = watch
         terminalViews[key] = controller
         sendTerminal(actions, for: key)
+        return true
     }
 
     private func isTerminalLive(_ key: MachineSessionKey) -> Bool {
@@ -203,12 +244,49 @@ extension MachineStore {
         return true
     }
 
+    /// The one place that decides whether a picture may be shown, whatever its view is doing: it is of the
+    /// conversation that every side names which has named one, and its answer is not older than ten
+    /// seconds. One that may not is forgotten here, also in the view that is over.
+    private func shownPicture(_ key: MachineSessionKey) -> (screen: SessionTerminalSnapshot, staleSince: Date?)? {
+        guard let picture = terminalWatches[key]?.picture else { return nil }
+        let age = terminalClock() - picture.answeredAt
+        guard age < Self.terminalPictureLife, namedConversations(key).allSatisfy({
+            WireGuards.same($0.harness, picture.binding.harness.rawValue)
+                && $0.harnessSessionID.map { WireGuards.same($0, picture.binding.harnessSessionId) } ?? true
+        }) else {
+            terminalWatches[key]?.picture = nil
+            if terminalViews[key]?.isActive != true { terminalViews[key]?.forgetScreen() }
+            return nil
+        }
+        let isLive = isTerminalLive(key) && age < Self.terminalPictureIsStale
+        return (picture.screen, isLive ? nil : picture.date)
+    }
+
+    /// The conversation as the list, the session's own connection and the relay name it now. They learn of
+    /// a change one after the other.
+    private func namedConversations(_ key: MachineSessionKey) -> [ComposerBinding] {
+        guard let machine = machine(withIdentifier: key.machineID) else { return [] }
+        var named: [ComposerBinding?] = [attachedBinding(of: machine, sessionID: key.sessionID).map {
+            ComposerBinding(harness: $0.harness.rawValue, harnessSessionID: $0.harnessSessionId)
+        }]
+        if let child = routeBySession[key], let hello = helloAcksByEndpoint[child],
+           hello.generation == connectionGenerations[child], let harness = hello.harness {
+            named.append(ComposerBinding(harness: harness, harnessSessionID: hello.harnessSessionId))
+        }
+        named.append(terminalLinks[key.machineID]?.children[key.sessionID]?.binding)
+        if machine.endpoint.relayPin != nil {
+            named.append(currentComposerRoute(machine.endpoint, machine: machine)?.attachments[key.sessionID]?.binding)
+        }
+        return named.compactMap { $0 }
+    }
+
     /// Published only when it changes, so that a read a second redraws nothing.
     private func presentTerminal(_ key: MachineSessionKey) {
+        let picture = shownPicture(key)
         guard let watch = terminalWatches[key], !watch.viewers.isEmpty else { return }
         let pane: TerminalPane
-        if let picture = watch.lastPicture {
-            pane = .picture(picture, staleSince: isTerminalLive(key) ? nil : watch.lastAnswerAt)
+        if let picture {
+            pane = .picture(picture.screen, staleSince: picture.staleSince)
         } else if let issue = watch.issue {
             pane = .reason(issue)
         } else {
@@ -237,7 +315,7 @@ extension MachineStore {
         case .expired, .interrupted: watch.issue = .stopped
         case .refused(.malformed) where !watch.askedAgainAfterMalformed: watch.askedAgainAfterMalformed = true
         case .refused(let code):
-            watch.lastPicture = nil
+            watch.picture = nil
             switch code {
             case .malformed: watch.issue = .appOutdated
             case .busy: watch.issue = .busy
@@ -266,7 +344,7 @@ extension MachineStore {
             watch.askedAgainAfterMalformed = false
         }
         if !keepingPicture {
-            watch.lastPicture = nil
+            watch.picture = nil
             terminalViews[key] = nil
         }
         terminalWatches[key] = watch
@@ -325,6 +403,8 @@ extension MachineStore {
         for machineID in Array(terminalLinks.keys) { stopTerminalLink(machineID) }
         for task in paneSendTails.values { task.cancel() }
         paneSendTails.removeAll()
+        terminalCloseTask?.cancel()
+        terminalCloseTask = nil
         terminalViews.removeAll()
         terminalWatches.removeAll()
         terminalPanes.removeAll()
@@ -498,9 +578,9 @@ extension MachineStore {
             if let session { try? await link.connection.useOwnedTestSession(session) }
             #endif
             guard let self, self.terminalLinks[machineID] === link else { return }
-            // The device has one channel to a computer. Whoever needs it next closes this one first.
+            // The device has one channel to a computer. Whoever needs it next has it at once.
             let id = link.id
-            let started = RelayChannelBroker.shared.adopt(key: key, id: id, connection: link.connection,
+            let started = RelayChannelBroker.shared.adopt(key: key, id: id, connection: link.connection, givesWay: true,
                 current: { [weak self] in await self?.terminalLinks[machineID]?.id == id }, resume: {})
             if started == nil { self.terminalLinks[machineID] = nil }
         }
@@ -587,6 +667,12 @@ extension MachineStore {
     func receiveTerminalView(_ message: TerminalViewMessage, on endpoint: MachineEndpoint, connection: UUID, machineID: String) {
         guard let sessionID = message.sessionId else { return }
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        if terminalWatches[key] == nil, case .opened = message, case .ready(let route) = terminalRoute(key),
+           route.id.endpoint == endpoint, route.id.connection == connection {
+            // It took longer than the look it was for. Only its Close is left.
+            terminalWatches[key] = TerminalWatch(route: route.id, admission: route.admission)
+            terminalViews[key] = TerminalViewController(sessionId: sessionID)
+        }
         // Only the connection that the view was opened on may answer for it.
         guard let watch = terminalWatches[key], let opened = watch.route, opened.endpoint == endpoint,
               opened.connection == connection, var controller = terminalViews[key] else { return }
@@ -600,14 +686,20 @@ extension MachineStore {
         if controller.isActive, let screen = controller.screen {
             switch message {
             case .snapshot, .unchanged:
-                terminalWatches[key]?.lastPicture = screen
-                terminalWatches[key]?.lastAnswerAt = date
+                terminalWatches[key]?.picture = TerminalPicture(
+                    screen: screen, binding: opened.binding, answeredAt: now, date: date)
             default: break
             }
         }
         sendTerminal(actions, for: key)
         if wasActive, !controller.isActive { settleTerminalView(key, controller) }
         forgetSettledTerminal(key)
+        followTerminalCloses()
         presentTerminal(key)
+        // An answer frees the lane, and an opened view has its first read due.
+        for next in terminalWatches.keys.sorted(by: { readIsDue($0) < readIsDue($1) })
+        where next.machineID == machineID && terminalWatches[next]?.route?.connection == connection && terminalViews[next]?.isActive == true {
+            advanceTerminal(next)
+        }
     }
 }

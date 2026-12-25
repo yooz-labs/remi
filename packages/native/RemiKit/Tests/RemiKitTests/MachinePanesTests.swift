@@ -551,7 +551,9 @@ struct MachinePanesTests {
         defer { f.cleanup() }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         let key = f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)
-        f.store.terminalWatches[key]?.lastPicture = Self.picture
+        f.store.terminalWatches[key]?.picture = TerminalPicture(
+            screen: Self.picture, binding: AttachedBinding(harness: .claude, harnessSessionId: "claude-a"),
+            answeredAt: f.store.terminalClock(), date: Date())
         // As if the sockets or the key under the view had been replaced without a word.
         f.store.terminalWatches[key]?.admission = SecureDirectAdmission(
             profile: SecureDirectProfileIdentity(id: UUID(), incarnation: 99), machineID: f.machine, sessionID: Self.sessionA,
@@ -562,7 +564,7 @@ struct MachinePanesTests {
         #expect(f.store.terminalReason(machineID: f.machine, sessionID: Self.sessionA) == .identityChanged)
         #expect(f.store.terminalViews[key] != nil, "Asking for the reason changes nothing")
         f.store.tickPanes()
-        #expect(f.store.terminalViews[key] == nil && f.store.terminalWatches[key]?.lastPicture == nil)
+        #expect(f.store.terminalViews[key] == nil && f.store.terminalWatches[key]?.picture == nil)
         #expect(f.store.terminalWatches[key]?.admission == nil)
     }
 
@@ -618,17 +620,29 @@ struct MachinePanesTests {
         let f = try fixture()
         defer { f.cleanup() }
         let key = f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)
+        let clock = TerminalStoreTests.Clock()
+        f.store.terminalClock = { clock.now }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
 
         f.store.leaveTerminal(machineID: f.machine, sessionID: Self.sessionA)
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .closed)
-        #expect(f.store.terminalWatches[key]?.admission != nil, "The close still needs its connection")
 
         try f.deliver(.terminalView(openedFor(open)), from: f.childA)
         guard case .close(let close)? = try f.decodedTerminal().last else { Issue.record("no abandoned close"); return }
         #expect(close.viewId == Self.view)
-        #expect(f.store.terminalWatches[key] == nil)
+        #expect(f.store.terminalWatches[key]?.admission != nil, "The close still needs its connection")
+
+        // Chat shares this connection. A Close that is never confirmed leaves it alone.
+        let generation = f.store.connectionGenerations[f.childA]
+        for _ in 0..<4 {
+            guard case .close(let close)? = try f.decodedTerminal().last else { break }
+            try f.deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: terminalHeader(), requestId: close.header.id, operation: .close, code: .busy))), from: f.childA)
+            clock.now += 1.3
+            f.store.tickPanes()
+        }
+        #expect(f.store.terminalWatches[key] == nil && f.store.connectionGenerations[f.childA] == generation)
 
         // A stale send task of a retired view cannot interrupt the next one.
         f.store.paneFrameSender = nil

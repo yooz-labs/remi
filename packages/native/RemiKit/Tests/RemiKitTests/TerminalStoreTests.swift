@@ -75,10 +75,19 @@ struct TerminalStoreTests {
         /// The host answers the last request, as it would on this channel.
         func answerOpen(session: String = TerminalStoreTests.session) throws {
             guard case .open(let open)? = requests.last(where: { $0.sessionId == session }) else { Issue.record("no open: \(requests)"); return }
+            try answer(open, session: session)
+        }
+        func answer(_ open: SessionTerminalOpen, session: String = TerminalStoreTests.session, view: String = TerminalStoreTests.view) throws {
             try #require(link).deliver(.terminalView(.opened(SessionTerminalOpened(
-                header: TerminalStoreTests.header(session), requestId: open.header.id, viewId: TerminalStoreTests.view,
+                header: TerminalStoreTests.header(session), requestId: open.header.id, viewId: view,
                 expiresAt: "2099-01-01T00:00:00.000Z"))))
         }
+        func answerClose() throws {
+            guard case .close(let close)? = requests.last else { Issue.record("no close: \(requests)"); return }
+            try #require(link).deliver(.terminalView(.closed(SessionTerminalClosed(
+                header: TerminalStoreTests.header(), requestId: close.header.id, viewId: close.viewId))))
+        }
+        var closes: Int { requests.filter { if case .close = $0 { true } else { false } }.count }
         func answerRead(_ line: String, revision: Int = 1, session: String = TerminalStoreTests.session) throws {
             guard case .read(let read)? = requests.last(where: { $0.sessionId == session }) else { Issue.record("no read: \(requests)"); return }
             try #require(link).deliver(.terminalView(.snapshot(SessionTerminalSnapshot(
@@ -89,6 +98,7 @@ struct TerminalStoreTests {
             let (id, operation): (String, TerminalViewOperation) = switch try #require(requests.last) {
             case .open(let open): (open.header.id, .open)
             case .read(let read): (read.header.id, .read)
+            case .close(let close): (close.header.id, .close)
             default: throw CancellationError()
             }
             try #require(link).deliver(.terminalView(.refused(SessionTerminalRefused(
@@ -214,18 +224,29 @@ struct TerminalStoreTests {
     @Test func twoSessionsShareOneChannelAndReadInTurn() throws {
         try with(home()) { home in
             try home.show()
+            // A read of this session is out when the other one opens. Its first read waits for the answer,
+            // and for the pong that the hub asks behind a picture.
+            home.wait(1)
+            guard case .read? = home.requests.last else { Issue.record("no read"); return }
             #expect(home.open(session: Self.other) == .waiting)
             try home.answer(session: Self.other)
             try home.answerOpen(session: Self.other)
             #expect(home.store.terminalLinks.count == 1)
-            // The other session's first read is out, so this one waits although it is due.
+            home.wait(0.2)
+            guard case .open? = home.requests.last else { Issue.record("Two reads on one channel: \(home.requests.suffix(2))"); return }
+            try home.answerRead("ALPHA", revision: 2)
+            home.wait(0.2)
+            guard case .open? = home.requests.last else { Issue.record("Before the pong"); return }
+            home.wait(0.1)
+            #expect(home.requests.last?.sessionId == Self.other)
+            // Now it is the other one's read that is out, so this one waits although it is due.
             let before = home.requests.count
             home.wait(1.1)
             #expect(home.requests.count == before)
             try home.answerRead("BETA", session: Self.other)
             #expect(home.store.terminalPane(machineID: home.machineID, sessionID: Self.other)
                 == home.store.terminalPanes[home.store.sessionKey(machineID: home.machineID, sessionID: Self.other)])
-            home.wait(0.1)
+            home.wait(0.3)
             #expect(home.requests.count == before + 1 && home.requests.last?.sessionId == Self.session)
             #expect(home.picture == ["ALPHA"])
         }
@@ -389,7 +410,7 @@ struct TerminalStoreTests {
             try home.deliver(.sessions(try Self.list([Self.row(Self.session, ["source": "transcript", "canAttach": false, "wsPort": NSNull()])])))
             home.wait(0.1)
             #expect(home.reason == .sessionEnded, "\(home.pane) \(home.store.machines[0].sessions.map(\.sessionId))")
-            #expect(home.store.terminalWatches[home.key]?.lastPicture == nil)
+            #expect(home.store.terminalWatches[home.key]?.picture == nil)
         }
     }
 
@@ -442,7 +463,7 @@ struct TerminalStoreTests {
             try home.show()
             home.wait(1)
             try home.refuse(code)
-            #expect(home.reason == reason && home.store.terminalWatches[home.key]?.lastPicture == nil)
+            #expect(home.reason == reason && home.store.terminalWatches[home.key]?.picture == nil)
         }
     }
 
@@ -493,11 +514,9 @@ struct TerminalStoreTests {
             try home.show()
             try #require(home.link).deliver(.retrying(attempt: 1, delaySeconds: 1))
             #expect(home.picture == ["ALPHA"] && home.isStale)
-            home.store.terminalWatches[home.key]?.lastAnswerAt = Date().addingTimeInterval(-9)
-            home.wait(0.1)
+            home.wait(9.9)
             #expect(home.isStale)
-            home.store.terminalWatches[home.key]?.lastAnswerAt = Date().addingTimeInterval(-10.1)
-            home.wait(0.1)
+            home.wait(0.2)
             #expect(home.pane == .opening)
 
             try home.admitLink()
@@ -507,13 +526,133 @@ struct TerminalStoreTests {
         }
     }
 
+    /// The three that name a conversation learn of a change one after the other, in any order. The first
+    /// one takes the picture of the old one away, with no tick between.
+    @Test(arguments: ["relay", "own connection", "list"])
+    func whoeverNamesAnotherConversationFirstTakesThePictureAway(_ first: String) throws {
+        try with(home()) { home in
+            try home.show()
+            let new: [String: Any] = ["harnessSessionId": "conversation-b", "claudeSessionId": "conversation-b"]
+            switch first {
+            case "relay": try home.answer(child: new)
+            case "own connection":
+                try home.deliver(.hello(try Self.sessionAck(Self.session, new.merging(["capabilities": [String]()]) { $1 }),
+                                        authorityPublicKey: Self.key), from: home.direct.sessionChild(port: 28051))
+            default: try home.deliver(.sessions(try Self.list([Self.row(Self.session, new)])))
+            }
+            #expect(home.picture == nil, "\(home.pane)")
+            #expect(home.store.terminalWatches[home.key]?.picture == nil)
+        }
+    }
+
+    /// The late answer finds the time for it over, before any tick did.
+    @Test func aPictureNeverOutlivesTenSecondsWhateverItsViewIsDoing() throws {
+        try with(home()) { home in
+            try home.show()
+            home.wait(1)
+            guard case .read(let read)? = home.requests.last else { Issue.record("no read"); return }
+            home.clock.now += 15.1
+            try #require(home.link).deliver(.terminalView(.unchanged(SessionTerminalUnchanged(
+                header: Self.header(), requestId: read.header.id, viewId: Self.view, revision: 1))))
+            #expect(home.reason == .stopped)
+            for _ in 0..<3 { home.wait(5); #expect(home.picture == nil) }
+            #expect(home.store.terminalViews[home.key]?.screen == nil && home.store.terminalWatches[home.key]?.picture == nil)
+        }
+        // A read that is only slow: the picture says its age and goes, and the view goes on.
+        try with(home()) { home in
+            try home.show()
+            home.wait(1)
+            home.wait(4)
+            #expect(home.isStale)
+            home.wait(5.1)
+            #expect(home.pane == .opening && home.store.terminalViews[home.key]?.isActive == true)
+            try home.answerRead("BETA", revision: 2)
+            #expect(home.picture == ["BETA"] && !home.isStale)
+        }
+    }
+
+    // MARK: Leaving
+
+    @Test func leavingDuringTheOpenHoldsUpNoLaterVisit() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            guard case .open(let lost)? = home.requests.last else { Issue.record("no open"); return }
+            home.leave()
+            // Its answer got lost, and the person is back while the channel lingers.
+            home.wait(2)
+            #expect(home.open() == .started)
+            guard case .open(let second)? = home.requests.last, second.header.id != lost.header.id else { Issue.record("no second open"); return }
+            // The first one answers after all: it is closed, and the present one goes on.
+            try home.answer(lost, view: "BAECAwQFBgcICQoLDA0ODw")
+            guard case .close(let close)? = home.requests.last else { Issue.record("no close"); return }
+            #expect(close.viewId == "BAECAwQFBgcICQoLDA0ODw")
+            try home.answer(second)
+            try home.answerRead("BACK")
+            #expect(home.picture == ["BACK"])
+        }
+        // A host that says nothing at all is named.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            home.leave()
+            home.open()
+            home.wait(15.1)
+            #expect(home.reason == .stopped)
+        }
+    }
+
+    @Test func aViewThatOpensLongAfterTheLookIsClosed() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            guard case .open(let open)? = home.requests.last else { Issue.record("no open"); return }
+            home.leave()
+            home.wait(16)
+            #expect(home.store.terminalWatches.isEmpty)
+            try home.answer(open)
+            #expect(home.closes == 1 && home.store.terminalPanes.isEmpty)
+            try home.answerClose()
+            #expect(home.store.terminalWatches.isEmpty)
+        }
+    }
+
+    @Test func aCloseThatIsNeverConfirmedTakesItsOwnChannelWithIt() throws {
+        try with(home()) { home in
+            try home.show()
+            home.leave()
+            for _ in 0..<4 {
+                #expect(home.link != nil && home.store.terminalWatches[home.key] != nil)
+                try home.refuse(.busy)
+                home.wait(1.3)
+            }
+            #expect(home.closes == 4 && home.link == nil && home.store.terminalWatches.isEmpty)
+            #expect(home.store.connections.keys.contains(home.direct), "Chat keeps its connection")
+        }
+    }
+
+    /// No pane ticks once nobody looks, so the store has to follow the Close itself.
+    @Test func aBusyCloseGoesOutAgainWithoutAPane() async throws {
+        let home = try home()
+        defer { home.store.stop() }
+        home.store.terminalClock = { MachineStore.monotonicNow }
+        try home.show()
+        home.leave()
+        try home.refuse(.busy)
+        for _ in 0..<300 where home.closes < 2 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(home.closes == 2)
+        try home.answerClose()
+        for _ in 0..<300 where home.store.terminalCloseTask != nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(home.store.terminalWatches.isEmpty && home.store.terminalCloseTask == nil)
+    }
+
     @Test func anotherRouteTakesThePictureAwayAtOnce() throws {
         try with(home()) { home in
             try home.show()
             home.store.setConnectionPreference(.localOnly, for: home.direct)
             home.wait(0.1)
             #expect(home.picture == nil && !home.requests.isEmpty, "\(home.pane) \(home.store.machines[0].status)")
-            #expect(home.link == nil && home.store.terminalWatches[home.key]?.lastPicture == nil)
+            #expect(home.link == nil && home.store.terminalWatches[home.key]?.picture == nil)
         }
     }
 
@@ -522,7 +661,7 @@ struct TerminalStoreTests {
             try home.show()
             #expect(home.store.removeMachine(home.direct))
             #expect(home.store.terminalLinks.isEmpty && home.store.terminalViews.isEmpty)
-            #expect(home.store.terminalWatches[home.key]?.lastPicture == nil && home.picture == nil)
+            #expect(home.store.terminalWatches[home.key]?.picture == nil && home.picture == nil)
         }
     }
 
@@ -539,8 +678,10 @@ struct TerminalStoreTests {
             home.leave(second)
             guard case .close(let close)? = home.requests.last else { Issue.record("no close"); return }
             #expect(close.viewId == Self.view)
-            #expect(home.store.terminalPanes.isEmpty && home.store.terminalWatches.isEmpty)
+            #expect(home.store.terminalPanes.isEmpty && home.store.terminalWatches[home.key]?.picture == nil)
             #expect(home.store.terminalViews[home.key]?.screen == nil)
+            try home.answerClose()
+            #expect(home.store.terminalWatches.isEmpty)
             let before = home.requests.count
             home.wait(5)
             #expect(home.requests.count == before)

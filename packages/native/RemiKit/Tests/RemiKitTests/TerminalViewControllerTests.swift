@@ -29,16 +29,19 @@ struct TerminalViewControllerTests {
         var c = controller()
         _ = c.handle(.open, now: 0, date: beforeLease)
         _ = c.handle(.message(try frame("session_terminal_opened")), now: 0, date: beforeLease)
+        _ = c.handle(.tick, now: 0, date: beforeLease)
         _ = c.handle(.message(try frame("session_terminal_snapshot")), now: 0, date: beforeLease)
         return c
     }
 
-    @Test func openingSendsOneOpenAndOpenedStartsTheFirstRead() throws {
+    @Test func openingSendsOneOpenAndTheFirstReadIsDueWithTheNextTick() throws {
         var c = Self.controller()
         #expect(c.handle(.open, now: 0, date: Self.beforeLease) == [.open(requestId: Self.fixedRequest)])
         #expect(c.state == .opening)
-        let actions = c.handle(.message(try Self.frame("session_terminal_opened")), now: 0, date: Self.beforeLease)
-        #expect(actions == [.read(requestId: Self.fixedRequest, viewId: Self.view, afterRevision: nil)])
+        #expect(c.handle(.message(try Self.frame("session_terminal_opened")), now: 0, date: Self.beforeLease).isEmpty)
+        #expect(c.handle(.wait, now: 0, date: Self.beforeLease).isEmpty, "Another view on the connection is reading")
+        #expect(c.handle(.tick, now: 0, date: Self.beforeLease)
+            == [.read(requestId: Self.fixedRequest, viewId: Self.view, afterRevision: nil)])
         #expect(c.state == .open(viewId: Self.view, revision: nil))
     }
 
@@ -86,7 +89,9 @@ struct TerminalViewControllerTests {
             "session_terminal_opened", ["0000-4000-8000-000000000003": "0000-4000-8000-000000000009"])
         #expect(c.handle(.message(otherSession), now: 0, date: Self.beforeLease).isEmpty)
         let otherRequest = try Self.frame("session_terminal_opened", requestId: "00000000-0000-4000-8000-0000000000aa")
-        #expect(c.handle(.message(otherRequest), now: 0, date: Self.beforeLease).isEmpty)
+        // The view of a request that nobody waits for any more: it is closed, and this one goes on.
+        #expect(c.handle(.message(otherRequest), now: 0, date: Self.beforeLease)
+            == [.close(requestId: Self.fixedRequest, viewId: Self.view)])
         #expect(c.state == .opening)
         // A snapshot cannot answer an open.
         #expect(c.handle(.message(try Self.frame("session_terminal_snapshot")), now: 0, date: Self.beforeLease).isEmpty)
@@ -123,7 +128,8 @@ struct TerminalViewControllerTests {
         _ = c.handle(.open, now: 0, date: Self.beforeLease)
         for lease in 0..<5 {
             let now = Double(lease) * 10
-            #expect(c.handle(.message(try Self.frame("session_terminal_opened")), now: now, date: Self.beforeLease).count == 1)
+            _ = c.handle(.message(try Self.frame("session_terminal_opened")), now: now, date: Self.beforeLease)
+            #expect(c.handle(.tick, now: now, date: Self.beforeLease).count == 1)
             _ = c.handle(.message(try Self.frame("session_terminal_snapshot")), now: now, date: Self.beforeLease)
             #expect(c.screen != nil)
             #expect(c.handle(.tick, now: now + 5, date: .distantFuture)
@@ -154,7 +160,8 @@ struct TerminalViewControllerTests {
         _ = c.handle(.open, now: 0, date: Self.beforeLease)
         _ = c.handle(.message(try Self.busy(.open)), now: 0, date: Self.beforeLease)
         _ = c.handle(.tick, now: 0.3, date: Self.beforeLease)
-        #expect(c.handle(.message(try Self.frame("session_terminal_opened")), now: 0.4, date: Self.beforeLease).count == 1)
+        _ = c.handle(.message(try Self.frame("session_terminal_opened")), now: 0.4, date: Self.beforeLease)
+        #expect(c.handle(.tick, now: 0.4, date: Self.beforeLease).count == 1)
         // The first read finds the lane taken. The view and its lease stay.
         #expect(c.handle(.message(try Self.busy(.read)), now: 0.5, date: Self.beforeLease).isEmpty)
         #expect(c.state == .open(viewId: Self.view, revision: nil))
@@ -224,7 +231,8 @@ struct TerminalViewControllerTests {
         // Expires again without a picture: no second reopen.
         #expect(c.handle(.tick, now: 4, date: Self.leaseEnd) == [.close(requestId: Self.fixedRequest, viewId: Self.view)])
         #expect(c.state == .expired)
-        #expect(c.screen != nil)  // the last screen stays on view, labeled by the state
+        #expect(c.screen != nil)  // until the store's ten seconds are over
+        _ = c.handle(.message(try Self.frame("session_terminal_closed")), now: 4, date: Self.leaseEnd)
         #expect(c.handle(.tick, now: 9, date: Self.leaseEnd).isEmpty)
     }
 
@@ -257,7 +265,45 @@ struct TerminalViewControllerTests {
         #expect(c.state == .closed)
         // A late snapshot after leaving changes nothing and asks for nothing.
         #expect(c.handle(.message(try Self.frame("session_terminal_snapshot")), now: 3, date: Self.beforeLease).isEmpty)
+        #expect(!c.isSettled)
+        #expect(c.handle(.message(try Self.frame("session_terminal_closed")), now: 3, date: Self.beforeLease).isEmpty)
+        #expect(c.isSettled && !c.closeIsUnconfirmed)
         #expect(c.handle(.tick, now: 9, date: Self.beforeLease).isEmpty)
+    }
+
+    @Test func aBusyCloseGoesOutAgainUntilItIsConfirmed() throws {
+        var c = try Self.opened()
+        _ = c.handle(.leave, now: 3, date: Self.beforeLease)
+        _ = c.handle(.message(try Self.busy(.close)), now: 3, date: Self.beforeLease)
+        #expect(!c.isSettled && c.handle(.tick, now: 3.2, date: Self.beforeLease).isEmpty)
+        #expect(c.handle(.tick, now: 3.3, date: Self.beforeLease) == [.close(requestId: Self.fixedRequest, viewId: Self.view)])
+        _ = c.handle(.message(try Self.frame("session_terminal_closed")), now: 3.4, date: Self.beforeLease)
+        #expect(c.isSettled && !c.closeIsUnconfirmed)
+    }
+
+    /// A host that is busy, says nothing, or both in turn: four times in all, and then it is said.
+    @Test(arguments: [true, false]) func aCloseHasABoundAndSaysWhenItWasNeverConfirmed(_ busy: Bool) throws {
+        var c = try Self.opened(), now = 3.0, sent = c.handle(.leave, now: now, date: Self.beforeLease).count
+        while !c.isSettled, now < 60 {
+            if busy { _ = c.handle(.message(try Self.busy(.close)), now: now, date: Self.beforeLease) }
+            now += 0.1
+            sent += c.handle(.tick, now: now, date: Self.beforeLease).count
+        }
+        #expect(sent == 4 && c.closeIsUnconfirmed && c.state == .closed)
+        #expect(now - 3 < 13, "\(now)")
+    }
+
+    @Test func aHostWithoutTheViewIsDoneWithItsClose() throws {
+        var c = try Self.opened()
+        _ = c.handle(.leave, now: 3, date: Self.beforeLease)
+        _ = c.handle(.message(try Self.frame("session_terminal_refused", ["session_terminal_read": "session_terminal_close"])), now: 3, date: Self.beforeLease)
+        #expect(c.isSettled && !c.closeIsUnconfirmed)
+    }
+
+    @Test func aRepeatedOpenedNeverClosesTheViewThatIsLookedAt() throws {
+        var c = try Self.opened()
+        #expect(c.handle(.message(try Self.frame("session_terminal_opened")), now: 1, date: Self.beforeLease).isEmpty)
+        #expect(c.state == .open(viewId: Self.view, revision: 0))
     }
 
     @Test func leavingBeforeOpenedClosesTheViewWhenItArrives() throws {
