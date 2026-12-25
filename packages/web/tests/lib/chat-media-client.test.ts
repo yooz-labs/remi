@@ -31,6 +31,7 @@ import {
   type ChatMediaFetched,
   sha256Base64Url,
 } from '../../src/lib/chat-media-client';
+import { ImageMemoryBudget } from '../../src/lib/image-memory-budget';
 import { RelayMachineChannel } from '../../src/lib/relay-machine-channel';
 import { WEB_CLIENT_CAPABILITIES } from '../../src/lib/subagent-board';
 import { WebSocketClient } from '../../src/lib/websocket-client';
@@ -72,6 +73,7 @@ function ack(
 function harness(mode: 'direct' | 'relay' = 'relay', options = {}) {
   const sent: ChatMediaRequest[] = [];
   const items: Array<{ sessionId: string; update: ChatMediaBatchUpdate }> = [];
+  const loadRefusals: Array<{ sessionId: string; requestId: string; code: ChatMediaRefusalCode }> = [];
   const statuses: Array<{ sessionId: string; ref: string; status: ChatMediaFetchStatus }> = [];
   const fetched: Array<{ sessionId: string; image: ChatMediaFetched }> = [];
   const listStates: Array<{
@@ -92,6 +94,8 @@ function harness(mode: 'direct' | 'relay' = 'relay', options = {}) {
     },
     {
       onItems: (sessionId, update) => items.push({ sessionId, update }),
+      onLoadRefused: (sessionId, requestId, code) =>
+        loadRefusals.push({ sessionId, requestId, code }),
       onListState: (sessionId, state) => listStates.push({ sessionId, state }),
       onFetchStatus: (sessionId, ref, status) => statuses.push({ sessionId, ref, status }),
       onFetched: (sessionId, image) => fetched.push({ sessionId, image }),
@@ -115,6 +119,7 @@ function harness(mode: 'direct' | 'relay' = 'relay', options = {}) {
     client,
     sent,
     items,
+    loadRefusals,
     statuses,
     fetched,
     listStates,
@@ -768,5 +773,375 @@ describe('concurrency, ordering, priority, cancellation and lifecycle', () => {
     });
     expect(h.items).toHaveLength(1);
     expect(h.items[0]?.update.items[0]?.ref).toBe('fresh');
+  });
+
+  test('two sessions on one relay channel share the single transfer slot', () => {
+    const SESSION_B = '99112233-4455-7677-8899-aabbccddeeff';
+    const BINDING_B = {
+      harness: 'claude',
+      harnessSessionId: '99992233-4455-7677-8899-aabbccddeeff',
+    };
+    const h = harness('relay');
+    h.connect();
+    h.client.hello(ack(SESSION_B, [CHAT_MEDIA_CAPABILITY]), BINDING_B, GEN_1);
+
+    h.client.requestFetch(SESSION_ID, 'a1', { order: 1 });
+    h.client.requestFetch(SESSION_B, 'b1', { order: 2 });
+    h.client.requestFetch(SESSION_B, 'b2', { order: 3 });
+    // One relay channel -> at most 1 transfer across BOTH sessions combined.
+    expect(h.client.activeCount).toBe(1);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]).toMatchObject({ sessionId: SESSION_ID, ref: 'a1' });
+
+    // Once session A finishes, session B starts (newest first: b2 before b1).
+    h.client.receive(refuseFor(h.sent[0] as ChatMediaFetchBegin, 'gone'));
+    expect(h.client.activeCount).toBe(1);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1]).toMatchObject({ sessionId: SESSION_B, ref: 'b2' });
+  });
+
+  test('late list/load replies and live items are ignored after leave, remove, or rotation', () => {
+    // 1. Leave session while a list request is in flight -> late list reply MUST NOT become a load.
+    const hLeave = harness('relay');
+    hLeave.connect();
+    expect(hLeave.client.requestList(SESSION_ID, 'oldest')).toBe(true);
+    const listReq = hLeave.sent[0] as ChatMediaRequest;
+    hLeave.client.cancelSession(SESSION_ID);
+    hLeave.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: listReq.id,
+      items: [item('late-list')],
+      final: true,
+      more: false,
+    });
+    // Live items while left are also ignored.
+    hLeave.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: null,
+      items: [item('live-while-left')],
+      final: true,
+      more: false,
+    });
+    expect(hLeave.items).toEqual([]);
+
+    // Re-entering re-opens the route for live announcements, still ignoring unknown requestIds.
+    hLeave.client.enterSession(SESSION_ID);
+    hLeave.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: listReq.id,
+      items: [item('still-stale-list')],
+      final: true,
+      more: false,
+    });
+    expect(hLeave.items).toEqual([]);
+    hLeave.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: null,
+      items: [item('live-after-enter')],
+      final: true,
+      more: false,
+    });
+    expect(hLeave.items.map((e) => e.update.items[0]?.ref)).toEqual(['live-after-enter']);
+
+    // 2. Remove session -> late list and live items are ignored.
+    const hRemove = harness('relay');
+    hRemove.connect();
+    expect(hRemove.client.requestList(SESSION_ID, 'oldest')).toBe(true);
+    const removeList = hRemove.sent[0] as ChatMediaRequest;
+    hRemove.client.forgetSession(SESSION_ID);
+    hRemove.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: removeList.id,
+      items: [item('after-remove')],
+      final: true,
+      more: false,
+    });
+    hRemove.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: null,
+      items: [item('live-after-remove')],
+      final: true,
+      more: false,
+    });
+    expect(hRemove.items).toEqual([]);
+
+    // 3. Rotate conversation -> open load and list are closed; late frames ignored.
+    const hRot = harness('relay');
+    hRot.connect();
+    const loadId = generateId();
+    hRot.client.noteTranscriptLoad(SESSION_ID, loadId);
+    expect(hRot.client.requestList(SESSION_ID, 'oldest')).toBe(true);
+    const rotList = hRot.sent[0] as ChatMediaRequest;
+    hRot.client.bind(SESSION_ID, {
+      harness: 'claude',
+      harnessSessionId: '33332233-4455-7677-8899-aabbccddeeff',
+    });
+    hRot.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: loadId,
+      items: [item('old-load')],
+      final: true,
+      more: false,
+    });
+    hRot.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: rotList.id,
+      items: [item('old-list')],
+      final: true,
+      more: false,
+    });
+    expect(hRot.items).toEqual([]);
+  });
+
+  test('a refusal for an open transcript load ends its batch and notifies onLoadRefused', () => {
+    const h = harness('relay');
+    h.connect();
+    const loadId = generateId();
+    h.client.noteTranscriptLoad(SESSION_ID, loadId);
+
+    // Partial frame 1 arrives (final: false)
+    h.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: loadId,
+      items: [item('p1')],
+      final: false,
+      more: false,
+    });
+    expect(h.items).toHaveLength(1);
+
+    // Refusal for the load ends the batch
+    h.client.receive({
+      type: 'chat_media_refused',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: loadId,
+      operation: 'chat_media_list_request',
+      code: 'unavailable',
+    });
+    expect(h.loadRefusals).toEqual([
+      { sessionId: SESSION_ID, requestId: loadId, code: 'unavailable' },
+    ]);
+
+    // Any further frame with the same loadId is ignored because the load is closed
+    h.client.receive({
+      type: 'chat_media_items',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      requestId: loadId,
+      items: [item('after-refusal')],
+      final: true,
+      more: false,
+    });
+    expect(h.items).toHaveLength(1);
+  });
+
+  test('transfers make room in the shared budget before begin and wait when everything is on screen', () => {
+    const budget = new ImageMemoryBudget(100_000);
+    let evictedOffscreen = false;
+    budget.tryReserve('pinned-onscreen', 70_000, { kind: 'preview', pinned: true });
+    budget.tryReserve('unpinned-offscreen', 20_000, {
+      kind: 'preview',
+      pinned: false,
+      onEvict: () => {
+        evictedOffscreen = true;
+      },
+    });
+    expect(budget.bytesHeld).toBe(90_000);
+
+    const h = harness('relay', { budget });
+    h.connect();
+    // 50,000 bytes cannot fit while 70,000 is pinned on screen -> must NOT begin and must NOT evict needlessly!
+    h.client.requestFetch(SESSION_ID, 'waiting-img', { order: 1, estimatedBytes: 50_000 });
+    expect(h.client.activeCount).toBe(0);
+    expect(h.client.queuedCount).toBe(1);
+    expect(h.sent).toHaveLength(0);
+    expect(evictedOffscreen).toBe(false);
+
+    // Once the on-screen item scrolls off (unpinned), budget makes room and the transfer begins immediately.
+    budget.setPinned('pinned-onscreen', false);
+    expect(h.client.activeCount).toBe(1);
+    expect(h.sent).toHaveLength(1);
+    expect(budget.bytesHeld).toBeLessThanOrEqual(100_000);
+  });
+
+  test('RelayMachineChannel queues pacing pong when outbound queue is full and sends it ahead of chat_media', async () => {
+    const { relayV2 } = await import('@remi/shared');
+    type HostStep1 = Awaited<ReturnType<typeof relayV2.hostOnHello>>;
+    type HostChannel = Awaited<ReturnType<Awaited<ReturnType<HostStep1['onAuth']>>['ready']>>['channel'];
+    const machine = await relayV2.generateIdentity();
+    const device = await relayV2.generateIdentity();
+    const receivedByHost: string[] = [];
+    let hostChannel: HostChannel | null = null;
+    const hostReady = Promise.withResolvers<HostChannel>();
+    const step1BySocket = new WeakMap<object, HostStep1>();
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return new Response('ok');
+      },
+      websocket: {
+        open(ws) {
+          ws.send(
+            relayV2.encodeNotice({ t: 'nonce', nonce: crypto.getRandomValues(new Uint8Array(32)) }),
+          );
+        },
+        async message(ws, raw) {
+          if (hostChannel) {
+            const bytes =
+              raw instanceof Uint8Array ? raw : new Uint8Array(raw as unknown as ArrayBuffer);
+            const plain = await hostChannel.receive(bytes);
+            if (plain) receivedByHost.push(new TextDecoder().decode(plain));
+            return;
+          }
+          const text = String(raw);
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (parsed['t'] === 'admit' || !('t' in parsed)) {
+            ws.send(relayV2.encodeNotice({ t: 'admitted', hostUp: true }));
+            ws.send(relayV2.encodeNotice({ t: 'open' }));
+            return;
+          }
+          if (parsed['t'] === 'hello') {
+            const policy = { isEnrolled: () => true, offers: [] };
+            const step1 = await relayV2.hostOnHello(
+              { machine: machine.signer, random: relayV2.systemRandom },
+              text,
+              policy,
+              Date.now(),
+            );
+            step1BySocket.set(ws, step1);
+            ws.send(step1.helloAck);
+            return;
+          }
+          if (parsed['t'] === 'auth') {
+            const step1 = step1BySocket.get(ws);
+            if (!step1) throw new Error('missing host step1');
+            const policy = { isEnrolled: () => true, offers: [] };
+            const step2 = await step1.onAuth(text, policy, Date.now());
+            const done = await step2.ready(Date.now(), {
+              emit: (f: string | Uint8Array) => ws.send(f),
+              close: () => ws.close(),
+            });
+            hostChannel = done.channel;
+            ws.send(done.ready);
+            hostReady.resolve(done.channel);
+          }
+        },
+      },
+    });
+    servers.push(server);
+
+    const connected = Promise.withResolvers<void>();
+    const pingReceived = Promise.withResolvers<void>();
+    const channel = RelayMachineChannel.resume(
+      {
+        relayUrl: `ws://127.0.0.1:${server.port}`,
+        machinePublicKey: relayV2.b64u(machine.signer.publicKey),
+      },
+      device.signer,
+      () => true,
+      {
+        onPhase: (phase) => {
+          if (phase === 'connected') connected.resolve();
+        },
+        onMessage: (msg) => {
+          if (msg.type === 'ping') pingReceived.resolve();
+        },
+      },
+    );
+    await channel.start();
+    const [, readyHost] = await Promise.all([connected.promise, hostReady.promise]);
+
+    // Hold the inner channel's send briefly so we deterministically saturate MAX_PENDING_SENDS.
+    const inner = Reflect.get(channel, 'channel') as {
+      send: (plain: Uint8Array) => Promise<void>;
+    };
+    const origSend = inner.send.bind(inner);
+    const gate = Promise.withResolvers<void>();
+    let gated = true;
+    inner.send = async (plain: Uint8Array) => {
+      if (gated) await gate.promise;
+      return origSend(plain);
+    };
+
+    // Fill outbound queue to MAX_PENDING_SENDS.
+    for (let i = 0; i < relayV2.MAX_PENDING_SENDS; i++) {
+      expect(channel.send(createPing())).toBe(true);
+    }
+    // Queue is full now.
+    expect(channel.send(createPing())).toBe(false);
+
+    // Host sends a pacing ping while the client's outbound queue is completely full!
+    const pacingPing = createPing();
+    await readyHost.send(new TextEncoder().encode(serialize(pacingPing)));
+    await pingReceived.promise;
+
+    // An image request attempted while the pong is waiting MUST NOT jump ahead of the pong.
+    const mediaReq: ChatMediaRequest = {
+      type: 'chat_media_list_request',
+      id: generateId(),
+      timestamp: now(),
+      sessionId: SESSION_ID,
+      before: 'ref0',
+    };
+    expect(channel.sendChatMedia(mediaReq)).toBe(false);
+
+    // Release the outbound queue -> pong drains automatically ahead of any subsequent image request!
+    gated = false;
+    gate.resolve();
+    const deadline = Date.now() + 5_000;
+    while (
+      !receivedByHost.some((t) => {
+        const p = JSON.parse(t) as { type?: string; pingId?: string };
+        return p.type === 'pong' && p.pingId === pacingPing.id;
+      })
+    ) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for queued pong');
+      await Bun.sleep(5);
+    }
+    expect(channel.sendChatMedia(mediaReq)).toBe(true);
+    const encodedMediaReq = encodeChatMediaFrame(mediaReq);
+    while (!receivedByHost.includes(encodedMediaReq)) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for chat_media_list_request');
+      await Bun.sleep(5);
+    }
+    const pongIndex = receivedByHost.findIndex((t) => {
+      const p = JSON.parse(t) as { type?: string; pingId?: string };
+      return p.type === 'pong' && p.pingId === pacingPing.id;
+    });
+    const mediaIndex = receivedByHost.indexOf(encodedMediaReq);
+    expect(pongIndex).toBeGreaterThanOrEqual(0);
+    expect(pongIndex).toBeLessThan(mediaIndex);
+    await channel.close();
   });
 });
