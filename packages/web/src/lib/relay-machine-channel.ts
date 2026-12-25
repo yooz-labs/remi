@@ -1,4 +1,25 @@
-import { type ProtocolMessage, createPong, deserialize, relayV2, serialize } from '@remi/shared';
+import {
+  type ChatMediaMessage,
+  type ChatMediaRequest,
+  type ChatMediaResponse,
+  type ProtocolMessage,
+  createPong,
+  decodeChatMediaFrame,
+  deserialize,
+  encodeChatMediaFrame,
+  isChatMediaCandidate,
+  relayV2,
+  serialize,
+} from '@remi/shared';
+
+function isChatMediaRequest(message: ChatMediaMessage): message is ChatMediaRequest {
+  return (
+    message.type === 'chat_media_list_request' ||
+    message.type === 'chat_media_fetch_begin' ||
+    message.type === 'chat_media_fetch_read' ||
+    message.type === 'chat_media_fetch_cancel'
+  );
+}
 
 export interface RelayMachinePin {
   readonly relayUrl: string;
@@ -10,6 +31,7 @@ export type RelayPhase = 'opening' | 'handshake' | 'confirmation' | 'connected' 
 export interface RelayMachineEvents {
   readonly onPhase?: (phase: RelayPhase, fingerprint?: string) => void;
   readonly onMessage?: (message: ProtocolMessage) => void;
+  readonly onChatMedia?: (message: ChatMediaResponse) => void;
   readonly onReady?: (pin: RelayMachinePin) => void | Promise<void>;
   readonly onClose?: (end: relayV2.StreamEnd) => void;
   readonly onError?: (error: Error) => void;
@@ -213,6 +235,14 @@ export class RelayMachineChannel {
         return;
       }
       if (this.closing || this.generation !== generation || !this.identityCurrent()) return;
+      if (isChatMediaCandidate(plaintext)) {
+        const media = decodeChatMediaFrame(plaintext);
+        if (!media || isChatMediaRequest(media)) {
+          throw new Error('Unsupported relay application message.');
+        }
+        this.events.onChatMedia?.(media);
+        return;
+      }
       // Preserve the original BOM for the shared strict frame decoders (#1207).
       const message = deserialize(
         new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(plaintext),
@@ -341,6 +371,27 @@ export class RelayMachineChannel {
 
   /** Register outcome waiters before this call. A queued send never implies delivery. */
   send(message: ProtocolMessage): boolean {
+    let raw: string;
+    try {
+      raw = serialize(message);
+    } catch {
+      return false;
+    }
+    return this.sendEncoded(raw);
+  }
+
+  /** Strict ADR 0054 request frame over the encrypted relay channel. */
+  sendChatMedia(request: ChatMediaRequest): boolean {
+    let raw: string;
+    try {
+      raw = encodeChatMediaFrame(request);
+    } catch {
+      return false;
+    }
+    return this.sendEncoded(raw);
+  }
+
+  private sendEncoded(raw: string): boolean {
     if (
       !this.connected ||
       !this.channel ||
@@ -348,12 +399,7 @@ export class RelayMachineChannel {
       this.pendingSends >= relayV2.MAX_PENDING_SENDS
     )
       return false;
-    let plaintext: Uint8Array;
-    try {
-      plaintext = new TextEncoder().encode(serialize(message));
-    } catch {
-      return false;
-    }
+    const plaintext = new TextEncoder().encode(raw);
     if (plaintext.length === 0 || plaintext.length > relayV2.MAX_PLAINTEXT) return false;
     ++this.pendingSends;
     const channel = this.channel;
