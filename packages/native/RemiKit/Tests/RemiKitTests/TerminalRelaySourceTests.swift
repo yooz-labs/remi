@@ -50,10 +50,11 @@ struct TerminalRelaySourceTests {
     }
 
     private func withHome(preference: MachineConnectionPreference = .automatic, terminalView: Bool = true, harness: String = "claude",
+                          known: Bool = true,
                           _ body: (Home) async throws -> Void) async throws {
         let identity = ClientIdentity(), marker = "OWNER_\(UUID().uuidString.prefix(8))"
         let fixture = try await Fixture(mode: "hub-direct", client: identity, options: [
-            "harness": harness, "tls": false, "relay": true, "terminalView": terminalView, "consumerMarker": marker])
+            "harness": harness, "tls": false, "relay": true, "terminalView": terminalView, "known": known, "consumerMarker": marker])
         do {
             let rawKey = try #require(fixture.meta["publicKey"] as? String), key = try #require(Data(base64Encoded: rawKey))
             let pin = try RelayMachinePin(relayURL: #require(fixture.meta["relayURL"] as? String),
@@ -160,6 +161,22 @@ struct TerminalRelaySourceTests {
             try await restarted.value
             _ = try await home.fixture.command(["cmd": "emit", "text": "\u{1b}[3;1HAFTER_RETURN"])
             try await until("the picture of now", home) { home.shows("AFTER_RETURN") }
+        }
+    }
+
+    /// Codex at its update or trust question has no thread yet. Its session is there, and so is the switch.
+    @Test func aSessionWithoutAConversationSaysSoAndShowsItsTerminalOnceItHasOne() async throws {
+        try await withHome(harness: "codex", known: false) { home in
+            home.open()
+            try await until("the reason", home) { home.pane == .reason(.notStarted) }
+            #expect(home.store.terminalViews.isEmpty)
+            _ = try await home.fixture.command(["cmd": "commit_codex_thread"])
+            var others: [TerminalReason] = []
+            try await until("the picture by itself", home) {
+                if case .reason(let reason) = home.pane, reason != .notStarted { others.append(reason) }
+                return home.shows(home.marker)
+            }
+            #expect(others.isEmpty)
         }
     }
 

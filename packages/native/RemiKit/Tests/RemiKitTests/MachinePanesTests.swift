@@ -158,7 +158,8 @@ struct MachinePanesTests {
     @Test func machineWithoutTheCapabilityIsToldToUpdate() throws {
         let f = try fixture(capabilities: ["workspaces"], allowFileDownloads: true)
         defer { f.cleanup() }
-        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .blocked(.unavailable))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .waiting)
+        #expect(f.store.terminalReason(machineID: f.machine, sessionID: Self.sessionA) == .unavailable)
         guard case .blocked(let files) = f.store.beginFileDownload(machineID: f.machine, sessionID: Self.sessionA, path: "a.txt")
         else {
             Issue.record("started")
@@ -192,7 +193,8 @@ struct MachinePanesTests {
     @Test func hubOnlyCapabilityDoesNotAdmitAChildWithoutIt() throws {
         let f = try fixture(capabilities: ["workspaces"], rootCapabilities: ["terminal_view"])
         defer { f.cleanup() }
-        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .blocked(.unavailable))
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .waiting)
+        #expect(f.store.terminalReason(machineID: f.machine, sessionID: Self.sessionA) == .unavailable)
         #expect(f.store.terminalViews.isEmpty && f.sent.frames.isEmpty)
     }
 

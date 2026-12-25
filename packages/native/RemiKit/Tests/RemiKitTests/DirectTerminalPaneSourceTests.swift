@@ -383,7 +383,7 @@ struct DirectTerminalPaneSourceTests {
 
     // MARK: - Expiry (reopen once then expire) & Grant replacement
 
-    @Test func viewExpiryReopensOnceThenExpiresOnSecondExpiry() async throws {
+    @Test func aViewThatWorksGoesOnPastEachExpiry() async throws {
         try await withOwned { scope in
             let client = ClientIdentity()
             let fixture = scope.keep(try await FixtureIPC(mode: "short-ttl", client: client))
@@ -416,10 +416,12 @@ struct DirectTerminalPaneSourceTests {
                 return rev != nil && viewId != firstViewID
             })
 
-            // Second expiry: reopen budget exhausted -> controller settles in .expired with status copy.
+            // Its picture came, so the next expiry gets a new view as well.
+            let secondViewID = try #require(store.terminalView(machineID: machineID, sessionID: sessionID)?.screen?.viewId)
             _ = try await fixture.command(["cmd": "expire_now"])
             try #require(await pumpReadsUntil(20, store: store) {
-                store.terminalView(machineID: machineID, sessionID: sessionID)?.state == .expired
+                guard case .open(let viewId, .some) = store.terminalView(machineID: machineID, sessionID: sessionID)?.state else { return false }
+                return viewId != firstViewID && viewId != secondViewID
             })
             store.leaveTerminal(machineID: machineID, sessionID: sessionID)
             #expect(store.terminalView(machineID: machineID, sessionID: sessionID)?.screen == nil)
@@ -592,7 +594,9 @@ struct DirectTerminalPaneSourceTests {
                 return store.ownedSessionRoutes[store.sessionKey(machineID: m.id, sessionID: sessionID)] != nil
             })
             let mID = try #require(store.machines.first?.id)
-            #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(.needsEncryption))
+            // The session's connection is there before the list that names it: not an ended session.
+            #expect(store.terminalReason(machineID: mID, sessionID: sessionID) != .sessionEnded)
+            try #require(await waitUntil(15) { store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(.needsEncryption) })
             store.tickPanes()
             #expect(store.terminalPane(machineID: mID, sessionID: sessionID) == .reason(.needsEncryption))
             #expect(store.terminalLinks.isEmpty && store.terminalViews.isEmpty)
@@ -632,7 +636,8 @@ struct DirectTerminalPaneSourceTests {
                 store.addMachine(.secureDirect(host: "127.0.0.1", port: rootPort, expectedPublicKey: key))
                 try #require(await waitUntil { store.machines.first?.status == .connected && !(store.machines.first?.sessions.isEmpty ?? true) })
                 let mID = try #require(store.machines.first?.id)
-                #expect(store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(legacyFlag ? .sessionOutdated : .unavailable))
+                #expect(store.terminalReason(machineID: mID, sessionID: sessionID) == (legacyFlag ? .sessionOutdated : .unavailable))
+                #expect(store.openTerminal(machineID: mID, sessionID: sessionID) != .started)
             }
         }
 
@@ -791,7 +796,11 @@ struct DirectTerminalPaneSourceTests {
                 guard let m = store.machines.first, m.status == .connected else { return false }
                 return store.ownedSessionRoutes[store.sessionKey(machineID: m.id, sessionID: newSessionID)] != nil
             })
-            #expect(store.terminalView(machineID: machineID, sessionID: sessionID)?.screen == nil)
+            // Its last picture stays ten seconds at most, and then nowhere.
+            try #require(await pumpReadsUntil(30, store: store) {
+                store.terminalView(machineID: machineID, sessionID: sessionID)?.screen == nil
+                    && store.terminalWatches[store.sessionKey(machineID: machineID, sessionID: sessionID)]?.lastPicture == nil
+            })
             try #require(await waitUntil(20) { store.terminalReason(machineID: machineID, sessionID: newSessionID) == .viewingOff })
             #expect(store.openTerminal(machineID: machineID, sessionID: newSessionID) == .blocked(.viewingOff))
             let stats = try await fixture.command(["cmd": "stats", "markers": [marker]])

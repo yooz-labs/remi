@@ -337,7 +337,8 @@ struct TerminalStoreTests {
         let empty = Self.row(Self.session, ["claudeSessionId": NSNull(), "harnessSessionId": NSNull(), "harness": "codex"])
         try with(home(rows: [empty])) { home in
             home.open()
-            try home.admitLink(child: ["harness": "codex", "harnessSessionId": NSNull(), "claudeSessionId": NSNull()])
+            // As a real session says it: no name for the conversation, and no terminal offered yet.
+            try home.admitLink(child: ["harness": "codex", "harnessSessionId": NSNull(), "claudeSessionId": NSNull(), "capabilities": []])
             #expect(home.pane == .opening)
             home.wait(0.1)
             home.wait(2.1)
@@ -347,6 +348,8 @@ struct TerminalStoreTests {
             // The person answered on the computer: the picture comes by itself.
             let begun: [String: Any] = ["harness": "codex", "harnessSessionId": "thread-a", "claudeSessionId": NSNull()]
             try home.deliver(.sessions(try Self.list([Self.row(Self.session, begun)])))
+            home.wait(0.1)
+            #expect(home.reason == nil || home.reason == .notStarted, "\(home.pane)")
             try home.answer(child: begun)
             home.wait(0.1)
             try home.answerOpen()
@@ -373,7 +376,9 @@ struct TerminalStoreTests {
         try with(home()) { home in
             home.open()
             try home.admitLink(child: ["capabilities": []])
-            #expect(home.reason == .unavailable)
+            #expect(home.pane == .opening, "It may offer it a moment later")
+            home.wait(2.1)
+            #expect(home.reason == .unavailable && home.requests.isEmpty)
         }
     }
 

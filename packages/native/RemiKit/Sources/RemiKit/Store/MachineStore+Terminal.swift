@@ -20,6 +20,7 @@ struct TerminalWatch: Equatable {
     /// A refusal or a timeout on this route. It stays until the route changes or the person tries again.
     var issue: TerminalReason?
     var waitingSince: TimeInterval?
+    var waitingFor: TerminalReason?
     var mayOpenAt: TimeInterval = 0
     var askedAgainAfterMalformed = false
     var lastPicture: SessionTerminalSnapshot?
@@ -72,8 +73,11 @@ extension MachineStore {
     static let terminalPictureLife: TimeInterval = 10
     /// How long a connection may be on its way before its place says so.
     static let terminalPatience: TimeInterval = 15
-    /// A conversation that has not started comes with a message, not with time.
-    static func terminalPatience(for reason: TerminalReason) -> TimeInterval { reason == .notStarted ? 2 : terminalPatience }
+    /// Neither of these two is a connection on its way: one comes with the conversation, the other in a
+    /// moment or not at all.
+    static func terminalPatience(for reason: TerminalReason) -> TimeInterval {
+        reason == .notStarted || reason == .unavailable ? 2 : terminalPatience
+    }
     /// How long the channel beside chat stays after the last look, so that going back and forth between
     /// Chat and Terminal opens no new one. No view is open on it, and nothing is asked.
     static let terminalLinkLinger: Duration = .seconds(20)
@@ -144,10 +148,13 @@ extension MachineStore {
         case .blocked(let reason):
             // Only a lost connection leaves the picture; any other reason is about what it may show.
             endTerminalView(key, keepingPicture: reason == .offline)
-        case .waiting:
+        case .waiting(let reason):
             endTerminalView(key, keepingPicture: true)
             if watch.viewers.isEmpty { return }
-            if watch.waitingSince == nil { terminalWatches[key]?.waitingSince = now }
+            if watch.waitingSince == nil || watch.waitingFor != reason {
+                terminalWatches[key]?.waitingSince = now
+                terminalWatches[key]?.waitingFor = reason
+            }
             prepareTerminalRoute(key)
         case .ready(let route):
             terminalWatches[key]?.waitingSince = nil
@@ -173,6 +180,8 @@ extension MachineStore {
         if let last = terminalWatches[key]?.lastAnswerAt, terminalWatches[key]?.lastPicture != nil,
            !isTerminalLive(key), Date().timeIntervalSince(last) >= Self.terminalPictureLife {
             terminalWatches[key]?.lastPicture = nil
+            // The view that is over holds the same picture.
+            if terminalViews[key]?.isSettled == true { terminalViews[key] = nil }
         }
         forgetSettledTerminal(key)
     }
@@ -334,7 +343,10 @@ extension MachineStore {
         case .waitingForApproval, .waitingForRelayConfirmation: return .blocked(.approval)
         }
         guard machine.sessions.contains(where: { $0.sessionId == key.sessionID && $0.source == "daemon" }) else {
-            return machine.hasLoadedSessions ? .blocked(.sessionEnded) : .waiting(.sessionUnreachable)
+            // Its own connection can be there before the list that names it.
+            let isListed = machine.sessions.contains { $0.sessionId == key.sessionID }
+            return machine.hasLoadedSessions && (isListed || routeBySession[key] == nil)
+                ? .blocked(.sessionEnded) : .waiting(.sessionUnreachable)
         }
         let result = machine.isSecureProfile ? secureTerminalRoute(key, machine) : relayTerminalRoute(key, machine)
         // The view stays bound to the exact sockets and key that it was opened with.
@@ -351,12 +363,13 @@ extension MachineStore {
         guard paneTransportPolicy.reason(for: endpoint, needs: .terminalView) == nil else { return .blocked(.needsEncryption) }
         guard let named = hello.sessionId, WireGuards.same(named, key.sessionID) else { return .blocked(.identityChanged) }
         if let reason = Self.terminalReason(of: hello.ack, unavailable: hello.terminalUnavailable) { return .blocked(reason) }
+        guard let binding = attachedBinding(of: machine, sessionID: key.sessionID) else { return .waiting(.notStarted) }
+        guard Self.offersTerminal(hello.ack) else { return .waiting(.unavailable) }
         let admission: SecureDirectAdmission
         switch secureDirectAdmission(machineID: machine.id, sessionID: key.sessionID) {
         case .success(let admitted): admission = admitted
         case .failure: return .blocked(.identityChanged)
         }
-        guard let binding = attachedBinding(of: machine, sessionID: key.sessionID) else { return .waiting(.notStarted) }
         // The list and the session's own ack can be one message apart.
         guard hello.harness.map({ WireGuards.same($0, binding.harness.rawValue) }) ?? true,
               hello.harnessSessionId.map({ WireGuards.same($0, binding.harnessSessionId) }) ?? true
@@ -405,6 +418,7 @@ extension MachineStore {
         guard child.isAttached else { return .blocked(.sessionUnreachable) }
         if let reason = Self.terminalReason(of: child.ack, unavailable: child.terminalUnavailable) { return .blocked(reason) }
         guard let binding = attachedBinding(of: machine, sessionID: key.sessionID) else { return .waiting(.notStarted) }
+        guard Self.offersTerminal(child.ack) else { return .waiting(.unavailable) }
         guard let own = child.binding, WireGuards.same(own.harness, binding.harness.rawValue),
               own.harnessSessionID.map({ WireGuards.same($0, binding.harnessSessionId) }) == true
         else { return .waiting(.sessionUnreachable) }
@@ -428,13 +442,15 @@ extension MachineStore {
         return .machineOutdated
     }
 
-    /// Why this session's own ack offers no terminal. Only what it says itself is named.
+    private static func offersTerminal(_ ack: HubSupportAck) -> Bool { outdated(ack, needs: .terminalView) == nil }
+
+    /// Why this session's own ack offers no terminal. Only what it says itself is named. Without a word it
+    /// may still come: a session offers its terminal once its conversation has a name, a moment after that.
     private static func terminalReason(of ack: HubSupportAck, unavailable: TerminalUnavailable?) -> TerminalReason? {
-        guard outdated(ack, needs: .terminalView) != nil else { return nil }
+        guard !offersTerminal(ack) else { return nil }
         if let unavailable { return TerminalReason(unavailable) }
         guard case .number(let version) = ack.protocolVersion else { return .sessionOutdated }
-        if version != Double(ProtocolVersion.current) { return outdated(ack, needs: .terminalView) }
-        return .unavailable
+        return version == Double(ProtocolVersion.current) ? nil : outdated(ack, needs: .terminalView)
     }
 
     // MARK: The channel beside chat
