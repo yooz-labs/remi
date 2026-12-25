@@ -56,7 +56,7 @@ The last readings stay visible while the request runs and if it fails.
 
 The iPhone, iPad and Mac apps say something about usage outside the Profiles screen only when there is something to notice.
 - **Near a limit.** A Board tile and a session row show a gauge and, for example, "Weekly 91%" while the largest current window that the session's profile has with the session's own agent is at or above the warning threshold and its reset is still ahead.
-  Both must be of now: the session is in a list that came after the latest hello, and the usage came over the current connection.
+  Both must be of now: the latest list over the current connection names the session, and the usage came over this connection too.
   The app compares the window's `source` with the session's `harness`, and knows no names; a session without a harness has no marker.
   The wire does not mark a session that runs in a profile hidden from devices, so its row reads like the default sign-in and can show the marker of the default sign-in.
   A window without a reset time and the "Other limits reported by Codex" never count.
@@ -64,10 +64,11 @@ The iPhone, iPad and Mac apps say something about usage outside the Profiles scr
   It is left out only when the tile is narrower than the marker; VoiceOver still reads it.
 - **Waiting.** While the machine lists a session with `limitWait`, its row, tile and header say "Waiting for the usage reset" in place of the marker.
   They add "Claude Code continues at 7:00 PM" only for a known time: `continuesAt`, which the host does not send yet, or else the reset of the session's own current window that is used up.
-  Only a session list carries `limitWait`, and the host sends no list when a wait begins or ends.
-  So a change of a session's status asks its route for the list again, with at most one open request and one more after it.
-  This happens only while a list of sessions or that session is on the screen, on a machine that offers usage, and never by a timer.
-  A wait that begins or ends without a change of status shows with the next list.
+  When two windows are used up, the later reset counts, and there is no time while the reset of one is unknown.
+  When the time has passed, the sentence stays without it until the next list.
+  Only a session list carries `limitWait`, so the session daemon broadcasts its list once when a wait begins, changes or ends, and the relay hub then refreshes its own.
+  The apps ask for nothing.
+  With a hub or session daemon from before this change, a wait can stay on the screen until the next list.
 - **The profile badge** in a session's header opens the usage of that profile, as a sheet at compact width and a popover elsewhere.
   Rows and tiles have "Show Usage" in their menu, and no button inside.
 - **The Inbox** has one quiet row for each profile near its limit.
