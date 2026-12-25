@@ -38,7 +38,8 @@ export function codexSessionControls(deps: {
   let revision = 0;
   let link = 0;
   let closed = false;
-  const startedBeforeBinding = new Set<string>();
+  let attaching: { promise: Promise<void>; resolve: () => void } | undefined;
+  const waitMs = deps.waitMs ?? SETTINGS_WAIT_MS;
 
   async function read(id: string, includeTurns: boolean) {
     const response = choiceRecord(
@@ -48,7 +49,7 @@ export function codexSessionControls(deps: {
           threadId: id,
           includeTurns,
         },
-        includeTurns ? (deps.waitMs ?? SETTINGS_WAIT_MS) : undefined,
+        includeTurns ? waitMs : undefined,
       ),
     );
     const thread = choiceRecord(response?.['thread']);
@@ -74,7 +75,8 @@ export function codexSessionControls(deps: {
       void refresh();
       return;
     }
-    const deadline = performance.now() + (deps.waitMs ?? SETTINGS_WAIT_MS);
+    if (attaching) return;
+    const deadline = performance.now() + waitMs;
     const startedOn = link;
     let sent = false;
     async function apply() {
@@ -86,7 +88,7 @@ export function codexSessionControls(deps: {
         if (
           !Array.isArray(turns) ||
           turns.length !== 0 ||
-          choiceRecord(thread?.['status'])?.['type'] !== 'idle'
+          choiceRecord(thread?.['status'])?.['type'] === 'active'
         ) {
           current.effort = undefined;
           return;
@@ -142,31 +144,35 @@ export function codexSessionControls(deps: {
         binding.release?.();
         deps.publish(undefined);
       }
+      attaching?.resolve();
       binding = {
         id,
         deferred: deps.client.state !== 'ready',
-        effort: startedBeforeBinding.has(id) ? undefined : initialEffort,
+        effort: initialEffort,
       };
+      attaching = binding.deferred && binding.effort ? Promise.withResolvers<void>() : undefined;
       initialEffort = undefined;
-      startedBeforeBinding.clear();
       ready();
     },
     ready,
-    refresh,
-    beforeInput: () => binding?.pending,
+    attached() {
+      const waiting = attaching;
+      attaching = undefined;
+      ready();
+      waiting?.resolve();
+    },
+    beforeInput() {
+      const current = binding;
+      if (attaching && current?.effort !== undefined && deps.client.state === 'ready')
+        return Promise.race([attaching.promise.then(() => current.pending), Bun.sleep(waitMs)]);
+      return current?.pending;
+    },
     notification(method: string, params: unknown) {
       if (closed) return;
       const row = choiceRecord(params);
       if (method === 'turn/started') {
         const id = row?.['threadId'];
         if (binding && id === binding.id) binding.effort = undefined;
-        else if (
-          !binding &&
-          initialEffort !== undefined &&
-          typeof id === 'string' &&
-          startedBeforeBinding.size < 64
-        )
-          startedBeforeBinding.add(id);
       }
       if (!binding || method !== 'thread/settings/updated' || row?.['threadId'] !== binding.id)
         return;
@@ -174,12 +180,15 @@ export function codexSessionControls(deps: {
       deps.publish(reported(row['threadSettings'], 'effort'));
     },
     disconnected() {
+      if (binding?.deferred && binding.effort !== undefined)
+        attaching ??= Promise.withResolvers<void>();
       link++;
       revision++;
       deps.publish(undefined);
     },
     close() {
       closed = true;
+      attaching?.resolve();
       binding?.release?.();
     },
   };

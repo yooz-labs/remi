@@ -139,10 +139,10 @@ test('a rejected update releases input, reports the default and does not retry o
 
 test('rotation drops the old effort wait and the old failure', async () => {
   const f = await linked('high');
-  const reject = Promise.withResolvers<void>();
   const next = crypto.randomUUID();
   try {
-    f.server.onRequest('thread/settings/update', () => reject.promise);
+    f.server.ignore('thread/settings/update');
+    f.server.onRequest('account/read', () => ({}));
     f.server.onRequest('thread/read', (params) => ({
       thread: { id: (params as { threadId: string }).threadId, model: 'new-thread' },
     }));
@@ -159,8 +159,13 @@ test('rotation drops the old effort wait and the old failure', async () => {
       await Promise.race([old?.then(() => 'released'), Bun.sleep(100).then(() => 'blocked')]),
     ).toBe('released');
     await f.server.waitFor(() => f.published.at(-1)?.model.id === 'new-thread', 'new controls');
-    reject.reject(new Error('old failure'));
-    await old;
+    const request = f.server
+      .framesFrom(1)
+      .find((row) => row['method'] === 'thread/settings/update');
+    f.server.emitTo(1, { id: request?.['id'], error: { code: -32603, message: 'old failure' } });
+    await f.client.request('account/read');
+    // The later reply shares the socket. Let the settings rejection handler finish.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(f.notices).toEqual([]);
   } finally {
     await f.close();
@@ -172,6 +177,7 @@ test('offline binding sets effort on reconnect only if no turn was sent', async 
     const f = await linked('high', 2000, false);
     try {
       const updates: unknown[] = [];
+      f.server.onRequest('account/read', () => ({}));
       f.server.onRequest('thread/read', () => ({
         thread: {
           id: threadId,
@@ -187,7 +193,13 @@ test('offline binding sets effort on reconnect only if no turn was sent', async 
       f.controls.bind(threadId);
       expect(f.notices).toEqual([]);
       await f.connect();
-      await f.controls.beforeInput();
+      const input = f.controls.beforeInput();
+      expect(input).toBeDefined();
+      await f.client.request('account/read');
+      expect(f.server.framesFrom(1).some((row) => row['method'] === 'thread/read')).toBe(false);
+      expect(updates).toEqual([]);
+      f.controls.attached();
+      await input;
       await f.server.waitFor(
         () => f.published.at(-1)?.model.id === 'reported',
         'reconnected controls',

@@ -740,7 +740,7 @@ export function createCodexSession(
     },
     onAttachFailed: () => chat.attachFailed(),
     onAttached: () => {
-      void controls.refresh();
+      controls.attached();
       usage?.attached();
       try {
         decisions.handleReattached();
