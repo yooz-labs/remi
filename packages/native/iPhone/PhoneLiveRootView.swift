@@ -10,6 +10,8 @@ enum PhoneShellSheet: Identifiable {
     case preferences
     case machines
     case messageOutcomes
+    /// The usage of a machine's profiles, or of one of them.
+    case usage(machineID: String, profileID: String?)
     /// A relay notification question. One presentation with the others: two `.sheet`
     /// modifiers on one host cannot both be up.
     case relayNotification
@@ -21,6 +23,7 @@ enum PhoneShellSheet: Identifiable {
         case .preferences: "preferences"
         case .machines: "machines"
         case .messageOutcomes: "messageOutcomes"
+        case .usage(let machineID, let profileID): "usage|\(machineID)|\(profileID ?? "")"
         case .relayNotification: "relayNotification"
         }
     }
@@ -168,6 +171,7 @@ struct PhoneLiveRootView: View {
         .task {
             store.reconcileSecureProfiles(from: .shared)
             store.restoreProfileStatus(from: .shared)
+            store.restoreDismissedUsageNotices(from: .standard)
         }
         // Retries a failed read (for example before first unlock) and any unsaved change.
         .onChange(of: scenePhase) { _, phase in
@@ -206,6 +210,12 @@ struct PhoneLiveRootView: View {
             relayNotifications.consumeNotificationSessionNavigation(destination)
             relayNotifications.closeNotification()
         }
+        .onChange(of: relayNotifications.notificationUsageNavigation, initial: true) { _, machineID in
+            guard let machineID else { return }
+            activeSheet = .usage(machineID: machineID, profileID: nil)
+            relayNotifications.consumeNotificationUsageNavigation()
+        }
+        .remiKeepsUsageSignalsCurrent(in: store)
         .onChange(of: activeSheet?.id) { old, new in
             // However the panel went away (swipe, Close, another sheet), tell the store.
             if old == PhoneShellSheet.relayNotification.id, new != old {
@@ -486,6 +496,7 @@ struct PhoneLiveRootView: View {
             },
             onSubagentControl: requestSubagentControl
         )
+        .remiListsSessionUsage(of: store)
     }
 
     /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
@@ -502,9 +513,12 @@ struct PhoneLiveRootView: View {
             sessionMachines: store.machines,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
             noticeMessage: noticeMessage,
+            usageNotices: store.profileUsageNotices,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
             onCancel: { cancel(machineID: $0, sessionId: $1, questionId: $2) },
+            onOpenUsage: { activeSheet = .usage(machineID: $0.machineID, profileID: $0.profileID) },
+            onDismissUsage: store.dismissUsageNotice,
             onNewSession: { activeSheet = .newSession(machineID: nil, repository: nil) },
             onOpenQuestionSession: openQuestionSession,
             onPresentPairing: { activeSheet = .pairing },
@@ -536,6 +550,7 @@ struct PhoneLiveRootView: View {
             onAddMachine: { present(.pairing) },
             onPreferences: { present(.preferences) }
         )
+        .remiListsSessionUsage(of: store)
     }
 
     private func present(_ sheet: PhoneShellSheet) {
@@ -626,6 +641,8 @@ struct PhoneLiveRootView: View {
             RemiOutgoingHistoryView(groups: store.outgoingHistory) { key, id in
                 store.dismissOutgoing(groupID: key, messageID: id)
             }
+        case .usage(let machineID, let profileID):
+            RemiMachineUsageView(store: store, machineID: machineID, profileID: profileID)
         case .preferences:
             PhonePreferencesSheet(publicIdentity: store.publicIdentity, store: store,
                 relayNotifications: relayNotifications)
@@ -775,6 +792,7 @@ struct PhoneLiveRootView: View {
                     )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
+                    usage: store.sessionUsageSignal(machineID: machine.id, session: session),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,
                     chatMode: session.chatMode,
@@ -1162,7 +1180,8 @@ struct PhoneLiveRootView: View {
             panes: panes(for: session),
             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? imageAttachment(for: session) : nil,
             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
-            onSubagentControl: { requestSubagentControl(session, $0) }
+            onSubagentControl: { requestSubagentControl(session, $0) },
+            profileUsage: RemiSessionProfileUsage(store: store, session: session)
         )
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }

@@ -9,11 +9,14 @@ struct MacInboxColumn: View {
     let questions: [RemiQuestionCardModel]
     let sessions: [RemiSessionSummary]
     let machines: [RemiMachineSummary]
+    let usageNotices: [ProfileUsageNotice]
     let canCreateSession: Bool
     let onAnswer: (String, String, String, String) -> Void
     let onSubmit: (String, String, String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (String, String, String) -> Void
     let onOpen: (RemiInboxPresentation.OpenTarget, String) -> Void
+    let onOpenUsage: (ProfileUsageNotice) -> Void
+    let onDismissUsage: (ProfileUsageNotice) -> Void
     let onNewSession: () -> Void
 
     var body: some View {
@@ -24,6 +27,7 @@ struct MacInboxColumn: View {
             case .waiting(let cards, let notes):
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+                        usageNoticeRows
                         Text("Needs you")
                             .font(.title2.weight(.bold))
                             .accessibilityAddTraits(.isHeader)
@@ -42,6 +46,7 @@ struct MacInboxColumn: View {
                 )
                 ScrollView {
                     VStack(spacing: RemiTheme.Spacing.m) {
+                        usageNoticeRows
                         ContentUnavailableView {
                             Label {
                                 Text(copy.title)
@@ -65,6 +70,12 @@ struct MacInboxColumn: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Inbox")
+    }
+
+    @ViewBuilder private var usageNoticeRows: some View {
+        ForEach(usageNotices) { notice in
+            RemiUsageNoticeRow(notice, onOpen: { onOpenUsage(notice) }, onDismiss: { onDismissUsage(notice) })
+        }
     }
 
     private var state: RemiInboxPresentation.State {

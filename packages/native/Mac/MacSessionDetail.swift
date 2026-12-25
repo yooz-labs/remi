@@ -28,6 +28,7 @@ struct MacSessionDetail: View {
     let onComposerReconnect: (() -> Void)?
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
+    let profileUsage: RemiSessionProfileUsage?
 
     /// Only where no session store gives one, as in a preview.
     @State private var ownDraft = SessionDraft()
@@ -81,10 +82,12 @@ struct MacSessionDetail: View {
         terminal: RemiSessionTerminal = .none,
         imageAttachment: MacSessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
-        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.onSubagentControl = onSubagentControl
+        self.profileUsage = profileUsage
         sessionDraft = draft
         self.onPutBackOutgoing = onPutBackOutgoing
         self.route = route
@@ -132,6 +135,7 @@ struct MacSessionDetail: View {
         VStack(spacing: 0) {
             MacSessionToolbarHeader(
                 session: session,
+                profileUsage: profileUsage,
                 offeredViews: width.offered(isLive: session.isLive),
                 usesWords: width.usesWords,
                 selectedView: Binding(get: { shown }, set: { chosenView = $0 }),
@@ -839,6 +843,7 @@ private struct MacConversationEmptyState: View {
 private struct MacSessionToolbarHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: RemiSessionSummary
+    let profileUsage: RemiSessionProfileUsage?
     let offeredViews: [RemiSessionView]
     let usesWords: Bool
     @Binding var selectedView: RemiSessionView
@@ -889,7 +894,12 @@ private struct MacSessionToolbarHeader: View {
             }
 
             if let profile = session.profileBadge {
-                RemiSessionProfileHeader(badge: profile)
+                RemiSessionProfileHeader(badge: profile, usage: profileUsage)
+                    .foregroundStyle(.secondary)
+            }
+            if let usage = session.usage, usage.isWait {
+                RemiSessionUsageLabel(usage)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }

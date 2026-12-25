@@ -622,13 +622,8 @@ private struct PhoneDrawerSessionRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-            if let profile = presentation.profileLine {
-                Text(verbatim: profile)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .truncationMode(.tail)
-            }
+            RemiSessionProfileLine(profile: presentation.profileLine, usage: session.usage)
+                .font(.caption)
             if let resumeError = session.resumeError {
                 Text(resumeError)
                     .font(.caption)

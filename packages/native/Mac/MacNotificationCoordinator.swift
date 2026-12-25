@@ -85,7 +85,8 @@ final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNoti
         navigation = Task { [weak self] in
             for await shouldOpen in Observations({
                 MacNotificationRouter.shared.destination != nil ||
-                    NativeRelayNotifications.shared.notificationPresentationID != nil
+                    NativeRelayNotifications.shared.notificationPresentationID != nil ||
+                    NativeRelayNotifications.shared.notificationUsageNavigation != nil
             }) where shouldOpen {
                 self?.openMainWindow?()
                 NSApp.activate()
