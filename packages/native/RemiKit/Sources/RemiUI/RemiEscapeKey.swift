@@ -81,7 +81,8 @@ private final class RemiEscapeDispatcher {
         let center = NSPoint(x: viewRect.midX, y: viewRect.midY)
         var best: NSRect?
         for entry in scopes {
-            guard let scope = entry.view, scope.window === window else { continue }
+            guard let scope = entry.view, scope.window === window,
+                  !scope.isHiddenOrHasHiddenAncestor, !scope.visibleRect.isEmpty else { continue }
             let rect = scope.convert(scope.bounds, to: nil)
             guard !rect.isEmpty, rect.contains(center) else { continue }
             if let existing = best, existing.width * existing.height <= rect.width * rect.height { continue }
@@ -107,7 +108,9 @@ private final class RemiEscapeDispatcher {
             let shown = focused.convert(focused.visibleRect, to: nil)
             return shown.isEmpty ? nil : NSPoint(x: shown.midX, y: shown.midY)
         }
-        let candidates = entries.compactMap(\.view).filter { $0.window === window && $0.action != nil }
+        let candidates = entries.compactMap(\.view).filter {
+            $0.window === window && $0.action != nil && $0.isVisibleInWindow
+        }
         let ordered = candidates.sorted { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
             if let point = focusedPoint {
@@ -169,6 +172,16 @@ private struct RemiEscapeKey: NSViewRepresentable {
 
         /// It only marks the area behind the view.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        var isVisibleInWindow: Bool {
+            guard window != nil, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return false }
+            var current: NSView? = self
+            while let ancestor = current {
+                if ancestor.alphaValue <= 0 { return false }
+                current = ancestor.superview
+            }
+            return true
+        }
 
         func scopeRect(in window: NSWindow) -> NSRect {
             if priority == .inlineConfirmation,

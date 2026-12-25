@@ -128,7 +128,6 @@ struct RemiComposerClearNotice: View {
     private var keepButton: some View {
         clearButton(ComposerCopy.keepAction) { confirmingNoticeID = nil }
             #if os(macOS)
-            .keyboardShortcut(.cancelAction)
             .focusable()
             #endif
             .focused($keyboardFocus, equals: .keep)
