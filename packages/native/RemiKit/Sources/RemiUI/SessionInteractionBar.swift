@@ -27,13 +27,10 @@ public extension RemiSessionInteractionState {
 
 /// The notice shown in place of the native composer.
 public enum RemiReadOnlyChat {
-    public static func notice(harness: String, terminalAvailable: Bool = false) -> String {
-        if LegacyComposer.sendsStructured(harness) {
-            let message = "Codex chat is unavailable on this connection."
-            return terminalAvailable ? message + " Terminal view is available." : message
-        }
-        let message = "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi."
-        return terminalAvailable ? message + " Terminal view is available." : message
+    public static func notice(harness: String) -> String {
+        LegacyComposer.sendsStructured(harness)
+            ? "Codex chat is unavailable on this connection."
+            : "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi."
     }
 
     static func symbol(harness: String) -> String {
@@ -43,11 +40,10 @@ public enum RemiReadOnlyChat {
 
 struct RemiStructuredChatNotice: View {
     let state: StructuredChatComposerState
-    var terminalAvailable = false
     var onReconnect: (() -> Void)?
 
-    static func message(for state: StructuredChatComposerState, terminalAvailable: Bool) -> String {
-        let message = switch state {
+    static func message(for state: StructuredChatComposerState) -> String {
+        switch state {
         case .connecting: "Connecting to Codex chat…"
         case .waitingForThread: "Waiting for Codex to bind a thread."
         case .ready: "Codex chat is ready."
@@ -55,15 +51,11 @@ struct RemiStructuredChatNotice: View {
         case .unavailable: "Codex chat is unavailable on this connection."
         case .needsReconnect: "Check the conversation and reconnect to send a new message."
         }
-        if terminalAvailable, state == .waitingForThread || state == .unavailable {
-            return message + " Terminal view is available."
-        }
-        return message
     }
 
     var body: some View {
         HStack(spacing: RemiTheme.Spacing.s) {
-            Text(Self.message(for: state, terminalAvailable: terminalAvailable))
+            Text(Self.message(for: state))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             if state == .needsReconnect, let onReconnect {
@@ -275,7 +267,6 @@ public struct RemiSessionInteractionBar: View {
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     private let draft: SessionDraft
     private let state: RemiSessionInteractionState
-    private let terminalAvailable: Bool
     /// The box of a session on the composer contract. Then `structuredChat` is nil and unused.
     private let composer: ComposerPresentation?
     private let structuredChat: StructuredChatComposerState?
@@ -295,7 +286,6 @@ public struct RemiSessionInteractionBar: View {
     public init(
         draft: SessionDraft,
         state: RemiSessionInteractionState,
-        terminalAvailable: Bool = false,
         composer: ComposerPresentation? = nil,
         structuredChat: StructuredChatComposerState? = nil,
         onReconnect: (() -> Void)? = nil,
@@ -308,7 +298,6 @@ public struct RemiSessionInteractionBar: View {
     ) {
         self.draft = draft
         self.state = state
-        self.terminalAvailable = terminalAvailable
         self.composer = composer
         self.structuredChat = structuredChat
         self.onReconnect = onReconnect
@@ -374,11 +363,11 @@ public struct RemiSessionInteractionBar: View {
                     RemiComposerSentence(composer: composer, onReconnect: onReconnect)
                         .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
                 } else if let structuredChat {
-                    RemiStructuredChatNotice(state: structuredChat, terminalAvailable: terminalAvailable, onReconnect: onReconnect)
+                    RemiStructuredChatNotice(state: structuredChat, onReconnect: onReconnect)
                         .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
                 } else {
                     Label(
-                        RemiReadOnlyChat.notice(harness: harness, terminalAvailable: terminalAvailable),
+                        RemiReadOnlyChat.notice(harness: harness),
                         systemImage: RemiReadOnlyChat.symbol(harness: harness)
                     )
                     .font(.subheadline.weight(.medium))
@@ -512,7 +501,6 @@ public extension View {
     func remiSessionInteractionBar(
         draft: SessionDraft,
         state: RemiSessionInteractionState,
-        terminalAvailable: Bool = false,
         composer: ComposerPresentation? = nil,
         structuredChat: StructuredChatComposerState? = nil,
         onReconnect: (() -> Void)? = nil,
@@ -528,7 +516,6 @@ public extension View {
                 RemiSessionInteractionBar(
                     draft: draft,
                     state: state,
-                    terminalAvailable: terminalAvailable,
                     composer: composer,
                     structuredChat: structuredChat,
                     onReconnect: onReconnect,

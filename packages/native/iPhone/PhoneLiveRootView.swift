@@ -1160,7 +1160,6 @@ struct PhoneLiveRootView: View {
             restoredState: sessionViewStates.state(for: session.key),
             onViewStateChange: { state in sessionViewStates.update(session.key) { $0 = state } },
             panes: panes(for: session),
-            initialPane: route.pane,
             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? imageAttachment(for: session) : nil,
             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
             onSubagentControl: { requestSubagentControl(session, $0) }
@@ -1238,21 +1237,15 @@ struct PhoneLiveRootView: View {
         )
     }
 
-    /// The terminal and files panes this session's route can serve (#1639, #1641).
+    /// The terminal of this session, and its file download (#1639, #1641).
     private func panes(for session: RemiSessionSummary) -> SessionPanes {
         let machineID = session.machineID
         let sessionID = session.id
-        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
         return SessionPanes(
-            availability: RemiPaneAvailability(
-                ack: inputs.ack,
-                isConnected: inputs.isConnected,
-                terminalBlock: inputs.terminalBlock,
-                filesBlock: inputs.filesBlock),
-            terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
+            terminal: RemiSessionTerminal(store: store, machineID: machineID, sessionID: sessionID,
+                                          onPairRelay: { present(.pairing) }),
+            filesBlock: store.fileDownloadBlock(machineID: machineID, sessionID: sessionID),
             download: store.fileDownload(machineID: machineID, sessionID: sessionID),
-            openTerminal: { store.openTerminal(machineID: machineID, sessionID: sessionID) },
-            leaveTerminal: { store.leaveTerminal(machineID: machineID, sessionID: sessionID) },
             tick: { store.tickPanes() },
             beginDownload: { store.beginFileDownload(machineID: machineID, sessionID: sessionID, path: $0) },
             cancelDownload: { store.cancelFileDownload(machineID: machineID, sessionID: sessionID) },

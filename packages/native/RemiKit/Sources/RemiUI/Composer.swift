@@ -57,6 +57,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     private let promptWaiting: Bool
     private let isSending: Bool
     private let hasConfirmedImageDraft: Bool
+    @Environment(\.remiQuestionLineIsShown) private var questionLineIsShown
     /// Send is off, while the field still takes text.
     private let sendDisabled: Bool
     private let onSend: () -> Void
@@ -94,7 +95,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-            if promptWaiting {
+            // The question itself is right above then, and at the accessibility sizes it needs the room.
+            if promptWaiting, !(questionLineIsShown && dynamicTypeSize.isAccessibilitySize) {
                 Label(ComposerCopy.waitingPrompt, systemImage: "questionmark.bubble")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -103,8 +105,13 @@ public struct RemiComposer<LeadingAccessory: View>: View {
             GlassEffectContainer(spacing: RemiTheme.Spacing.xs) {
                 // Field and button share one height, so a single line is centered on the button
                 // and a growing field keeps the button on its last line.
-                HStack(alignment: .bottom, spacing: RemiTheme.Spacing.xs) {
+                // At the accessibility sizes the buttons alone would fill the line, so the field has its own.
+                let isLarge = dynamicTypeSize.isAccessibilitySize
+                let layout = isLarge ? AnyLayout(RemiComposerRows(spacing: RemiTheme.Spacing.xs))
+                    : AnyLayout(HStackLayout(alignment: .bottom, spacing: RemiTheme.Spacing.xs))
+                layout {
                     leadingAccessory
+                        .layoutValue(key: RemiComposerRows.Key.self, value: .leading)
 
                     TextField("Message", text: $text, axis: .vertical)
                         .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 5))
@@ -162,6 +169,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
 
                     if !promptWaiting || onInterrupt != nil {
                         actionButton
+                            .layoutValue(key: RemiComposerRows.Key.self, value: .trailing)
                     }
                 }
             }
@@ -267,6 +275,39 @@ public extension RemiComposer where LeadingAccessory == EmptyView {
             onInterrupt: onInterrupt,
             leadingAccessory: { EmptyView() }
         )
+    }
+}
+
+/// The message box over its buttons: the field across the whole width, and under it the accessory at the
+/// start and the action at the end. The three are the same views as in one line, so a change of the text
+/// size keeps the draft, the focus and the menu.
+struct RemiComposerRows: Layout {
+    enum Place { case field, leading, trailing }
+    struct Key: LayoutValueKey { static let defaultValue = RemiComposerRows.Place.field }
+
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 320
+        let field = height(of: subviews.filter { $0[Key.self] == .field }, width: width)
+        let buttons = height(of: subviews.filter { $0[Key.self] != .field }, width: width)
+        return CGSize(width: width, height: field + (buttons > 0 && field > 0 ? spacing : 0) + buttons)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for view in subviews {
+            let place = view[Key.self]
+            let point: (CGPoint, UnitPoint) = switch place {
+            case .field: (CGPoint(x: bounds.minX, y: bounds.minY), .topLeading)
+            case .leading: (CGPoint(x: bounds.minX, y: bounds.maxY), .bottomLeading)
+            case .trailing: (CGPoint(x: bounds.maxX, y: bounds.maxY), .bottomTrailing)
+            }
+            view.place(at: point.0, anchor: point.1, proposal: ProposedViewSize(width: place == .field ? bounds.width : nil, height: nil))
+        }
+    }
+
+    private func height(of views: [LayoutSubview], width: CGFloat) -> CGFloat {
+        views.map { $0.sizeThatFits(ProposedViewSize(width: $0[Key.self] == .field ? width : nil, height: nil)).height }.max() ?? 0
     }
 }
 

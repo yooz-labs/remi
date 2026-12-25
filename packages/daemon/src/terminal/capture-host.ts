@@ -55,6 +55,8 @@ interface Capture extends Charge {
 export class TerminalCaptureHost {
   private ledger: TerminalReservations | undefined;
   private readonly captures = new Map<string, Capture>();
+  /** Why a session of this process has no recorded screen. Facts, no content. */
+  private readonly missing = new Map<string, 'not_captured' | 'no_place'>();
   private readonly retiring = new Set<Charge>();
   private readonly cleanup: Charge[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -64,8 +66,9 @@ export class TerminalCaptureHost {
 
   /** Startup admission only. A busy attempt has allocated no model or uncertain reservation. */
   async prepare(sessionId: string, pty: PTYSession): Promise<boolean> {
-    if (this.closing || this.captures.has(sessionId) || pty.sessionState !== 'created')
-      return false;
+    if (this.closing || this.captures.has(sessionId)) return false;
+    this.missing.set(sessionId, 'not_captured');
+    if (pty.sessionState !== 'created') return false;
     const deadline = performance.now() + 50;
     let reservation: string;
     let ledger: TerminalReservations;
@@ -77,6 +80,8 @@ export class TerminalCaptureHost {
         reservation = ledger.reserveModel(sessionId);
         break;
       } catch (error) {
+        const full = error instanceof TerminalReservationError && error.full;
+        this.missing.set(sessionId, full ? 'no_place' : 'not_captured');
         if (
           !(error instanceof TerminalReservationError) ||
           error.code !== 'busy' ||
@@ -146,6 +151,7 @@ export class TerminalCaptureHost {
       this.retire(capture);
       return false;
     }
+    this.missing.delete(sessionId);
     return true; // Prepared, not a claim that a running/current screen is available yet.
   }
 
@@ -349,13 +355,22 @@ export class TerminalCaptureHost {
   retireSession(sessionId: string): void {
     const capture = this.captures.get(sessionId);
     if (capture) this.retire(capture);
+    this.missing.delete(sessionId);
+  }
+
+  /** Why this session's screen cannot be shown; undefined while it is recorded, and when unknown. */
+  whyMissing(sessionId: string): 'not_captured' | 'no_place' | undefined {
+    return this.missing.get(sessionId);
   }
 
   private retire(capture: Capture): void {
     if (capture.retired) return;
     capture.retired = true;
     for (const view of capture.views) this.retireView(view);
-    if (this.captures.get(capture.sessionId) === capture) this.captures.delete(capture.sessionId);
+    if (this.captures.get(capture.sessionId) === capture) {
+      this.captures.delete(capture.sessionId);
+      this.missing.set(capture.sessionId, 'not_captured');
+    }
     capture.observation?.dispose();
     capture.observation = null;
     const screen = capture.screen;

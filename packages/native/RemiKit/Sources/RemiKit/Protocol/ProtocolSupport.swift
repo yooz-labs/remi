@@ -28,9 +28,12 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// Sign-in status, Check, settings and guides of a machine's profiles (#1789). Only a hub lists it.
     case profileStatus = "profile_status"
     case profileUsage = "profile_usage"
-    /// Advertised when the attached signed public direct WSS session has `[daemon.panes].terminal_view`
-    /// enabled (#1641, ADR 0047).
+    /// Listed by a session with `[daemon.panes].terminal_view` on and a usable capture, to a signed
+    /// public WSS connection (#1641) or an enrolled relay device (ADR 0047).
     case terminalView = "terminal_view"
+    /// The hub routes terminal views over the relay (ADR 0047). The session's own ack still has to list
+    /// `terminal_view`.
+    case terminalViewRelay = "terminal_view_relay"
     /// The Board's delegated-worker wire (M2). Listing it describes wire support only: a takeover
     /// additionally needs a signed direct connection attached to the worker.
     case subagentBoard = "subagent_board"
@@ -56,6 +59,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .profileStatus: "show or check the sign-in of its profiles"
         case .profileUsage: "show or refresh profile usage"
         case .terminalView: "show the terminal of the attached session"
+        case .terminalViewRelay: "route terminal views through Relay"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"
         }

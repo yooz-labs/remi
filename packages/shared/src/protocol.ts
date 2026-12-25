@@ -569,6 +569,13 @@ export interface HelloMessage {
   readonly clientCapabilities?: readonly string[] | undefined;
 }
 
+/**
+ * Why a session shows no terminal: `off` (`[daemon.panes].terminal_view` is not set), `not_captured`
+ * (its screen was not recorded in full), `no_terminal` (the agent runs without one), `no_place` (every
+ * place for a recorded screen in this home was taken when it started).
+ */
+export type TerminalUnavailable = 'off' | 'not_captured' | 'no_terminal' | 'no_place';
+
 /** Server hello ack - confirms connection */
 export interface HelloAckMessage {
   readonly controls?: SessionControls | undefined;
@@ -655,6 +662,14 @@ export interface HelloAckMessage {
    * that names a session; absent on a session-less ack and from an older daemon.
    */
   readonly composer?: ComposerSupport | undefined;
+  /**
+   * Why the ack's session shows no terminal to anyone (T1b), so a person learns what to do about it
+   * from an app. A closed list; a client reads a name that it does not know as absent. It says
+   * nothing about this connection's own right to a picture, which only the `terminal_view`
+   * capability does. Absent when the session has a picture, on a session-less ack and from an
+   * older daemon.
+   */
+  readonly terminalUnavailable?: TerminalUnavailable | undefined;
   /**
    * The delegating parent of the ack's session, when it is a live hub-delegated worker (M2) and
    * the parent is visible to this device, as on its session-list entry. Absent otherwise.
@@ -2821,6 +2836,8 @@ export interface CreateHelloAckOptions {
   chatMode?: SessionChatMode | undefined;
   /** See {@link HelloAckMessage.composer}; ignored on a session-less ack. */
   composer?: ComposerSupport | undefined;
+  /** See {@link HelloAckMessage.terminalUnavailable}; ignored on a session-less ack. */
+  terminalUnavailable?: TerminalUnavailable | undefined;
   /** The ack's session's visible delegating parent (M2); omitted when none or hidden. */
   parentSessionId?: UUID | undefined;
   /** The ack's session's `human_active` latch while it is a delegated worker (M2). */
@@ -2876,6 +2893,10 @@ export function createHelloAck(
     ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
     ...(sessionId !== null && options.controls !== undefined && { controls: options.controls }),
     ...(sessionId !== null && options.composer !== undefined && { composer: options.composer }),
+    ...(sessionId !== null &&
+      options.terminalUnavailable !== undefined && {
+        terminalUnavailable: options.terminalUnavailable,
+      }),
     ...(sessionId !== null &&
       options.parentSessionId !== undefined && { parentSessionId: options.parentSessionId }),
     ...(sessionId !== null &&

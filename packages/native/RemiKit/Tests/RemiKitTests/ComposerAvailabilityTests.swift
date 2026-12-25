@@ -68,11 +68,8 @@ struct ComposerAvailabilityTests {
             == .liveReadOnly(harness: "codex"))
     }
 
-    @Test func codexNoticeOnlyPointsToEligibleTerminal() {
-        let notice = "Codex chat is unavailable on this connection."
-        #expect(RemiReadOnlyChat.notice(harness: "codex") == notice)
-        #expect(RemiReadOnlyChat.notice(harness: "codex", terminalAvailable: true)
-            == notice + " Terminal view is available.")
+    @Test func codexNoticeSaysOnlyWhatChatIs() {
+        #expect(RemiReadOnlyChat.notice(harness: "codex") == "Codex chat is unavailable on this connection.")
         #expect(DiscoverableSession.supportsNativeChat(harness: "claude"))
         #expect(DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: true))
         #expect(!DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: false))
@@ -100,14 +97,13 @@ struct ComposerAvailabilityTests {
             #expect(board == (expected == .ready))
             #expect(detail == (expected == .ready ? .liveMain(promptWaiting: false) : .liveReadOnly(harness: "codex")))
             #expect(!RemiImageAttachmentNotice.isOffered(for: detail, structuredChat: state))
-            #expect(!RemiStructuredChatNotice.message(for: expected, terminalAvailable: false).contains("Terminal"))
+            #expect(!RemiStructuredChatNotice.message(for: expected).contains("Terminal"))
         }
         try check(.connecting)
         try fixture.admit(supportsChat: false)
         try check(.unavailable)
         try fixture.admit()
         try check(.waitingForThread)
-        #expect(RemiStructuredChatNotice.message(for: .waitingForThread, terminalAvailable: true).contains("Terminal"))
         try fixture.admit(thread: fixture.threadID)
         try check(.ready)
         #expect(await store.sendChat(machineID: machine, sessionId: session, content: "owned pending row"))

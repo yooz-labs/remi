@@ -620,12 +620,10 @@ struct UnifiedComposerSourceTests {
     func theRelayCarriesImagesAndExpiresTheirChips() async throws {
         try await exercise("relay", ["native-images"]) { fixture in
             try await sendsImages(fixture)
-            for capability in [HubCapability.terminalView, .fileDownload] {
-                #expect(fixture.store.paneTransportPolicy.reason(viaRelay: true, needs: capability) == PaneTransportPolicy.relayBlockedReason)
-            }
+            #expect(fixture.store.paneTransportPolicy.reason(viaRelay: true, needs: .fileDownload) == PaneTransportPolicy.relayBlockedReason)
             try await showsPicker(fixture, "claude", on: true)
             let blocked = MachineStore.PaneStart.blocked(PaneTransportPolicy.relayBlockedReason)
-            #expect(fixture.store.openTerminal(machineID: fixture.machineID, sessionID: fixture.id("claude")) == blocked)
+            #expect(fixture.store.openTerminal(machineID: fixture.machineID, sessionID: fixture.id("claude")) == .blocked(.machineOutdated))
             #expect(fixture.store.beginFileDownload(machineID: fixture.machineID, sessionID: fixture.id("claude"), path: "README.md") == blocked)
             #expect(fixture.store.fileDownload(machineID: fixture.machineID, sessionID: fixture.id("claude")) == nil)
             try await Task.sleep(for: .milliseconds(300))
