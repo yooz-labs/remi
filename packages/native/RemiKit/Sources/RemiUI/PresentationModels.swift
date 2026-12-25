@@ -330,7 +330,7 @@ public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
     public let sessionCount: Int
     public let openQuestionCount: Int
     /// Whether the machine's current connection has delivered its session list (not still at greeting).
-    public let hasLoadedSessions: Bool
+    public let hasCurrentSessionList: Bool
 
     public init(
         id: String,
@@ -341,7 +341,7 @@ public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
         transport: RemiTransport,
         sessionCount: Int,
         openQuestionCount: Int = 0,
-        hasLoadedSessions: Bool = true
+        hasCurrentSessionList: Bool = true
     ) {
         self.id = id
         self.machineIdentityID = machineIdentityID
@@ -352,7 +352,7 @@ public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
         self.transport = transport
         self.sessionCount = sessionCount
         self.openQuestionCount = openQuestionCount
-        self.hasLoadedSessions = hasLoadedSessions
+        self.hasCurrentSessionList = hasCurrentSessionList
     }
 }
 

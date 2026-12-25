@@ -166,7 +166,7 @@ struct ProfileFilterTests {
                 id: m.id, name: m.displayName, address: m.endpoint.displayAddress,
                 reachability: m.status == .connected ? .connected : .connecting,
                 transport: .direct, sessionCount: m.activeSessions.count,
-                hasLoadedSessions: m.hasLoadedSessions
+                hasCurrentSessionList: m.hasCurrentSessionList
             )]
             let sessions = m.sessions.map { s in
                 RemiSessionSummary(
@@ -180,18 +180,20 @@ struct ProfileFilterTests {
 
         try census(includeWork: true)
         let (m1, s1) = summaries()
-        #expect(m1[0].hasLoadedSessions)
+        #expect(m1[0].hasCurrentSessionList)
         let initialOptions = RemiProfileFilter.options(in: s1, machines: m1)
         let workKey = RemiProfileFilterKey(machineID: m1[0].id, profileID: "work")
         let state = RemiProfileFilterState()
         state.select(workKey, options: initialOptions)
         #expect(state.selection == workKey)
 
-        // Re-admission hello arrives before replacement census: hasLoadedSessions resets to false,
+        // Re-admission hello arrives before replacement census: hasCurrentSessionList resets to false,
         // options drop temporarily, yet the filter must NOT clear or announce removal.
         store.receive(.hello(hello, authorityPublicKey: key), from: studio, generation: generation)
         let (mHello, sHello) = summaries()
-        #expect(!mHello[0].hasLoadedSessions)
+        #expect(!mHello[0].hasCurrentSessionList)
+        // The list stays on screen: the hub greets again on the same connection.
+        #expect(store.machines[0].hasLoadedSessions)
         let helloOptions = RemiProfileFilter.options(in: sHello, machines: mHello)
         #expect(helloOptions.isEmpty)
         #expect(!state.reconcile(options: helloOptions, machines: mHello))
@@ -201,7 +203,7 @@ struct ProfileFilterTests {
         // Replacement census WITH `work` restores the chip and keeps the filter.
         try census(includeWork: true)
         let (mRestored, sRestored) = summaries()
-        #expect(mRestored[0].hasLoadedSessions)
+        #expect(mRestored[0].hasCurrentSessionList)
         let restoredOptions = RemiProfileFilter.options(in: sRestored, machines: mRestored)
         #expect(!state.reconcile(options: restoredOptions, machines: mRestored))
         #expect(state.selection == workKey)

@@ -148,7 +148,7 @@ struct PhoneBoardScreen: View {
         .onChange(of: profileOptions.map(\.key)) { _, _ in
             profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
         }
-        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasLoadedSessions)" }) { _, _ in
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasCurrentSessionList)" }) { _, _ in
             profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
         }
         .onChange(of: machineFilter) { _, _ in

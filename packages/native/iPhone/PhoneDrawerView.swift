@@ -113,7 +113,7 @@ struct PhoneDrawerView: View {
                 refresh(reordering: true)
             }
         }
-        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasLoadedSessions)" }) { _, _ in
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasCurrentSessionList)" }) { _, _ in
             if profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey) {
                 refresh(reordering: true)
             }

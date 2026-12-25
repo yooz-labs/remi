@@ -732,7 +732,7 @@ struct PhoneLiveRootView: View {
                 transport: .of(machine),
                 sessionCount: machine.activeSessions.count,
                 openQuestionCount: machine.questions.count,
-                hasLoadedSessions: machine.hasLoadedSessions
+                hasCurrentSessionList: machine.hasCurrentSessionList
             )
         }
     }

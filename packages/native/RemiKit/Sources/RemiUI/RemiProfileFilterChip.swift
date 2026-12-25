@@ -54,7 +54,7 @@ public final class RemiProfileFilterState {
     /// Reconciles `selection` against the current eligible `options`.
     /// When `machines` is provided, only ends the filter with a gone notice once the selected
     /// machine's present connection is connected and has delivered its complete session list
-    /// (`hasLoadedSessions == true`), never at a greeting before the replacement census arrives.
+    /// (`hasCurrentSessionList == true`), never at a greeting before the replacement census arrives.
     @discardableResult
     public func reconcile(
         options: [RemiProfileFilterOption],
@@ -74,7 +74,7 @@ public final class RemiProfileFilterState {
                 rememberedOption = nil
                 return true
             }
-            guard machine.reachability == .connected && machine.hasLoadedSessions else {
+            guard machine.reachability == .connected && machine.hasCurrentSessionList else {
                 return false
             }
         }
