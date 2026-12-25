@@ -41,6 +41,13 @@ The view carries normalized snapshots and has no terminal input or resize.
 `composer_submit_request` sends a message to a session of any harness, and to Claude and Codex also up to four staged images; `composer_submit_result` says what became of it.
 `packages/shared/src/composer.ts` and `ComposerProtocol.swift` decode both strictly and run the same `packages/shared/tests/fixtures/composer/vectors.json`.
 `SessionComposerService` (`cli/handlers/composer-events.ts`) serves it.
+For next-message model selection (ADR 0056), an attached Unified Composer ack can offer `composerModelSelection`.
+Direct takes its mode from that ack, while Relay also requires `"relay"` on the current hub ack.
+The verified hub serves the fixed profile's catalog under `session_controls`.
+A selected `composer_submit_request` adds `modelSelection: {model, effort?}` to the content counted by the existing sequence.
+Its `started` result can carry `observedModelSelection` only when the bound agent reports the chosen model for that send.
+Antigravity offers `"message"` with the effort embedded in the model ID.
+
 
 - `unified_composer` means that the daemon speaks the contract. It is listed also by a hub and for a session that takes no message.
 - `composer: {input, attachments}` says what a session takes, on each session row and each session-bearing `hello_ack`. On the ack it is also about that connection.

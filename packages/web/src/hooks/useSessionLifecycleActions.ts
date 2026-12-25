@@ -645,8 +645,9 @@ export function useSessionLifecycleActions({
   // button routes here instead of a raw path prompt. Clears stale directories
   // and shows a loading state so an empty list isn't confused with "still
   // loading"; a fallback timer ends the loading state if no response arrives.
-  const handleOpenNewSession = useCallback(() => {
-    const conn = connections.find((c) => c.status === 'connected' && c.capabilities !== undefined);
+  const handleOpenNewSession = useCallback((prefill?: { connectionId: string; directory: string }) => {
+    const conn = connections.find((c) => c.status === 'connected' && c.capabilities !== undefined &&
+      (prefill === undefined || c.connectionId === prefill.connectionId));
     if (!conn) return;
     const advertised = connectionHarnesses[conn.connectionId] ?? [];
     dispatchProfileSheet({
@@ -654,6 +655,7 @@ export function useSessionLifecycleActions({
       connectionId: conn.connectionId,
       defaultHarness: defaultSessionHarness(advertised),
     });
+    if (prefill?.directory) dispatchProfileSheet({ type: 'directory-selected', directory: prefill.directory });
     setRecentDirectories([]);
     if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
     const sent = requestSessionHistory(conn.connectionId);

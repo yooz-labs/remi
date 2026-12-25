@@ -26,6 +26,7 @@ import {
 } from 'react';
 
 interface InputAreaProps {
+  readonly modelChip?: React.ReactNode;
   /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
@@ -151,6 +152,7 @@ export function ClearDraftNotice({
 
 export function InputArea({
   onSend,
+  modelChip,
   onDraftChange,
   clearComputerDraft,
   onCloseClearNotice,
@@ -450,10 +452,10 @@ export function InputArea({
         />
       )}
       {/* Input row */}
-      <div className="flex items-end gap-2 p-3">
+      <div className={clsx("flex gap-2 p-3", modelChip ? "flex-wrap items-center" : "items-end")}>
         {leading}
         {/* Text input */}
-        <div className="relative flex-1">
+        <div className={clsx("relative min-w-0", modelChip ? "order-first basis-full" : "flex-1")}>
           <textarea
             ref={textareaRef}
             data-message-box
@@ -474,6 +476,7 @@ export function InputArea({
           />
         </div>
 
+        {modelChip && <div className="min-w-0 flex-1">{modelChip}</div>}
         {/* The one button: tap sends, long-press opens the Stop dialog (#624
             review). Not HTML-`disabled` when the text is empty — only when the
             whole input is disabled — so the long-press escape stays reachable

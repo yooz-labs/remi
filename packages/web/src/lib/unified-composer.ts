@@ -14,6 +14,7 @@ import type { ConnectionId } from '@/types';
 import {
   COMPOSER_LIMITS,
   type ComposerBinding,
+  type ComposerModelSelection,
   type ComposerClearOutcome,
   type ComposerClearRequest,
   type ComposerClearResult,
@@ -38,6 +39,7 @@ export interface ComposerTarget {
   readonly generation: object;
   readonly binding: ComposerBinding;
   readonly clearAttachment?: object;
+  readonly modelEpoch?: object;
 }
 
 export type ClearComputerDraft = () => Promise<ComposerClearOutcome>;
@@ -64,6 +66,7 @@ export type ComposerHandoff =
 
 interface Submission {
   readonly request: ComposerSubmitRequest;
+  readonly modelEpoch?: object;
   readonly report: (outcome: ComposerOutcome) => void;
 }
 
@@ -170,6 +173,7 @@ export class UnifiedComposerController {
     attachments: readonly string[],
     report: (outcome: ComposerOutcome) => void,
     id: string = generateId(),
+    model?: { readonly selection: ComposerModelSelection; readonly epoch: object },
   ): ComposerHandoff {
     const images = attachments.length > 0;
     if (!validComposerText(content, images) || attachments.length > COMPOSER_LIMITS.attachments)
@@ -177,6 +181,7 @@ export class UnifiedComposerController {
     const target = this.disposed ? null : this.transport.target(sessionId);
     if (!target) return refusal('unavailable');
     this.syncGeneration(target.generation);
+    if (model && (images || target.modelEpoch !== model.epoch)) return refusal('unsupported');
     if (this.pending) return refusal('busy', 'Another message is being sent. Wait for it.');
     if (this.clearPending) return refusal('busy', 'The message box is being cleared.');
     if (this.blocked) return refusal('unavailable', RECONNECT);
@@ -191,10 +196,12 @@ export class UnifiedComposerController {
       binding: { ...target.binding },
       content,
       ...(images && { attachments: [...attachments] }),
+      ...(model && { modelSelection: { ...model.selection } }),
     };
     this.sequences.set(sessionId, seq);
     this.pending = {
       request,
+      ...(model && { modelEpoch: model.epoch }),
       report: (outcome) => queueMicrotask(() => report(outcome)),
       timer: setTimeout(() => this.settlePending(UNKNOWN), this.timeoutMs),
     };
@@ -259,6 +266,19 @@ export class UnifiedComposerController {
       (outcome.outcome === 'refused' && outcome.code === 'sequence')
     )
       this.blocked = true;
+    if (outcome.outcome === 'accepted' && outcome.observedModelSelection) {
+      const { observedModelSelection, ...delivery } = outcome;
+      const selected = submission.request.modelSelection;
+      const target = this.transport.target(submission.request.sessionId);
+      if (!selected || !target || target.generation !== this.generation ||
+          target.modelEpoch !== submission.modelEpoch ||
+          !sameComposerBinding(target.binding, submission.request.binding) ||
+          observedModelSelection.model !== selected.model ||
+          observedModelSelection.effort !== selected.effort) {
+        submission.report(delivery);
+        return;
+      }
+    }
     submission.report(outcome);
   }
 }

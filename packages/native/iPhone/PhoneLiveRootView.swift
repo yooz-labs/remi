@@ -1195,7 +1195,10 @@ struct PhoneLiveRootView: View {
             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
             clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
             onSubagentControl: { requestSubagentControl(session, $0) },
-            profileUsage: RemiSessionProfileUsage(store: store, session: session)
+            profileUsage: RemiSessionProfileUsage(store: store, session: session),
+            modelActions: RemiComposerModelActions(store: store, machineID: session.machineID, sessionID: session.id) {
+                present(.newSession(machineID: session.machineID, repository: session.projectPath))
+            }
         )
         .remiAsksForUsage(of: store)
         .id(route)

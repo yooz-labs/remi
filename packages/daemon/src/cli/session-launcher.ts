@@ -415,9 +415,9 @@ interface CreateReadinessPublisherDeps {
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessRegistry: HarnessRegistry;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
-  readonly pendingCodexBindingPush: Map<
+  readonly pendingHarnessBindingPush: Map<
     string,
-    { readonly threadId: string; readonly sent: Set<string> }
+    { readonly conversationId: string; readonly harness: string; readonly sent: Set<string> }
   >;
   readonly registry: AdapterRegistry;
   readonly relayChildAuthority: SecurePushStore;
@@ -449,7 +449,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
     currentOwnedSession,
     harnessRegistry,
     machineDescriptor,
-    pendingCodexBindingPush,
+    pendingHarnessBindingPush,
     registry,
     REMI_VERSION,
     sendToConnection,
@@ -584,6 +584,8 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
               chatMode: sessionChatModeFor,
               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
               composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+              composerModelSelection: (connId, sid) =>
+                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
               terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
               subagentBoard: subagentBoardFor,
             },
@@ -596,11 +598,11 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             },
           );
           sendToConnection(id, message);
-          const pendingPush = pendingCodexBindingPush.get(sessionId);
+          const pendingPush = pendingHarnessBindingPush.get(sessionId);
           if (
             pendingPush &&
-            current.identity.harness === 'codex' &&
-            current.identity.harnessSessionId === pendingPush.threadId
+            latest.identity.harness === pendingPush.harness &&
+            latest.identity.harnessSessionId === pendingPush.conversationId
           ) {
             pendingPush.sent.add(id);
           }

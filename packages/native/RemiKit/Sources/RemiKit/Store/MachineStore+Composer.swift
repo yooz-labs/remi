@@ -189,6 +189,7 @@ extension MachineStore {
             }
         }
         reconcileClearState(for: key, endpoint: endpoint, attachment: attachment)
+        reconcileComposerModel(machineID: machineID, sessionID: sessionID)
         retireUnroutedComposerImage(key)
         terminalFactsChanged(key)
     }
@@ -197,6 +198,9 @@ extension MachineStore {
     func loseComposerTransport(_ endpoint: MachineEndpoint) {
         guard let route = composerRoutes.removeValue(forKey: endpoint) else { return }
         route.controller.transportLost()
+        for key in routeBySession.keys where routeBySession[key] == endpoint {
+            reconcileComposerModel(machineID: key.machineID, sessionID: key.sessionID)
+        }
         if let reason = route.controller.block { composerBlocks[endpoint] = (route.lifetime, reason) }
         composerNotices = composerNotices.filter { routeBySession[$0.key] != endpoint }
         composerClearStates = composerClearStates.filter { _, state in
@@ -285,6 +289,13 @@ extension MachineStore {
     func sendComposer(_ intent: SessionSendIntent) async -> Bool {
         composerNotices[intent.key] = nil
         composerClearStates[intent.key] = nil
+        guard currentComposerModel(intent) else {
+            reconcileComposerModel(machineID: intent.key.machineID, sessionID: intent.key.sessionID)
+            return refuseToSend(intent, .refused(.unavailable))
+        }
+        if intent.modelChoice != nil, intent.image.isOnDraft {
+            return refuseToSend(intent, .refused(.unsupported))
+        }
         let image: ClaimedComposerImage?
         switch await claimComposerImage(of: intent) {
         case .none: image = nil
@@ -360,11 +371,12 @@ extension MachineStore {
 
     /// Everything from the checks to the handoff happens in one step on the main actor. A returned
     /// notice means that nothing was started and `settled` never runs.
-    private func startComposerSend(
+    func startComposerSend(
         _ intent: SessionSendIntent, image: ClaimedComposerImage?,
         settled: @escaping @MainActor (UnifiedComposerController.Settlement) -> Void
     ) -> ComposerNotice? {
         let key = intent.key, content = intent.text
+        guard currentComposerModel(intent) else { return .refused(.unavailable) }
         guard let machine = machine(withIdentifier: key.machineID),
               let endpoint = composerEndpoint(for: key, machine: machine), let connection = connections[endpoint],
               composerReconnects[endpoint] == nil, composerBlocks[endpoint]?.lifetime != machine.pairingLifetime,
@@ -382,7 +394,9 @@ extension MachineStore {
         var taken = false
         let priority = beginChatMediaPriority(on: connection)
         let refusal = controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
-                                        binding: binding, timeout: composerTimeout) { request in
+                                        binding: binding, timeout: composerTimeout,
+                                        modelSelection: intent.modelChoice?.selection,
+                                        observed: { [weak self] _ in self?.confirmComposerModel(intent) }) { request in
             requestID = request.header.id
             let tracked = trackOutgoing(key: key, id: requestID, content: content.isEmpty ? "[Image]" : content, origin: origin,
                                         scope: scope, relayAwaitsAcceptance: false, delivery: .composerPending,
@@ -407,6 +421,7 @@ extension MachineStore {
         } settled: { [weak self] settlement in
             guard let self else { return }
             defer { settled(settlement) }
+            self.settleComposerModel(intent, settlement)
             self.outgoingByGroup[group]?.settleComposer(id: requestID, origin: origin, settlement: settlement)
             guard let refusal = settlement.refusal else {
                 if !taken, draft.clear(ifUntouchedSince: left) { left = draft.revision }
@@ -429,6 +444,9 @@ extension MachineStore {
             if refusal == .refused(.bindingChanged) { self.requestSessions(from: endpoint) }
         }
         if refusal != nil { priority?.endPriority() }
+        else if let choice = intent.modelChoice, draft.modelChoice?.revision == choice.revision {
+            draft.modelChoice?.state = .pending
+        }
         return refusal
     }
 

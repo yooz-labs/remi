@@ -39,6 +39,7 @@ struct SessionScreen: View {
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
     let profileUsage: RemiSessionProfileUsage?
+    let modelActions: RemiComposerModelActions?
 
     /// What the person chose; `shown` is what the present width can show of it.
     @State private var chosenView: RemiSessionView
@@ -98,12 +99,14 @@ struct SessionScreen: View {
         onComposerReconnect: (() -> Void)? = nil,
         clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
-        profileUsage: RemiSessionProfileUsage? = nil
+        profileUsage: RemiSessionProfileUsage? = nil,
+        modelActions: RemiComposerModelActions? = nil
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
         self.profileUsage = profileUsage
+        self.modelActions = modelActions
         self.panes = panes
         self.imageAttachment = imageAttachment
         _chosenView = State(initialValue: initialView)
@@ -356,6 +359,9 @@ struct SessionScreen: View {
                     atLatest: atLatest || shown == .terminal,
                     onJumpToLatest: jumpToLatestActivity,
                     imageAttachment: imageAttachmentActions,
+                    controls: session.controls,
+                    modelActions: modelActions,
+                    profileUsage: profileUsage,
                     onSend: onSend,
                     onInterrupt: nil
                 )

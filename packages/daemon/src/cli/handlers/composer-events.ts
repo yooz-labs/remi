@@ -9,13 +9,14 @@ import { isIP } from 'node:net';
 import type {
   ComposerClearRequest,
   ComposerClearResult,
+  ComposerModelSelectionMode,
   ComposerSubmitOutcome,
   ComposerSubmitRequest,
   ComposerSubmitResult,
   ComposerSupport,
   UUID,
 } from '@remi/shared';
-import { sameComposerBinding } from '@remi/shared';
+import { SESSION_CONTROLS_CAPABILITY, isHarnessId, sameComposerBinding } from '@remi/shared';
 import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
 import {
@@ -34,6 +35,11 @@ import {
 } from '../../harness/submission-sequence';
 import type { InputOutcome, RegisteredHarnessSession, SessionRuntime } from '../../harness/types';
 import type { SecurePushStore } from '../../notifications/secure-push-store';
+import {
+  type ReadSessionChoices,
+  type composerCatalogOwner,
+  selectionIsListed,
+} from '../../profiles/session-choices';
 import type { Connection } from '../../server/connection';
 import { isLoopbackAddress } from '../../server/peer-helpers';
 import type { SessionBindingStore } from '../../session/session-binding-store';
@@ -52,6 +58,14 @@ const LOCK_WAIT_MS = 1000;
 export interface ComposerServiceHost {
   /** The daemon's own setting. That a connection has no authenticator never says so. */
   readonly authEnabled: boolean;
+  readonly modelCatalog?: {
+    readonly owner: (
+      sessionId: UUID,
+      harness: Parameters<typeof composerCatalogOwner>[2],
+      conversationId: string | null,
+    ) => ReturnType<typeof composerCatalogOwner>;
+    readonly choices: ReadSessionChoices;
+  };
   readonly identityStore: IdentityStore;
   readonly relayAuthority?: SecurePushStore;
   readonly sessions: SessionRegistry;
@@ -116,8 +130,9 @@ interface Pair {
 
 const UNAVAILABLE = { outcome: 'refused', code: 'unavailable' } as const;
 const UNKNOWN = { outcome: 'uncertain', code: 'delivery_unknown' } as const;
-const refused = (code: 'unsupported' | 'attachment_unavailable' | 'binding_changed') =>
-  ({ outcome: 'refused', code }) as const;
+const refused = (
+  code: 'unsupported' | 'attachment_unavailable' | 'binding_changed' | 'unavailable',
+) => ({ outcome: 'refused', code }) as const;
 
 /** What a sender may learn after its authority is gone: nothing about the session or its turn. */
 function reduced(outcome: ComposerSubmitOutcome): ComposerSubmitOutcome {
@@ -163,6 +178,34 @@ export class SessionComposerService {
       attachments:
         support.attachments && route !== 'local' && this.host.mayUpload?.(connectionId) !== false,
     };
+  }
+
+  modelSelectionFor(connectionId: UUID, sessionId: UUID): ComposerModelSelectionMode | undefined {
+    const connection = this.connection(connectionId);
+    const route = connection && this.route(connection);
+    const session = this.host.sessions.getSessionForConnection(connectionId);
+    if (!connection || !route || route === 'local' || session?.sessionId !== sessionId)
+      return undefined;
+    if (
+      route === 'signed' &&
+      !connection.connectionClientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)
+    )
+      return undefined;
+    const facts = this.sessionFacts(session);
+    if (
+      !facts ||
+      facts.harnessSessionId === null ||
+      !isHarnessId(facts.harness) ||
+      facts.composer.modelSelectionMode !== 'message'
+    )
+      return undefined;
+    try {
+      return this.host.modelCatalog?.owner(sessionId, facts.harness, facts.harnessSessionId)
+        ? facts.composer.modelSelectionMode
+        : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   canClearFor(id: UUID): boolean {
@@ -621,8 +664,43 @@ export class SessionComposerService {
   }
 
   private async send(authority: Authority, request: ComposerSubmitRequest) {
-    const { binding, attachments } = request;
+    const { binding, attachments, modelSelection } = request;
     if (!sameComposerBinding(binding, authority)) return refused('binding_changed');
+    let modelOwnerCurrent: (() => boolean) | undefined;
+    if (modelSelection) {
+      const { modelCatalog } = this.host;
+      const { harness, harnessSessionId } = authority;
+      const mode = authority.composer.modelSelectionMode;
+      if (
+        !modelCatalog ||
+        mode !== 'message' ||
+        harnessSessionId === null ||
+        attachments ||
+        modelSelection.effort !== undefined ||
+        authority.route === 'local' ||
+        !isHarnessId(harness) ||
+        (authority.route === 'signed' &&
+          !authority.connection.connectionClientCapabilities.includes(SESSION_CONTROLS_CAPABILITY))
+      )
+        return refused('unsupported');
+      try {
+        const owner = modelCatalog.owner(request.sessionId, harness, harnessSessionId);
+        if (!owner) return refused('unavailable');
+        const catalog = await modelCatalog.choices(owner.id, harness);
+        modelOwnerCurrent = () => {
+          try {
+            const current = modelCatalog.owner(request.sessionId, harness, harnessSessionId);
+            return current?.id === owner.id && current.revision === owner.revision;
+          } catch {
+            return false;
+          }
+        };
+        if (!modelOwnerCurrent() || !selectionIsListed(modelSelection, catalog))
+          return refused('unavailable');
+      } catch {
+        return refused('unavailable');
+      }
+    }
     if (attachments && !authority.takesImages) return refused('unsupported');
     const images = attachments ? await this.reserve(authority, attachments) : null;
     if (attachments && !images) return refused('attachment_unavailable');
@@ -635,9 +713,10 @@ export class SessionComposerService {
       busy = false;
       let invoked = false;
       try {
-        return this.hold(
+        const kept = this.hold(
           authority,
           (grant) => {
+            if (modelOwnerCurrent?.() === false) return;
             held = { grant };
             try {
               invoked = true;
@@ -648,6 +727,7 @@ export class SessionComposerService {
           },
           { detached: wait.entry?.detached === true },
         );
+        return kept && invoked;
       } catch (error) {
         if (invoked) throw error;
         busy = error instanceof InterprocessFileLockError && error.retryable;
@@ -661,8 +741,10 @@ export class SessionComposerService {
         context: authority.context,
         ...(authority.harnessSessionId !== null && { conversationId: authority.harnessSessionId }),
         refuseKnownId: true,
+        ...(modelSelection && { modelSelection }),
         admission: {
           current: () => {
+            if (modelOwnerCurrent?.() === false) return false;
             try {
               const grant = authority.device
                 ? readConnectionAuthorizationEpoch(

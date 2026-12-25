@@ -650,7 +650,7 @@ const {
   sessionStore,
   subagentViews,
   transcriptIndex,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
   publishSessionControls,
   publishSessionList,
 } = registries;
@@ -1303,7 +1303,7 @@ const {
   daemonTls,
   harnessRegistry,
   machineDescriptor,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
   registry,
   get relayChildAuthority() {
     return relayChildAuthority;
@@ -1451,6 +1451,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   cliSignalingUrl,
   daemonTls,
   harnessId,
+  harnessRegistry,
   harnessSessions,
   get hubRelay() {
     return networkIdentity.hubRelay;
@@ -1469,6 +1470,8 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   relayWanted,
   REMI_DIR,
   remiConfig,
+  remotePolicy,
+  sessionStore,
   securePushContexts,
   securePushRuntimes,
   serveMode,

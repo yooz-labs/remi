@@ -56,7 +56,7 @@ import {
   broadcastSessionList,
   broadcastWorkspaceChange,
   publishSessionControls,
-  pushCodexBindingCommit,
+  pushHarnessBindingCommit,
   sessionChatMode,
   sessionHasChatWriter,
 } from './handlers/session-list-entries.ts';
@@ -268,13 +268,13 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
   const bindingObserversWanted = (daemonTls || relayWanted) && authEnabled && !serveMode;
   /**
    * Connections already refreshed via `publishSessionReadiness` during the currently flushing
-   * Codex binding commit, so every attached peer receives at most one scoped `hello_ack` per
+   * harness binding commit, so every attached peer receives at most one scoped `hello_ack` per
    * commit whether or not TLS/Relay readiness hosts (`fileDownloadSessionHost`, `terminalView`)
    * are enabled.
    */
-  const pendingCodexBindingPush = new Map<
+  const pendingHarnessBindingPush = new Map<
     UUID,
-    { readonly threadId: string; readonly sent: Set<UUID> }
+    { readonly conversationId: string; readonly harness: string; readonly sent: Set<UUID> }
   >();
   const sessionListBroadcastDeps = () => ({
     sessionRegistry,
@@ -320,7 +320,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
   const bindingStore = new SessionBindingStore(
     sessionStore,
     transcriptIndex,
-    // Attach observers on every non-hub session daemon so asynchronous Codex thread binding
+    // Attach observers on every non-hub session daemon so asynchronous Codex and Antigravity binding
     // propagates live over existing `hello_ack` and `session_list_response` frames; keep
     // TLS/relay/auth hosts behind `bindingObserversWanted`. M1: a delegated daemon also learns
     // of a rotation at the commit itself, not on its next poll.
@@ -345,11 +345,13 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
             // Track per-commit readiness deliveries BEFORE queuing any readiness microtasks
             // so `publishSessionReadiness` (file_download / terminal_view) runs first and
             // records which attached connections it already refreshed with the new binding.
-            const codexPush =
-              !serveMode && committedHarness === 'codex' && expected !== null
-                ? { threadId: expected, sent: new Set<UUID>() }
+            const bindingPush =
+              !serveMode &&
+              (committedHarness === 'codex' || committedHarness === 'agy') &&
+              expected !== null
+                ? { conversationId: expected, harness: committedHarness, sent: new Set<UUID>() }
                 : null;
-            if (codexPush) pendingCodexBindingPush.set(id, codexPush);
+            if (bindingPush) pendingHarnessBindingPush.set(id, bindingPush);
             if (bindingObserversWanted) {
               deps.endpoints.fileDownloadSessionHost?.afterHarnessIdentityCommit(
                 id,
@@ -359,14 +361,14 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
               );
               if (terminalViewEnabled && expected && committed) deps.scheduleTerminalReadiness(id);
             }
-            if (codexPush && expected !== null) {
+            if (bindingPush && expected !== null) {
               // Defer one microtask (queued after any readiness microtasks above) so
               // `codex-session.ts` / `ThreadTracker.commit` update `trackedId`/`chatEpoch`
-              // and any readiness refresh deduplicates into `codexPush.sent`.
+              // and any readiness refresh deduplicates into `bindingPush.sent`.
               queueMicrotask(() => {
                 try {
                   remotePolicy.run(() =>
-                    pushCodexBindingCommit(
+                    pushHarnessBindingCommit(
                       {
                         ...sessionListBroadcastDeps(),
                         currentOwnedSession: deps.currentOwnedSession,
@@ -382,6 +384,8 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               controls: (sid) => sessionRegistry.getSession(sid)?.controls,
                               composer: (connId, sid) =>
                                 deps.endpoints.composerService?.supportFor(connId, sid),
+                              composerModelSelection: (connId, sid) =>
+                                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
                               terminalUnavailable: (sid) =>
                                 deps.terminalViewService.current?.whyUnavailable(sid),
                               subagentBoard: deps.subagentBoardFor,
@@ -402,16 +406,16 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                       id,
                       expected,
                       committed,
-                      codexPush.sent,
+                      bindingPush.sent,
                     ),
                   );
                 } catch (err) {
                   logError(
-                    `[CodexBinding] Binding push failed for ${id.slice(0, 8)}: ${errorToString(err)}`,
+                    `[HarnessBinding] Binding push failed for ${id.slice(0, 8)}: ${errorToString(err)}`,
                   );
                 } finally {
-                  if (pendingCodexBindingPush.get(id) === codexPush) {
-                    pendingCodexBindingPush.delete(id);
+                  if (pendingHarnessBindingPush.get(id) === bindingPush) {
+                    pendingHarnessBindingPush.delete(id);
                   }
                 }
               });
@@ -610,7 +614,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
       resolveStopOnClose = value;
     },
     transcriptIndex,
-    pendingCodexBindingPush,
+    pendingHarnessBindingPush,
     publishSessionControls: publishReportedSessionControls,
     publishSessionList,
   };

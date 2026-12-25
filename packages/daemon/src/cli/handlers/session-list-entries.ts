@@ -179,7 +179,7 @@ export function broadcastWorkspaceChange(deps: SessionListBroadcastDeps, directo
   broadcastSessionList(deps);
 }
 
-export interface CodexBindingPushDeps extends Omit<SessionListBroadcastDeps, 'sessionRegistry'> {
+export interface HarnessBindingPushDeps extends Omit<SessionListBroadcastDeps, 'sessionRegistry'> {
   readonly sessionRegistry: SessionListBroadcastDeps['sessionRegistry'] &
     Pick<SessionRegistry, 'getSessionForConnection'>;
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
@@ -192,25 +192,24 @@ export interface CodexBindingPushDeps extends Omit<SessionListBroadcastDeps, 'se
 }
 
 /**
- * Push a committed Codex thread binding to every connection currently attached to
+ * Push a committed conversation binding to every connection currently attached to
  * `sessionId` (each with its own capability-scoped `hello_ack`, skipping any connection
  * already refreshed for this exact commit) plus one unsolicited `session_list_response`
  * broadcast so unattached Direct clients and Relay `ChildProxy` peers refresh without
  * manual polling. Failure-isolated: never throws back into the store or `ThreadTracker`.
  */
-export function pushCodexBindingCommit(
-  deps: CodexBindingPushDeps,
+export function pushHarnessBindingCommit(
+  deps: HarnessBindingPushDeps,
   sessionId: UUID,
-  expectedThreadId: string,
+  expectedConversationId: string,
   committed: StoredSession | null,
   skipHelloFor?: ReadonlySet<UUID>,
 ): void {
   if (
-    expectedThreadId.length === 0 ||
+    expectedConversationId.length === 0 ||
     committed === null ||
     committed.remiSessionId !== sessionId ||
-    committed.harness !== 'codex' ||
-    committed.harnessSessionId !== expectedThreadId
+    committed.harnessSessionId !== expectedConversationId
   ) {
     return;
   }
@@ -222,15 +221,15 @@ export function pushCodexBindingCommit(
     current = deps.currentOwnedSession();
   } catch (err) {
     logError(
-      `[CodexBinding] Failed to read current owned session for ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
+      `[HarnessBinding] Failed to read current owned session for ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
     );
     return;
   }
   if (
     !current ||
     current.sessionId !== sessionId ||
-    current.identity.harness !== 'codex' ||
-    current.identity.harnessSessionId !== expectedThreadId
+    current.identity.harness !== committed.harness ||
+    current.identity.harnessSessionId !== expectedConversationId
   ) {
     return;
   }
@@ -242,7 +241,7 @@ export function pushCodexBindingCommit(
       deps.send(connId, deps.buildHelloAck(connId, sessionId, current));
     } catch (err) {
       logError(
-        `[CodexBinding] Failed to push hello_ack to connection ${connId.slice(0, 8)} for session ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
+        `[HarnessBinding] Failed to push hello_ack to connection ${connId.slice(0, 8)} for session ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
       );
     }
   }
@@ -252,7 +251,7 @@ export function pushCodexBindingCommit(
     broadcastSessionList(deps);
   } catch (err) {
     logError(
-      `[CodexBinding] Failed to broadcast session list for ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
+      `[HarnessBinding] Failed to broadcast session list for ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
     );
   }
 }
