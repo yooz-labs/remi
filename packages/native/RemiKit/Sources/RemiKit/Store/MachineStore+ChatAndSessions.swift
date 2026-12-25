@@ -731,6 +731,9 @@ extension MachineStore {
             if session.source != "daemon", let known = sessions[session.sessionId] {
                 session.parentSessionId = known.parentSessionId
                 session.humanActive = known.humanActive
+                if session.controls == nil {
+                    session.controls = known.controls
+                }
             }
             sessions[session.sessionId] = session
         }

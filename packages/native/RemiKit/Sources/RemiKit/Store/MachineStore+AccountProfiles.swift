@@ -10,7 +10,7 @@ struct AccountProfileAdmission: Equatable {
 
 /// The admitted, active machine route a profile lookup or create is bound to. Two values are
 /// equal only for the same machine lifetime, route, connection generation and admission.
-public struct AccountProfileRoute: Sendable, Equatable {
+public struct AccountProfileRoute: Sendable, Hashable {
     public let machineID: String
     public let endpoint: MachineEndpoint
     let lifetime: UUID
@@ -65,6 +65,8 @@ public enum AccountProfileCreateOutcome: Sendable, Equatable {
     case created(sessionID: String?)
     /// The machine's own refusal text, unescaped; the view escapes it.
     case refused(String)
+    /// The requested model or effort is no longer offered (`CHOICE_UNAVAILABLE`, ADR 0056).
+    case choiceUnavailable
     /// Proven not to have reached the socket; nothing was started.
     case notSent
     /// The request may have reached the machine before the connection was lost or the wait ended.
@@ -239,6 +241,12 @@ extension MachineStore {
             onResult(.routeChanged)
             return nil
         }
+        if submission.model != nil || submission.effort != nil {
+            guard sessionControlsSupport(machineID: route.machineID) == .capable(route) else {
+                onResult(.routeChanged)
+                return nil
+            }
+        }
         let request = CreateSessionRequestMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
@@ -246,7 +254,9 @@ extension MachineStore {
             harness: submission.harness,
             args: submission.arguments.isEmpty ? nil : submission.arguments,
             workspace: submission.workspace,
-            profile: profileID
+            profile: profileID,
+            model: submission.model,
+            effort: submission.effort
         )
         let timeout = profileCreateTimeout
         let timer = Task { [weak self] in
@@ -375,6 +385,7 @@ extension MachineStore {
     func failAccountProfileRequests(where matches: (AccountProfileRoute) -> Bool) {
         failProfileStatusRequests(where: matches)
         failProfileUsageRequests(where: matches)
+        failSessionChoicesRequests(where: matches)
         for (id, pending) in pendingProfileLookups where matches(pending.route) {
             finishProfileLookup(id, .failed(.connectionLost))
         }
@@ -446,6 +457,8 @@ extension MachineStore {
                     origin: createdOrigin(response, parent: parent))
             }
             finishProfileCreate(response.requestId, .created(sessionID: response.sessionId))
+        } else if response.code == SessionChoicesCopy.choiceUnavailableCode {
+            finishProfileCreate(response.requestId, .choiceUnavailable)
         } else {
             // Shown in the sheet, not as a second, global banner.
             finishProfileCreate(response.requestId, .refused(response.error ?? AccountProfileCopy.genericRefusal))

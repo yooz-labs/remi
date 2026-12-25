@@ -10,6 +10,26 @@ public final class NewSessionDraft {
         public let harness: String
         public let arguments: [String]
         public let workspace: WorkspaceRequest?
+        public let model: String?
+        public let effort: String?
+
+        public init(
+            endpoint: MachineEndpoint,
+            directory: String,
+            harness: String,
+            arguments: [String],
+            workspace: WorkspaceRequest?,
+            model: String? = nil,
+            effort: String? = nil
+        ) {
+            self.endpoint = endpoint
+            self.directory = directory
+            self.harness = harness
+            self.arguments = arguments
+            self.workspace = workspace
+            self.model = model
+            self.effort = effort
+        }
     }
 
     public let machines: [MachineState]
@@ -23,8 +43,12 @@ public final class NewSessionDraft {
             guard oldValue != machineID else { return }
             selectDefaultsForCurrentMachine(replaceRepository: true)
             profileFlowMachineID = nil
-            resetProfile()
+            profileUsageRequestedRoute = nil
+            hasSubmittedLegacyCreate = false
+            lastObservedRoute = liveAdmittedRoute
+            resetProfile(clearRetained: true)
             commitDestination()
+            requestProfileUsageIfNeeded()
         }
     }
 
@@ -32,7 +56,7 @@ public final class NewSessionDraft {
         didSet {
             // Any edit invalidates the choice at once; a lookup waits for a committed destination.
             guard oldValue != repository, trimmedRepository != committedDirectory else { return }
-            resetProfile()
+            resetProfile(clearRetained: true)
         }
     }
     /// What a machine offers that does not say: Claude alone, as before `hello_ack.harnesses`.
@@ -41,10 +65,20 @@ public final class NewSessionDraft {
     public var harness = NewSessionDraft.defaultHarnesses[0] {
         didSet {
             guard oldValue != harness else { return }
+            choiceSelection = .defaultChoice
             reconcileProfileSelection()
+            requestSessionChoicesIfNeeded()
         }
     }
     public var model = ""
+
+    /// Model and effort choices keyed by `(route, harness, profileID)`: one request per pair while
+    /// the form is open (ADR 0056).
+    public internal(set) var choicesByKey: [SessionChoicesKey: SessionChoicesState] = [:]
+    /// Current model/effort selection; resets whenever profile, agent, folder or machine changes (C-2).
+    public internal(set) var choiceSelection: SessionChoiceSelection = .defaultChoice
+    /// Synchronous guard so two taps on Start before dismissal send one legacy create.
+    public private(set) var hasSubmittedLegacyCreate = false
 
     /// The profile lookup for the committed destination (#1788). See the extension below.
     public internal(set) var profileLookup: NewSessionProfileLookup = .idle
@@ -70,6 +104,11 @@ public final class NewSessionDraft {
     var committedDirectory: String?
     var pendingLookupID: String?
     var profileStatusRequestedRoute: AccountProfileRoute?
+    var profileUsageRequestedRoute: AccountProfileRoute?
+    var lastObservedRoute: AccountProfileRoute?
+    /// Keeps the person's chosen profile across a connection drop on the same machine and folder
+    /// so reconnect keeps it if still offered, and asks them to pick again if it is gone (C-2).
+    var retainedProfileID: String?
     var profileSignInGuideKey: String?
     var pendingSignInGuideID: String?
     /// The machine this sheet started a profile choice on; its create never falls back to legacy.
@@ -94,31 +133,56 @@ public final class NewSessionDraft {
         } ?? machines.first?.id ?? ""
         selectDefaultsForCurrentMachine(replaceRepository: true)
         if let preferredRepository { repository = preferredRepository }
+        lastObservedRoute = liveAdmittedRoute
         commitDestination()
+        requestProfileUsageIfNeeded()
     }
 
     public var selectedMachine: MachineState? {
         machines.first { $0.id == machineID || $0.machineID == machineID }
     }
 
+    /// The machine's live state from the store when present, falling back to the initial snapshot.
+    public var liveMachine: MachineState? {
+        store?.machine(withIdentifier: machineID) ?? selectedMachine
+    }
+
+    /// The current admitted route for the selected machine, or nil when disconnected or unattached.
+    public var liveAdmittedRoute: AccountProfileRoute? {
+        store?.admittedProfileRoute(machineID: machineID)?.route
+    }
+
+    /// True while the machine has an admitted connection (or when running without a live store).
+    public var isMachineConnected: Bool {
+        if let store { return store.admittedProfileRoute(machineID: machineID) != nil }
+        return selectedMachine != nil
+    }
+
+    /// True when a live store is attached and the selected machine's connection is currently lost.
+    public var isConnectionLost: Bool {
+        store != nil && !isMachineConnected
+    }
+
     public var workspaceCapable: Bool {
-        selectedMachine?.capabilities.contains("workspaces") == true
+        liveMachine?.capabilities.contains("workspaces") == true
     }
 
     public var recentRepositories: [RecentRepository] {
-        recentRepositoriesByMachine[machineID] ?? []
+        if let live = store?.recentRepositoriesByMachine[machineID], !live.isEmpty { return live }
+        return recentRepositoriesByMachine[machineID] ?? []
     }
 
     public var availableHarnesses: [String] {
-        let values = selectedMachine?.harnesses ?? Self.defaultHarnesses
+        let values = liveMachine?.harnesses ?? Self.defaultHarnesses
         return values.isEmpty ? Self.defaultHarnesses : values
     }
 
     public var canCreate: Bool {
-        guard selectedMachine != nil, !trimmedRepository.isEmpty, !createsWorktree || !trimmedBranch.isEmpty else {
+        guard selectedMachine != nil, isMachineConnected, !trimmedRepository.isEmpty,
+              !createsWorktree || !trimmedBranch.isEmpty else {
             return false
         }
-        return usesProfiles ? canCreateInProfile : true
+        return usesProfiles ? canCreateInProfile : !hasSubmittedLegacyCreate
     }
 
     public var destinationSummary: String {
@@ -127,6 +191,18 @@ public final class NewSessionDraft {
             return trimmedBranch.isEmpty ? "Branch required for new worktree" : "New worktree on \(trimmedBranch)"
         }
         return workspaceCapable ? "Repository’s main worktree" : "Existing directory"
+    }
+
+    /// Short folder label shown in the calm "Where" group.
+    public var folderDisplayName: String {
+        let path = trimmedRepository
+        guard !path.isEmpty else { return "Choose a folder" }
+        if let recent = recentRepositories.first(where: { $0.repository == path }), !recent.name.isEmpty {
+            return recent.name
+        }
+        let cleaned = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        let last = URL(fileURLWithPath: cleaned).lastPathComponent
+        return last.isEmpty || last == "/" ? path : last
     }
 
     public var submission: Submission? {
@@ -140,13 +216,36 @@ public final class NewSessionDraft {
         } else {
             workspace = nil
         }
+        let arguments: [String]
+        let wireModel: String?
+        let wireEffort: String?
+        if usesProfiles, !showsLegacyModelField {
+            let choice = launchChoice
+            arguments = []
+            wireModel = choice.model
+            wireEffort = choice.effort
+        } else {
+            arguments = HarnessLaunchArguments.model(model)
+            wireModel = nil
+            wireEffort = nil
+        }
         return Submission(
-            endpoint: selectedMachine.endpoint,
+            endpoint: liveMachine?.endpoint ?? selectedMachine.endpoint,
             directory: trimmedRepository,
             harness: harness,
-            arguments: HarnessLaunchArguments.model(model),
-            workspace: workspace
+            arguments: arguments,
+            workspace: workspace,
+            model: wireModel,
+            effort: wireEffort
         )
+    }
+
+    /// Synchronously claims a single legacy submission on the main actor so two taps on Start
+    /// before dismissal never send two creates.
+    public func claimLegacySubmission() -> Submission? {
+        guard !usesProfiles, !hasSubmittedLegacyCreate, let submission else { return nil }
+        hasSubmittedLegacyCreate = true
+        return submission
     }
 
     nonisolated public static func harnessName(_ harness: String) -> String {
@@ -367,13 +466,22 @@ extension NewSessionDraft {
     /// Fixes the destination the profile answers for: on open, a submitted or left path field,
     /// a chosen recent repository, or another machine. Starts a fresh lookup on a capable route.
     public func commitDestination() {
+        commitDestination(preserveRetained: false)
+    }
+
+    func commitDestination(preserveRetained: Bool) {
         guard !isClosed, !isCreatingInProfile else { return }
         let directory = trimmedRepository
         if case .loading(let ticket) = profileLookup, ticket.directory == directory,
            profileSupport.route == ticket.route { return }
         if case .ready(let ticket, _) = profileLookup, ticket.directory == directory,
-           profileSupport.route == ticket.route { return }
-        resetProfile()
+           profileSupport.route == ticket.route {
+            requestSessionChoicesIfNeeded()
+            return
+        }
+        let retained = preserveRetained ? (selectedProfileID ?? retainedProfileID) : nil
+        resetProfile(clearRetained: !preserveRetained)
+        if preserveRetained { retainedProfileID = retained }
         committedDirectory = directory
         guard !directory.isEmpty, let store, profileSupport.route != nil else { return }
         profileFlowMachineID = machineID
@@ -391,34 +499,71 @@ extension NewSessionDraft {
     /// An explicit retry after a failed lookup, or a fresh one after the route changed.
     public func retryProfileLookup() {
         guard !isCreatingInProfile else { return }
-        resetProfile()
-        commitDestination()
+        let retained = selectedProfileID ?? retainedProfileID
+        resetProfile(clearRetained: false)
+        retainedProfileID = retained
+        commitDestination(preserveRetained: retained != nil)
     }
 
-    /// Called when the machine's live route changes: a ready or pending choice bound to the old
-    /// route is dropped and resolved again; a failure waits for the person's retry.
+    /// Called when the machine's live route changes: a lost connection keeps entered fields and the
+    /// chosen profile id while disabling Start; when the connection returns, it asks again and keeps
+    /// the chosen profile if still offered, otherwise asks the person to pick again (C-2).
     public func profileRouteChanged() {
         guard !isClosed, !isCreatingInProfile else { return }
+        let admitted = liveAdmittedRoute
         let current = profileSupport.route
+        if admitted != lastObservedRoute {
+            lastObservedRoute = admitted
+            if admitted != nil {
+                if !availableHarnesses.contains(harness) {
+                    harness = availableHarnesses[0]
+                }
+                if !workspaceCapable { createsWorktree = false }
+                requestProfileUsageIfNeeded()
+            }
+        }
         switch profileLookup {
         case .loading(let ticket), .ready(let ticket, _):
-            guard ticket.route != current else { return }
-            resetProfile()
-            commitDestination()
+            guard ticket.route != current else {
+                requestSessionChoicesIfNeeded()
+                return
+            }
+            let priorProfile = selectedProfileID ?? retainedProfileID
+            let priorDirectory = committedDirectory ?? ticket.directory ?? trimmedRepository
+            let downgradedToLegacy: Bool
+            if case .incapable = profileSupport { downgradedToLegacy = true } else { downgradedToLegacy = false }
+            resetProfile(clearRetained: downgradedToLegacy)
+            if !downgradedToLegacy {
+                retainedProfileID = priorProfile
+                committedDirectory = priorDirectory.isEmpty ? nil : priorDirectory
+            }
+            if current != nil {
+                commitDestination(preserveRetained: !downgradedToLegacy && priorProfile != nil)
+            }
         case .idle:
-            if current != nil, !trimmedRepository.isEmpty, committedDirectory == trimmedRepository { commitDestination() }
-        case .failed: break
+            if current != nil, !trimmedRepository.isEmpty, committedDirectory == trimmedRepository {
+                commitDestination(preserveRetained: retainedProfileID != nil)
+            }
+        case .failed(let directory, let message):
+            if current != nil, message == AccountProfileCopy.connectionClosed,
+               !trimmedRepository.isEmpty, directory == trimmedRepository {
+                commitDestination(preserveRetained: retainedProfileID != nil)
+            }
         }
     }
 
     public func selectProfile(_ id: String) {
         guard !isCreatingInProfile, case .ready(_, let response) = profileLookup,
               eligibleProfiles.contains(where: { $0.id == id }) else { return }
+        let changed = selectedProfileID != id
         selectedProfileID = id
+        retainedProfileID = nil
         profileChosenByPerson = response.offeredDefault(for: harness)?.id != id
+        if changed { choiceSelection = .defaultChoice }
         profileCreateMessage = nil
         profileSignInCheckNote = nil
         refreshProfileSignInGuideIfNeeded()
+        requestSessionChoicesIfNeeded()
     }
 
     /// Re-runs the sign-in check on the selected profile from inside the new-session sheet (#1789).
@@ -551,12 +696,30 @@ extension NewSessionDraft {
         case .response(let response):
             guard response.requestId == ticket.requestID, ticket.directory == trimmedRepository else { return }
             profileLookup = .ready(ticket, response)
-            selectedProfileID = response.offeredDefault(for: harness)?.id
-            profileChosenByPerson = false
+            if let retained = retainedProfileID {
+                retainedProfileID = nil
+                if eligibleProfiles.contains(where: { $0.id == retained }) {
+                    selectedProfileID = retained
+                    profileChosenByPerson = response.offeredDefault(for: harness)?.id != retained
+                } else {
+                    // The profile chosen before disconnect is gone: never switch accounts silently (C-2).
+                    selectedProfileID = nil
+                    profileChosenByPerson = false
+                }
+            } else {
+                selectedProfileID = response.offeredDefault(for: harness)?.id
+                profileChosenByPerson = false
+            }
             refreshProfileSignInStatusAndGuide()
+            requestProfileUsageIfNeeded()
+            requestSessionChoicesIfNeeded()
         case .failed(let failure):
             profileLookup = .failed(directory: ticket.directory ?? "", message: failure.message)
             selectedProfileID = nil
+            if failure == .connectionLost {
+                choicesByKey = [:]
+                choiceSelection = .defaultChoice
+            }
         }
     }
 
@@ -566,6 +729,12 @@ extension NewSessionDraft {
         switch outcome {
         case .created:
             profileCreated = true
+        case .choiceUnavailable:
+            if let key = activeChoicesKey { choicesByKey[key] = nil }
+            choiceSelection = .defaultChoice
+            profileCreateMessage = SessionChoicesCopy.choiceRefusal
+            profileCreateResultRevision += 1
+            requestSessionChoicesIfNeeded()
         case .refused(let text):
             profileCreateMessage = text
             profileCreateResultRevision += 1
@@ -577,20 +746,25 @@ extension NewSessionDraft {
             profileCreateMessage = AccountProfileCopy.uncertainCreate
             profileCreateResultRevision += 1
         case .routeChanged:
+            let priorProfile = selectedProfileID ?? retainedProfileID
             profileCreateMessage = AccountProfileCopy.routeChanged
             profileCreateResultRevision += 1
-            resetProfile()
-            commitDestination()
+            resetProfile(clearRetained: false)
+            retainedProfileID = priorProfile
+            commitDestination(preserveRetained: priorProfile != nil)
         }
     }
 
-    func resetProfile() {
+    func resetProfile(clearRetained: Bool = true) {
         guard !isCreatingInProfile else { return }
         profileLookup = .idle
         pendingLookupID = nil
         selectedProfileID = nil
         profileChosenByPerson = false
         committedDirectory = nil
+        choicesByKey = [:]
+        choiceSelection = .defaultChoice
+        if clearRetained { retainedProfileID = nil }
         profileSignInGuideSteps = []
         profileSignInGuideFailed = false
         profileSignInGuideKey = nil
@@ -610,5 +784,195 @@ extension NewSessionDraft {
         }
         profileSignInCheckNote = nil
         refreshProfileSignInGuideIfNeeded()
+    }
+}
+
+// MARK: - Session model and effort choices (ADR 0056)
+
+public struct SessionChoicesKey: Sendable, Hashable {
+    public let route: AccountProfileRoute
+    public let harness: String
+    public let profileID: String
+
+    public init(route: AccountProfileRoute, harness: String, profileID: String) {
+        self.route = route
+        self.harness = harness
+        self.profileID = profileID
+    }
+}
+
+public enum SessionChoicesState: Sendable, Equatable {
+    case loading(requestID: String)
+    case listed([SessionModelChoice])
+    case notOffered
+    case signedOut
+    case unavailable
+}
+
+extension NewSessionDraft {
+    public var sessionControlsSupport: SessionControlsSupport {
+        store?.sessionControlsSupport(machineID: machineID) ?? .incapable(message: "")
+    }
+
+    public var supportsSessionControls: Bool {
+        if case .capable = sessionControlsSupport { return true }
+        return false
+    }
+
+    /// Key for the active `(route, harness, profileID)` pair, or nil while no profile is ready.
+    public var activeChoicesKey: SessionChoicesKey? {
+        guard !isClosed,
+              case .capable(let controlsRoute) = sessionControlsSupport,
+              case .ready(let ticket, let response) = profileLookup,
+              response.refusal == nil,
+              ticket.route == controlsRoute,
+              let profileID = selectedProfile?.id
+        else { return nil }
+        return SessionChoicesKey(route: controlsRoute, harness: harness, profileID: profileID)
+    }
+
+    public var currentChoices: SessionChoicesState? {
+        activeChoicesKey.flatMap { choicesByKey[$0] }
+    }
+
+    /// True on a hub without `session_controls`, or when the agent returned `not_offered`:
+    /// today's "Model (optional)" text field stays as it is.
+    public var showsLegacyModelField: Bool {
+        if !supportsSessionControls { return true }
+        if currentChoices == .notOffered { return true }
+        return false
+    }
+
+    public var listedModels: [SessionModelChoice] {
+        if case .listed(let models) = currentChoices { return models }
+        return []
+    }
+
+    public var selectedModelChoice: SessionModelChoice? {
+        choiceSelection.selectedModel(in: listedModels)
+    }
+
+    /// The effort currently shown as selected for the chosen model (explicit pick, or that model's default).
+    public var effectiveEffort: String? {
+        guard let model = selectedModelChoice else { return nil }
+        if let effort = choiceSelection.effort,
+           model.efforts.contains(where: { WireGuards.same($0, effort) }) {
+            return effort
+        }
+        return model.defaultEffort
+    }
+
+    /// Wire fields to send on `create_session_request` (ADR 0056).
+    public var launchChoice: SessionChoiceSelection {
+        choiceSelection.launchChoice(in: listedModels)
+    }
+
+    /// Value shown on the Model row: `"Default"`, `"GPT-6 Luna"`, or `"GPT-6 Luna · High"`.
+    public var modelRowValue: String {
+        guard let model = selectedModelChoice else { return SessionChoicesCopy.defaultTitle }
+        let label = SessionChoicesCopy.choiceText(model.label)
+        if let effort = effectiveEffort, !effort.isEmpty {
+            return "\(label) · \(SessionChoicesCopy.effortLabel(effort))"
+        }
+        return label
+    }
+
+    /// Status sentence for the current choices state, word-for-word from web.
+    public func modelStatusMessage(machineLabel: String) -> String? {
+        guard let choices = currentChoices else { return nil }
+        switch choices {
+        case .loading: return SessionChoicesCopy.asking
+        case .signedOut: return SessionChoicesCopy.signedOut(machineLabel: machineLabel)
+        case .unavailable: return SessionChoicesCopy.unavailable
+        case .listed, .notOffered: return nil
+        }
+    }
+
+    public func selectModelChoice(_ selection: SessionChoiceSelection) {
+        guard !isCreatingInProfile else { return }
+        choiceSelection = selection
+        profileCreateMessage = nil
+    }
+
+    /// Calm one-line footer under the Agent group (matches approved design picture).
+    public var calmAgentFooter: String? {
+        guard case .ready(_, let response) = profileLookup else { return nil }
+        if let refusal = response.refusal { return refusal.text }
+        if eligibleProfiles.isEmpty { return profileReason }
+        if let selected = selectedProfile {
+            if !profileChosenByPerson,
+               response.offeredDefault(for: harness)?.id == selected.id,
+               response.defaultProfile?.source == .folder {
+                let label = SessionChoicesCopy.choiceText(ProfileLabelPrivacy.sanitized(label: selected.label, id: selected.id))
+                return "This folder uses \(label) by default."
+            }
+            return nil
+        }
+        return profileReason
+    }
+
+    /// One-line usage brief for `profileID` and the currently selected agent, if known and unexpired.
+    public func usageBrief(
+        forProfileID profileID: String,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> ProfileUsageBrief? {
+        guard let store,
+              let row = store.lastKnownProfileUsage(machineID: machineID).first(where: { $0.id == profileID })
+        else { return nil }
+        let hubNow = store.profileUsageHubTime(machineID: machineID, deviceNow: now)
+        return ProfileUsageBrief(row: row, harness: harness, now: hubNow, timeZone: timeZone)
+    }
+
+    func requestProfileUsageIfNeeded() {
+        guard !isClosed, let store, let route = store.profileUsageRoute(machineID: machineID),
+              profileUsageRequestedRoute != route else { return }
+        profileUsageRequestedRoute = route
+        store.requestProfileUsage(machineID: machineID)
+    }
+
+    /// Sends at most one `session_choices_request` per `(route, harness, profileID)` while the form is open.
+    func requestSessionChoicesIfNeeded() {
+        guard let key = activeChoicesKey, choicesByKey[key] == nil, let store else { return }
+        let gate = AccountProfileReplyGate<SessionChoicesOutcome>()
+        guard let ticket = store.requestSessionChoices(
+            machineID: machineID,
+            profileID: key.profileID,
+            harness: key.harness,
+            route: key.route,
+            onResult: gate.deliver
+        ) else {
+            choicesByKey[key] = .unavailable
+            return
+        }
+        choicesByKey[key] = .loading(requestID: ticket.requestID)
+        gate.install { [weak self, requestID = ticket.requestID] outcome in
+            self?.receiveSessionChoices(outcome, key: key, requestID: requestID)
+        }
+    }
+
+    private func receiveSessionChoices(
+        _ outcome: SessionChoicesOutcome,
+        key: SessionChoicesKey,
+        requestID: String
+    ) {
+        guard !isClosed,
+              choicesByKey[key] == .loading(requestID: requestID),
+              sessionControlsSupport.route == key.route
+        else { return }
+        switch outcome {
+        case .response(let response):
+            guard response.requestId == requestID,
+                  SessionChoicesKey(route: key.route, harness: response.harness, profileID: response.profileId) == key
+            else { return }
+            switch response.status {
+            case .listed: choicesByKey[key] = .listed(response.models)
+            case .notOffered: choicesByKey[key] = .notOffered
+            case .signedOut: choicesByKey[key] = .signedOut
+            case .unavailable: choicesByKey[key] = .unavailable
+            }
+        case .failed:
+            choicesByKey[key] = .unavailable
+        }
     }
 }

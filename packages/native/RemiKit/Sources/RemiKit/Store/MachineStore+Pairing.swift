@@ -427,6 +427,7 @@ extension MachineStore {
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
         sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
+        sessionControlsBySession = sessionControlsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         forgetProfileStatus(machineIDs: keyMachineIDs)
