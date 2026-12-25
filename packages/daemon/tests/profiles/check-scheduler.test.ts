@@ -4,6 +4,11 @@ import type { Profile } from '../../src/profiles/profile-config.ts';
 
 const WORK_PROFILE: Profile = {
   label: 'Work',
+  remoteVisible: true,
+  remoteSelectable: true,
+  args: [],
+  folders: [],
+  env: {},
   revision: 'rev-1',
   claude: {
     dir: '/tmp/remi-check-scheduler-test',
