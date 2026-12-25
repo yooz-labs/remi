@@ -15,6 +15,7 @@ import { promptUpDeps } from '../../src/cli/handlers/prompt-up.ts';
 import { createSessionHandlers } from '../../src/cli/handlers/session-events.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { createMessageApiForSession } from '../../src/cli/session-phases/message-api-setup.ts';
+import type { TranscriptMediaSink } from '../../src/cli/transcript-watcher-setup.ts';
 import {
   SessionComposer,
   type SessionComposerOptions,
@@ -140,6 +141,7 @@ export interface Launched {
   composerWith(options: SessionComposerOptions): SessionComposer;
   /** Claude only: one hook of this session, over HTTP. */
   hook(event: string, fields?: Record<string, unknown>): Promise<void>;
+  readonly transcript: Transcript | null;
   /** Claude only: how many entries of the transcript the daemon has read, null until it reads live. */
   transcriptRead(): number | null;
   /** An older client's `user_input` with `raw: false`, through the real handler. */
@@ -148,6 +150,21 @@ export interface Launched {
   readonly replies: ProtocolMessage[];
   /** A client's Stop, through the real handler with the harness's own exit input. */
   stop(): void;
+}
+
+interface LaunchOptions {
+  readonly localTerminal?: boolean;
+  /** Where the session's own messages go. */
+  readonly sendMessage?: HarnessLaunchContext['sendMessage'];
+  /** Claude only: the images that its live transcript brings. */
+  readonly onMedia?: TranscriptMediaSink;
+}
+
+/** Claude's transcript, which the inert program never writes, and what finds it. */
+export interface Transcript {
+  readonly file: string;
+  readonly discovery: TranscriptDiscovery;
+  readonly watchers: Map<UUID, TranscriptWatcher>;
 }
 
 export class Fixtures {
@@ -206,7 +223,7 @@ export class Fixtures {
   }
 
   /** A session whose program runs and takes a paste, but has not said that it is ready. */
-  async launch(name: HarnessName, options: { localTerminal?: boolean } = {}): Promise<Launched> {
+  async launch(name: HarnessName, options: LaunchOptions = {}): Promise<Launched> {
     const directory = path.join(this.root, `s${this.count++}`);
     const work = path.join(directory, 'work');
     const inert = path.join(directory, 'inert');
@@ -236,7 +253,7 @@ export class Fixtures {
         pushConfig: () => ({ signalingUrl: 'http://127.0.0.1:1' }),
         updateRemiStatus: () => {},
         maxBulletLength: 500,
-        sendMessage: () => {},
+        sendMessage: options.sendMessage ?? (() => {}),
       },
       sessionId,
     );
@@ -262,7 +279,7 @@ export class Fixtures {
     };
     const parts =
       name === 'claude'
-        ? await this.claude(context, common, directory)
+        ? await this.claude(context, common, directory, options.onMedia)
         : name === 'codex'
           ? this.codex(context, common)
           : this.agy(context, common, directory, inert);
@@ -392,7 +409,12 @@ export class Fixtures {
     };
   }
 
-  private async claude(context: HarnessLaunchContext, common: Common, directory: string) {
+  private async claude(
+    context: HarnessLaunchContext,
+    common: Common,
+    directory: string,
+    onMedia?: TranscriptMediaSink,
+  ) {
     const server = new HookServer({ port: 0 });
     server.start();
     this.cleanups.push(() => server.stop());
@@ -423,6 +445,7 @@ export class Fixtures {
       hookServer: () => server,
       observeLocalPtyOutput: () => {},
       sessionNotifiers: new Map(),
+      ...(onMedia && { onMedia }),
     });
     const session = await harness.createSession(context);
     const claudeId = common.bindingStore.get(context.sessionId)?.claudeSessionId;
@@ -453,6 +476,7 @@ export class Fixtures {
       exitInput: harness.gracefulExitInput,
       server: null,
       beforeTurn: undefined,
+      transcript: { file: transcript, discovery, watchers },
       transcriptRead: () => {
         const watcher = watchers.get(context.sessionId);
         return watcher?.isTailing ? watcher.entryCount : null;
@@ -518,6 +542,7 @@ export class Fixtures {
       beforeTurn: (effect: () => unknown) => {
         beforeTurn = effect;
       },
+      transcript: null,
       transcriptRead: () => null,
       promptClosed: async () => {
         server.resolve(thread, approval);
@@ -588,6 +613,7 @@ export class Fixtures {
       exitInput: harness.gracefulExitInput,
       server: null,
       beforeTurn: undefined,
+      transcript: null,
       transcriptRead: () => null,
       promptClosed: async () => {
         await run('PostToolUse', {

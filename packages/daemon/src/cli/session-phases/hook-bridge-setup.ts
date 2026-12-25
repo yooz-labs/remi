@@ -116,6 +116,7 @@ import { TranscriptBinder } from '../../transcript/index.ts';
 import type { TranscriptWatcher } from '../../transcript/index.ts';
 import type { TranscriptDiscovery } from '../../transcript/transcript-discovery.ts';
 import { log, logError } from '../logger.ts';
+import type { TranscriptMediaSink } from '../transcript-watcher-setup.ts';
 
 /**
  * The notice wording for a hold released to the terminal (#1126): why
@@ -250,6 +251,8 @@ export interface HookBridgeDeps {
    * Throw-safe here.
    */
   pushTurnFailed?: (sessionId: UUID, input: StopFailureHookInput) => void;
+  /** The images that the live transcript brings (ADR 0054). */
+  onMedia?: TranscriptMediaSink;
   /**
    * Confirms a sent chat message to its sender once Claude reports the prompt it typed (#1818).
    * Called from the `UserPromptSubmit` listener for an admitted main-agent prompt only, so it
@@ -780,6 +783,7 @@ export function setupHookBridge(
       onQueuedCommand: (id, prompt, timestamp, uuid) => {
         deps.chatAcceptance?.queuedCommand?.(id, prompt, timestamp, uuid);
       },
+      ...(deps.onMedia && { onMedia: deps.onMedia }),
       withholdTranscriptPath: deps.withholdTranscriptPath,
       messageApi,
       sendAndRecord,
