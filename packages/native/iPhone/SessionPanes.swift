@@ -3,7 +3,7 @@ import RemiUI
 import SwiftUI
 
 /// What a session screen needs for its terminal and for downloading a file (#1639).
-struct SessionPanes {
+@MainActor struct SessionPanes {
     var terminal = RemiSessionTerminal.none
     /// Why no file can be downloaded; nil when one can.
     var filesBlock: String? = "Not available."

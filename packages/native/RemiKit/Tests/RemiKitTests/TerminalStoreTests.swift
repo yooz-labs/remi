@@ -342,6 +342,16 @@ struct TerminalStoreTests {
             home.wait(0.1)
             home.wait(2.1)
             #expect(home.reason == .notStarted && home.requests.isEmpty)
+            #expect(home.open() == .waiting, "Trying again is no dead end")
+
+            // The person answered on the computer: the picture comes by itself.
+            let begun: [String: Any] = ["harness": "codex", "harnessSessionId": "thread-a", "claudeSessionId": NSNull()]
+            try home.deliver(.sessions(try Self.list([Self.row(Self.session, begun)])))
+            try home.answer(child: begun)
+            home.wait(0.1)
+            try home.answerOpen()
+            try home.answerRead("BEGUN")
+            #expect(home.picture == ["BEGUN"])
         }
     }
 

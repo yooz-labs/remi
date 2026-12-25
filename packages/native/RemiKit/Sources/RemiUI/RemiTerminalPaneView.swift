@@ -159,7 +159,7 @@ struct RemiTerminalPaneContent: View {
         switch pane {
         case .opening:
             VStack(alignment: .leading, spacing: 0) {
-                caption(Text("View only"))
+                caption("View only")
                 HStack(spacing: RemiTheme.Spacing.xs) {
                     ProgressView().controlSize(.small)
                     Text("Opening the terminal")
@@ -173,10 +173,10 @@ struct RemiTerminalPaneContent: View {
             VStack(alignment: .leading, spacing: 0) {
                 if let staleSince {
                     TimelineView(.periodic(from: staleSince, by: 1)) { context in
-                        caption(Text(Self.age(since: staleSince, now: context.date)))
+                        caption(Self.age(since: staleSince, now: context.date))
                     }
                 } else {
-                    caption(Text("View only · \(snapshot.columns) × \(snapshot.rows)"))
+                    caption("View only · \(snapshot.columns) × \(snapshot.rows)", short: "View only")
                 }
                 RemiTerminalScreenView(snapshot: snapshot)
                     .opacity(staleSince == nil ? 1 : 0.5)
@@ -190,11 +190,18 @@ struct RemiTerminalPaneContent: View {
         "Reconnecting · \(max(0, Int(now.timeIntervalSince(since)))) s ago"
     }
 
-    private func caption(_ text: Text) -> some View {
-        Label { text.monospacedDigit() } icon: { Image(systemName: "eye") }
+    /// `short` is for a text size at which the whole line has no room.
+    private func caption(_ text: String, short: String? = nil) -> some View {
+        ViewThatFits(in: .horizontal) {
+            captionLine(text).lineLimit(1)
+            captionLine(short ?? text)
+        }
+    }
+
+    private func captionLine(_ text: String) -> some View {
+        Label { Text(verbatim: text).monospacedDigit() } icon: { Image(systemName: "eye") }
             .font(.footnote)
             .foregroundStyle(.secondary)
-            .lineLimit(1)
             .padding(.horizontal, RemiTheme.Spacing.m)
             .padding(.vertical, RemiTheme.Spacing.xs)
     }
@@ -205,16 +212,19 @@ struct RemiTerminalReasonView: View {
     let reason: TerminalReason
     let machineName: String
     let act: (TerminalReason.Action) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var copied = false
 
     var body: some View {
         GeometryReader { place in
             ScrollView {
                 VStack(spacing: RemiTheme.Spacing.s) {
-                    Image(systemName: "terminal")
-                        .font(.largeTitle.weight(.light))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Image(systemName: "terminal")
+                            .font(.largeTitle.weight(.light))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                     Text(verbatim: reason.title(machine: name))
                         .font(.headline)
                     Text(verbatim: reason.sentence(machine: name))
@@ -223,6 +233,8 @@ struct RemiTerminalReasonView: View {
                     if reason.action == .copySetting {
                         Text(verbatim: TerminalReason.setting)
                             .font(.system(.footnote, design: .monospaced))
+                            // A longer line would be broken inside a word that has to be typed as it is.
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(RemiTheme.Spacing.s)

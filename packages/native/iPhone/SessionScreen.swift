@@ -456,11 +456,13 @@ struct SessionScreen: View {
         )
     }
 
-    /// Search has nothing to act on in an empty conversation or behind the terminal.
-    private var canSearch: Bool { !visibleTranscript.isEmpty && shown != .terminal }
+    /// Search has nothing to act on in an empty conversation. From Terminal it goes to Chat, so that the
+    /// bar keeps its controls, and the switch its place, whatever is chosen.
+    private var canSearch: Bool { !visibleTranscript.isEmpty }
 
     private var searchButton: some View {
         Button("Search conversation", systemImage: "magnifyingglass") {
+            if shown == .terminal { chosenView = .chat }
             stopFollowing()
             isSearchPresented = true
             searchFocusRequest += 1

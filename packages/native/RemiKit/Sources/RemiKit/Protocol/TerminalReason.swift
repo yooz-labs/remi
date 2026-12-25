@@ -79,8 +79,8 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .needsEncryption: .pairRelay
         case .relayNotAllowed: .allowRelay
         case .viewingOff: .copySetting
-        case .relayUnreachable, .sessionUnreachable, .busy, .conversationChanged, .stopped, .unsupportedScreen: .tryAgain
-        case .machineOutdated, .sessionOutdated, .appOutdated, .notStarted, .notCaptured, .noTerminal,
+        case .relayUnreachable, .sessionUnreachable, .notStarted, .busy, .conversationChanged, .stopped, .unsupportedScreen: .tryAgain
+        case .machineOutdated, .sessionOutdated, .appOutdated, .notCaptured, .noTerminal,
              .allPlacesTaken, .sessionEnded, .unavailable: .openChat
         }
     }
@@ -98,7 +98,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .relayNotAllowed: "Terminal needs the relay"
         case .relayUnreachable: "The relay did not reach \(machine)"
         case .sessionUnreachable: "This session does not answer"
-        case .notStarted: "The conversation has not started"
+        case .notStarted: "No conversation yet"
         case .viewingOff: "Terminal viewing is off on \(machine)"
         case .notCaptured, .unavailable: "Terminal is not available for this session"
         case .noTerminal: "This session has no terminal"
@@ -123,7 +123,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .relayNotAllowed: "You chose to reach \(machine) without it."
         case .relayUnreachable: "Check that the relay is on there."
         case .sessionUnreachable: "\(machine) is connected, but this session is not."
-        case .notStarted: "Terminal opens after the first message."
+        case .notStarted: "The agent has not started one. It may be waiting for an answer on \(machine)."
         case .viewingOff: "Turn it on in the settings file on \(machine). It works for sessions you start after that."
         case .notCaptured: "Its screen was not recorded in full. A new session can show its own."
         case .noTerminal: "The agent runs without one."

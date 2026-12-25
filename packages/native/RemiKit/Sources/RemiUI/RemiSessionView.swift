@@ -139,12 +139,19 @@ struct RemiWaitingQuestionLine: View {
     let onAnswer: () -> Void
 
     var body: some View {
-        HStack(spacing: RemiTheme.Spacing.xs) {
-            RemiStatusDot(status: .needsYou)
+        let isLarge = dynamicTypeSize.isAccessibilitySize
+        // Beside each other the two would leave no room for a word at the largest sizes.
+        let layout = isLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: RemiTheme.Spacing.xs))
+        layout {
+            if !isLarge { RemiStatusDot(status: .needsYou) }
             Text(verbatim: question)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .lineLimit(isLarge ? 2 : 1)
+                .padding(.top, isLarge ? RemiTheme.Spacing.xs : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Answer", action: onAnswer)
+                .lineLimit(1)
+                .fixedSize()
                 .buttonStyle(.plain)
                 .fontWeight(.semibold)
                 .foregroundStyle(RemiTheme.Color.accentText)

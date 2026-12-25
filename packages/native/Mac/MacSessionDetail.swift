@@ -252,7 +252,7 @@ struct MacSessionDetail: View {
         )
         .focusedValue(
             \.macFind,
-            showsConversation && RemiMacCommandAvailability.canFind(
+            RemiMacCommandAvailability.canFind(
                 hasOpenConversation: true,
                 entryCount: visibleTranscript.count
             ) ? MacFindActions(find: openSearch) : nil
@@ -274,7 +274,7 @@ struct MacSessionDetail: View {
     /// Navigation and search only mean something once there is a conversation to move through.
     @ViewBuilder
     private var transcriptToolbarButtons: some View {
-        if showsConversation && (!visibleTranscript.isEmpty || !visibleQuestions.isEmpty) {
+        if !visibleTranscript.isEmpty || !visibleQuestions.isEmpty {
             searchButton
         }
     }
@@ -514,7 +514,9 @@ struct MacSessionDetail: View {
     }
 
     /// Also the Find in Conversation menu command; its shortcut lives there, not on the button.
+    /// From Terminal it goes to Chat, so the toolbar is the same whatever is chosen.
     private func openSearch() {
+        if !showsConversation { chosenView = .chat }
         stopFollowing()
         isSearchPresented = true
         searchFocusRequest += 1
