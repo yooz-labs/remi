@@ -101,6 +101,13 @@ extension MachineStore {
         sendUsageRequest(on: route, profileID: nil)
     }
 
+    /// For a list of sessions on the screen: one request for each connection, also when it failed.
+    public func requestProfileUsageOnce(machineID: String) {
+        guard let route = profileUsageRoute(machineID: machineID),
+              knownProfileUsage(machineID: machineID)?.route != route else { return }
+        requestProfileUsage(machineID: machineID)
+    }
+
     public func canRefreshProfileUsage(machineID: String, profileID: String, now: ContinuousClock.Instant) -> Bool {
         guard profileUsageIsCurrent(machineID: machineID),
               let row = lastKnownProfileUsage(machineID: machineID).first(where: { $0.id == profileID }),

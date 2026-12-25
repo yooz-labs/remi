@@ -336,10 +336,36 @@ public struct RemiBoardTile<Question: View>: View {
     private var headerTitleContent: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(session.name).font(.headline).lineLimit(1)
-            Text(subtitle).font(RemiTheme.Typography.metadata).foregroundStyle(.secondary).lineLimit(1)
+            if let usage = session.usage, !usage.isWait {
+                // The marker is the first thing to go when the tile is narrow.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: RemiTheme.Spacing.xs) {
+                        subtitleLine
+                        usageLabel(usage)
+                    }
+                    subtitleLine
+                }
+            } else {
+                subtitleLine
+                if let usage = session.usage {
+                    usageLabel(usage)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
+    }
+
+    /// Hidden, because the tile's own label says it, also when the tile is too narrow to show it.
+    private func usageLabel(_ usage: SessionUsageSignal) -> some View {
+        RemiSessionUsageLabel(usage)
+            .font(RemiTheme.Typography.metadata)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+    }
+
+    private var subtitleLine: some View {
+        Text(subtitle).font(RemiTheme.Typography.metadata).foregroundStyle(.secondary).lineLimit(1)
     }
 
     @ViewBuilder private var headerTitle: some View {
@@ -739,6 +765,7 @@ public struct RemiBoardTile<Question: View>: View {
     private var accessibilityLabel: String {
         var parts = [session.name, session.machineName, session.project]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
+        if let usage = session.usage { parts.append(usage.accessibilityLabel) }
         if let subagent = session.subagent { parts.append(subagent.accessibilityLabel) }
         if let attention = session.subagentAttention { parts.append(attention.text) }
         if needsYou {

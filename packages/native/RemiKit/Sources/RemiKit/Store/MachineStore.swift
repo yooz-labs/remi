@@ -108,6 +108,7 @@ public final class MachineStore {
     func ownedParentEpoch(_ endpoint: MachineEndpoint) -> UUID? { directParentHelloFences[endpoint]?.snapshot().0 }
     func ownedResetParentHello(_ endpoint: MachineEndpoint) { _ = directParentHelloFences[endpoint]?.reset() }
     private(set) var ownedSessionListReceipts: Set<String> = []
+    private(set) var ownedSessionListRequests = 0
     func ownedRequestSessions(_ endpoint: MachineEndpoint) -> String? { requestSessions(from: endpoint) }
     var ownedSessionRoutes: [MachineSessionKey: MachineEndpoint] { routeBySession }
     var ownedParentRoutes: [MachineEndpoint: MachineEndpoint] { parentByConnection }
@@ -243,6 +244,12 @@ public final class MachineStore {
     /// Sign-in status, settings and the requests under way (#1789).
     var profileStatus = ProfileStatusState()
     var profileUsage = ProfileUsageState()
+    /// Every usage signal reads it, so a tick of the clock draws them again (`tickUsageSignals`).
+    var usageSignalTick = 0
+    /// The Inbox notices of usage that this device dismissed, each with the reset it was about.
+    var dismissedUsageNotices: [String: Double] = [:]
+    /// Where they are kept between runs; nil keeps them in memory only.
+    @ObservationIgnored var usageNoticeDefaults: UserDefaults?
     @ObservationIgnored var profileUsageTimeout: Duration = .seconds(15)
     @ObservationIgnored var profileUsageNow: () -> Date = { Date() }
     @ObservationIgnored var profileUsageUptime: () -> ContinuousClock.Instant = { .now }
@@ -956,6 +963,7 @@ public final class MachineStore {
                 }) { rereadLocalConfig(route) }
             }
         case .sessionUpdate(let message):
+            recheckLimitWait(sessionID: message.session.id, status: message.session.status, machineIndex: index, on: endpoint)
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             noteComposerActivity(message.session.status, sessionID: message.session.id, machineID: machines[index].id)
             // An ended session is no longer this socket's attachment (M2).
@@ -968,6 +976,7 @@ public final class MachineStore {
             // A detach, possibly by another client, leaves this socket open but unattached (M2).
             if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
         case .remiStatus(let message):
+            recheckLimitWait(sessionID: message.sessionId, status: message.status.sessionStatus, machineIndex: index, on: endpoint)
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
             noteComposerActivity(message.status.sessionStatus, sessionID: message.sessionId, machineID: machines[index].id)
         case .terminalView(let message):
@@ -1461,6 +1470,9 @@ public final class MachineStore {
 
     @discardableResult func requestSessions(from endpoint: MachineEndpoint) -> String? {
         guard let connection = connections[endpoint] else { return nil }
+        #if DEBUG
+        ownedSessionListRequests += 1
+        #endif
         let request = SessionListRequestMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),

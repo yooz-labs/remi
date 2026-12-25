@@ -2,6 +2,7 @@ import RemiKit
 import SwiftUI
 
 let remiMacProfileUsageWidth: CGFloat = 560
+let remiNearLimitSymbol = "gauge.with.dots.needle.67percent"
 
 extension EnvironmentValues {
     @Entry var remiProfileUsageVisible = true
@@ -106,7 +107,7 @@ struct RemiProfileUsageWindowRow: View {
         HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xxxs) {
             Text(verbatim: window.name)
             if window.isAtWarningThreshold {
-                Image(systemName: "gauge.with.dots.needle.67percent")
+                Image(systemName: remiNearLimitSymbol)
                     .accessibilityHidden(true)
             }
         }
@@ -369,46 +370,43 @@ struct RemiProfileUsageConnectionNote: View {
     }
 }
 
-/// A machine-wide view of all profiles in the usage snapshot, including machine-only profiles.
+/// A machine-wide view of all profiles in the usage snapshot, including machine-only profiles, or the
+/// usage of one profile.
 public struct RemiMachineUsageView: View {
     @Environment(\.dismiss) private var dismiss
     private let store: MachineStore
     private let machineID: String
+    private let profileID: String?
+    private let inPopover: Bool
     private let fixedNow: Date?
     @Environment(\.remiProfileTouchTargetFloor) private var touchTargetFloor
     @Environment(\.remiProfileUsageLargePreview) private var largePreview
 
-    public init(store: MachineStore, machineID: String) {
-        self.init(store: store, machineID: machineID, fixedNow: nil)
+    public init(store: MachineStore, machineID: String, profileID: String? = nil) {
+        self.init(store: store, machineID: machineID, profileID: profileID, fixedNow: nil)
     }
 
-    init(store: MachineStore, machineID: String, fixedNow: Date?) {
+    init(store: MachineStore, machineID: String, profileID: String? = nil, inPopover: Bool = false, fixedNow: Date? = nil) {
         self.store = store
         self.machineID = machineID
+        self.profileID = profileID
+        self.inPopover = inPopover
         self.fixedNow = fixedNow
     }
 
     public var body: some View {
-        NavigationStack {
-            ScrollView {
-                if store.supportsProfileUsage(machineID: machineID) {
-                    RemiProfileUsageClock(store: store, machineID: machineID,
-                                          profiles: store.lastKnownProfileUsage(machineID: machineID),
-                                          fixedNow: fixedNow) { now in
-                        content(now: now)
-                    }
-                    .padding(RemiTheme.Spacing.m)
-                    #if os(macOS)
-                    .frame(maxWidth: remiMacProfileUsageWidth)
-                    #else
-                    .frame(maxWidth: RemiTheme.Size.readableContentWidth)
-                    #endif
-                }
-            }
-            .navigationTitle("Profile Usage")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+        Group {
+            if inPopover {
+                scroll.frame(width: 380)
+            } else {
+                NavigationStack {
+                    scroll
+                        .navigationTitle("Profile Usage")
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Done") { dismiss() }
+                            }
+                        }
                 }
             }
         }
@@ -423,22 +421,43 @@ public struct RemiMachineUsageView: View {
         #endif
     }
 
+    private var profiles: [ProfileUsageRow] {
+        store.lastKnownProfileUsage(machineID: machineID).filter { profileID == nil || $0.id == profileID }
+    }
+
+    private var scroll: some View {
+        ScrollView {
+            if store.supportsProfileUsage(machineID: machineID) {
+                RemiProfileUsageClock(store: store, machineID: machineID, profiles: profiles, fixedNow: fixedNow) { now in
+                    content(now: now)
+                }
+                .padding(RemiTheme.Spacing.m)
+                #if os(macOS)
+                .frame(maxWidth: remiMacProfileUsageWidth)
+                #else
+                .frame(maxWidth: RemiTheme.Size.readableContentWidth)
+                #endif
+            }
+        }
+    }
+
     private func content(now: Date) -> some View {
-        let profiles = store.lastKnownProfileUsage(machineID: machineID)
         let machineName = HubText.oneLine(store.machine(withIdentifier: machineID)?.displayName ?? "Machine", limit: 80)
         return VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
-            Text(verbatim: ProfileLabelPrivacy.isEmailShaped(machineName) ? "Machine" : machineName)
-                .font(.title2.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            Text("Usage is per machine, even for the same account.")
-                .foregroundStyle(RemiTheme.Color.answerDetail)
+            if profileID == nil {
+                Text(verbatim: ProfileLabelPrivacy.isEmailShaped(machineName) ? "Machine" : machineName)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Usage is per machine, even for the same account.")
+                    .foregroundStyle(RemiTheme.Color.answerDetail)
+            }
             RemiProfileUsageConnectionNote(store: store, machineID: machineID)
             if profiles.isEmpty, store.profileUsageIsCurrent(machineID: machineID) {
-                Text("No profiles listed by this machine.")
+                Text(profileID == nil ? "No profiles listed by this machine." : "This machine lists no usage for this profile.")
                     .foregroundStyle(RemiTheme.Color.answerDetail)
             }
             ForEach(profiles) { row in
-                Divider()
+                if profileID == nil { Divider() }
                 RemiProfileUsageSection(store: store, machineID: machineID, row: row, now: now) {
                     Text(verbatim: row.displayLabel)
                         .font(largePreview ? .system(size: 28, weight: .semibold) : .headline)
