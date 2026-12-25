@@ -280,6 +280,8 @@ interface CreateProfileRuntimeDeps {
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly profileMetadata: Pick<StoredSessionType, 'profile' | 'profileSnapshot'> | undefined;
+  /** Sends every client the current session list, unasked. */
+  readonly publishSessionList: () => void;
   readonly REMI_DIR: string;
   readonly remoteProfileSidecar: () => ProfileSidecar;
   readonly securePushRuntimes: Map<string, SecurePushRuntime>;
@@ -534,6 +536,12 @@ export function createProfileRuntime(deps: CreateProfileRuntimeDeps) {
       ownsRuntime() &&
       harnessId === 'claude' &&
       harnessSessions.get(sessionId)?.runtime.isRunning === true;
+    // Clients learn of a wait only from the list, so each change sends it once.
+    const waitChanged = (since: number | undefined) => {
+      if (since === waitSince) return;
+      waitSince = since;
+      deps.publishSessionList();
+    };
     const observeWait = () => {
       if (!current()) return;
       const context = terminalCaptureHost.contextFor(sessionId);
@@ -546,11 +554,11 @@ export function createProfileRuntime(deps: CreateProfileRuntimeDeps) {
           frame.release();
         }
       } else observation = wait.observe(null, context?.revision ?? 0, Date.now());
-      if (observation?.since !== waitSince) {
-        const binding = bindingStore.getIdentity(sessionId)?.harnessSessionId;
-        session.setWait(observation && binding ? { ...observation, binding } : undefined);
-        waitSince = observation?.since;
-      }
+      const binding = bindingStore.getIdentity(sessionId)?.harnessSessionId;
+      const next = observation && binding ? { ...observation, binding } : undefined;
+      if (next?.since === waitSince) return;
+      session.setWait(next);
+      waitChanged(next?.since);
     };
     const reread = (): boolean => {
       if (!current() || selectedProfile?.claude?.expects === 'api_key') return false;
@@ -582,7 +590,7 @@ export function createProfileRuntime(deps: CreateProfileRuntimeDeps) {
             ) {
               wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
               session.setWait(undefined);
-              waitSince = undefined;
+              waitChanged(undefined);
             }
           });
         },
@@ -602,8 +610,8 @@ export function createProfileRuntime(deps: CreateProfileRuntimeDeps) {
             wait.retire();
             wait = new ClaudeLimitWait();
             wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
-            waitSince = undefined;
             session.rotate();
+            waitChanged(undefined);
           });
         },
       },
@@ -636,6 +644,7 @@ export function createProfileRuntime(deps: CreateProfileRuntimeDeps) {
           claudeUsageOwners.delete(sessionId);
         }
         safely(() => session.close());
+        waitChanged(undefined);
       },
     };
   }
