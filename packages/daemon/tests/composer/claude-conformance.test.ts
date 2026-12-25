@@ -20,6 +20,17 @@ describe('claude: its own cases', () => {
     outcome: 'accepted' as const,
     delivery,
   });
+  const clearDraft = async () => {
+    const context = it.driver.context();
+    if (!context || !it.driver.clear) throw new Error('No clear driver');
+    return it.driver.clear(context, {
+      current: () => true,
+      commit: (effect) => {
+        effect();
+        return true;
+      },
+    });
+  };
   const transcript = () => path.join(path.dirname(it.directory), 'transcript.jsonl');
   const entry = (type: string, blocks: string[], at = Date.now() + 5, more = {}) =>
     `${JSON.stringify({ type, timestamp: new Date(at).toISOString(), message: { content: blocks.map((block) => ({ type: block })) }, ...more })}\n`;
@@ -99,16 +110,88 @@ describe('claude: its own cases', () => {
     expect(it.driver.turn?.()).toBe('idle');
   });
 
-  test('a Stop hook can let the turn go on, and the Stop after that still ends it', async () => {
+  test('a Stop hook can let the turn go on, and the last Stop ends it', async () => {
     await it.start();
     await it.took('from the terminal');
     await it.hook('Stop', { stop_hook_active: false });
-    expect(it.driver.turn?.()).toBe('idle');
     await it.hook('PreToolUse', { tool_name: 'Read', tool_input: {} });
-    expect(it.driver.turn?.()).toBe('running');
+    expect(it.driver.turn?.()).toBe('idle');
     await it.hook('Stop', { stop_hook_active: true });
     expect(it.driver.turn?.()).toBe('idle');
   });
+
+  for (const ending of ['escape', 'Stop'] as const) {
+    for (const event of ['PostToolUse', 'PostToolUseFailure'] as const) {
+      test(`${event} after ${ending} leaves Claude idle`, async () => {
+        await it.start();
+        const sent = await it.send('claimed message');
+        expect(sent).toEqual(accepted('pty_submitted'));
+        await it.print(report('working'));
+        if (ending === 'escape') {
+          await it.type('\x1b');
+          await it.print(report('idle'));
+        } else {
+          await it.took('claimed message');
+          await it.ended();
+        }
+        await it.hook(event, { tool_name: 'Read', tool_input: {}, is_interrupt: true });
+        expect(it.driver.turn?.()).toBe('idle');
+        await it.type('draft');
+        await it.type('\x03');
+        expect(it.pty.input.state).toBe('clean');
+        const next = entered('next message');
+        await until(() => it.bytes().endsWith(`${paste('next message')}\r`), 'the next message');
+        await it.took('next message');
+        expect(await next).toEqual(accepted('started'));
+      }, 15_000);
+    }
+  }
+
+  for (const ending of [
+    'Stop',
+    'StopFailure',
+    'continued',
+    'compact',
+    'clear',
+    'resume',
+  ] as const) {
+    test(`done authorizes Clear after ${ending}`, async () => {
+      await it.start();
+      if (ending === 'compact' || ending === 'clear' || ending === 'resume') {
+        await it.type(`/${ending}\r`);
+        await it.hook('SessionStart', { source: ending });
+      } else {
+        await it.took('first turn');
+        if (ending === 'continued') {
+          await it.ended();
+          await it.hook('PreToolUse', { tool_name: 'Read', tool_input: {} });
+        }
+        if (ending === 'StopFailure') {
+          await it.print(report('done'));
+          await it.hook('StopFailure', { error: 'rate_limit' });
+        } else {
+          await it.hook('Stop', { stop_hook_active: ending === 'continued' });
+        }
+      }
+      if (ending !== 'StopFailure') await it.print(report('done'));
+      await it.type('draft');
+      expect(await clearDraft()).toEqual({ outcome: 'refused', code: 'busy' });
+      await Bun.sleep(1_000);
+      expect(await clearDraft()).toEqual({ outcome: 'cleared' });
+    }, 15_000);
+  }
+
+  test('an old done still waits a second after a newer Stop', async () => {
+    await it.start();
+    await it.took('first turn');
+    await it.print(report('done'));
+    await Bun.sleep(1_000);
+    await it.ended();
+    await it.type('draft');
+    expect(await clearDraft()).toEqual({ outcome: 'refused', code: 'busy' });
+    await Bun.sleep(1_000);
+    expect(await clearDraft()).toEqual({ outcome: 'cleared' });
+  }, 15_000);
 
   test('/compact and /clear start no turn; SessionStart ends the claim and its Enter', async () => {
     await it.start();

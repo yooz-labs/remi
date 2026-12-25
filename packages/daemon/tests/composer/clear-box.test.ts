@@ -2,7 +2,8 @@ import { afterEach, expect, test } from 'bun:test';
 import { rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { type ComposerClearRequest, generateId, now } from '@remi/shared';
+import { type ComposerClearRequest, type Question, generateId, now } from '@remi/shared';
+import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import {
   type ComposerClient,
   connectDirect,
@@ -10,6 +11,7 @@ import {
   newDevice,
 } from '../helpers/composer-client.ts';
 import {
+  type ComposerChild,
   type ComposerFixture,
   type ComposerFixtureOptions,
   type ComposerHarness,
@@ -91,11 +93,10 @@ for (const mode of ['direct', 'relay'] as const) {
       await client.send(pending);
       expect(await client.reply(pending.id, 'the original clear')).toMatchObject({
         type: 'composer_clear_result',
-        outcome: index === 2 ? 'uncertain' : 'cleared',
+        outcome: 'cleared',
       });
       expect(await child.written()).toBe(`${before}\x03`);
-      expect(launched.pty.input.mayWrite('exit')).toBe(index !== 2);
-      if (index === 2) break;
+      expect(launched.pty.input.mayWrite('exit')).toBe(true);
       const submit = client.submit(client.request('phone draft'));
       await client.until(
         () => launched.bytes().endsWith(`${paste('phone draft')}\r`),
@@ -175,10 +176,31 @@ for (const change of ['revoke', 'binding', 'detach', 'child loss'] as const) {
   }, 30_000);
 }
 
-for (const event of ['permission', 'hook', 'report', 'legacy', 'disconnect'] as const) {
+for (const event of [
+  'permission',
+  'hook',
+  'report',
+  'legacy',
+  'disconnect',
+  'tracker-see',
+  'tracker-end',
+] as const) {
   test(`${event} during the clear window`, async () => {
     const { client, child, request, machine, device } = await start('direct');
     const { launched } = child;
+    const tracker = launched.session.decisions.screen;
+    if (!(tracker instanceof QuestionPresenceTracker)) throw new Error('No Claude tracker');
+    const dialog: Question = {
+      id: generateId(),
+      text: 'Continue?',
+      allowsFreeText: false,
+      options: [
+        { label: 'Yes', value: 'y', isRecommended: false, isYes: true, isNo: false },
+        { label: 'No', value: 'n', isRecommended: false, isYes: false, isNo: true },
+      ],
+      isAnswered: false,
+    };
+    if (event === 'tracker-end') tracker.onPTYPromptVisible(dialog);
     await launched.type('draft');
     await launched.print(report('idle'));
     await Bun.sleep(1_000);
@@ -195,6 +217,10 @@ for (const event of ['permission', 'hook', 'report', 'legacy', 'disconnect'] as 
       });
     } else if (event === 'report') {
       await launched.print(report('idle:id=subagent'));
+    } else if (event === 'tracker-see') {
+      tracker.onPTYPromptVisible(dialog);
+    } else if (event === 'tracker-end') {
+      tracker.clearPending();
     } else if (event === 'legacy') {
       await launched.legacy('old app text');
       expect(launched.replies).toContainEqual(
@@ -313,6 +339,14 @@ test('a commit that throws after Ctrl-C leaves the box uncertain', async () => {
   expect(await child.written()).toBe('draft\x03');
 }, 30_000);
 
+function deferFirstBinding(child: ComposerChild): string {
+  const id = child.binding().harnessSessionId;
+  const record = id && child.bindings.getByClaudeSessionId(id);
+  if (!id || !record) throw new Error('No fixture binding');
+  child.bindings.preAssign({ ...record, claudeSessionId: null });
+  return id;
+}
+
 test('a busy grant lock refuses before writing Ctrl-C', async () => {
   let inLane = false;
   const resume = Promise.withResolvers<void>();
@@ -320,6 +354,7 @@ test('a busy grant lock refuses before writing Ctrl-C', async () => {
     inLane = true;
     await resume.promise;
   });
+  const firstId = deferFirstBinding(child);
   await child.launched.type('draft');
   await child.launched.print(report('idle'));
   await Bun.sleep(1_000);
@@ -339,6 +374,7 @@ test('a busy grant lock refuses before writing Ctrl-C', async () => {
       }),
       { flag: 'wx', mode: 0o600 },
     );
+    child.bindings.update(child.sessionId, firstId);
     resume.resolve();
     expect(await client.reply(sent.id, 'the busy result')).toMatchObject({
       outcome: 'refused',
@@ -348,5 +384,54 @@ test('a busy grant lock refuses before writing Ctrl-C', async () => {
   } finally {
     resume.resolve();
     rmSync(lock, { force: true });
+  }
+}, 30_000);
+
+test('a transient report does not poison the next clear', async () => {
+  const { client, child, request } = await start('direct');
+  const { launched } = child;
+  await launched.print(report('idle'));
+  await launched.type('draft');
+  await Bun.sleep(1_000);
+  const pending = clear(client, request());
+  await client.until(() => launched.bytes().endsWith('\x03'), 'the first clear byte');
+  await launched.print(report('idle:id=subagent'));
+  expect(await pending).toMatchObject({ outcome: 'uncertain' });
+  await Bun.sleep(5_000);
+  expect(await clear(client, request())).toMatchObject({ outcome: 'cleared' });
+  expect(launched.pty.input.mayWrite('exit')).toBe(true);
+}, 15_000);
+
+test('overflow can return a cached receipt after learning the first binding', async () => {
+  let pause = false;
+  let arrived = false;
+  const resume = Promise.withResolvers<void>();
+  const { client, child, request } = await start('direct', async () => {
+    if (!pause) return;
+    arrived = true;
+    await resume.promise;
+  });
+  const firstId = deferFirstBinding(child);
+  const cached = request();
+  expect(await clear(client, cached)).toMatchObject({ outcome: 'refused', code: 'not_needed' });
+  pause = true;
+  const waiting = request();
+  await client.send(waiting);
+  try {
+    await client.until(() => arrived, 'clear at the write lane');
+    for (let index = 0; index < 31; index++) await client.send(waiting);
+    expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'busy' });
+    child.bindings.update(child.sessionId, firstId);
+    await client.send(cached);
+    const duplicate = await client.until(
+      () =>
+        client.received.filter(
+          (message) => message.type === 'composer_clear_result' && message.requestId === cached.id,
+        )[1],
+      'the cached receipt at the limit',
+    );
+    expect(duplicate).toMatchObject({ outcome: 'refused', code: 'not_needed' });
+  } finally {
+    resume.resolve();
   }
 }, 30_000);

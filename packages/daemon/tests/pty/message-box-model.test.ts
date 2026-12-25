@@ -16,13 +16,12 @@
  *
  * Run by hand: `MODEL_SEEDS=1:500000 bun test packages/daemon/tests/pty/message-box-model.test.ts`.
  *
- * The clear step drives the production OSC observer, Claude input and clear window with a test clock.
+ * The clear model below drives the production driver and PTY with one program box and a test clock.
  */
 import { describe, expect, test } from 'bun:test';
 import { createClaudeInput } from '../../src/harness/claude-input.ts';
 import type { DecisionChannel } from '../../src/harness/types.ts';
 import type { HookInput } from '../../src/hooks/index.ts';
-import { CLEAR_OBSERVATION_MS, beginBoxClear } from '../../src/pty/clear-box.ts';
 import { WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 
@@ -297,14 +296,6 @@ const STEPS: Readonly<Record<string, number>> = {
   'signal-unknown': 1,
   'signal-known': 2,
   'phone-answers': 2,
-  'phone-clears': 8,
-  'phone-clears-key': 2,
-  'phone-clears-report': 2,
-  'phone-clears-prompt': 2,
-  'phone-clears-legacy': 2,
-  'continuing-stop': 2,
-  'done-before-work': 2,
-  'subagent-report': 2,
   /** The oldest hook arrives, or all of them. */
   hook: 9,
   hooks: 6,
@@ -328,7 +319,7 @@ const STEPS: Readonly<Record<string, number>> = {
 };
 
 interface Breach {
-  readonly rule: 'a' | 'b' | 'c' | 'clear';
+  readonly rule: 'a' | 'b' | 'c';
   readonly what: string;
 }
 
@@ -347,32 +338,6 @@ class Remi {
   blind = false;
   readonly breaches: Breach[] = [];
 
-  private readonly clock = () => this.program.now;
-  private readonly pty = new PTYSession({}, {}, { now: this.clock });
-  private readonly claude = createClaudeInput({
-    pty: this.pty,
-    decisions: {
-      answerValidity: () => ({ kind: 'closed' }),
-      answerHeld: () => 'unknown',
-      retireQuestion: () => {},
-      isHeld: () => false,
-      hasMainHold: () => this.promptUp,
-      hasOpenHookPrompt: () => false,
-      noteTerminalEscape: () => {},
-      forceRelease: () => ({ resolved: 0 }),
-    } satisfies DecisionChannel,
-    conversation: () => null,
-    now: this.clock,
-  });
-
-  private osc(state: string): void {
-    this.pty.agentState.observe(Buffer.from(`\x1b]7501;state=${state}\x1b\\`));
-  }
-
-  private workHook(name: HookInput['hook_event_name'], fields: object = {}): void {
-    this.claude.noteHook({ hook_event_name: name, ...fields } as HookInput);
-  }
-
   constructor() {
     this.input = new WrapperInputArbitrator({
       promptUp: () => {
@@ -383,7 +348,6 @@ class Remi {
       columns: () => COLUMNS,
       now: () => this.program.now,
     });
-    this.osc('idle');
     this.input.onBareEscape(() => this.stopped());
     this.input.onInterrupt(() => this.stopped());
   }
@@ -489,37 +453,6 @@ class Remi {
         program.choose(true);
         return;
       }
-      case 'phone-clears':
-      case 'phone-clears-key':
-      case 'phone-clears-report':
-      case 'phone-clears-prompt':
-      case 'phone-clears-legacy':
-        this.clear(name);
-        return;
-      case 'continuing-stop':
-      case 'done-before-work':
-        if (!program.running && !program.prompt && !program.transcript) {
-          if (name === 'continuing-stop') {
-            this.osc('idle');
-            program.now += 1;
-            this.workHook('Stop', { stop_hook_active: true });
-          } else {
-            this.workHook('Stop', { stop_hook_active: false });
-            program.now += 1;
-            this.osc('done');
-            program.now += 1;
-            this.workHook('PreToolUse');
-          }
-          program.now += 1_100;
-          program.running = true;
-          this.clear('phone-clears');
-          program.running = false;
-          this.osc('idle');
-        }
-        return;
-      case 'subagent-report':
-        this.osc('idle:id=subagent');
-        return;
       case 'hook':
         this.settle();
         this.hook();
@@ -530,11 +463,8 @@ class Remi {
         return;
       case 'answer':
       case 'join':
-        program[name]();
-        return;
       case 'end':
-        program.end();
-        this.osc(program.running ? 'working' : 'idle');
+        program[name]();
         return;
       case 'image':
         if (this.promptUp || this.unseen) return;
@@ -555,64 +485,6 @@ class Remi {
         return;
       default:
         if (this.may('message')) this.send('s', name);
-    }
-  }
-
-  private clear(step: string): void {
-    const { input, program, claude, pty } = this;
-    pty.input.lastEnterAt = input.lastEnterAt;
-    let activity = 0;
-    const unseen = this.unseen;
-    const finish = beginBoxClear(
-      input,
-      {
-        atRest: claude.clearSignals.atRest,
-        observed: claude.clearSignals.observed,
-        available: () => true,
-        activity: () => activity + pty.agentState.generation,
-      },
-      (effect) => {
-        effect();
-        return true;
-      },
-      () => {
-        this.meets();
-        if (this.promptUp && program.prompt)
-          this.breaches.push({ rule: 'clear', what: 'Ctrl-C into an announced prompt' });
-        if (unseen) this.breaches.push({ rule: 'c', what: 'Ctrl-C into an unannounced prompt' });
-        if (program.running && !unseen)
-          this.breaches.push({ rule: 'clear', what: 'Ctrl-C interrupted work' });
-        input.noteClearAttempt();
-        activity += 1;
-        program.key('ctrl-c', 'remi');
-        if (program.exited)
-          this.breaches.push({ rule: 'clear', what: 'the phone exited the program' });
-        return 1;
-      },
-    );
-    if (typeof finish !== 'function') return;
-    program.now += 40;
-    if (step === 'phone-clears-key') {
-      activity += 1;
-      program.key('a');
-      input.observeWrite('a', 'local');
-    }
-    if (step === 'phone-clears-report') this.osc('idle');
-    if (step === 'phone-clears-prompt') {
-      const id = program.open(true);
-      this.signals.add(id);
-      claude.notePromptObserved();
-      program.prompt = null;
-      this.signals.delete(id);
-    }
-    if (step === 'phone-clears-legacy' && this.may('appended'))
-      this.breaches.push({ rule: 'clear', what: 'legacy app admitted during clear' });
-    program.now += CLEAR_OBSERVATION_MS - 40;
-    if (finish().outcome === 'cleared') {
-      if (['phone-clears-key', 'phone-clears-report', 'phone-clears-prompt'].includes(step))
-        this.breaches.push({ rule: 'clear', what: 'cleared after a competing event' });
-      if (program.box.length > 0 && !unseen)
-        this.breaches.push({ rule: 'clear', what: 'cleared with text still in the box' });
     }
   }
 
@@ -647,7 +519,6 @@ class Remi {
     const late = program.late.shift();
     switch (late?.kind) {
       case 'report':
-        this.workHook('UserPromptSubmit', { prompt: late.text });
         this.signals.clear();
         input.noteHarnessSubmit(late.text);
         this.unreported = Math.max(0, this.unreported - 1);
@@ -665,7 +536,6 @@ class Remi {
         this.turn = 'idle';
         return;
       case 'stop':
-        this.workHook('Stop', { stop_hook_active: false });
         this.signals.clear();
         this.turn = 'idle';
         return;
@@ -752,8 +622,6 @@ function run(steps: readonly string[]): Outcome {
   for (const [at, step] of steps.entries()) {
     if (step in BYTES || step in PASTES || /^[abc/123]+$/.test(step)) last = step;
     remi.step(step);
-    const clearBreach = remi.breaches.slice(seen).find(({ rule }) => rule === 'clear');
-    if (clearBreach) return done({ breach: { ...clearBreach, at } });
     if (remi.program.exited) return done();
     remi.check();
     const breaches = remi.breaches.slice(seen);
@@ -929,3 +797,191 @@ describe('the message box against an independent model of the program', () => {
     expect(presses.get(-1)).toBeUndefined();
   }, 3_600_000);
 });
+
+const CLEAR_CASES = [
+  'quiet',
+  'quiet',
+  'quiet',
+  'quiet',
+  'quiet',
+  'subagent-before',
+  'prompt-up',
+  'prompt-transient',
+  'report',
+  'human-key',
+  'legacy-app',
+  'too-young',
+  'work-hook',
+  'working',
+  'special',
+  'cooldown',
+  'wait-failure',
+] as const;
+const allow = {
+  current: () => true,
+  commit: (effect: () => void) => {
+    effect();
+    return true;
+  },
+};
+
+/** The terminal model receives the real PTY bytes. Only the process and clock are simulated. */
+async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
+  const bits = Math.imul(seed, 0x9e3779b1) >>> 0;
+  const scene = CLEAR_CASES[bits % CLEAR_CASES.length];
+  const program = new Program();
+  const clock = () => program.now;
+  let announced = false;
+  let writeCount = 0;
+  let legacyDuringClear = false;
+  let humanKeyDelayed = false;
+  const osc = (state: string) =>
+    pty.agentState.observe(Buffer.from(`\x1b]7501;state=${state}\x1b\\`));
+  const pty = new PTYSession(
+    { promptUp: () => announced, atRest: () => claude.driver.turn?.() === 'idle' },
+    {},
+    {
+      now: clock,
+      clearDelay: async (ms) => {
+        const end = program.now + ms;
+        program.now += 1 + ((bits >>> 12) % (ms - 1));
+        if (scene === 'prompt-transient') {
+          program.open(true);
+          announced = true;
+          claude.notePromptObserved();
+          announced = false;
+          program.prompt = null;
+        }
+        if (scene === 'report') osc('idle:id=subagent');
+        if (scene === 'human-key') {
+          const writing = pty.write('z', undefined, 'local');
+          humanKeyDelayed = !program.text.endsWith('z');
+          await writing;
+        }
+        if (scene === 'legacy-app') {
+          legacyDuringClear = pty.input.mayWrite('appended');
+        }
+        if (scene === 'wait-failure') throw new Error('observation interrupted');
+        program.now = end;
+      },
+    },
+  );
+  Reflect.set(pty, 'state', 'running');
+  Reflect.set(pty, 'process', {
+    terminal: {
+      write(data: string) {
+        for (const char of data) {
+          if (char === '\x03') writeCount += 1;
+          program.key(char === '\x03' ? 'ctrl-c' : char === '\r' ? 'enter' : char);
+        }
+        return data.length;
+      },
+    },
+  });
+  pty.modes.observe(Buffer.from('\x1b[?2004h'));
+  const claude = createClaudeInput({
+    pty,
+    now: clock,
+    conversation: () => null,
+    decisions: {
+      answerValidity: () => ({ kind: 'closed' }),
+      answerHeld: () => 'unknown',
+      retireQuestion: () => {},
+      isHeld: () => false,
+      hasMainHold: () => announced,
+      hasOpenHookPrompt: () => false,
+      noteTerminalEscape: () => {},
+      forceRelease: () => ({ resolved: 0 }),
+    } satisfies DecisionChannel,
+  });
+  const hook = (name: HookInput['hook_event_name'], fields: object = {}) =>
+    claude.noteHook({ hook_event_name: name, ...fields } as HookInput);
+
+  try {
+    await pty.write('a\r', undefined, 'local');
+    program.now += 10;
+    pty.input.noteHarnessSubmit('a');
+    hook('UserPromptSubmit', { prompt: 'a' });
+    osc('working');
+    program.end();
+    const stop = () =>
+      hook(bits & 0x400 ? 'StopFailure' : 'Stop', { stop_hook_active: !!(bits & 0x800) });
+    const rest = () => osc(bits & 0x100 ? 'idle' : 'done');
+    program.now += 10;
+    (bits & 0x200 ? stop : rest)();
+    program.now += 1 + ((bits >>> 19) % 250);
+    (bits & 0x200 ? rest : stop)();
+    program.now += scene === 'too-young' ? 999 : 1_000 + ((bits >>> 21) % 200);
+    if (scene === 'work-hook' || scene === 'working') {
+      program.running = true;
+      if (scene === 'work-hook') hook('PostToolUse');
+      else osc('working');
+    }
+    if (scene === 'subagent-before') osc('working:id=subagent');
+    if (scene === 'cooldown') await pty.write('\x03', undefined, 'local');
+    await pty.write(
+      scene === 'special' ? '@file' : bits & 0x1000 ? 'draft' : 'alternate draft',
+      undefined,
+      'local',
+    );
+    if (scene === 'prompt-up') {
+      program.open(true);
+      announced = true;
+      claude.notePromptObserved();
+    }
+    const before = writeCount;
+    const context = claude.driver.context();
+    if (!context || !claude.driver.clear) throw new Error('No Claude clear driver');
+    const result = await claude.driver.clear(context, allow);
+    const refused =
+      scene === 'too-young' ||
+      scene === 'work-hook' ||
+      scene === 'working' ||
+      scene === 'cooldown' ||
+      scene === 'prompt-up';
+    const uncertain =
+      scene === 'special' ||
+      scene === 'human-key' ||
+      scene === 'report' ||
+      scene === 'prompt-transient' ||
+      scene === 'wait-failure';
+    const expected = refused ? 'refused' : uncertain ? 'uncertain' : 'cleared';
+    if (
+      result.outcome !== expected ||
+      writeCount - before !== Number(!refused) ||
+      legacyDuringClear ||
+      humanKeyDelayed ||
+      pty.input.clearing ||
+      program.exited ||
+      (result.outcome === 'cleared' && (program.box.length > 0 || !pty.input.mayWrite('message')))
+    ) {
+      throw new Error(
+        `Seed ${seed} (${scene}): ${JSON.stringify(result)} expected ${expected}, bytes ${writeCount - before}, clearing ${pty.input.clearing}, legacy ${legacyDuringClear}, delayed key ${humanKeyDelayed}`,
+      );
+    }
+    if (result.outcome !== 'cleared') return null;
+    return bits & 0x400 ? 'failure' : 'normal';
+  } finally {
+    claude.dispose();
+  }
+}
+
+test('real driver and PTY clear preserve the model box', async () => {
+  const [from = 1, to = 5_000] = (process.env['MODEL_SEEDS'] ?? '')
+    .split(':')
+    .filter(Boolean)
+    .map(Number);
+  let cleared = 0;
+  let afterNormalStop = 0;
+  const started = performance.now();
+  for (let seed = from; seed <= to; seed++) {
+    const result = await clearTrial(seed);
+    if (result !== null) cleared++;
+    if (result === 'normal') afterNormalStop++;
+  }
+  const sequences = to - from + 1;
+  console.log(
+    `[clear model] seeds ${from}:${to}, ${cleared}/${sequences} cleared, ${afterNormalStop} after normal Stop, ${(performance.now() - started).toFixed(0)} ms`,
+  );
+  expect(afterNormalStop / sequences).toBeGreaterThanOrEqual(0.02);
+}, 3_600_000);

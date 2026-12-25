@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import type { ComposerClearOutcome } from '@remi/shared';
 import { createElement, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -48,3 +49,8 @@ for (const [code, retry] of outcomes) {
     expect(html.includes('>Clear it...</button>')).toBe(retry);
   });
 }
+
+test('switching attachments unmounts the textbox that a clear can refocus', () => {
+  const chat = readFileSync(new URL('../../src/components/chat/ChatView.tsx', import.meta.url), 'utf8');
+  expect(chat).toMatch(/<InputArea\s+key=\{JSON\.stringify\(\[session\.connectionId, session\.id\]\)\}/u);
+});

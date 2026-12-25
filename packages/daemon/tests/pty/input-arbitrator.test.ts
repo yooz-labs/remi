@@ -688,3 +688,22 @@ describe('WrapperInputArbitrator', () => {
     expect(may(back)).toEqual([false, true, false]);
   });
 });
+
+test('completion keys count even inside a draft whose text is unknown', () => {
+  for (const char of ['/', '!', '@']) {
+    const input = new WrapperInputArbitrator({ promptUp: () => false, atRest: () => true });
+    input.noteUnsent('plain draft', 'message');
+    input.observeWrite(`word${char}`, 'local');
+    expect(input.clearMustBeUncertain).toBe(true);
+    input.observeWrite('\x03', 'local');
+    expect(input.clearMustBeUncertain).toBe(false);
+  }
+});
+
+test('a quoted image insertion alone opens no file list', () => {
+  const input = new WrapperInputArbitrator();
+  input.noteUnsent(' @"an image.png" ', 'insertion');
+  expect(input.clearMustBeUncertain).toBe(false);
+  input.observeWrite('@', 'attach');
+  expect(input.clearMustBeUncertain).toBe(true);
+});

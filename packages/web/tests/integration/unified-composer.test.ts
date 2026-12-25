@@ -121,21 +121,30 @@ describe('clearing the computer draft', () => {
     expect(app.rows).toMatchObject([{ state: 'failed', unsent: { text: 'first text' } }]);
   }, TIMEOUT);
 
-  test('both relay ends must offer the clear capability independently of Send', () => {
-    const older = ['unified_composer'];
-    const newer = [...older, COMPOSER_CLEAR_CAPABILITY];
-    const binding = { harness: 'claude', harnessSessionId: null };
-    for (const [hub, session, supported] of [
-      [older, newer, false], [newer, older, false], [newer, newer, true],
-    ] as const) {
-      const routes = new ComposerRoutes('relay');
-      routes.hello(createHelloAck('1.0.0', null, { capabilities: hub }), binding);
-      const id = '00112233-4455-4677-8899-aabbccddeeff';
-      routes.hello(createHelloAck('1.0.0', id, { capabilities: session }), binding);
-      expect(routes.path(id)).toBe('unified');
-      expect(routes.get(id)?.clear === true).toBe(supported);
-    }
-  });
+  for (const older of ['hub', 'session'] as const) {
+    test(`a relay with an older ${older} keeps the original draft notice`, async () => {
+      const { fixture, app } = await start({
+        mode: 'relay', harnesses: ['claude'],
+        ...(older === 'hub' && { hub: { relay: HubRelay, capabilities: DAEMON_CAPABILITIES } }),
+      });
+      const child = fixture.child('claude');
+      if (older === 'session') {
+        const send = child.adapter.sendRaw.bind(child.adapter);
+        child.adapter.sendRaw = (id, message) => send(id, message.type === 'hello_ack'
+          ? { ...message, capabilities: (message.capabilities ?? []).filter((cap) => cap !== COMPOSER_CLEAR_CAPABILITY) }
+          : message);
+      }
+      await open(app, fixture, child);
+      await app.ready();
+      await child.launched.type('computer draft');
+      expect(app.send('browser draft')).toBe(true);
+      await app.until(() => app.refusal, 'the refused draft');
+      expect(app.refusal).toBe(composerOutcomeText({ outcome: 'refused', code: 'tui_busy' }));
+      expect(app.now().state.sendRefusal?.clear).toBeUndefined();
+      expect(app.draft).toBe('browser draft');
+      expect(await child.written()).toBe('computer draft');
+    }, TIMEOUT);
+  }
 
   test('clear outcomes have one plain sentence or dismiss the notice', () => {
     const refused = {
