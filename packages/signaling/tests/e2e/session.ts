@@ -34,7 +34,7 @@ export class Link {
       this.emitted.push(frame.slice());
       this.socket.sendBinary(frame);
     },
-    close: (code, reason) => this.socket.ws.close(code, reason),
+    close: (code, reason) => this.socket.close(code, reason),
   };
 
   /** Start reading the socket into the channel. */
