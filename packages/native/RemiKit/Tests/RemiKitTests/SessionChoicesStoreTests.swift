@@ -431,7 +431,8 @@ struct SessionChoicesStoreTests {
         )
         #expect(!draft.isReconcilingRetainedChoice)
         #expect(draft.choiceSelection == .init(model: "fixture-model", effort: "xhigh"))
-        #expect(draft.choiceResetMessage == nil)
+        #expect(draft.choiceResetReason == nil)
+        #expect(draft.choiceResetDisplayMessage(machineLabel: "Studio") == nil)
         #expect(draft.canCreate)
 
         // Drop again, reconnect with model still present but chosen effort ("xhigh") disappeared:
@@ -462,7 +463,8 @@ struct SessionChoicesStoreTests {
         )
         #expect(draft.choiceSelection == .defaultChoice)
         #expect(draft.choiceResetNeedsConfirmation)
-        #expect(draft.choiceResetMessage == SessionChoicesCopy.effortReset)
+        #expect(draft.choiceResetReason == .effortRemoved)
+        #expect(draft.choiceResetDisplayMessage(machineLabel: "Studio") == SessionChoicesCopy.effortReset)
         #expect(!draft.canCreate)
         draft.acknowledgeChoiceReset()
         #expect(draft.canCreate)
@@ -495,11 +497,12 @@ struct SessionChoicesStoreTests {
         )
         #expect(draft.choiceSelection == .defaultChoice)
         #expect(draft.choiceResetNeedsConfirmation)
-        #expect(draft.choiceResetMessage == SessionChoicesCopy.choiceRefusal)
+        #expect(draft.choiceResetReason == .modelRemoved)
+        #expect(draft.choiceResetDisplayMessage(machineLabel: "Studio") == SessionChoicesCopy.choiceRefusal)
         #expect(!draft.canCreate)
         draft.selectModelChoice(.init(model: "other-model", effort: "low"))
         #expect(!draft.choiceResetNeedsConfirmation)
-        #expect(draft.choiceResetMessage == nil)
+        #expect(draft.choiceResetReason == nil)
         #expect(draft.canCreate)
 
         // Connection drops again, then comes back WITHOUT "lab": person must pick again (never silent switch!).
@@ -865,7 +868,7 @@ struct SessionChoicesStoreTests {
         #expect(draft.model.isEmpty)
     }
 
-    @Test func folderChangeKeepsRouteChoicesCacheAndResetsSelectionOnlyIfProfileChanges() throws {
+    @Test func folderChangeKeepsRouteChoicesCacheAndResetsSelectionToDefault() throws {
         let (store, log) = makeStore()
         defer { store.stop() }
         let generation = try admit(store)
@@ -888,15 +891,18 @@ struct SessionChoicesStoreTests {
         #expect(log.ofType("session_choices_request").count == 1)
 
         // Change folder to another path resolving to the SAME profile on the SAME route:
-        // catalog cache is reused (still 1 request) and active selection stays valid.
+        // per-route catalog cache is reused (still 1 request) AND active selection resets to Default.
         draft.repository = "/src/repo-b"
         draft.commitDestination()
         let lookup2 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
         try answerProfiles(store, requestID: lookup2, generation: generation, defaultProfile: ["id": "work", "source": "folder"])
         #expect(log.ofType("session_choices_request").count == 1)
-        #expect(draft.choiceSelection == .init(model: "fixture-model", effort: "xhigh"))
+        #expect(draft.selectedProfileID == "work")
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.modelRowValue == SessionChoicesCopy.defaultTitle)
 
-        // Change folder to a path resolving to a DIFFERENT profile: active selection resets.
+        // Change folder to a path resolving to a DIFFERENT profile: active selection stays Default and asks once for lab.
+        draft.selectModelChoice(.init(model: "fixture-model", effort: "xhigh"))
         draft.repository = "/src/repo-c"
         draft.commitDestination()
         let lookup3 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
@@ -904,6 +910,135 @@ struct SessionChoicesStoreTests {
         #expect(draft.selectedProfileID == "lab")
         #expect(draft.choiceSelection == .defaultChoice)
         #expect(log.ofType("session_choices_request").count == 2)
+    }
+
+    @Test func disconnectThenDowngradeWithoutSessionControlsClearsRetainedChoiceAndUnblocksStart() throws {
+        let (store, log) = makeStore()
+        defer { store.stop() }
+        let gen1 = try admit(store, capabilities: ["workspaces", "session_profiles", "session_controls"])
+        let draft = NewSessionDraft(
+            machines: store.machines,
+            recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi",
+            store: store
+        )
+        draft.harness = "codex"
+        let lookup1 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup1, generation: gen1)
+        draft.selectProfile("lab")
+        let choice1 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(requestID: choice1, profileID: "lab", harness: "codex")),
+            from: Self.studio,
+            generation: gen1
+        )
+        draft.selectModelChoice(.init(model: "fixture-model", effort: "xhigh"))
+        #expect(draft.canCreate)
+
+        // Disconnect puts draft in `.idle` with retained profile and retained choice.
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen1)
+        draft.profileRouteChanged()
+        #expect(draft.profileLookup == .idle)
+        #expect(draft.isReconcilingRetainedChoice)
+        #expect(!draft.canCreate)
+
+        // Reconnect to a hub supporting `session_profiles` WITHOUT `session_controls`:
+        // `.idle` reconnect path must clear retained choice so legacy Model field works and Start is enabled.
+        let gen2 = try admit(store, capabilities: ["workspaces", "session_profiles"])
+        draft.profileRouteChanged()
+        let lookup2 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup2, generation: gen2)
+        #expect(draft.selectedProfileID == "lab")
+        #expect(draft.showsLegacyModelField)
+        #expect(!draft.isReconcilingRetainedChoice)
+        #expect(!draft.choiceResetNeedsConfirmation)
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.canCreate)
+        #expect(draft.createInProfile())
+        let create = try #require(log.ofType("create_session_request").last)
+        #expect(create["profile"] as? String == "lab")
+        #expect(create["model"] == nil)
+        #expect(create["effort"] == nil)
+    }
+
+    @Test func reconnectSignedOutOrUnavailableShowsActualStatusInsteadOfRemovedModel() throws {
+        let (store, log) = makeStore()
+        defer { store.stop() }
+        let gen1 = try admit(store)
+        let draft = NewSessionDraft(
+            machines: store.machines,
+            recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi",
+            store: store
+        )
+        draft.harness = "codex"
+        let lookup1 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup1, generation: gen1)
+        let choice1 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(requestID: choice1, profileID: "work", harness: "codex")),
+            from: Self.studio,
+            generation: gen1
+        )
+        draft.selectModelChoice(.init(model: "fixture-model", effort: "xhigh"))
+
+        // 1. Reconnect returns `signed_out`: preserves reset confirmation, reports signed-out status.
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen1)
+        draft.profileRouteChanged()
+        let gen2 = try admit(store)
+        draft.profileRouteChanged()
+        let lookup2 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup2, generation: gen2)
+        let choice2 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(
+                fixture: "session_choices_response_signed_out",
+                requestID: choice2,
+                profileID: "work",
+                harness: "codex"
+            )),
+            from: Self.studio,
+            generation: gen2
+        )
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.choiceResetNeedsConfirmation)
+        #expect(!draft.canCreate)
+        #expect(draft.choiceResetReason == .signedOut)
+        let signedOutMsg = draft.choiceResetDisplayMessage(machineLabel: "Studio")
+        #expect(signedOutMsg == SessionChoicesCopy.signedOut(machineLabel: "Studio"))
+        #expect(signedOutMsg != SessionChoicesCopy.choiceRefusal)
+        draft.acknowledgeChoiceReset()
+        #expect(draft.canCreate)
+
+        // 2. Reconnect returns unreadable / `unavailable`: preserves reset confirmation, reports unavailable status.
+        let gen3 = try admit(store)
+        draft.profileRouteChanged()
+        let lookup3 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup3, generation: gen3)
+        let choice3 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(
+            .sessionChoices(try choicesReply(requestID: choice3, profileID: "work", harness: "codex")),
+            from: Self.studio,
+            generation: gen3
+        )
+        draft.selectModelChoice(.init(model: "fixture-model", effort: "xhigh"))
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: gen3)
+        draft.profileRouteChanged()
+        let gen4 = try admit(store)
+        draft.profileRouteChanged()
+        let lookup4 = try #require(log.ofType("session_profiles_request").last?["id"] as? String)
+        try answerProfiles(store, requestID: lookup4, generation: gen4)
+        let choice4 = try #require(log.ofType("session_choices_request").last?["id"] as? String)
+        store.receive(.sessionChoicesUnreadable(requestID: choice4), from: Self.studio, generation: gen4)
+        #expect(draft.choiceSelection == .defaultChoice)
+        #expect(draft.choiceResetNeedsConfirmation)
+        #expect(!draft.canCreate)
+        #expect(draft.choiceResetReason == .unavailable)
+        let unavailableMsg = draft.choiceResetDisplayMessage(machineLabel: "Studio")
+        #expect(unavailableMsg == SessionChoicesCopy.unavailable)
+        #expect(unavailableMsg != SessionChoicesCopy.choiceRefusal)
+        draft.acknowledgeChoiceReset()
+        #expect(draft.canCreate)
     }
 
     @Test func malformedChoicesFixtureThroughRealRemiConnectionSettlesUnavailableAndKeepsSocketAlive() async throws {

@@ -401,6 +401,7 @@ public enum SessionChoicesCopy {
     public static let choiceUnavailableCode = "CHOICE_UNAVAILABLE"
     public static let choiceRefusal = "That model is no longer offered. Pick another one."
     public static let effortReset = "That effort is no longer offered. Pick another one."
+    public static let notOfferedAfterReconnect = "Model choices are no longer offered for this agent. You can start with the default or type a model."
     public static let asking = "Asking for the models..."
     public static let unavailable = "The models could not be read. You can start with the default."
     public static let defaultTitle = "Default"

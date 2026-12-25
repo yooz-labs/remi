@@ -4,13 +4,14 @@ import RemiKit
 import SwiftUI
 
 #if DEBUG
-/// Reports laid-out interactive target frames in global coordinates for headless simulator verification.
+/// Reports laid-out interactive target labels, accessibility values, and global frames
+/// for headless simulator verification.
 private struct RemiTargetFrameReporterKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (String, CGRect) -> Void)? = nil
+    static let defaultValue: (@MainActor (String, String, CGRect) -> Void)? = nil
 }
 
 public extension EnvironmentValues {
-    var remiTargetFrameReporter: (@MainActor (String, CGRect) -> Void)? {
+    var remiTargetFrameReporter: (@MainActor (String, String, CGRect) -> Void)? {
         get { self[RemiTargetFrameReporterKey.self] }
         set { self[RemiTargetFrameReporterKey.self] = newValue }
     }
@@ -19,14 +20,16 @@ public extension EnvironmentValues {
 private struct RemiTargetFrameProbe: ViewModifier {
     @Environment(\.remiTargetFrameReporter) private var reporter
     let name: String
+    let value: String
 
     func body(content: Content) -> some View {
         content.background {
             if let reporter {
                 GeometryReader { proxy in
                     Color.clear
-                        .onAppear { reporter(name, proxy.frame(in: .global)) }
-                        .onChange(of: proxy.frame(in: .global)) { _, frame in reporter(name, frame) }
+                        .onAppear { reporter(name, value, proxy.frame(in: .global)) }
+                        .onChange(of: proxy.frame(in: .global)) { _, frame in reporter(name, value, frame) }
+                        .onChange(of: value) { _, newValue in reporter(name, newValue, proxy.frame(in: .global)) }
                 }
             }
         }
@@ -35,13 +38,19 @@ private struct RemiTargetFrameProbe: ViewModifier {
 #endif
 
 private extension View {
-    func remiReportTarget(_ name: String) -> some View {
+    func remiReportTarget(_ name: String, value: String = "") -> some View {
         #if DEBUG
-        modifier(RemiTargetFrameProbe(name: name))
+        modifier(RemiTargetFrameProbe(name: name, value: value))
         #else
         self
         #endif
     }
+}
+
+public enum RemiNewSessionPickerRoute: Hashable, Sendable {
+    case folder
+    case profile
+    case model
 }
 
 // Calm two-group new-session sheet shared across iPhone, iPad and Mac (ADR 0056).
@@ -64,6 +73,13 @@ public struct RemiNewSessionSheet: View {
     @State private var showingFolderPopover = false
     @State private var showingProfilePopover = false
     @State private var showingModelPopover = false
+    #if os(iOS)
+    @State private var navigationPath: [RemiNewSessionPickerRoute] = []
+    #endif
+    #if DEBUG
+    private let initialOpenPicker: RemiNewSessionPickerRoute?
+    @State private var didOpenInitialPicker = false
+    #endif
 
     public init(
         draft: NewSessionDraft,
@@ -79,7 +95,30 @@ public struct RemiNewSessionSheet: View {
         self.fixedNow = fixedNow
         self.onCreate = onCreate
         self.onDismiss = onDismiss
+        #if DEBUG
+        self.initialOpenPicker = nil
+        #endif
     }
+
+    #if DEBUG
+    public init(
+        draft: NewSessionDraft,
+        machineLabels: [String: String] = [:],
+        preferredMachineID: String? = nil,
+        fixedNow: Date? = nil,
+        initialOpenPicker: RemiNewSessionPickerRoute?,
+        onCreate: @escaping (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.draft = draft
+        self.machineLabels = machineLabels
+        self.preferredMachineID = preferredMachineID
+        self.fixedNow = fixedNow
+        self.initialOpenPicker = initialOpenPicker
+        self.onCreate = onCreate
+        self.onDismiss = onDismiss
+    }
+    #endif
 
     private var usesPushedPickers: Bool {
         #if os(iOS)
@@ -103,13 +142,27 @@ public struct RemiNewSessionSheet: View {
 
     #if os(iOS)
     private var iosBody: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             VStack(spacing: 0) {
                 statusNotices
                 formContent
             }
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: RemiNewSessionPickerRoute.self) { route in
+                switch route {
+                case .folder:
+                    RemiNewSessionFolderPicker(draft: draft)
+                case .profile:
+                    RemiNewSessionProfilePicker(
+                        draft: draft,
+                        machineLabel: selectedMachineLabel,
+                        fixedNow: fixedNow
+                    )
+                case .model:
+                    RemiNewSessionModelPicker(draft: draft, machineLabel: selectedMachineLabel)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { onDismiss() }
@@ -120,10 +173,25 @@ public struct RemiNewSessionSheet: View {
                         .tint(RemiTheme.Color.accentFill)
                         .disabled(!draft.canCreate)
                         .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
-                        .remiReportTarget("Start")
+                        .remiReportTarget("Start", value: draft.canCreate ? "enabled" : "disabled")
                 }
             }
         }
+        #if DEBUG
+        .onAppear {
+            guard let picker = initialOpenPicker, !didOpenInitialPicker else { return }
+            didOpenInitialPicker = true
+            if usesPushedPickers {
+                navigationPath.append(picker)
+            } else {
+                switch picker {
+                case .folder: showingFolderPopover = true
+                case .profile: showingProfilePopover = true
+                case .model: showingModelPopover = true
+                }
+            }
+        }
+        #endif
         .onChange(of: draft.liveAdmittedRoute) { _, _ in draft.profileRouteChanged() }
         .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
         .onChange(of: draft.profileCreated) { _, created in if created { onDismiss() } }
@@ -144,12 +212,13 @@ public struct RemiNewSessionSheet: View {
             .padding(.top, RemiTheme.Spacing.m)
             .padding(.bottom, RemiTheme.Spacing.s)
 
-            if draft.isConnectionLost || draft.choiceResetMessage != nil {
+            let resetMessage = draft.choiceResetDisplayMessage(machineLabel: selectedMachineLabel)
+            if draft.isConnectionLost || resetMessage != nil {
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
                     if draft.isConnectionLost {
                         connectionLostNotice
                     }
-                    if let resetMessage = draft.choiceResetMessage {
+                    if let resetMessage {
                         choiceResetNotice(resetMessage)
                     }
                 }
@@ -198,7 +267,8 @@ public struct RemiNewSessionSheet: View {
     #endif
 
     @ViewBuilder private var statusNotices: some View {
-        if draft.isConnectionLost || draft.profileCreateMessage != nil || draft.choiceResetMessage != nil {
+        let resetMessage = draft.choiceResetDisplayMessage(machineLabel: selectedMachineLabel)
+        if draft.isConnectionLost || draft.profileCreateMessage != nil || resetMessage != nil {
             VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
                 if draft.isConnectionLost {
                     connectionLostNotice
@@ -206,7 +276,7 @@ public struct RemiNewSessionSheet: View {
                 if draft.profileCreateMessage != nil {
                     RemiProfileCreateResult(draft: draft)
                 }
-                if let resetMessage = draft.choiceResetMessage {
+                if let resetMessage {
                     choiceResetNotice(resetMessage)
                 }
             }
@@ -297,6 +367,7 @@ public struct RemiNewSessionSheet: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Machine")
                 .accessibilityValue(Text(verbatim: selectedMachineLabel))
+                .remiReportTarget("Machine", value: selectedMachineLabel)
         } else {
             Picker("Machine", selection: $draft.machineID) {
                 ForEach(draft.machines) { machine in
@@ -304,20 +375,19 @@ public struct RemiNewSessionSheet: View {
                 }
             }
             .disabled(draft.isCreatingInProfile)
+            .remiReportTarget("Machine", value: selectedMachineLabel)
         }
     }
 
     @ViewBuilder private var folderRow: some View {
         let display = RemiDisplayText.escape(draft.folderDisplayName)
         if usesPushedPickers {
-            NavigationLink {
-                RemiNewSessionFolderPicker(draft: draft)
-            } label: {
+            NavigationLink(value: RemiNewSessionPickerRoute.folder) {
                 RemiFormValueRow(title: "Folder", value: display)
             }
             .accessibilityLabel("Folder")
             .accessibilityValue(Text(verbatim: display))
-            .remiReportTarget("Folder")
+            .remiReportTarget("Folder", value: display)
         } else {
             Button {
                 showingFolderPopover = true
@@ -327,7 +397,7 @@ public struct RemiNewSessionSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Folder")
             .accessibilityValue(Text(verbatim: display))
-            .remiReportTarget("Folder")
+            .remiReportTarget("Folder", value: display)
             .popover(isPresented: $showingFolderPopover) {
                 RemiNewSessionFolderPicker(draft: draft, onDone: { showingFolderPopover = false })
                     .frame(minWidth: 320, idealWidth: 360, minHeight: 260, idealHeight: 340)
@@ -448,18 +518,12 @@ public struct RemiNewSessionSheet: View {
         let spokenValue = usageLine.map { "\(selectedLabel), \($0)" } ?? selectedLabel
 
         if usesPushedPickers {
-            NavigationLink {
-                RemiNewSessionProfilePicker(
-                    draft: draft,
-                    machineLabel: selectedMachineLabel,
-                    fixedNow: fixedNow
-                )
-            } label: {
+            NavigationLink(value: RemiNewSessionPickerRoute.profile) {
                 RemiFormValueRow(title: "Profile", subtitle: usageLine, value: selectedLabel)
             }
             .accessibilityLabel("Profile")
             .accessibilityValue(Text(verbatim: spokenValue))
-            .remiReportTarget("Profile")
+            .remiReportTarget("Profile", value: spokenValue)
         } else {
             Button {
                 showingProfilePopover = true
@@ -469,7 +533,7 @@ public struct RemiNewSessionSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Profile")
             .accessibilityValue(Text(verbatim: spokenValue))
-            .remiReportTarget("Profile")
+            .remiReportTarget("Profile", value: spokenValue)
             .popover(isPresented: $showingProfilePopover) {
                 RemiNewSessionProfilePicker(
                     draft: draft,
@@ -514,14 +578,12 @@ public struct RemiNewSessionSheet: View {
         let spokenValue = status.map { "\(value), \($0)" } ?? value
 
         if usesPushedPickers {
-            NavigationLink {
-                RemiNewSessionModelPicker(draft: draft, machineLabel: selectedMachineLabel)
-            } label: {
+            NavigationLink(value: RemiNewSessionPickerRoute.model) {
                 RemiFormValueRow(title: "Model", subtitle: status, value: value)
             }
             .accessibilityLabel("Model")
             .accessibilityValue(Text(verbatim: spokenValue))
-            .remiReportTarget("Model")
+            .remiReportTarget("Model", value: spokenValue)
         } else {
             Button {
                 showingModelPopover = true
@@ -531,7 +593,7 @@ public struct RemiNewSessionSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Model")
             .accessibilityValue(Text(verbatim: spokenValue))
-            .remiReportTarget("Model")
+            .remiReportTarget("Model", value: spokenValue)
             .popover(isPresented: $showingModelPopover) {
                 RemiNewSessionModelPicker(draft: draft, machineLabel: selectedMachineLabel)
                     .frame(minWidth: 300, idealWidth: 340, minHeight: 240, idealHeight: 380)

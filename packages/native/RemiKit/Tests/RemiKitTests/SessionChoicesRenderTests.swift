@@ -174,10 +174,17 @@ struct SessionChoicesRenderTests {
             #expect(!defaultView.shows("Launch summary"))
             let start = try #require(defaultView.element("Start"))
             #expect(start.isEnabled)
-            let profileRow = try #require(defaultView.element("Profile"))
-            #expect(profileRow.value.contains("Work"))
-            #expect(profileRow.value.contains("62% of the 5-hour limit used"))
-            let modelRow = try #require(defaultView.element("Model"))
+            // Verify VoiceOver element count (1 element per interactive row) and exact spoken values.
+            let folderRows = defaultView.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.text == "Folder" }
+            #expect(folderRows.count == 1)
+            #expect(folderRows.first?.value == "atlas-web")
+            let profileRows = defaultView.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.text == "Profile" }
+            #expect(profileRows.count == 1)
+            let profileRow = try #require(profileRows.first)
+            #expect(profileRow.value == "Work, 62% of the 5-hour limit used")
+            let modelRows = defaultView.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.text == "Model" }
+            #expect(modelRows.count == 1)
+            let modelRow = try #require(modelRows.first)
             #expect(modelRow.value == "Default")
 
             // Double-tap Start synchronously before a redraw: only one create_session_request is sent.
