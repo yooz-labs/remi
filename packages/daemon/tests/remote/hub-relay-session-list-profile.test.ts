@@ -8,6 +8,7 @@ import { afterEach, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { SESSION_CONTROLS_CAPABILITY, createSessionChoicesRequest } from '@remi/shared';
 import {
   type DiscoverableSession,
   createPong,
@@ -233,3 +234,40 @@ test('a full enrolled relay peer receives usage response, replacement and only v
     profiles: [{ id: 'default' }],
   });
 }, 20000);
+
+test('the relay counts a catalog application until its wait has finished', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const hub = await resumedHub(
+    {},
+    {
+      clientCapabilities: [SESSION_CONTROLS_CAPABILITY],
+      events: {
+        async onSessionChoicesRequest() {
+          entered.resolve();
+          await release.promise;
+        },
+      },
+    },
+  );
+  try {
+    // Read the real application's accounting while the owned handler is paused.
+    const relay = hub.relay as unknown as {
+      peers: ReadonlyMap<string, { pendingApplications: number }>;
+    };
+    const request = createSessionChoicesRequest('default', 'codex');
+    await hub.send(request);
+    await entered.promise;
+    expect(await hub.receive()).toMatchObject({ type: 'ack' });
+    expect([...relay.peers.values()].map((peer) => peer.pendingApplications)).toEqual([1]);
+    release.resolve();
+    const deadline = performance.now() + 2000;
+    while ([...relay.peers.values()].some((peer) => peer.pendingApplications !== 0)) {
+      if (performance.now() >= deadline) throw new Error('Relay did not release the application');
+      await Bun.sleep(5);
+    }
+  } finally {
+    release.resolve();
+    await hub.cleanup();
+  }
+}, 15000);

@@ -1071,6 +1071,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       },
       {
         skipHelloAck: true,
+        sessionChoicesRelayCurrent: () => this.current(peer),
         profileUsageRelayCurrent: () => peer.scope === 'full' && this.canQueue(peer),
       },
       peer.cid,
@@ -1610,7 +1611,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (message.type === 'hello' && peer.connection?.connectionState === 'connecting') {
         peer.proxy?.setClientCapabilities(message.clientCapabilities);
       }
-      peer.connection?.handleMessage(serialize(message));
+      await peer.connection?.handleMessage(serialize(message));
     }
   }
   private async routeNativeAnswer(peer: Peer, message: NativeAnswerMessage): Promise<void> {

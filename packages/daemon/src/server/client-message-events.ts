@@ -162,7 +162,7 @@ export interface ClientMessageEventArgs {
   /** The repositories of the machine's recent sessions (#1236 phase C). */
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
-  onSessionChoicesRequest: [request: SessionChoicesRequestMessage];
+  onSessionChoicesRequest: [request: SessionChoicesRequestMessage, allowed: () => boolean];
   onProfileStatusRequest: [requestId: UUID];
   onProfileCheckRequest: [requestId: UUID, profileId: string];
   onProfileSettingsRequest: [requestId: UUID, profileId: string];
@@ -181,6 +181,7 @@ export interface ClientMessageEventArgs {
     directory: string | undefined,
     requestId: UUID,
     extra?: CreateSessionExtra,
+    allowed?: () => boolean,
   ];
 
   /** Terminal resize from attached CLI client. */
@@ -315,6 +316,8 @@ export type ClientMessageEvents = {
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
             | 'onChatMedia'
+            | 'onSessionChoicesRequest'
+            | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
 };
@@ -348,6 +351,8 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
             | 'onChatMedia'
+            | 'onSessionChoicesRequest'
+            | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
 };

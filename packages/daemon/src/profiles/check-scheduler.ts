@@ -24,6 +24,7 @@ export interface ProfileCheckSchedulerOptions {
   readonly monotonicNow?: () => number;
   readonly log?: (line: string) => void;
   readonly runCheckLogin?: typeof checkLogin;
+  readonly onChanged?: (profileId: string) => void;
 }
 
 export interface ProfileCheckScheduler {
@@ -136,9 +137,16 @@ export function createCheckScheduler(
   ): Promise<readonly ProfileStatusHarness[]> {
     const run = executeCheck(id, profile, timeoutMs).then(
       (harnesses) => {
+        const comparable = (rows: readonly ProfileStatusHarness[] | undefined) =>
+          JSON.stringify(rows?.map(({ checkedAt: _checkedAt, ...reported }) => reported));
+        const changed =
+          deps.onChanged &&
+          states.get(id) === state &&
+          comparable(state.harnesses) !== comparable(harnesses);
         state.harnesses = harnesses;
         state.completedAt = monotonicNow();
         if (state.inFlight === run) state.inFlight = undefined;
+        if (changed) deps.onChanged?.(id);
         return harnesses;
       },
       (error) => {

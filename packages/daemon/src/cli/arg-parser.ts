@@ -7,7 +7,7 @@
  * Callers MUST check `error` before using any other field.
  */
 
-import { HARNESS_IDS, isHarnessId, isSessionChoiceText } from '@remi/shared';
+import { HARNESS_IDS, isHarnessId, isSessionChoiceEffort, isSessionChoiceText } from '@remi/shared';
 import type { HarnessId } from '@remi/shared';
 import {
   HARNESS_LAUNCH,
@@ -424,7 +424,10 @@ export function parseArgs(
         i++;
       }
     } else if (arg === '--internal-session-model' || arg === '--internal-session-effort') {
-      if (!isSessionChoiceText(nextArg)) {
+      if (
+        !isSessionChoiceText(nextArg) ||
+        (arg === '--internal-session-effort' && !isSessionChoiceEffort(nextArg))
+      ) {
         error = `Error: ${arg} requires a valid value.`;
       } else {
         if (arg === '--internal-session-model') sessionModel = nextArg;
@@ -538,6 +541,9 @@ export function parseArgs(
       passthroughArgs.push(arg);
     }
   }
+
+  if (!daemonMode && (sessionModel !== undefined || sessionEffort !== undefined))
+    error ??= 'Error: internal session choices require --daemon.';
 
   const alias = harnessSubcommand(subcommand, table);
   if (error === undefined && alias && harness !== undefined && harness !== alias.id) {

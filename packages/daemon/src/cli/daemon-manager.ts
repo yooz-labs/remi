@@ -655,6 +655,7 @@ export async function spawnRemiDaemon(
   timeoutMs = 10000,
   delegated?: DelegatedSpawn,
   selection?: import('@remi/shared').SessionChoiceSelection,
+  allowed?: () => boolean,
 ): Promise<SpawnResult> {
   ensureRemiDir();
   const { SessionRegistryFile } = await import('../session/session-registry-file.ts');
@@ -715,6 +716,7 @@ export async function spawnRemiDaemon(
 
   let child: ReturnType<typeof spawn>;
   try {
+    if (allowed && !allowed()) throw new Error('Session launch authorization is no longer current');
     child = spawn(command, spawnArgs, {
       detached: true,
       stdio: delegated ? ['ignore', logFd, logFd, 'ipc'] : ['ignore', logFd, logFd],

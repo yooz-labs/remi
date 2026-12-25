@@ -43,13 +43,16 @@ export function createProfileStatusHandlers(deps: {
   readonly profiles: () => Profiles;
   readonly remiProfileEnv?: string | undefined;
   readonly scheduler?: ProfileCheckScheduler;
+  readonly onCheckChanged?: ((profileId: string) => void) | undefined;
   readonly liveRegistry?: SessionRegistryFile;
   readonly sessionStore?: SessionStore;
   readonly send: SendToConnection;
   readonly log?: (line: string) => void;
 }) {
   const log = deps.log ?? logError;
-  const scheduler = deps.scheduler ?? createCheckScheduler({ log });
+  const scheduler =
+    deps.scheduler ??
+    createCheckScheduler({ log, ...(deps.onCheckChanged && { onChanged: deps.onCheckChanged }) });
   const liveRegistry = deps.liveRegistry ?? new SessionRegistryFile();
   const sessionStore = deps.sessionStore ?? new SessionStore();
 

@@ -148,7 +148,7 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
     // Real hello handshake -- WebSocketAdapter sets skipHelloAck (the daemon's
     // cli.ts normally acks), so no hello_ack arrives automatically; that's
     // fine, hello_ack is broadcast like every other fixture below.
-    client.send(createHello(generateId(), '0.0.0-test'));
+    client.send(createHello(generateId(), '0.0.0-test', { clientCapabilities: ['session_controls'] }));
     await waitFor(() => connectionId !== null);
   });
 

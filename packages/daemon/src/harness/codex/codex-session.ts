@@ -553,6 +553,7 @@ export function createCodexSession(
         const version = /^[^\s/]+\/(\d[^\s]*)/.exec(event.userAgent)?.[1];
         if (version !== undefined) log(`app-server ${version}`);
         link.tracker?.handleReady();
+        controls.ready();
       } else if (event.type === 'disconnected') {
         controls.disconnected();
         usage?.disconnected();
@@ -589,6 +590,7 @@ export function createCodexSession(
     publish: (value) => deps.onControlsChanged?.(sessionId, value),
     notice: sendSystemMessage,
   });
+  if (checked.resumeThreadId !== null) controls.bind(checked.resumeThreadId);
   const usage = deps.usage ? createAccountUsage(client, deps.usage, log) : undefined;
   const decisions = new CodexDecisions({
     sessionId,

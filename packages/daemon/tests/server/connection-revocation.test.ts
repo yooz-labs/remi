@@ -5,11 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   type ProtocolMessage,
+  SESSION_CONTROLS_CAPABILITY,
+  type SessionChoicesRequestMessage,
   type UnlockedIdentity,
   createAuthResponse,
+  createCreateSessionRequest,
   createHello,
   createIdentity,
   createPong,
+  createSessionChoicesRequest,
+  createSessionChoicesResponse,
   createSessionListRequest,
   createSessionListResponse,
   deserialize,
@@ -36,7 +41,10 @@ async function until(predicate: () => boolean, what: string): Promise<void> {
   }
 }
 
-async function fixture(pingInterval = 60_000) {
+async function fixture(
+  pingInterval = 60_000,
+  onChoice?: (request: SessionChoicesRequestMessage) => void | Promise<void>,
+) {
   const dir = mkdtempSync(join(tmpdir(), 'remi-revocation-'));
   const store = new IdentityStore(dir);
   await store.generate();
@@ -70,13 +78,29 @@ async function fixture(pingInterval = 60_000) {
         queries.push(id);
         server.sendTo(cid, createSessionListResponse([], id));
       },
+      onSessionChoicesRequest: async (cid, request, allowed) => {
+        await onChoice?.(request);
+        if (allowed())
+          server.sendTo(
+            cid,
+            createSessionChoicesResponse(request, {
+              status: 'not_offered',
+              observedAt: now(),
+              models: [],
+            }),
+          );
+      },
       onClientDisconnect: (_cid, reason) => {
         disconnects.push(reason);
       },
     },
   );
   await server.start();
-  const connect = async (who: UnlockedIdentity = client, localCapability = false) => {
+  const connect = async (
+    who: UnlockedIdentity = client,
+    localCapability = false,
+    clientCapabilities?: readonly string[],
+  ) => {
     const ws = new WebSocket(
       `ws://127.0.0.1:${server.port}/ws`,
       localCapability ? ({ headers: { [CAPABILITY_HEADER]: capability } } as never) : undefined,
@@ -103,7 +127,7 @@ async function fixture(pingInterval = 60_000) {
               ),
             );
           else if (message.type === 'auth_result' && message.success)
-            ws.send(serialize(createHello('revocation-test', '1.0.0')));
+            ws.send(serialize(createHello('revocation-test', '1.0.0', { clientCapabilities })));
           else if (message.type === 'ping' && answerPings && ws.readyState === WebSocket.OPEN)
             ws.send(serialize(createPong(message.id)));
         })
@@ -113,7 +137,7 @@ async function fixture(pingInterval = 60_000) {
     };
     if (localCapability) {
       await until(() => ws.readyState === WebSocket.OPEN, 'local capability socket');
-      ws.send(serialize(createHello('revocation-test', '1.0.0')));
+      ws.send(serialize(createHello('revocation-test', '1.0.0', { clientCapabilities })));
     }
     await until(() => messages.some((message) => message.type === 'hello_ack'), 'signed hello');
     if (failure) throw failure;
@@ -333,3 +357,75 @@ test('a real loopback capability peer keeps its separate admission after key rem
     await owned.cleanup();
   }
 }, 10000);
+
+test('Direct correlates refusal when an older connection sends choice fields', async () => {
+  let ran = false;
+  const owned = await fixture(60_000, () => {
+    ran = true;
+  });
+  try {
+    const peer = await owned.connect();
+    for (const frame of [
+      createSessionChoicesRequest('default', 'codex'),
+      createCreateSessionRequest(undefined, { harness: 'codex', model: 'chosen' }),
+    ]) {
+      peer.ws.send(serialize(frame));
+      await until(
+        () =>
+          peer.messages.some(
+            (m) =>
+              m.type === 'error' &&
+              m.code === 'UNSUPPORTED' &&
+              m.details?.['requestId'] === frame.id,
+          ),
+        'correlated unsupported request',
+      );
+    }
+    expect(ran).toBe(false);
+  } finally {
+    await owned.cleanup();
+  }
+});
+
+test('revocation during a Direct listing closes without a reply', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const owned = await fixture(60_000, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  try {
+    const peer = await owned.connect(undefined, false, [SESSION_CONTROLS_CAPABILITY]);
+    peer.ws.send(serialize(createSessionChoicesRequest('default', 'codex')));
+    await entered.promise;
+    expect(owned.store.removeAuthorizedKey(owned.client.fingerprint)).toBe(true);
+    release.resolve();
+    await until(() => peer.ws.readyState === WebSocket.CLOSED, 'choice connection closed');
+    await peer.settled();
+    expect(
+      peer.messages.some((m) => m.type === 'session_choices_response' || m.type === 'error'),
+    ).toBe(false);
+  } finally {
+    release.resolve();
+    await owned.cleanup();
+  }
+});
+
+test('Direct holds a bounded budget for choice requests across the same connection', async () => {
+  let requests = 0;
+  const owned = await fixture(60_000, () => {
+    requests++;
+  });
+  try {
+    const peer = await owned.connect(undefined, false, [SESSION_CONTROLS_CAPABILITY]);
+    for (let i = 0; i < 9; i++)
+      peer.ws.send(serialize(createSessionChoicesRequest('default', 'codex')));
+    await until(
+      () => peer.messages.some((m) => m.type === 'error' && m.code === 'BUSY'),
+      'choice request budget',
+    );
+    expect(requests).toBe(8);
+  } finally {
+    await owned.cleanup();
+  }
+});

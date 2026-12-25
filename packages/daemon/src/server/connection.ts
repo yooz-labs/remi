@@ -172,6 +172,7 @@ export interface ConnectionConfig {
   readonly skipHelloAck?: boolean;
   /** Full peer grant, supplied only by the authenticated hub relay. */
   readonly profileUsageRelayCurrent?: () => boolean;
+  readonly sessionChoicesRelayCurrent?: () => boolean;
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
@@ -235,11 +236,16 @@ export class Connection {
   // is off there. `Omit` sidesteps the collapse regardless of the flag.
   private readonly config: Omit<
     Required<ConnectionConfig>,
-    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent' | 'nativeImageIngressEnabled'
+    | 'skipHelloAck'
+    | 'authenticator'
+    | 'profileUsageRelayCurrent'
+    | 'nativeImageIngressEnabled'
+    | 'sessionChoicesRelayCurrent'
   > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
     profileUsageRelayCurrent?: () => boolean;
+    sessionChoicesRelayCurrent?: () => boolean;
     nativeImageIngressEnabled?: boolean | undefined;
   };
   private readonly events: Partial<ConnectionEvents>;
@@ -277,6 +283,9 @@ export class Connection {
         (config.authenticator ? DEFAULT_AUTH_CONNECTION_TIMEOUT : DEFAULT_CONNECTION_TIMEOUT),
       skipHelloAck: config.skipHelloAck ?? false,
       authenticator: config.authenticator,
+      ...(config.sessionChoicesRelayCurrent && {
+        sessionChoicesRelayCurrent: config.sessionChoicesRelayCurrent,
+      }),
       ...(config.profileUsageRelayCurrent && {
         profileUsageRelayCurrent: config.profileUsageRelayCurrent,
       }),
@@ -411,7 +420,7 @@ export class Connection {
    * Handle incoming message.
    * Should be called by the WebSocket server's message handler.
    */
-  handleMessage(data: string): void {
+  handleMessage(data: string): void | Promise<void> {
     if (isTerminalViewCandidate(data)) {
       this.handleTerminalViewFrame(data);
       return;
@@ -517,6 +526,7 @@ export class Connection {
       // Route by message type (#899): a total map over every client-to-daemon
       // type, so a new registry key breaks this object's compile until it is
       // decided, rather than silently falling through a switch's default.
+      const application: { pending?: Promise<void> | undefined } = {};
       const handlers: ClientMessageHandlers = {
         notification_host_request: (message) => {
           if (this.events.onNotificationHostRequest) this.events.onNotificationHostRequest(message);
@@ -591,15 +601,11 @@ export class Connection {
           this.events.onSessionProfilesRequest(m.id, m.directory);
         },
         session_choices_request: (m) => {
-          if (
-            !this.events.onSessionChoicesRequest ||
-            !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)
-          ) {
-            this.sendError('UNSUPPORTED', 'Session choices are unavailable');
-            return;
-          }
-          this.sendAck(m.id, 'delivered');
-          void this.events.onSessionChoicesRequest(m);
+          application.pending = this.runSessionChoice(
+            m.id,
+            this.events.onSessionChoicesRequest &&
+              (() => this.events.onSessionChoicesRequest?.(m, this.sessionChoiceAllowed)),
+          );
         },
         profile_status_request: (m) => {
           if (!this.events.onProfileStatusRequest) {
@@ -641,7 +647,10 @@ export class Connection {
           });
         },
         transcript_load_request: (m) => this.handleTranscriptLoadRequest(m),
-        create_session_request: (m) => this.handleCreateSessionRequest(m),
+        create_session_request: (m) => {
+          const pending = this.handleCreateSessionRequest(m);
+          if (pending) application.pending = pending;
+        },
         terminal_resize: (m) => this.handleTerminalResize(m),
         kill_session_request: (m) => this.handleKillSessionRequest(m),
         resume_session_request: (m) => this.handleResumeSessionRequest(m),
@@ -674,6 +683,7 @@ export class Connection {
       if (!routed) {
         this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${message.type}`);
       }
+      return application.pending;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       // Insurance consistent with this guard's own thesis (#916 review): NOT
@@ -1442,20 +1452,61 @@ export class Connection {
     this.events.onTranscriptLoadRequest?.(message.sessionId, message.id);
   }
 
-  private handleCreateSessionRequest(message: CreateSessionRequestMessage): void {
-    if (
-      (message.model !== undefined || message.effort !== undefined) &&
-      !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)
-    ) {
-      this.sendError('UNSUPPORTED', 'Session choices are unavailable');
+  private readonly sessionChoiceAllowed = () =>
+    this.isConnected &&
+    this.ws.readyState === WebSocket.OPEN &&
+    this.checkAuthorization(true) &&
+    (this.config.sessionChoicesRelayCurrent?.() ?? true);
+
+  private choiceWindowUntil = 0;
+  private choicesInWindow = 0;
+
+  private async runSessionChoice(
+    requestId: UUID,
+    handle?: () => void | Promise<void>,
+  ): Promise<void> {
+    if (!this.sessionChoiceAllowed()) return;
+    if (!handle || !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)) {
+      this.send(createError('UNSUPPORTED', 'Session choices are unavailable', { requestId }));
       return;
     }
+    const now = performance.now();
+    if (now >= this.choiceWindowUntil) {
+      this.choiceWindowUntil = now + 15_000;
+      this.choicesInWindow = 0;
+    }
+    if (this.choicesInWindow >= 8) {
+      this.send(createError('BUSY', 'Too many session choice requests', { requestId }));
+      return;
+    }
+    this.choicesInWindow++;
+    this.sendAck(requestId, 'delivered');
+    try {
+      await handle();
+    } catch (error) {
+      this.events.onError?.(error instanceof Error ? error : new Error(String(error)));
+      if (this.sessionChoiceAllowed())
+        this.send(createError('INTERNAL_ERROR', 'Session choices are unavailable', { requestId }));
+    }
+  }
+
+  private handleCreateSessionRequest(message: CreateSessionRequestMessage): void | Promise<void> {
+    const extra = createSessionExtra(message);
+    if (message.model !== undefined || message.effort !== undefined) {
+      return this.runSessionChoice(
+        message.id,
+        this.events.onCreateSessionRequest &&
+          (() =>
+            this.events.onCreateSessionRequest?.(
+              message.directory,
+              message.id,
+              extra,
+              this.sessionChoiceAllowed,
+            )),
+      );
+    }
     this.sendAck(message.id, 'delivered');
-    this.events.onCreateSessionRequest?.(
-      message.directory,
-      message.id,
-      createSessionExtra(message),
-    );
+    void this.events.onCreateSessionRequest?.(message.directory, message.id, extra);
   }
 
   private handleKillSessionRequest(message: KillSessionRequestMessage): void {
@@ -1556,7 +1607,7 @@ export class Connection {
   }
 
   /** Direct identities keep their grant only while it remains in the shared store (#1305). */
-  private checkAuthorization(): boolean {
+  private checkAuthorization(silent = false): boolean {
     if (this.state === 'disconnected') return false;
     if (
       !this.config.authenticator ||
@@ -1578,7 +1629,10 @@ export class Connection {
     }
     // Reuse the ordinary visible close and idempotent detach/cleanup. Capability
     // peers have no authenticator; relay peers retain HubRelay's authority gate.
-    this.close(reason);
+    if (silent) {
+      this.cleanup(reason);
+      this.ws.close();
+    } else this.close(reason);
     return false;
   }
 

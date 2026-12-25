@@ -606,7 +606,8 @@ export function createSessionManagement(deps: CreateSessionManagementDeps) {
     harnesses: harnessRegistry,
     ...(serveMode && {
       choices: createSessionChoices({
-        profiles: currentProfilesStrict,
+        profiles: remotePolicy.profiles,
+        sidecar: remotePolicy.sidecar,
         harnesses: harnessRegistry,
         live: liveSessionsRegistry,
         sessions: sessionStore,
@@ -899,6 +900,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         sessionStore,
         send: sendToConnection,
         log: logError,
+        onCheckChanged: createSessionHandlers_.noteChoiceProfileCheck,
       })
     : undefined;
 
@@ -1169,7 +1171,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
       onProfileGuideRequest: inPolicyScope(profileStatusHandlers.onProfileGuideRequest),
     }),
     ...(createSessionHandlers_.onSessionChoicesRequest && {
-      onSessionChoicesRequest: createSessionHandlers_.onSessionChoicesRequest,
+      onSessionChoicesRequest: inPolicyScope(createSessionHandlers_.onSessionChoicesRequest),
     }),
     onCreateSessionRequest: inPolicyScope(createSessionHandlers_.onCreateSessionRequest),
     onResumeSessionRequest: inPolicyScope(resumeSessionHandlers.onResumeSessionRequest),
