@@ -20,10 +20,14 @@ import {
   encodeBrowserLinkFrame,
 } from './browser-links.ts';
 import {
+  type ComposerClearRequest,
+  type ComposerClearResult,
   type ComposerSubmitRequest,
   type ComposerSubmitResult,
   type ComposerSupport,
+  decodeComposerClearFrame,
   decodeComposerFrame,
+  encodeComposerClearFrame,
   encodeComposerFrame,
 } from './composer.ts';
 import {
@@ -49,6 +53,7 @@ import {
 import {
   isBrowserLinkCandidate,
   isComposerCandidate,
+  isComposerClearCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -203,6 +208,8 @@ export interface ProtocolMessageMap {
   chat_submit_result: ChatSubmitResult;
   composer_submit_request: ComposerSubmitRequest;
   composer_submit_result: ComposerSubmitResult;
+  composer_clear_request: ComposerClearRequest;
+  composer_clear_result: ComposerClearResult;
   image_insert_result: ImageInsertResult;
   image_upload_begin: ImageUploadBegin;
   image_upload_accepted: ImageUploadAccepted;
@@ -387,6 +394,8 @@ export const MESSAGE_DIRECTION = {
   chat_submit_result: 'd2c',
   composer_submit_request: 'c2d',
   composer_submit_result: 'd2c',
+  composer_clear_request: 'c2d',
+  composer_clear_result: 'd2c',
   image_insert_result: 'd2c',
   image_upload_begin: 'c2d',
   image_upload_accepted: 'd2c',
@@ -2175,6 +2184,8 @@ export function serialize(message: ProtocolMessage): string {
     return encodeStructuredChatFrame(message);
   if (message.type === 'composer_submit_request' || message.type === 'composer_submit_result')
     return encodeComposerFrame(message);
+  if (message.type === 'composer_clear_request' || message.type === 'composer_clear_result')
+    return encodeComposerClearFrame(message);
   if (message.type === 'image_insert_request' || message.type === 'image_insert_result')
     return encodeImageInsertionFrame(message);
   if (message.type.startsWith('image_upload_'))
@@ -2192,6 +2203,7 @@ export function deserialize(data: string): ProtocolMessage | null {
   if (isBrowserLinkCandidate(data)) return decodeBrowserLinkFrame(data);
   if (isStructuredChatCandidate(data)) return decodeStructuredChatFrame(data);
   if (isComposerCandidate(data)) return decodeComposerFrame(data);
+  if (isComposerClearCandidate(data)) return decodeComposerClearFrame(data);
   // Stage frames never pass through the permissive legacy parser (#1170).
   if (isImageStagingCandidate(data)) return decodeImageStagingFrame(data);
   if (isImageInsertionCandidate(data)) return decodeImageInsertionFrame(data);

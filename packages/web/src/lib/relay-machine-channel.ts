@@ -227,6 +227,7 @@ export class RelayMachineChannel {
           'terminal_resize',
           'chat_submit_request',
           'composer_submit_request',
+          'composer_clear_request',
           'image_upload_begin',
           'image_upload_chunk',
           'image_upload_complete',

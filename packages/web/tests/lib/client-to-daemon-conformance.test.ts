@@ -36,6 +36,7 @@ import {
   createAuqAnswer,
   createCreateSessionRequest,
   createHello,
+  createHelloAck,
   createPing,
   deserialize,
   generateId,
@@ -107,6 +108,7 @@ const EXPECTED_EVENT: Partial<Record<keyof ProtocolMessageMap, string>> = {
   browser_link_receiver_request: 'onBrowserLinkReceiver',
   chat_submit_request: 'onStructuredChat',
   composer_submit_request: 'onComposerSubmit',
+  composer_clear_request: 'onComposerClear',
   // #1805: strict hub settings requests; the response is the receipt, so no generic ACK.
   config_read_request: 'onConfigRequest',
   config_write_request: 'onConfigRequest',
@@ -171,6 +173,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       onBrowserLinkReceiver: record('onBrowserLinkReceiver'),
       onStructuredChat: async (...args) => { record('onStructuredChat')(...args); },
       onComposerSubmit: async (...args) => { record('onComposerSubmit')(...args); },
+      onComposerClear: async (...args) => { record('onComposerClear')(...args); },
       onConfigRequest: async (...args) => { record('onConfigRequest')(...args); },
       onImageInsert: async (...args) => {
         record('onImageInsert')(...args);
@@ -210,7 +213,10 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     client = new WebSocketClient(
       // 'localhost', not '127.0.0.1' -- see message-dispatch-conformance.test.ts.
       { url: `ws://localhost:${port}/ws`, heartbeatInterval: 0, connectionTimeout: 2000 },
-      { onMessage: (msg) => received.push(msg) },
+      { onMessage: (msg) => {
+        received.push(msg);
+        if (msg.type === 'hello_ack') client.setConnected();
+      } },
     );
     client.connect();
     await waitFor(() => client.isConnected || client.isTransportOpen);
@@ -224,7 +230,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     await adapter.stop();
   });
 
-  test('every ClientToDaemonType has a fixture, and the set is exactly 51 types', () => {
+  test('every ClientToDaemonType has a fixture, and the set is exactly 52 types', () => {
     for (const type of C2D_TYPES) {
       expect(() => loadFixture(type)).not.toThrow();
     }
@@ -232,7 +238,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     // hand-transcribed INBOUND_ROUTED list -- if this drifts, so should that
     // list, and a mismatch between the two is exactly the kind of silent
     // drift #899 exists to make loud.
-    expect(C2D_TYPES.length).toBe(51);
+    expect(C2D_TYPES.length).toBe(52);
   });
 
   test.each(['profile_usage_request', 'profile_usage_refresh_request'] as const)('%s refuses an unsigned socket', async (type) => {
@@ -275,7 +281,16 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       const fixture =
         type === 'subagent_control_request' ? { ...loadFixture(type), id: generateId() } : loadFixture(type);
       const before = eventCalls.length;
-      client.send(fixture);
+      if (fixture.type === 'composer_clear_request') {
+        expect(client.sendComposerClear(fixture)).toBe(false);
+        if (!connectionId) throw new Error('The transport did not connect');
+        adapter.sendRaw(connectionId, createHelloAck('1.0.0', fixture.sessionId, {
+          attachState: 'attached',
+          capabilities: ['composer_clear'],
+        }));
+        await waitFor(() => client.isConnected);
+        expect(client.sendComposerClear(fixture)).toBe(true);
+      } else client.send(fixture);
 
       await waitFor(() => eventCalls.length > before);
       const call = eventCalls[eventCalls.length - 1];
@@ -292,7 +307,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       if (expectedEvent === 'onFileDownload') {
         expect(received.some((message) => message.type === 'ack' && message.ack.messageId === fixture.id)).toBe(false);
       }
-      if (expectedEvent === 'onStructuredChat' || expectedEvent === 'onComposerSubmit' || expectedEvent === 'onBrowserLinkReceiver' || expectedEvent === 'onNotificationHostRequest' || expectedEvent === 'onConfigRequest') {
+      if (expectedEvent === 'onStructuredChat' || expectedEvent === 'onComposerSubmit' || expectedEvent === 'onComposerClear' || expectedEvent === 'onBrowserLinkReceiver' || expectedEvent === 'onNotificationHostRequest' || expectedEvent === 'onConfigRequest') {
         expect(call?.args[1]).toEqual(fixture);
         expect(received.some((message) => message.type === 'ack' && message.ack.messageId === fixture.id)).toBe(false);
       }

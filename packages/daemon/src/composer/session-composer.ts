@@ -9,6 +9,7 @@
  * composer send, and the driver counts its Enter as a turn that has begun.
  */
 
+import type { ComposerClearOutcome } from '@remi/shared';
 import type {
   HarnessInputDriver,
   HarnessSession,
@@ -56,6 +57,7 @@ export class SessionComposer {
   /** How many sends hold each id now. Only a caller with `refuseKnownId` never shares one. */
   private readonly openIds = new Map<string, number>();
   private readonly settledIds: string[] = [];
+  private readonly clearIds: string[] = [];
 
   constructor(
     private readonly driver: HarnessInputDriver | undefined,
@@ -75,6 +77,24 @@ export class SessionComposer {
   /** The driver's present context, null while the session takes no message. */
   context(): object | null {
     return this.driver?.context() ?? null;
+  }
+
+  get canClear(): boolean {
+    return this.driver?.clear !== undefined;
+  }
+
+  async clear(
+    id: string,
+    context: object,
+    admission: InputAdmission,
+  ): Promise<ComposerClearOutcome> {
+    const driver = this.driver;
+    if (!driver?.clear) return { outcome: 'refused', code: 'unsupported' };
+    if (this.clearIds.includes(id)) return { outcome: 'refused', code: 'unavailable' };
+    if (this.running !== null || this.queue.size > 0) return { outcome: 'refused', code: 'busy' };
+    this.clearIds.push(id);
+    if (this.clearIds.length > SETTLED_IDS) this.clearIds.shift();
+    return this.exclusive(driver.clear.bind(driver, context, admission));
   }
 
   async send(request: ComposerSend): Promise<InputOutcome | QueuedSend> {

@@ -320,10 +320,11 @@ function App() {
         )
       }
       sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
+      clearComputerDraft={sendRefusal?.sessionId === activeSession.id ? sendRefusal.clear : undefined}
       offerSendAgain={sendRefusal?.sendAgain}
       onDismissSendRefusal={() => setSendRefusal(null)}
       onDraftChange={() =>
-        setSendRefusal((prev) => (prev?.sessionId === activeSession.id ? null : prev))
+        setSendRefusal((prev) => (prev?.sessionId === activeSession.id && !prev.clear ? null : prev))
       }
       onRefreshSession={() => {
         if (activeConnection?.mode === 'relay') {

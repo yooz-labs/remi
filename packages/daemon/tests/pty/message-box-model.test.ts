@@ -18,10 +18,14 @@
  *
  * Run by hand: `MODEL_SEEDS=1:500000 bun test packages/daemon/tests/pty/message-box-model.test.ts`.
  *
- * Not in the model: OSC 7501 reports, a terminal reply split over two writes, and vim mode.
+ * The clear model below drives the production driver and PTY with one program box and a test clock.
  */
 import { describe, expect, test } from 'bun:test';
+import { createClaudeInput } from '../../src/harness/claude-input.ts';
+import type { DecisionChannel } from '../../src/harness/types.ts';
+import type { HookInput } from '../../src/hooks/index.ts';
 import { WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
+import { PTYSession } from '../../src/pty/pty-session.ts';
 
 const COLUMNS = 24;
 /** What the box shows on one line. */
@@ -66,6 +70,8 @@ class Program {
   private history: string[] = [];
   private deleted: Cell[] = [];
   private lastKey = '';
+  private ctrlCAt = Number.NEGATIVE_INFINITY;
+  now = 0;
   private prompts = 0;
 
   get text(): string {
@@ -74,6 +80,8 @@ class Program {
 
   key(key: string, who: Who = 'person'): void {
     const before = this.lastKey;
+    const priorCtrlC = this.ctrlCAt;
+    if (key === 'ctrl-c') this.ctrlCAt = this.now;
     this.lastKey = key;
     if (key === 'enter') {
       if (this.transcript) this.swallowed.add(this.typed);
@@ -103,7 +111,8 @@ class Program {
       case 'ctrl-c':
         if (this.running) this.interrupt();
         else if (this.name === 'agy') this.exited = before === 'ctrl-c';
-        else if (before === 'ctrl-c' && this.box.length === 0) this.exited = true;
+        else if (before === 'ctrl-c' && this.now - priorCtrlC < 5_000 && this.box.length === 0)
+          this.exited = true;
         else {
           if (this.box.length > 0) this.history.push((this.shell ? '!' : '') + this.text);
           this.put([]);
@@ -397,6 +406,7 @@ class Remi {
       interruptClears: modelProgram !== 'agy',
       boxLive: () => true,
       columns: () => COLUMNS,
+      now: () => this.program.now,
     });
     this.input.onBareEscape(() => this.stopped());
     this.input.onInterrupt(() => this.stopped());
@@ -459,6 +469,7 @@ class Remi {
   }
   step(name: string): void {
     const { program, input } = this;
+    program.now += 400;
     if (name in BYTES || /^[abc/!123]+$/.test(name)) {
       this.meets();
       if (name in BYTES || name.length === 1) program.key(name);
@@ -519,8 +530,8 @@ class Remi {
         while (program.late.length > 0) this.hook();
         return;
       case 'answer':
-      case 'end':
       case 'join':
+      case 'end':
         program[name]();
         return;
       case 'image':
@@ -955,3 +966,206 @@ describe.each(modelPrograms)('the %s message box against an independent model', 
     expect(stillRefused).toBe(0);
   }, 3_600_000);
 });
+
+const CLEAR_CASES = [
+  'quiet',
+  'quiet',
+  'quiet',
+  'quiet',
+  'quiet',
+  'subagent-before',
+  'prompt-up',
+  'prompt-transient',
+  'report',
+  'human-key',
+  'legacy-app',
+  'too-young',
+  'work-hook',
+  'working',
+  'special',
+  'cooldown',
+  'wait-failure',
+] as const;
+const allow = {
+  current: () => true,
+  commit: (effect: () => void) => {
+    effect();
+    return true;
+  },
+};
+
+/** The terminal model receives the real PTY bytes. Only the process and clock are simulated. */
+async function clearTrial(seed: number): Promise<'normal' | 'failure' | null> {
+  const bits = Math.imul(seed, 0x9e3779b1) >>> 0;
+  const scene = CLEAR_CASES[bits % CLEAR_CASES.length];
+  const program = new Program('claude');
+  const clock = () => program.now;
+  let announced = false;
+  let writeCount = 0;
+  let legacyDuringClear = false;
+  let humanKeyDelayed = false;
+  const osc = (state: string) =>
+    pty.agentState.observe(Buffer.from(`\x1b]7501;state=${state}\x1b\\`));
+  const pty = new PTYSession(
+    { promptUp: () => announced, atRest: () => claude.driver.turn?.() === 'idle' },
+    {},
+    {
+      now: clock,
+      clearDelay: async (ms) => {
+        const end = program.now + ms;
+        program.now += 1 + ((bits >>> 12) % (ms - 1));
+        if (scene === 'prompt-transient') {
+          program.open(true);
+          announced = true;
+          claude.notePromptObserved();
+          announced = false;
+          program.prompt = null;
+        }
+        if (scene === 'report') osc('idle:id=subagent');
+        if (scene === 'human-key') {
+          const writing = pty.write('z', undefined, 'local');
+          humanKeyDelayed = !program.text.endsWith('z');
+          await writing;
+        }
+        if (scene === 'legacy-app') {
+          legacyDuringClear = pty.input.mayWrite('appended');
+        }
+        if (scene === 'wait-failure') throw new Error('observation interrupted');
+        program.now = end;
+      },
+    },
+  );
+  Reflect.set(pty, 'state', 'running');
+  Reflect.set(pty, 'process', {
+    terminal: {
+      write(data: string) {
+        for (const char of data) {
+          if (char === '\x03') writeCount += 1;
+          program.key(
+            char === '\x03'
+              ? 'ctrl-c'
+              : char === '\r'
+                ? 'enter'
+                : char === '\x7f'
+                  ? 'backspace'
+                  : char,
+          );
+        }
+        return data.length;
+      },
+    },
+  });
+  pty.modes.observe(Buffer.from('\x1b[?2004h'));
+  const claude = createClaudeInput({
+    pty,
+    now: clock,
+    conversation: () => null,
+    decisions: {
+      answerValidity: () => ({ kind: 'closed' }),
+      answerHeld: () => 'unknown',
+      retireQuestion: () => {},
+      isHeld: () => false,
+      hasMainHold: () => announced,
+      hasOpenHookPrompt: () => false,
+      noteTerminalEscape: () => {},
+      forceRelease: () => ({ resolved: 0 }),
+    } satisfies DecisionChannel,
+  });
+  const hook = (name: HookInput['hook_event_name'], fields: object = {}) =>
+    claude.noteHook({ hook_event_name: name, ...fields } as HookInput);
+
+  try {
+    await pty.write('a\r', undefined, 'local');
+    program.now += 10;
+    pty.input.noteHarnessSubmit('a');
+    hook('UserPromptSubmit', { prompt: 'a' });
+    osc('working');
+    program.end();
+    const stop = () =>
+      hook(bits & 0x400 ? 'StopFailure' : 'Stop', { stop_hook_active: !!(bits & 0x800) });
+    const rest = () => osc(bits & 0x100 ? 'idle' : 'done');
+    program.now += 10;
+    (bits & 0x200 ? stop : rest)();
+    program.now += 1 + ((bits >>> 19) % 250);
+    (bits & 0x200 ? rest : stop)();
+    program.now += scene === 'too-young' ? 999 : 1_000 + ((bits >>> 21) % 200);
+    if (scene === 'work-hook' || scene === 'working') {
+      program.running = true;
+      if (scene === 'work-hook') hook('PostToolUse');
+      else osc('working');
+    }
+    if (scene === 'subagent-before') osc('working:id=subagent');
+    if (scene === 'cooldown') await pty.write('\x03', undefined, 'local');
+    await pty.write(
+      scene === 'special'
+        ? (['@file', '/model', '!ls'][(bits >>> 14) % 3] ?? '')
+        : bits & 0x1000
+          ? 'draft'
+          : 'alternate draft',
+      undefined,
+      'local',
+    );
+    if (scene === 'prompt-up') {
+      program.open(true);
+      announced = true;
+      claude.notePromptObserved();
+    }
+    const before = writeCount;
+    const context = claude.driver.context();
+    if (!context || !claude.driver.clear) throw new Error('No Claude clear driver');
+    const result = await claude.driver.clear(context, allow);
+    const refused =
+      scene === 'too-young' ||
+      scene === 'work-hook' ||
+      scene === 'working' ||
+      scene === 'cooldown' ||
+      scene === 'prompt-up';
+    const uncertain =
+      scene === 'human-key' ||
+      scene === 'report' ||
+      scene === 'prompt-transient' ||
+      scene === 'wait-failure';
+    const expected = refused ? 'refused' : uncertain ? 'uncertain' : 'cleared';
+    if (
+      result.outcome !== expected ||
+      writeCount - before !== Number(!refused) ||
+      legacyDuringClear ||
+      humanKeyDelayed ||
+      pty.input.clearing ||
+      program.exited ||
+      (result.outcome === 'cleared' &&
+        (program.box.length > 0 ||
+          !pty.input.mayWrite('message') ||
+          // Shell mode outlives the key. The next message must end it.
+          (program.shell && pty.input.beforeText !== '\x7f')))
+    ) {
+      throw new Error(
+        `Seed ${seed} (${scene}): ${JSON.stringify(result)} expected ${expected}, bytes ${writeCount - before}, clearing ${pty.input.clearing}, legacy ${legacyDuringClear}, delayed key ${humanKeyDelayed}`,
+      );
+    }
+    if (result.outcome !== 'cleared') return null;
+    return bits & 0x400 ? 'failure' : 'normal';
+  } finally {
+    claude.dispose();
+  }
+}
+
+test('real driver and PTY clear preserve the model box', async () => {
+  const [from = 1, to = 5_000] = (process.env['MODEL_SEEDS'] ?? '')
+    .split(':')
+    .filter(Boolean)
+    .map(Number);
+  let cleared = 0;
+  let afterNormalStop = 0;
+  const started = performance.now();
+  for (let seed = from; seed <= to; seed++) {
+    const result = await clearTrial(seed);
+    if (result !== null) cleared++;
+    if (result === 'normal') afterNormalStop++;
+  }
+  const sequences = to - from + 1;
+  console.log(
+    `[clear model] seeds ${from}:${to}, ${cleared}/${sequences} cleared, ${afterNormalStop} after normal Stop, ${(performance.now() - started).toFixed(0)} ms`,
+  );
+  expect(afterNormalStop / sequences).toBeGreaterThanOrEqual(0.02);
+}, 3_600_000);

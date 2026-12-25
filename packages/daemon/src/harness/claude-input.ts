@@ -24,6 +24,7 @@ const COMMAND = /^\/(?:clear|compact|model)(?:\s|$)/;
 
 export interface ClaudeInputDeps {
   readonly pty: PTYSession;
+  readonly now?: () => number;
   readonly decisions: DecisionChannel;
   /** The bound Claude session id, read fresh. May throw. */
   readonly conversation: () => string | null;
@@ -37,12 +38,26 @@ export interface ClaudeInput {
   noteSessionStart(source: string | undefined): void;
   /** The transcript shows a person's message that Claude took into the running turn. */
   noteQueuedMessage(): void;
+  notePromptObserved(): void;
   dispose(): void;
 }
 
 export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
   let started = false;
   let message: MessageMark | null = null;
+  let observation = {};
+  let lastWorkAt = Number.NEGATIVE_INFINITY;
+  let lastStopAt = Number.NEGATIVE_INFINITY;
+  const now = deps.now ?? (() => performance.now());
+
+  const clearSignals = {
+    atRest: () =>
+      deps.pty.agentState.restingAfter(
+        Math.max(lastWorkAt, deps.pty.input.lastEnterAt),
+        lastStopAt,
+      ),
+    observed: () => observation,
+  };
 
   const driver = new ManagedPtyWrapperDriver({
     pty: deps.pty,
@@ -59,30 +74,36 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     imageReference: (path) => ` @"${path}" `,
     // Claude puts a message back into its box when Escape comes before any of the answer (E7).
     putBack: async () => !(await answerBegan(message)),
+    clearSignals,
   });
 
   return {
     driver,
     noteHook: (input) => {
+      observation = {};
       started = true;
       if (typeof input.agent_id === 'string' && input.agent_id !== '') return;
       switch (input.hook_event_name) {
         case 'UserPromptSubmit':
+          lastWorkAt = now();
           message = markMessage(input.transcript_path);
           driver.turnStarted(typeof input.prompt === 'string' ? input.prompt : undefined);
           return;
         case 'Stop':
         case 'StopFailure':
+          lastStopAt = now();
           driver.turnEnded();
           return;
         case 'PreToolUse':
         case 'PostToolUse':
         case 'PostToolUseFailure':
+          lastWorkAt = now();
           driver.turnContinued();
           return;
       }
     },
     noteSessionStart: (source) => {
+      observation = {};
       const running = started;
       started = true;
       if (source === 'compact') driver.commandEnded();
@@ -90,7 +111,14 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
         driver.conversationReplaced();
       }
     },
-    noteQueuedMessage: () => driver.messageJoined(),
+    noteQueuedMessage: () => {
+      observation = {};
+      lastWorkAt = now();
+      driver.messageJoined();
+    },
+    notePromptObserved: () => {
+      observation = {};
+    },
     dispose: () => driver.dispose(),
   };
 }

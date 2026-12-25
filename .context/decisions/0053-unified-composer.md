@@ -137,6 +137,26 @@ An older client's text is refused if a draft may be in shell mode.
 A failed image write does not establish that shell mode ended.
 Antigravity's Ctrl-C is never counted as clearing the draft.
 
+### Amendment for #2008. Clear a draft at the computer
+
+`composer_clear_request` names the session, request id, connection sequence and exact conversation binding.
+`composer_clear_result` echoes the request id and sequence with `cleared`, `refused` or `uncertain`.
+Clear has its own sequence per connection and session, uses the same authority as Send, and shares the human write lane for delegated sessions.
+The web client offers it after `tui_busy` when the session ack lists `composer_clear`.
+Over Relay the hub ack must list it too.
+
+The daemon writes one Ctrl-C at the serialized input boundary only when Claude reports that its main turn is at rest, the prompt signal is clear, and it has reason to believe one press will clear a draft.
+Clear accepts the last main-agent `idle` or `done` report when it is newer than the last message, Enter, and main-agent tool hook.
+At least one second must pass since the later of that report and the last main-agent Stop or StopFailure.
+A continuing turn is assumed to emit `working` or a main-agent tool hook.
+It refuses when a Ctrl-C has reached the terminal in the previous five seconds.
+An observed prompt, agent report or terminal key within 300 ms leaves the draft uncertain.
+One press also clears a `/` or `@` list with its text (Claude Code 2.1.358). It leaves shell mode on, so a cleared box keeps that mark and the next message resets it as above.
+Before Claude has turned on bracketed paste its box is not live, and Ctrl-C could end the program, so clear is refused.
+A clear can discard the terminal draft and let Stop type `/exit` again.
+The web draft stays available for the next deliberate Send.
+Antigravity has no clear driver, and Codex sends directly to its thread.
+
 ## Consequences
 
 - **What a pasted message cannot guarantee (Claude and agy).** The check and the Enter are one step in Remi, but not in the terminal program. A dialog that opens after the last byte that Remi read can take the Enter. `pty_submitted` says only that the text and its Enter were written.
@@ -154,6 +174,7 @@ Antigravity's Ctrl-C is never counted as clearing the draft.
   The first one can follow a text that Remi does not know. Then the second one frees the box.
   Claude Code can also clear an ordinary draft with Ctrl-C once bracketed paste is on.
   In the Antigravity capture, Ctrl-C left the draft and displayed `press ctrl+c again to exit`.
+- **A confirmed remote clear** also frees the box for every sender, with Stop.
 - **What Ctrl-C proves.** Claude Code clears the input on the first press when idle and can exit on a second press. [Claude Code documentation](https://code.claude.com/docs/en/interactive-mode)
   Remi counts one press only when Claude is known to be idle and no Enter waits for a report.
   Remi counts another press for a running turn, each unreported Enter, and a possibly open history search or transcript.

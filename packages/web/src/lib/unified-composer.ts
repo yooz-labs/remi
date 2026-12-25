@@ -14,6 +14,9 @@ import type { ConnectionId } from '@/types';
 import {
   COMPOSER_LIMITS,
   type ComposerBinding,
+  type ComposerClearOutcome,
+  type ComposerClearRequest,
+  type ComposerClearResult,
   type ComposerRefusalCode,
   type ComposerSubmitOutcome,
   type ComposerSubmitRequest,
@@ -34,13 +37,20 @@ export type ComposerOutcome =
 export interface ComposerTarget {
   readonly generation: object;
   readonly binding: ComposerBinding;
+  readonly clearAttachment?: object;
 }
+
+export type ClearComputerDraft = () => Promise<ComposerClearOutcome>;
+
+const CLEAR_UNAVAILABLE = { outcome: 'refused', code: 'unavailable' } as const;
+const CLEAR_UNKNOWN = { outcome: 'uncertain' } as const;
 
 interface ComposerTransport {
   /** Null while the session takes no message on the present socket. */
   target(sessionId: string): ComposerTarget | null;
   /** True means that the frame was given to the present socket. */
   send(request: ComposerSubmitRequest): boolean;
+  sendClear?(request: ComposerClearRequest): boolean;
 }
 
 export type ComposerHandoff =
@@ -71,6 +81,11 @@ export class UnifiedComposerController {
   private blocked = false;
   private readonly sequences = new Map<string, number>();
   private pending: (Submission & { readonly timer: ReturnType<typeof setTimeout> }) | null = null;
+  private readonly clearSequences = new Map<string, number>();
+  private clearPending: {
+    request: ComposerClearRequest;
+    settle: (outcome: ComposerClearOutcome) => void;
+  } | null = null;
   /** Answered as `queued`, until one later result settles each. */
   private readonly queued = new Map<string, Submission>();
   private disposed = false;
@@ -95,7 +110,53 @@ export class UnifiedComposerController {
     this.disconnect();
     this.generation = generation;
     this.sequences.clear();
+    this.clearSequences.clear();
     this.blocked = false;
+  }
+
+  /** Capture the route before the refused send, so a later confirmation cannot move to a new box. */
+  clearAction(sessionId: string): ClearComputerDraft | undefined {
+    const target = this.transport.target(sessionId);
+    if (this.disposed || !target?.clearAttachment || !this.transport.sendClear) return undefined;
+    return async () => {
+      const now = this.transport.target(sessionId);
+      if (this.disposed || !now || now.generation !== target.generation ||
+        now.clearAttachment !== target.clearAttachment ||
+        !sameComposerBinding(now.binding, target.binding)) return CLEAR_UNAVAILABLE;
+      this.syncGeneration(now.generation);
+      if (this.pending || this.clearPending) return { outcome: 'refused', code: 'busy' };
+      const seq = (this.clearSequences.get(sessionId) ?? 0) + 1;
+      if (seq > COMPOSER_LIMITS.maxSequence) return CLEAR_UNAVAILABLE;
+      const request: ComposerClearRequest = {
+        type: 'composer_clear_request',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId,
+        seq,
+        binding: { ...now.binding },
+      };
+      return new Promise<ComposerClearOutcome>((resolve) => {
+        const settle = (outcome: ComposerClearOutcome) => {
+          this.clearPending = null;
+          clearTimeout(timer);
+          resolve(outcome);
+        };
+        const timer = setTimeout(() => settle(CLEAR_UNKNOWN), this.timeoutMs);
+        this.clearPending = { request, settle };
+        this.clearSequences.set(sessionId, seq);
+        try {
+          if (!this.transport.sendClear?.(request)) settle(CLEAR_UNKNOWN);
+        } catch {
+          settle(CLEAR_UNKNOWN);
+        }
+      });
+    };
+  }
+
+  receiveClear(result: ComposerClearResult): void {
+    const clear = this.clearPending;
+    if (clear && result.requestId === clear.request.id && result.seq === clear.request.seq &&
+      result.sessionId === clear.request.sessionId) clear.settle(result);
   }
 
   /**
@@ -117,6 +178,7 @@ export class UnifiedComposerController {
     if (!target) return refusal('unavailable');
     this.syncGeneration(target.generation);
     if (this.pending) return refusal('busy', 'Another message is being sent. Wait for it.');
+    if (this.clearPending) return refusal('busy', 'The message box is being cleared.');
     if (this.blocked) return refusal('unavailable', RECONNECT);
     const seq = (this.sequences.get(sessionId) ?? 0) + 1;
     if (seq > COMPOSER_LIMITS.maxSequence) return refusal('sequence');
@@ -166,6 +228,8 @@ export class UnifiedComposerController {
    * one that waited is unknown and every queued one is lost from here.
    */
   disconnect(sessionId?: string): void {
+    if (this.clearPending && (!sessionId || this.clearPending.request.sessionId === sessionId))
+      this.clearPending.settle(CLEAR_UNKNOWN);
     const concerns = ({ request }: Submission) => !sessionId || request.sessionId === sessionId;
     if (this.pending && concerns(this.pending)) this.settlePending(UNKNOWN);
     for (const [id, waiting] of [...this.queued]) {
@@ -447,6 +511,22 @@ function usable({ view }: Chip): boolean {
 // --- What a person reads ------------------------------------------------------------------------
 
 export const RECONNECT = 'Check the session, then reconnect before you send again.';
+
+export const COMPUTER_DRAFT = 'There is unsent text at the computer.';
+
+export function clearOutcomeText(outcome: ComposerClearOutcome): string | null {
+  if (outcome.outcome === 'cleared') return null;
+  if (outcome.outcome === 'uncertain')
+    return 'Check the computer to see whether its message box cleared.';
+  switch (outcome.code) {
+    case 'busy': return 'Wait until the agent is idle before clearing its message box.';
+    case 'prompt_up': return 'Answer the waiting prompt before clearing the message box.';
+    case 'too_soon': return 'Wait five seconds after Ctrl-C before trying again.';
+    case 'not_needed': return 'The message box at the computer is already empty.';
+    case 'unsupported': return 'This agent does not support clearing its message box remotely.';
+    case 'unavailable': return 'The message box at the computer is unavailable.';
+  }
+}
 
 const NOT_SENT = 'Your message was not sent.';
 const REFUSED: Readonly<Record<ComposerRefusalCode, string>> = {

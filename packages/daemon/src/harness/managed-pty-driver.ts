@@ -69,6 +69,8 @@ export interface ManagedPtyOptions {
   readonly putBack?: () => Promise<boolean>;
   /** How this program's message names an image file. Left out for a program that takes none. */
   readonly imageReference?: (path: string) => string;
+  /** This adapter has established what Ctrl-C does at rest and can tell when it is at rest. */
+  readonly clearSignals?: { readonly atRest: () => boolean; readonly observed: () => object };
 }
 
 /** One submit that waits for the program to report its text. */
@@ -82,6 +84,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   readonly tier = 'managed_pty';
   readonly steers = false;
   readonly takesImages: boolean;
+  readonly clear: HarnessInputDriver['clear'];
 
   private state: Turn = 'idle';
   /** The program reported `working` or `blocked` since the last turn ended or was claimed. */
@@ -109,6 +112,16 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   constructor(private readonly options: ManagedPtyOptions) {
     const { pty } = options;
     this.takesImages = options.imageReference !== undefined;
+    const signals = options.clearSignals;
+    if (signals) {
+      this.clear = (context, admission) =>
+        pty.clearBox(
+          (effect) => admission.commit(effect),
+          signals.observed,
+          () => this.context() === context && options.started() && this.takesPaste(),
+          () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
+        );
+    }
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),

@@ -6,10 +6,11 @@
  */
 
 import { generateId, now } from '@remi/shared';
-import type { AgentStatus, Timestamp, UUID } from '@remi/shared';
+import type { AgentStatus, ComposerClearOutcome, Timestamp, UUID } from '@remi/shared';
 import { AGENT_STATE_QUERY_REPLY, AgentStateObserver } from './agent-state-observer.ts';
 import type { AgentStateReport } from './agent-state-observer.ts';
 import { withoutRemiSecrets } from './child-env.ts';
+import { CLEAR_OBSERVATION_MS, beginBoxClear } from './clear-box.ts';
 import { WrapperInputArbitrator } from './input-arbitrator.ts';
 import type { TerminalInputOrigin } from './input-arbitrator.ts';
 import { ptyCapture } from './pty-capture.ts';
@@ -95,7 +96,9 @@ export interface PTYSessionConfig {
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
 export interface PTYSessionDependencies {
+  readonly now?: () => number;
   readonly submitDelay?: () => Promise<void>;
+  readonly clearDelay?: (ms: number) => void | Promise<void>;
 }
 
 /** Synchronous caller validity at each queued submission effect (#1488). */
@@ -182,6 +185,7 @@ export class PTYSession {
   >;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
+  private readonly clearDelay: NonNullable<PTYSessionDependencies['clearDelay']>;
 
   private process: ReturnType<typeof Bun.spawn> | null = null;
   private exitCode: number | null = null;
@@ -195,13 +199,7 @@ export class PTYSession {
   readonly input: WrapperInputArbitrator;
   private columns: number;
   /** The state the program reports about itself (OSC 7501). */
-  readonly agentState = new AgentStateObserver({
-    onQuery: () => this.answerAgentStateQuery(),
-    onReport: (report, end) => {
-      this.observeModes(end);
-      this.publishAgentState(report);
-    },
-  });
+  readonly agentState: AgentStateObserver;
   /** The output that `modes` has not read to its end, and how far it has. */
   private modesInput: Uint8Array = NO_OUTPUT;
   private modesRead = 0;
@@ -216,14 +214,24 @@ export class PTYSession {
     this.id = generateId();
     this.createdAt = now();
     this.columns = (config.size ?? DEFAULT_SIZE).cols;
+    this.agentState = new AgentStateObserver({
+      ...(dependencies.now && { now: dependencies.now }),
+      onQuery: () => this.answerAgentStateQuery(),
+      onReport: (report, end) => {
+        this.observeModes(end);
+        this.publishAgentState(report);
+      },
+    });
     this.input = new WrapperInputArbitrator({
       promptUp: config.promptUp,
       atRest: config.atRest,
       interruptClears: config.interruptClears,
       boxLive: () => this.modes.bracketedPaste,
       columns: () => this.columns,
+      now: dependencies.now,
     });
     this.events = events;
+    this.clearDelay = dependencies.clearDelay ?? Bun.sleep;
     this.submitDelay =
       dependencies.submitDelay ?? (() => new Promise((resolve) => setTimeout(resolve, 50)));
 
@@ -367,6 +375,9 @@ export class PTYSession {
    * queue is what makes removing the lock safe this time.
    */
   private writeChain: Promise<void> = Promise.resolve();
+  private writesPending = 0;
+  private clearPending = false;
+  private writes = 0;
 
   /**
    * Queue `fn` to run only after every previously-queued write has settled
@@ -375,7 +386,10 @@ export class PTYSession {
    * the chain for writes queued after it.
    */
   private enqueueWrite<T>(fn: () => Promise<T> | T): Promise<T> {
-    const run = this.writeChain.then(fn);
+    this.writesPending += 1;
+    const run = this.writeChain.then(fn).finally(() => {
+      this.writesPending -= 1;
+    });
     this.writeChain = run.then(
       () => undefined,
       () => undefined,
@@ -402,7 +416,7 @@ export class PTYSession {
     if (this.state !== 'running' || !this.process?.terminal) {
       throw new Error(`Cannot write to session in state: ${this.state}`);
     }
-    return this.enqueueWrite(() => {
+    const write = () => {
       // Re-check: the session may have exited while this write was queued
       // behind another one (mirrors submitInput's re-check).
       if (this.state !== 'running' || !this.process?.terminal) {
@@ -413,7 +427,12 @@ export class PTYSession {
       if (guard && !guard()) return;
       this.termWrite(data);
       if (origin !== undefined) this.isolate(() => this.input.observeWrite(data, origin));
-    });
+    };
+    if (this.input.clearing && origin !== undefined) {
+      write();
+      return Promise.resolve();
+    }
+    return this.enqueueWrite(write);
   }
 
   /**
@@ -453,9 +472,47 @@ export class PTYSession {
    * and must only call this from inside `enqueueWrite` (#795).
    */
   private termWrite(data: string | Uint8Array): void {
+    this.writes += 1;
+    if (typeof data === 'string' ? data.includes('\x03') : data.includes(3))
+      this.input.noteClearAttempt();
     ptyCapture.in(data);
     const bytes = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
     if (this.process?.terminal?.write(data) !== bytes) throw new Error('Incomplete PTY write');
+  }
+
+  /** The only remote clear byte. Authority and the box are checked at the serialized write. */
+  async clearBox(
+    commit: (effect: () => void) => boolean,
+    observed: () => object,
+    available: () => boolean,
+    atRest: () => boolean,
+  ): Promise<ComposerClearOutcome> {
+    if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
+    this.clearPending = true;
+    try {
+      return await this.enqueueWrite(async () => {
+        const result = beginBoxClear(
+          this.input,
+          {
+            observed,
+            atRest,
+            activity: () => this.writes + this.agentState.generation,
+            available: () => this.state === 'running' && !!this.process?.terminal && available(),
+          },
+          commit,
+          () => this.termWrite('\x03'),
+        );
+        if (typeof result !== 'function') return result;
+        try {
+          await this.clearDelay(CLEAR_OBSERVATION_MS);
+        } catch {
+          return result(false);
+        }
+        return result();
+      });
+    } finally {
+      this.clearPending = false;
+    }
   }
 
   /**
@@ -700,6 +757,7 @@ export class PTYSession {
     combined.set(textBytes, 0);
     combined.set(crByte, textBytes.length);
 
+    if (this.input.clearing) throw new Error('The terminal message box is being cleared');
     this.termWrite(combined);
   }
 
@@ -719,6 +777,7 @@ export class PTYSession {
     combined.set(textBytes, 0);
     combined.set(lfByte, textBytes.length);
 
+    if (this.input.clearing) throw new Error('The terminal message box is being cleared');
     this.termWrite(combined);
   }
 
@@ -738,6 +797,7 @@ export class PTYSession {
     combined.set(textBytes, 0);
     combined.set(crlfBytes, textBytes.length);
 
+    if (this.input.clearing) throw new Error('The terminal message box is being cleared');
     this.termWrite(combined);
   }
 
