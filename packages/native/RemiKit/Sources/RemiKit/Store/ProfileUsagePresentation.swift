@@ -107,6 +107,7 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
     public let notes: [String]
     public let refreshNote: String?
     public let refreshOutcome: String?
+    public var detailsOutcome: String? { refreshOutcome == status ? nil : refreshOutcome }
     public let cooldownHint: String?
     public let isRefreshing: Bool
     public let offersRefresh: Bool
@@ -123,7 +124,7 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
         let blocked = row.ordinaryUsageAllowed == false
         let perRequest = row.billing.known == .apiKey
         let present: (ProfileUsageWindow) -> ProfileUsageWindowPresentation = {
-            ProfileUsageWindowPresentation($0, blocked: blocked && $0.source.known == ProfileUsageSource.codex,
+            ProfileUsageWindowPresentation($0, blocked: blocked && ProfileUsageCopy.blocks($0),
                                            warningThreshold: row.thresholds.warn, now: now, timeZone: timeZone)
         }
         windows = perRequest ? [] : row.windows.map(present)
@@ -134,7 +135,12 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
         let sources = Set((windows + buckets.flatMap(\.windows)).map(\.source))
         sharedSource = sources.count == 1 ? sources.first : nil
         isRefreshing = refresh.isPending
-        refreshOutcome = refresh.result.map { ProfileUsageCopy.outcome($0, row: row, now: now) }
+        let newestReading = zip(row.windows, windows).compactMap {
+            $1.fraction == nil ? nil : $0.observationDate
+        }.max()
+        refreshOutcome = refresh.result.map {
+            ProfileUsageCopy.outcome($0, row: row, now: now, newestReading: newestReading)
+        }
 
         let accountChange = row.accountChangedAt.map { changed in
             let date = Date(timeIntervalSince1970: changed / 1_000)
@@ -142,7 +148,7 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
         }
         let hasReading = windows.contains { $0.fraction != nil }
         status = Self.status(
-            blocked: blocked && (perRequest || !row.windows.contains { $0.source.known == ProfileUsageSource.codex }),
+            blocked: blocked && (perRequest || !row.windows.contains(where: ProfileUsageCopy.blocks)),
             perRequest: perRequest, outcome: refreshOutcome, accountChange: hasReading ? nil : accountChange,
             billing: row.billing.known, hasWindows: !row.windows.isEmpty
         )
@@ -180,20 +186,25 @@ public struct ProfileUsagePresentation: Sendable, Equatable {
         if perRequest { return "Billed per request; there is nothing to refresh" }
         if let outcome { return outcome }
         if let accountChange { return accountChange }
-        if billing == .unreported { return "Usage is not reported for this profile" }
-        return hasWindows ? nil : "Usage unknown. A running session may report usage."
+        if hasWindows { return nil }
+        return billing == .unreported ? "Usage is not reported for this profile"
+            : "Usage unknown. A running session may report usage."
     }
 
 }
 
 private enum ProfileUsageCopy {
-    static let sources: [String: (full: String, short: String, refresh: String, noSession: String)] = [
+    static let sources: [String: (full: String, short: String, refresh: String, noSession: String, blocks: Bool)] = [
         "claude": ("Reported by Claude Code's status line", "Claude Code status line",
                    "Claude Code reports usage only when a session on this profile runs; this shows its latest report.",
-                   "No running session on this profile"),
+                   "No running session on this profile", false),
         "codex": ("Reported by Codex", "Codex", "Codex refreshes through a running session on this profile.",
-                  "No running Codex session on this profile"),
+                  "No running Codex session on this profile", true),
     ]
+
+    static func blocks(_ window: ProfileUsageWindow) -> Bool {
+        sources[window.source.name ?? ""]?.blocks == true
+    }
 
     static func safeText(_ text: String, fallback: String) -> String {
         let escaped = HubText.oneLine(text, limit: 128)
@@ -249,9 +260,10 @@ private enum ProfileUsageCopy {
         return "\(value.formatted(.number.grouping(.never).precision(.fractionLength(0)))) \(unit)"
     }
 
-    static func outcome(_ result: ProfileUsageRefreshResult, row: ProfileUsageRow, now: Date) -> String {
-        let newest = row.allWindows.map(\.observationDate).max()
-        let readingAge = newest.map { "; the numbers are from \(ago(now.timeIntervalSince($0)))" } ?? ""
+    static func outcome(_ result: ProfileUsageRefreshResult, row: ProfileUsageRow, now: Date,
+                        newestReading: Date?) -> String {
+        let interval = newestReading.map { now.timeIntervalSince($0) } ?? 0
+        let readingAge = interval >= 60 ? "; the numbers are from \(ago(interval))" : ""
         switch result {
         case .failed(.timedOut): return "The machine did not answer in time\(readingAge)"
         case .failed: return "Could not refresh\(readingAge)"

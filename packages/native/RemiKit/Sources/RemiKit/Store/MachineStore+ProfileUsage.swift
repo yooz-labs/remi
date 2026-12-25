@@ -24,6 +24,7 @@ struct ProfileUsageState {
         var listFailure: ProfileRequestFailure?
         var refresh: [String: ProfileUsageRefreshState] = [:]
         var hubClockOffset: TimeInterval = 0
+        var clockRoute: AccountProfileRoute?
     }
 
     struct Pending {
@@ -40,14 +41,14 @@ extension MachineStore {
     public static let profileUsageRefreshInterval: TimeInterval = 30
 
     public func supportsProfileUsage(machineID: String) -> Bool {
-        guard let ack = machine(withIdentifier: machineID)?.helloAck else { return false }
-        return HubSupport.check(ack, needs: [.profileStatus, .profileUsage]).isSupported
+        guard let machine = machine(withIdentifier: machineID), let ack = machine.helloAck,
+              HubSupport.check(ack, needs: [.profileStatus, .profileUsage]).isSupported else { return false }
+        return machine.status != .connected || helloAcksByEndpoint[machine.endpoint]?.authorityKey != nil
     }
 
     public func profileUsageRoute(machineID: String) -> AccountProfileRoute? {
         guard supportsProfileUsage(machineID: machineID),
-              let route = profileStatusSupport(machineID: machineID).route,
-              helloAcksByEndpoint[route.endpoint]?.authorityKey != nil else { return nil }
+              let route = profileStatusSupport(machineID: machineID).route else { return nil }
         return route
     }
 
@@ -178,8 +179,11 @@ extension MachineStore {
         let seen = Set(rows.map(\.id))
         machine.profiles = rows
         machine.refresh = machine.refresh.filter { seen.contains($0.key) }
-        if let sentAt = WireTimestamp.date(from: timestamp) {
-            machine.hubClockOffset = sentAt.timeIntervalSince(profileUsageNow())
+        if let sentAt = WireTimestamp.date(from: timestamp) ?? (try? Date(timestamp, strategy: .iso8601)) {
+            // Delayed frames only lower this estimate. Device wall-clock jumps are not handled.
+            let offset = sentAt.timeIntervalSince(profileUsageNow())
+            machine.hubClockOffset = machine.clockRoute == route ? max(machine.hubClockOffset, offset) : offset
+            machine.clockRoute = route
         }
         profileUsage.machines[route.machineID] = machine
         for (id, pending) in profileUsage.pending where pending.route == route {

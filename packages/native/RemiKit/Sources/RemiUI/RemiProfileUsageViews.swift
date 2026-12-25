@@ -27,17 +27,17 @@ struct RemiProfileUsageClock<Content: View>: View {
     }
 
     var body: some View {
-        let schedule = Schedule(visible: visible && scenePhase == .active,
+        let schedule = Schedule(visible: visible && scenePhase != .background,
             offset: store.profileUsageClockOffset(machineID: machineID),
             resets: profiles.flatMap(\.allWindows).compactMap(\.resetDate))
         content(fixedNow ?? store.profileUsageHubTime(machineID: machineID, deviceNow: deviceNow))
             .task(id: schedule) {
-                guard fixedNow == nil, schedule.visible, !profiles.isEmpty else { return }
+                guard fixedNow == nil, schedule.visible else { return }
                 while !Task.isCancelled {
                     deviceNow = Date()
                     let hubNow = store.profileUsageHubTime(machineID: machineID, deviceNow: deviceNow)
                     let nextReset = schedule.resets.lazy.filter { $0 > hubNow }.min()
-                    let delay = min(60, nextReset?.timeIntervalSince(hubNow) ?? 60)
+                    let delay = max(1, min(60, nextReset?.timeIntervalSince(hubNow) ?? 60))
                     do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 }
             }
@@ -49,8 +49,10 @@ struct RemiProfileUsageWindowRow: View {
     let window: ProfileUsageWindowPresentation
     let sharedSource: String?
     var largestTextPreview = false
+    var compact = false
 
     private var stacked: Bool { dynamicType.isAccessibilitySize || largestTextPreview }
+    private var readingFont: Font { largestTextPreview ? .system(size: 28) : (compact ? .footnote : .subheadline) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
@@ -108,12 +110,12 @@ struct RemiProfileUsageWindowRow: View {
                     .accessibilityHidden(true)
             }
         }
-        .font(largestTextPreview ? .system(size: 28, weight: .semibold) : .subheadline.weight(.semibold))
+        .font(readingFont.weight(.semibold))
     }
 
     private var reading: some View {
         Text(verbatim: window.reading)
-            .font(largestTextPreview ? .system(size: 28) : .subheadline)
+            .font(readingFont)
             .fontWeight(window.isAtWarningThreshold ? .semibold : .regular)
             .monospacedDigit()
     }
@@ -126,7 +128,7 @@ struct RemiProfileUsageWindowRow: View {
     }
 }
 
-/// One usage block shared by the profile list, profile detail and machine usage.
+/// The full usage block for profile detail and machine usage.
 struct RemiProfileUsageCard<Title: View>: View {
     let usage: ProfileUsagePresentation
     let enabled: Bool
@@ -134,7 +136,6 @@ struct RemiProfileUsageCard<Title: View>: View {
     var largestTextPreview = false
     @State var detailsExpanded = false
     let onRefresh: () -> Void
-    var onOpen: (() -> Void)?
     @ViewBuilder let title: () -> Title
 
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -149,10 +150,9 @@ struct RemiProfileUsageCard<Title: View>: View {
                     if let status = usage.status { quiet(status) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { onOpen?() }
             }
-            if usage.sharedSource != nil || !usage.notes.isEmpty || usage.refreshNote != nil || !usage.buckets.isEmpty {
+            if usage.detailsOutcome != nil || usage.sharedSource != nil || !usage.notes.isEmpty
+                || usage.refreshNote != nil || !usage.buckets.isEmpty {
                 details
             }
         }
@@ -192,6 +192,7 @@ struct RemiProfileUsageCard<Title: View>: View {
     private var details: some View {
         DisclosureGroup(isExpanded: $detailsExpanded) {
             VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                if let outcome = usage.detailsOutcome { quiet(outcome) }
                 if let source = usage.sharedSource { quiet(source) }
                 if !usage.buckets.isEmpty {
                     VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
@@ -236,7 +237,6 @@ struct RemiProfileUsageSection<Title: View>: View {
     let machineID: String
     let row: ProfileUsageRow
     let now: Date
-    var onOpen: (() -> Void)?
     @ViewBuilder let title: () -> Title
 
     @Environment(\.scenePhase) private var scenePhase
@@ -264,7 +264,6 @@ struct RemiProfileUsageSection<Title: View>: View {
                 announcesNextOutcome = true
                 store.refreshProfileUsage(machineID: machineID, profileID: row.id)
             },
-            onOpen: onOpen,
             title: title
         )
         .task(id: Cooldown(deadline: refresh.availableAt, phase: scenePhase)) {
@@ -353,7 +352,7 @@ struct RemiProfileUsageConnectionNote: View {
     let machineID: String
 
     var body: some View {
-        if !store.profileUsageIsCurrent(machineID: machineID) {
+        if store.supportsProfileUsage(machineID: machineID), !store.profileUsageIsCurrent(machineID: machineID) {
             Label(message, systemImage: store.profileUsageRoute(machineID: machineID) == nil ? "wifi.slash" : "info.circle")
                 .font(.footnote)
                 .foregroundStyle(RemiTheme.Color.answerDetail)
@@ -413,6 +412,9 @@ public struct RemiMachineUsageView: View {
                 }
             }
         }
+        .task(id: store.profileUsageRoute(machineID: machineID)) {
+            store.requestProfileUsage(machineID: machineID)
+        }
         .onChange(of: store.supportsProfileUsage(machineID: machineID)) { _, supported in
             if !supported { dismiss() }
         }
@@ -445,10 +447,13 @@ public struct RemiMachineUsageView: View {
                 }
             }
             Link(destination: Self.guideURL) {
-                Text("About profile usage")
+                Label("About profile usage", systemImage: "book")
                     .frame(minHeight: touchTargetFloor ? RemiTheme.Size.minimumTapTarget : nil, alignment: .leading)
                     .contentShape(Rectangle())
             }
+            .font(.callout)
+            .foregroundStyle(RemiTheme.Color.accentText)
+            .tint(RemiTheme.Color.accentText)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

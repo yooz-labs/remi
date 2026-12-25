@@ -19,23 +19,62 @@ struct ProfileUsageCodecTests {
         var emailLabel = work
         emailLabel["label"] = "mail@example.invalid"
         emailLabel["id"] = "mail"
+        var whitespaceLabel = work
+        whitespaceLabel["id"] = "team"
+        whitespaceLabel["label"] = "Work\tTeam\nEast"
         var emailID = work
         emailID["id"] = "mail@example.invalid"
         var badThresholds = work
         badThresholds["id"] = "invalid"
         badThresholds["thresholds"] = ["warn": 49, "offer": 100]
         let altered = try FixtureConformanceTests.edited("profile_usage_response", [
-            "profiles": [emailLabel, emailID, badThresholds, work, work],
+            "profiles": [emailLabel, whitespaceLabel, emailID, badThresholds, work, work],
         ])
         guard case .profileUsageResponse(let response) = RemiInboundEvent.decodeProfileUsage(
             type: "profile_usage_response", from: altered
         ) else { throw CocoaError(.coderReadCorrupt) }
-        #expect(response.profiles.map(\.id) == ["work"])
-        let row = try #require(response.profiles.first)
+        #expect(response.profiles.map(\.id) == ["mail", "team", "work"])
+        #expect(response.profiles[0].displayLabel == "mail")
+        #expect(response.profiles[1].displayLabel == #"Work\u0009Team\u000AEast"#)
+        let row = try #require(response.profiles.last)
         #expect(row.windows.count == 1)
         #expect(row.buckets?.map(\.id) == ["tool-1"])
         #expect(row.plan == nil)
         #expect(row.sameAccountAs == ["default"])
+    }
+
+    enum Limit: CaseIterable { case profiles, windows, buckets, bucketWindows }
+
+    @Test(arguments: Limit.allCases) func overLimitRejectsOnlyItsContainer(_ limit: Limit) throws {
+        let data = try FixtureConformanceTests.fixture("profile_usage_response")
+        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rows = try #require(root["profiles"] as? [[String: Any]])
+        var work = try #require(rows.first)
+        let window = try #require((work["windows"] as? [[String: Any]])?.first)
+        let bucket = try #require((work["buckets"] as? [[String: Any]])?.first)
+        var all = rows
+        switch limit {
+        case .profiles: all = Array(repeating: work, count: 34)
+        case .windows: work["windows"] = Array(repeating: window, count: 5)
+        case .buckets: work["buckets"] = Array(repeating: bucket, count: 17)
+        case .bucketWindows:
+            work["buckets"] = [bucket, ["id": "overflow", "windows": Array(repeating: window, count: 3)]]
+        }
+        if limit != .profiles { all[0] = work }
+        let frame = try FixtureConformanceTests.edited("profile_usage_response", ["profiles": all])
+        let reply = RemiInboundEvent.decodeProfileUsage(type: "profile_usage_response", from: frame)
+        if limit == .profiles {
+            let request = try JSONDecoder().decode(ProfileUsageResponseMessage.self, from: data)
+            #expect(reply == .profileUsageUnreadable(request.requestId))
+        } else {
+            guard case .profileUsageResponse(let response) = reply else { throw CocoaError(.coderReadCorrupt) }
+            if limit == .bucketWindows {
+                #expect(response.profiles.map(\.id) == ["work", "default"])
+                #expect(response.profiles[0].buckets?.map(\.id) == ["codex-tool"])
+            } else {
+                #expect(response.profiles.map(\.id) == ["default"])
+            }
+        }
     }
 
     @Test func unreadableReplyNamesOnlyItsRequestAndUnreadableUpdateIsIgnored() throws {

@@ -32,6 +32,8 @@ struct ProfileUsageRenderTests {
 
     @Test(arguments: scenes) func usageStatesDrawWithAccessibleReadings(_ scene: Scene) async throws {
         let now = ProfileUsageTests.now
+        let (offline, model) = try ProfileManagerRenderTests.makeSeededModel(now: now, offline: true, includesUsage: true)
+        defer { offline.stop() }
         let profiles = try ProfileUsageTests.fixtureRows()
         let observed = try ProfileUsageTests.row(["ordinaryUsageAllowed": true])
         let blocked = try #require(profiles.first)
@@ -89,7 +91,7 @@ struct ProfileUsageRenderTests {
         for start in stride(from: 0, to: presentations.count, by: 5) {
             let cases = Array(presentations.dropFirst(start).prefix(5))
             let view = ProfileRenderSurface(
-                gallery(cases, scene: scene),
+                gallery(cases, scene: scene, offline: RemiProfileUsageConnectionNote(store: offline, machineID: model.machineID)),
                 width: scene.width.points, colorScheme: scene.look.colorScheme
             )
             defer { view.close() }
@@ -148,7 +150,7 @@ struct ProfileUsageRenderTests {
         Scene(width: .mac, look: .dark, largest: false),
     ]
 
-    @Test(arguments: screenScenes) func realScreensShowUsageAndKeepRefreshSeparate(_ scene: Scene) async throws {
+    @Test(arguments: screenScenes) func realScreensOpenTheProfileFromOneRowControl(_ scene: Scene) async throws {
         let now = ProfileUsageTests.now
         let (store, model) = try ProfileManagerRenderTests.makeSeededModel(now: now, includesUsage: true)
         let (offlineStore, offlineModel) = try ProfileManagerRenderTests.makeSeededModel(
@@ -170,18 +172,22 @@ struct ProfileUsageRenderTests {
             let reading = try #require(view.elements.first { $0.text.contains("90 percent used") })
             #expect(view.localFrame(of: reading).maxX <= scene.width.points + 1)
             #expect(view.shows("Blocked by Codex"))
-            try write(view, name: "usage-screen-\(name)-\(scene.testDescription)")
+            if name != "detail" { try write(view, name: "usage-screen-\(name)-\(scene.testDescription)") }
         }
         #expect(machine.shows("Offline; showing the last known readings."))
         let guide = try #require(machine.element("About profile usage", role: .link))
         if scene.width != .mac { #expect(machine.localFrame(of: guide).height >= 44) }
 
-        let refresh = try #require(row.element("Refresh"))
-        if scene.width != .mac { #expect(row.localFrame(of: refresh).height >= 44) }
-        try await row.press("Refresh")
-        #expect(selected.isEmpty)
-        #expect(store.profileUsageRefreshState(machineID: model.machineID, profileID: "work").isPending)
-        try await row.press("Profile Work")
+        #expect(!row.shows("Refresh") && !row.shows("Details") && !row.shows("Usage unknown"))
+        let controls = row.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.text.hasPrefix("Profile Work") }
+        #expect(controls.count == 1)
+        #expect(row.elements.filter { $0.text.contains("90 percent used") }.count == 1)
+        let control = try #require(controls.first)
+        #expect(control.text.contains("This machine's default"))
+        #expect(control.text.contains("90 percent used"))
+        #expect(control.text.contains("Claude Code, Signed in"))
+        #expect(row.localFrame(of: control).height >= 44)
+        try await row.press(control.text)
         #expect(selected == ["work"])
     }
 
@@ -201,10 +207,10 @@ struct ProfileUsageRenderTests {
         try png.write(to: picturesDirectory().appendingPathComponent(name + ".png"))
     }
 
-    private func gallery(_ cases: [Sample], scene: Scene) -> some View {
+    private func gallery(_ cases: [Sample], scene: Scene, offline: RemiProfileUsageConnectionNote? = nil) -> some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
             ForEach(cases) { sample in
-                if !sample.online { Text("Offline. Showing the last known readings.") }
+                if !sample.online { offline }
                 RemiProfileUsageCard(
                     usage: sample.usage, enabled: sample.enabled, isCurrent: sample.online,
                     largestTextPreview: scene.largest, detailsExpanded: sample.detailsExpanded, onRefresh: {}

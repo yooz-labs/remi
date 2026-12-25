@@ -94,12 +94,10 @@ public struct ProfileUsageRow: Decodable, Sendable, Equatable, Identifiable {
         let values = try decoder.container(keyedBy: Key.self)
         let id = try values.decode(String.self, forKey: .id)
         self.id = id
-        label = try values.decode(String.self, forKey: .label)
+        label = (try? values.decode(String.self, forKey: .label)) ?? id
         thresholds = try values.decode(Thresholds.self, forKey: .thresholds)
-        guard UsageWire.profileID(id), label == label.trimmingCharacters(in: .whitespacesAndNewlines),
-              (1...64).contains(label.unicodeScalars.count), HubText.oneLine(label) == label,
-              !ProfileLabelPrivacy.isEmailShaped(label),
-              (50...99).contains(thresholds.warn), (50...99).contains(thresholds.offer) else { throw UsageWire.invalid }
+        guard UsageWire.profileID(id), (50...99).contains(thresholds.warn),
+              (50...99).contains(thresholds.offer) else { throw UsageWire.invalid }
         windows = try UsageWire.items(values.nestedUnkeyedContainer(forKey: .windows), limit: 4)
         buckets = values.contains(.buckets)
             ? try UsageWire.items(values.nestedUnkeyedContainer(forKey: .buckets), limit: 16) : nil
@@ -121,10 +119,12 @@ public struct ProfileUsageRow: Decodable, Sendable, Equatable, Identifiable {
         refreshedAt = UsageWire.timestamp(try? values.decode(Double.self, forKey: .refreshedAt))
     }
 
-    public var displayLabel: String { label }
+    public var displayLabel: String { ProfileLabelPrivacy.sanitized(label: label.isEmpty ? id : label, id: id) }
     public var refreshDate: Date? { refreshedAt.map { Date(timeIntervalSince1970: $0 / 1_000) } }
     public var allWindows: [ProfileUsageWindow] { windows + (buckets ?? []).flatMap(\.windows) }
-    public var offersRefresh: Bool { refreshSource?.known != nil }
+    public var offersRefresh: Bool {
+        billing.known != .apiKey && billing.known != .unreported && refreshSource?.known != nil
+    }
 }
 
 struct ProfileUsageRequestMessage: Codable, Sendable {
@@ -215,7 +215,7 @@ private enum UsageWire {
         let values = try decoder.container(keyedBy: Key.self)
         let id = try values.decode(String.self, forKey: .id)
         let timestamp = try values.decode(String.self, forKey: .timestamp)
-        guard requestID(id), timestamp.utf8.count <= 40, WireTimestamp.date(from: timestamp) != nil
+        guard requestID(id), timestamp.utf8.count <= 40
         else { throw invalid }
         return (Frame(type: try values.decode(String.self, forKey: .type), id: id, timestamp: timestamp,
                       profiles: try items(values.nestedUnkeyedContainer(forKey: .profiles), limit: 33)), values)

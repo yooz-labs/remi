@@ -24,7 +24,8 @@ struct ProfileUsageStoreTests {
         var clock = started
         store.profileUsageNow = { now.addingTimeInterval(-600) }
         store.profileUsageUptime = { clock }
-        let generations = try endpoints.enumerated().map { offset, endpoint in
+        func admit(_ offset: Int) throws -> UUID {
+            let endpoint = endpoints[offset]
             let generation = try #require(store.connectionGenerations[endpoint])
             let key = offset == 3 ? nil : Data(repeating: UInt8(offset + 1), count: 32)
             store.ownedObserveParentHello(endpoint, key: key)
@@ -44,6 +45,7 @@ struct ProfileUsageStoreTests {
                           from: endpoint, generation: generation)
             return generation
         }
+        let generations = try endpoints.indices.map(admit)
         let ids = try endpoints.map { endpoint in
             try #require(store.machines.first(where: { $0.endpoint == endpoint })?.id)
         }
@@ -53,6 +55,7 @@ struct ProfileUsageStoreTests {
         #expect(!store.supportsProfileUsage(machineID: ids[2]))
         #expect(store.lastKnownProfileUsage(machineID: ids[2]).isEmpty)
         #expect(store.profileUsageRoute(machineID: ids[3]) == nil)
+        #expect(!store.supportsProfileUsage(machineID: ids[3]))
         #expect(!store.supportsProfileUsage(machineID: ids[4]))
 
         func send(_ name: String, on index: Int, edits: [String: Any?] = [:]) throws {
@@ -66,7 +69,7 @@ struct ProfileUsageStoreTests {
         let second = try #require(requests.dropFirst().first?.id)
         try send("profile_usage_response", on: 1, edits: ["requestId": first])
         #expect(store.lastKnownProfileUsage(machineID: ids[1]).isEmpty)
-        try send("profile_usage_response", on: 0, edits: ["requestId": first, "timestamp": WireTimestamp.string(from: now)])
+        try send("profile_usage_response", on: 0, edits: ["requestId": first, "timestamp": now.formatted(.iso8601)])
         let alt: [[String: Any]] = [[
             "id": "work", "label": "Another profile", "billing": "subscription", "refreshSource": "codex",
             "windows": [["id": "codex:weekly", "source": "codex", "usedPercent": 16, "observedAt": 1_767_225_600_000]],
@@ -93,10 +96,13 @@ struct ProfileUsageStoreTests {
         #expect(requests.count == 3)
         let original = try FixtureConformanceTests.edited("profile_usage_response", [:])
         let originalRows = try #require((JSONSerialization.jsonObject(with: original) as? [String: Any])?["profiles"])
+        try send("profile_usage_update", on: 0, edits: ["profiles": alt, "timestamp": "unreadable"])
+        #expect(store.lastKnownProfileUsage(machineID: ids[0]).first?.windows.first?.usedPercent == 16)
+        #expect(store.profileUsageHubTime(machineID: ids[0], deviceNow: deviceNow) == now)
         try send("profile_usage_update", on: 0, edits: ["profiles": originalRows,
-            "timestamp": WireTimestamp.string(from: now)])
+            "timestamp": WireTimestamp.string(from: now.addingTimeInterval(-120))])
         #expect(store.profileUsageRefreshState(machineID: ids[0], profileID: "work").isPending)
-        #expect(store.profileUsageHubTime(machineID: ids[0], deviceNow: now.addingTimeInterval(-600)) == now)
+        #expect(store.profileUsageHubTime(machineID: ids[0], deviceNow: deviceNow) == now)
         try send("profile_usage_response_no_live_session", on: 0, edits: [
             "requestId": refresh.id, "timestamp": WireTimestamp.string(from: now),
         ])
@@ -126,6 +132,9 @@ struct ProfileUsageStoreTests {
         try send("profile_usage_update", on: 0)
         #expect(store.lastKnownProfileUsage(machineID: ids[0]).map(\.id) == ["work", "default"])
         #expect(store.lastKnownProfileUsage(machineID: ids[1]).map(\.id) == ["work"])
+        store.requestProfileUsage(machineID: ids[0])
+        #expect(requests.last?.type == "profile_usage_request")
+        #expect(requests.last?.id != rejected)
 
         store.refreshProfileUsage(machineID: ids[1], profileID: "work")
         #expect(store.profileUsageRefreshState(machineID: ids[1], profileID: "work").isPending)
@@ -134,6 +143,13 @@ struct ProfileUsageStoreTests {
         try send("profile_usage_update", on: 1)
         #expect(!store.profileUsageIsCurrent(machineID: ids[1]))
         #expect(store.lastKnownProfileUsage(machineID: ids[1]).map(\.id) == ["work"])
+
+        _ = try admit(1)
+        store.requestProfileUsage(machineID: ids[1])
+        let reconnected = try #require(requests.last?.id)
+        try send("profile_usage_response", on: 1, edits: ["requestId": reconnected, "profiles": alt,
+            "timestamp": now.addingTimeInterval(-1300).formatted(.iso8601)])
+        #expect(store.profileUsageClockOffset(machineID: ids[1]) == -700)
 
         store.forgetProfileUsage(machineIDs: [ids[0]])
         #expect(store.lastKnownProfileUsage(machineID: ids[0]).isEmpty)

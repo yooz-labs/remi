@@ -127,8 +127,8 @@ struct ProfileUsageTests {
 
     @Test(arguments: ProfileState.allCases) func profileStates(_ state: ProfileState) throws {
         let edits: [String: Any] = switch state {
-        case .apiKey: ["billing": "api_key", "refreshSource": NSNull(), "ordinaryUsageAllowed": NSNull()]
-        case .unreported: ["billing": "unreported", "refreshSource": NSNull(), "windows": [], "buckets": [],
+        case .apiKey: ["billing": "api_key", "refreshSource": "codex", "ordinaryUsageAllowed": NSNull()]
+        case .unreported: ["billing": "unreported", "refreshSource": "codex", "windows": [], "buckets": [],
                            "ordinaryUsageAllowed": NSNull(), "accountChangedAt": NSNull()]
         case .noWindows: ["refreshSource": NSNull(), "windows": [], "buckets": [],
                           "ordinaryUsageAllowed": NSNull(), "accountChangedAt": NSNull()]
@@ -243,6 +243,7 @@ struct ProfileUsageTests {
         #expect(reading.reset.hasSuffix(", now"))
         let verySoon = ProfileUsageWindowPresentation(future, blocked: false, now: Self.now, timeZone: Self.zone)
         #expect(verySoon.reset.hasSuffix(", in under 1 min"))
+        #expect(verySoon.age == "just now")
         let expired = try Self.window(["resetsAt": Self.now.timeIntervalSince1970 - 8 * 86_400])
         let past = ProfileUsageWindowPresentation(expired, blocked: false, now: Self.now, timeZone: Self.zone)
         #expect(past.reading.hasPrefix("Reset on "))
@@ -264,6 +265,7 @@ struct ProfileUsageTests {
         StatusCase(outcome: "Outcome", changed: "Changed", expected: "Outcome"),
         StatusCase(changed: "Changed", expected: "Changed"),
         StatusCase(billing: .unreported, expected: "Usage is not reported for this profile"),
+        StatusCase(billing: .unreported, hasWindows: true, expected: nil),
         StatusCase(expected: "Usage unknown. A running session may report usage."),
         StatusCase(hasWindows: true, expected: nil),
     ]) func statusOrder(_ state: StatusCase) {
@@ -279,7 +281,9 @@ struct ProfileUsageTests {
         var attempt = ProfileUsageRefreshState()
         attempt.result = .reported(.init(.error))
         let blocked = try Self.row(["windows": [], "buckets": []])
-        #expect(ProfileUsagePresentation(blocked, profiles: [], refresh: attempt, now: Self.now).status == "Blocked by Codex")
+        let result = ProfileUsagePresentation(blocked, profiles: [], refresh: attempt, now: Self.now)
+        #expect(result.status == "Blocked by Codex")
+        #expect(result.detailsOutcome == "Could not refresh")
 
         let buckets = try Self.row(["windows": [], "ordinaryUsageAllowed": true, "accountChangedAt": NSNull()])
         let bucketOnly = ProfileUsagePresentation(buckets, profiles: [], now: Self.now)
@@ -290,6 +294,21 @@ struct ProfileUsageTests {
             "usedPercent": 20, "resetsAt": Self.now.timeIntervalSince1970 - 1,
         ]], "ordinaryUsageAllowed": true])
         #expect(ProfileUsagePresentation(expired, profiles: [], now: Self.now).status?.hasPrefix("Usage cleared") == true)
+    }
+
+    @Test(arguments: [59.0, 60.0]) func refreshAgeDescribesVisiblePercentagesOnly(_ age: Double) throws {
+        let windows: [[String: Any]] = [[
+            "id": "codex:weekly", "source": "codex", "usedPercent": 20,
+            "observedAt": (Self.now.timeIntervalSince1970 - age) * 1_000,
+        ]]
+        let row = try Self.row(["windows": windows, "ordinaryUsageAllowed": false])
+        var refresh = ProfileUsageRefreshState()
+        refresh.result = .reported(.init(.timeout))
+        let blocked = ProfileUsagePresentation(row, profiles: [], refresh: refresh, now: Self.now)
+        #expect(blocked.refreshOutcome == "Codex did not answer in time")
+        let allowed = try Self.row(["windows": windows, "ordinaryUsageAllowed": true])
+        let outcome = ProfileUsagePresentation(allowed, profiles: [], refresh: refresh, now: Self.now).refreshOutcome
+        #expect(outcome == (age < 60 ? "Codex did not answer in time" : "Codex did not answer in time; the numbers are from 1 min ago"))
     }
 
 }
