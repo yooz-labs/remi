@@ -9,6 +9,7 @@ public struct SessionSendIntent: Sendable {
     public let text: String
     let revision: UInt64
     let image: AttachedImage
+    let modelChoice: ComposerDraftModelChoice?
 }
 
 /// The chip of a draft at one moment, and which upload it stands for. A chip without one can not go out.
@@ -33,6 +34,8 @@ public final class SessionDraft {
     @ObservationIgnored public private(set) var revision: UInt64 = 0
     /// The one message of this session that is being sent, from the tap until its first result.
     private var sending: UUID?
+    public internal(set) var modelChoice: ComposerDraftModelChoice?
+    public internal(set) var modelChoiceNotice: String?
     @ObservationIgnored fileprivate var changed: (() -> Void)?
     @ObservationIgnored fileprivate var attachedImage: (() -> AttachedImage)?
 
@@ -63,7 +66,8 @@ public final class SessionDraft {
     /// is being sent. `text` is the draft as the message box prepared it.
     public func beginSend(_ text: String) -> SessionSendIntent? {
         guard sending == nil else { return nil }
-        let intent = SessionSendIntent(key: key, text: text, revision: revision, image: attachedImage?() ?? AttachedImage())
+        let intent = SessionSendIntent(key: key, text: text, revision: revision, image: attachedImage?() ?? AttachedImage(),
+                                       modelChoice: modelChoice)
         sending = intent.id
         return intent
     }
@@ -106,6 +110,8 @@ public final class SessionDrafts {
         drafts[key] = draft
         return draft
     }
+
+    func existing(_ key: MachineSessionKey) -> SessionDraft? { drafts[key] }
 
     /// The drafts that hold text.
     public var texts: [MachineSessionKey: String] { drafts.compactMapValues { $0.isEmpty ? nil : $0.text } }

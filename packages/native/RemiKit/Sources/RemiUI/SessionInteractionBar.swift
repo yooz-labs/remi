@@ -277,6 +277,9 @@ public struct RemiSessionInteractionBar: View {
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
     private let imageAttachment: RemiImageAttachmentActions?
+    private let controls: SessionControls?
+    private let modelActions: RemiComposerModelActions?
+    private let profileUsage: RemiSessionProfileUsage?
     private let sendController: RemiSessionSendController?
     @State private var fallbackSendController = RemiSessionSendController()
 
@@ -294,6 +297,9 @@ public struct RemiSessionInteractionBar: View {
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
+        controls: SessionControls? = nil,
+        modelActions: RemiComposerModelActions? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil,
         sendController: RemiSessionSendController? = nil,
         onSend: @escaping (SessionSendIntent) async -> Bool,
         onInterrupt: (() -> Void)?
@@ -307,6 +313,9 @@ public struct RemiSessionInteractionBar: View {
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.imageAttachment = imageAttachment
+        self.controls = controls
+        self.modelActions = modelActions
+        self.profileUsage = profileUsage
         self.sendController = sendController
         self.onSend = onSend
         self.onInterrupt = onInterrupt
@@ -327,6 +336,9 @@ public struct RemiSessionInteractionBar: View {
                         RemiComposerClearNotice(clear: clear, actions: clearComputerDraft)
                     }
                     imageStatus(promptWaiting: promptWaiting)
+                    if let notice = draft.modelChoiceNotice {
+                        Text(verbatim: notice).font(.caption).foregroundStyle(.secondary)
+                    }
                     RemiComposer(
                         text: draft.binding,
                         promptWaiting: promptWaiting,
@@ -340,7 +352,10 @@ public struct RemiSessionInteractionBar: View {
                         onSend: sendDraft,
                         onInterrupt: onInterrupt
                     ) {
-                        attachControl
+                        HStack(spacing: RemiTheme.Spacing.xxs) {
+                            attachControl
+                            RemiComposerModelChip(controls: controls, draft: draft, actions: modelActions, usage: profileUsage)
+                        }
                     }
                     if let composer, !promptWaiting {
                         RemiComposerSentence(composer: composer, onReconnect: onReconnect)
@@ -523,6 +538,9 @@ public extension View {
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
+        controls: SessionControls? = nil,
+        modelActions: RemiComposerModelActions? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil,
         sendController: RemiSessionSendController? = nil,
         onSend: @escaping (SessionSendIntent) async -> Bool,
         onInterrupt: (() -> Void)?
@@ -539,6 +557,9 @@ public extension View {
                     atLatest: atLatest,
                     onJumpToLatest: onJumpToLatest,
                     imageAttachment: imageAttachment,
+                    controls: controls,
+                    modelActions: modelActions,
+                    profileUsage: profileUsage,
                     sendController: sendController,
                     onSend: onSend,
                     onInterrupt: onInterrupt

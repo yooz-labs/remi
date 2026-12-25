@@ -1227,7 +1227,19 @@ public actor RemiConnection {
         if let composer = attempt.composer {
             let session = composer.request.header.sessionId
             guard boardSocketID == attempt.origin, composerPaths?.path(for: session) == .unified,
-                  composerAttachments[session]?.sendBinding == composer.request.binding else { throw RelayFailure.closed }
+                  let attachment = composerAttachments[session],
+                  attachment.sendBinding == composer.request.binding else { throw RelayFailure.closed }
+            if composer.request.modelSelection != nil {
+                guard composerPaths?.modelSelection(for: session, attachment: attachment) != nil else {
+                    throw RelayFailure.closed
+                }
+                if configuration.relayPin != nil {
+                    guard let admittedHello, admittedHello.composerModelSelection == .relay,
+                          HubSupport.check(HubSupportAck(admittedHello), needs: [.sessionControls, .unifiedComposer]).isSupported else {
+                        throw RelayFailure.closed
+                    }
+                }
+            }
             try validateDeviceKey()
             guard composer.permit.claim() else { throw RelayFailure.closed }
             return

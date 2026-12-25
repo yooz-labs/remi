@@ -278,7 +278,10 @@ struct MacLiveRootView: View {
                             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
                             clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
                             onSubagentControl: { requestSubagentControl(session, $0) },
-                            profileUsage: RemiSessionProfileUsage(store: store, session: session)
+                            profileUsage: RemiSessionProfileUsage(store: store, session: session),
+                            modelActions: RemiComposerModelActions(store: store, machineID: session.machineID, sessionID: session.id) {
+                                presentNewSession(repository: session.projectPath, machineID: session.machineID)
+                            }
                         )
                         .remiAsksForUsage(of: store)
                         .task(id: session.key) {
@@ -733,8 +736,8 @@ struct MacLiveRootView: View {
         store.machine(withIdentifier: selectedMachineID) ?? store.machines.first
     }
 
-    private func presentNewSession(repository: String? = nil) {
-        newSessionMachineID = selectedMachine?.id
+    private func presentNewSession(repository: String? = nil, machineID: String? = nil) {
+        newSessionMachineID = machineID ?? selectedMachine?.id
         newSessionRepository = repository
         showingNewSession = true
     }

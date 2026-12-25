@@ -99,18 +99,21 @@ public struct HubSupportAck: Sendable, Equatable {
     /// Capability names; non-text entries are dropped, and a field that is not a list counts as none.
     public let capabilities: [String]
     public let daemonVersion: String?
+    public let composerModelSelection: ComposerModelSelectionMode?
 
-    public init(protocolVersion: Version = .absent, capabilities: [String] = [], daemonVersion: String? = nil) {
+    public init(protocolVersion: Version = .absent, capabilities: [String] = [], daemonVersion: String? = nil,
+                composerModelSelection: ComposerModelSelectionMode? = nil) {
         self.protocolVersion = protocolVersion
         self.capabilities = capabilities
         self.daemonVersion = daemonVersion
+        self.composerModelSelection = composerModelSelection
     }
 
     public init(_ ack: HelloAckMessage) {
         self.init(
             protocolVersion: ack.protocolVersion.map { .number(Double($0)) } ?? .absent,
             capabilities: ack.capabilities ?? [],
-            daemonVersion: ack.daemonVersion)
+            daemonVersion: ack.daemonVersion, composerModelSelection: ack.composerModelSelection)
     }
 
     /// Reads the three fields from a raw `hello_ack` object, tolerating the shapes a hostile or
@@ -132,7 +135,12 @@ public struct HubSupportAck: Sendable, Equatable {
         }
         var daemonVersion: String?
         if case .string(let text)? = object.value(for: "daemonVersion") { daemonVersion = text }
-        self.init(protocolVersion: version, capabilities: names, daemonVersion: daemonVersion)
+        var composerModelSelection: ComposerModelSelectionMode?
+        if case .string(let mode)? = object.value(for: "composerModelSelection") {
+            composerModelSelection = ComposerModelSelectionMode(rawValue: mode)
+        }
+        self.init(protocolVersion: version, capabilities: names, daemonVersion: daemonVersion,
+                  composerModelSelection: composerModelSelection)
     }
 }
 
