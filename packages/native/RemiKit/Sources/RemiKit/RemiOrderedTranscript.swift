@@ -13,7 +13,7 @@
 /// compaction work amortized O(1) per replacement.
 ///
 /// `entries` allocates an O(n) array snapshot on each call and reserves the
-/// current live count. The Mac board uses `suffix(_:)` to visit only its newest
+/// current live count. The boards use `compactMappedSuffix(_:_:)` to visit only their newest
 /// entries.
 ///
 /// MachineStore stores a transcript reference in `transcriptsBySession` so
@@ -22,6 +22,46 @@
 /// its staged instance as the first publication.
 public final class RemiOrderedTranscript: Sequence {
     public typealias Element = TranscriptContentMessage
+
+    public struct Mutation {
+        public enum Kind: Equatable {
+            case append
+            case replaceAtEnd(wasTail: Bool)
+            case replaceInPlace(wasTail: Bool)
+        }
+
+        public let message: Element
+        public let kind: Kind
+    }
+
+    private static let journalCapacity = 128
+    private var journal = [Mutation?](repeating: nil, count: journalCapacity)
+    private var journalEnd = 0
+    private var journalCount = 0
+    public private(set) var revision: UInt64 = 0
+
+    /// Returns a contiguous run since the given revision. A gap or wrap requires a fresh snapshot.
+    public func mutations(after oldRevision: UInt64) -> [Mutation]? {
+        guard oldRevision <= revision else { return nil }
+        let distance = revision &- oldRevision
+        guard distance <= UInt64(journalCount) else { return nil }
+        let count = Int(distance)
+        let start = journalEnd + Self.journalCapacity - count
+        var mutations: [Mutation] = []
+        mutations.reserveCapacity(count)
+        for offset in 0..<count {
+            guard let mutation = journal[(start + offset) % Self.journalCapacity] else { return nil }
+            mutations.append(mutation)
+        }
+        return mutations
+    }
+
+    private func recordMutation(_ message: Element, kind: Mutation.Kind) {
+        revision &+= 1
+        journal[journalEnd] = Mutation(message: message, kind: kind)
+        journalEnd = (journalEnd + 1) % Self.journalCapacity
+        journalCount = Swift.min(journalCount + 1, Self.journalCapacity)
+    }
 
     private struct Node {
         var message: Element?
@@ -81,8 +121,16 @@ public final class RemiOrderedTranscript: Sequence {
 
     /// Returns the newest entries in transcript order without traversing older ones.
     public func suffix(_ maxLength: Int) -> [Element] {
+        compactMappedSuffix(maxLength) { $0 }
+    }
+
+    /// Visits entries newest first until it collects the requested number of non-nil
+    /// values, then returns those values in transcript order.
+    public func compactMappedSuffix<Result>(
+        _ maxLength: Int, _ transform: (Element) -> Result?
+    ) -> [Result] {
         guard maxLength > 0 else { return [] }
-        var reversed: [Element] = []
+        var reversed: [Result] = []
         reversed.reserveCapacity(Swift.min(maxLength, liveCount))
         var nodeIndex = lastNode
         while let index = nodeIndex, reversed.count < maxLength {
@@ -90,7 +138,7 @@ public final class RemiOrderedTranscript: Sequence {
             nodeIndex = node.previous
             if let message = node.message {
                 recordElementVisit()
-                reversed.append(message)
+                if let value = transform(message) { reversed.append(value) }
             }
         }
         return Array(reversed.reversed())
@@ -109,8 +157,10 @@ public final class RemiOrderedTranscript: Sequence {
         if let existingNode = nodeByEntryUUID[message.entryUuid] {
             nodes[existingNode].message = message
             recordElementVisit()
+            recordMutation(message, kind: .replaceInPlace(wasTail: existingNode == lastNode))
         } else {
             append(message)
+            recordMutation(message, kind: .append)
         }
     }
 
@@ -134,11 +184,17 @@ public final class RemiOrderedTranscript: Sequence {
         lastNode = staged.lastNode
         tombstoneCount = staged.tombstoneCount
         liveCount = staged.liveCount
+        revision &+= 1
+        journal = [Mutation?](repeating: nil, count: Self.journalCapacity)
+        journalEnd = 0
+        journalCount = 0
     }
 
     /// Add an entry or replace its UUID and move the replacement to the end.
     func apply(_ message: Element) {
+        let kind: Mutation.Kind
         if let oldNode = nodeByEntryUUID.removeValue(forKey: message.entryUuid) {
+            kind = .replaceAtEnd(wasTail: oldNode == lastNode)
             unlink(oldNode)
             nodes[oldNode].message = nil
             nodes[oldNode].previous = nil
@@ -146,10 +202,13 @@ public final class RemiOrderedTranscript: Sequence {
             tombstoneCount += 1
             liveCount -= 1
             recordElementVisit()
+        } else {
+            kind = .append
         }
 
         append(message)
         compactIfNeeded()
+        recordMutation(message, kind: kind)
     }
 
     private func append(_ message: Element) {

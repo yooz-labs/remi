@@ -140,7 +140,8 @@ public enum RemiTranscriptGrouping {
     /// `expandedEntryIDs`, so it stays open when a pin splits its run, when history is
     /// prepended (its id changes), or when entries are appended.
     public static func isExpanded(_ group: RemiToolGroup, in expandedEntryIDs: Set<String>) -> Bool {
-        group.entries.contains { expandedEntryIDs.contains($0.id) }
+        guard !expandedEntryIDs.isEmpty else { return false }
+        return group.entries.contains { expandedEntryIDs.contains($0.id) }
     }
 
     /// `expandedEntryIDs` after the person opens or closes `group`.

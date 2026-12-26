@@ -629,7 +629,11 @@ public enum RemiTranscriptNavigation {
         entryIDs: [String],
         questionIDs: [String]
     ) -> String? {
-        questionIDs.last ?? entryIDs.last
+        latestActivityID(lastEntryID: entryIDs.last, lastQuestionID: questionIDs.last)
+    }
+
+    public static func latestActivityID(lastEntryID: String?, lastQuestionID: String?) -> String? {
+        lastQuestionID ?? lastEntryID
     }
 }
 
