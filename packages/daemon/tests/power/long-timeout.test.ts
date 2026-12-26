@@ -82,3 +82,20 @@ test('a short timeout arms a single chunk', () => {
   expect(delays).toEqual([100]);
   expect(fired).toBe(true);
 });
+
+test('a NaN delay fires once at the minimum timeout', () => {
+  const { clock, advance, delays } = manualTimers();
+  let fired = 0;
+  setLongTimeout(
+    () => {
+      fired += 1;
+    },
+    Number.NaN,
+    { clock },
+  );
+  expect(fired).toBe(0);
+  advance();
+  advance();
+  expect(delays).toEqual([1]);
+  expect(fired).toBe(1);
+});

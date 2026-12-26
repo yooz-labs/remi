@@ -16,7 +16,7 @@
  * bindings while it loads (only inside functions), so either may load first.
  */
 
-import { DEFAULT_CONFIG } from './config.ts';
+import { DEFAULT_CONFIG, MAX_MINUTES_AS_SAFE_MS, MAX_SECONDS_AS_SAFE_MS } from './config.ts';
 
 /** The two tables the registry covers. */
 export type SettingTable = 'awake' | 'display';
@@ -116,7 +116,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.question_hold_minutes,
       min: 1,
-      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
+      max: MAX_MINUTES_AS_SAFE_MS,
       unit: 'minutes',
       appliesAt: 'new-session',
       access: 'app',
@@ -133,7 +133,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.idle_grace_seconds,
       min: 1,
-      max: Math.floor(Number.MAX_SAFE_INTEGER / 1_000),
+      max: MAX_SECONDS_AS_SAFE_MS,
       unit: 'seconds',
       appliesAt: 'new-session',
       access: 'app',
@@ -150,7 +150,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.stuck_busy_minutes,
       min: 1,
-      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
+      max: MAX_MINUTES_AS_SAFE_MS,
       unit: 'minutes',
       appliesAt: 'new-session',
       access: 'app',
@@ -167,7 +167,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.ttl_minutes,
       min: 1,
-      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
+      max: MAX_MINUTES_AS_SAFE_MS,
       unit: 'minutes',
       appliesAt: 'new-session',
       access: 'app',

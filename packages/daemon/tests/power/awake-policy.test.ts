@@ -375,6 +375,30 @@ describe('level 1 battery floor', () => {
     expect(result.nextDeadline).toBeNull();
   });
 
+  test('battery polling stops when the question cap and stuck bound expire while blocked', () => {
+    let result = batteryStep(initialAwakePolicyState(), { type: 'questions', count: 1 }, 0);
+    result = batteryStep(result.state, { type: 'status', status: 'thinking' }, 0);
+    result = batteryStep(result.state, battery(19), 0);
+    expect(result.effects).toEqual([{ type: 'battery-refused', reason: 'battery floor' }]);
+    expect(result.nextDeadline).toBe(10_000);
+
+    const cap = batteryConfig.question_hold_minutes * 60_000;
+    result = batteryStep(result.state, { type: 'tick' }, cap - 1);
+    expect(result.effects).toEqual([{ type: 'read-battery' }]);
+    result = batteryStep(result.state, battery(19), cap - 1);
+    expect(result.nextDeadline).toBe(cap);
+
+    result = batteryStep(result.state, { type: 'tick' }, cap);
+    expect(result.effects).toEqual([
+      { type: 'warning', reason: 'question cap' },
+      { type: 'warning', reason: 'stuck bound' },
+    ]);
+    expect(result.nextDeadline).toBeNull();
+    result = batteryStep(result.state, { type: 'tick' }, cap + 10_000);
+    expect(result.effects).toEqual([]);
+    expect(result.nextDeadline).toBeNull();
+  });
+
   test('AC power ignores the floor and a confirmed batteryless Mac stops polling', () => {
     let result = batteryStep(start().state, battery(5, 'ac'), 1);
     expect(result.state.held).toBe(true);

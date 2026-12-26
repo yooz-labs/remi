@@ -33,6 +33,8 @@ import { registryTemplateTable } from './settings-registry.ts';
 
 const REMI_DIR = remiHome();
 export const CONFIG_PATH = path.join(REMI_DIR, 'config.toml');
+export const MAX_MINUTES_AS_SAFE_MS = Math.floor(Number.MAX_SAFE_INTEGER / 60_000);
+export const MAX_SECONDS_AS_SAFE_MS = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
 
 /** Operator-provided TLS file paths. Certificate rotation requires a restart. */
 export interface DaemonTlsConfig {
@@ -565,21 +567,20 @@ function validateAwake(cfg: AwakeConfig, configPath: string): void {
       `Invalid awake.level1_battery_floor_percent in ${configPath}: must be an integer from 0 to 100.`,
     );
   }
-  const scales = {
-    question_hold_minutes: 60_000,
-    idle_grace_seconds: 1_000,
-    stuck_busy_minutes: 60_000,
-    ttl_minutes: 60_000,
-    battery_check_seconds: 1_000,
-    level1_battery_unknown_reads: 1,
-    reading_deadline_ms: 1,
-    reading_stdout_max_bytes: 1,
-    reading_stderr_max_bytes: 1,
-    reading_kill_grace_ms: 1,
-  } as const;
-  for (const [key, scale] of Object.entries(scales) as [keyof typeof scales, number][]) {
+  const maxima = {
+    question_hold_minutes: MAX_MINUTES_AS_SAFE_MS,
+    idle_grace_seconds: MAX_SECONDS_AS_SAFE_MS,
+    stuck_busy_minutes: MAX_MINUTES_AS_SAFE_MS,
+    ttl_minutes: MAX_MINUTES_AS_SAFE_MS,
+    battery_check_seconds: MAX_SECONDS_AS_SAFE_MS,
+    level1_battery_unknown_reads: Number.MAX_SAFE_INTEGER,
+    reading_deadline_ms: Number.MAX_SAFE_INTEGER,
+    reading_stdout_max_bytes: Number.MAX_SAFE_INTEGER,
+    reading_stderr_max_bytes: Number.MAX_SAFE_INTEGER,
+    reading_kill_grace_ms: Number.MAX_SAFE_INTEGER,
+  };
+  for (const [key, max] of Object.entries(maxima) as [keyof typeof maxima, number][]) {
     const value = cfg[key];
-    const max = Math.floor(Number.MAX_SAFE_INTEGER / scale);
     if (!Number.isSafeInteger(value) || value < 1 || value > max) {
       throw new Error(
         `Invalid awake.${key} in ${configPath}: must be a positive integer up to ${max}.`,

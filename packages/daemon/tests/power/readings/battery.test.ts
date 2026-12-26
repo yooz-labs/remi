@@ -26,11 +26,12 @@ test('captured Mac mini and MacBook Air AC readings distinguish battery presence
   });
 });
 
-// Synthetic status lines pending OG-CAP discharging, no-estimate and charging captures.
+// Status-line variants exercised against the captured battery-presence reading.
 test.each([
   ['Battery Power', '62%; discharging; 1:40 remaining', 'battery', 62, 100],
   ['Battery Power', '19%; discharging; (no estimate)', 'battery', 19, null],
   ['AC Power', '5%; charging; 0:42 remaining', 'ac', 5, 42],
+  ['AC Power', '80%; AC attached; not charging', 'ac', 80, null],
 ] as const)(
   'synthetic %s reading parses %s',
   (source, status, expectedSource, percent, remainingMinutes) => {

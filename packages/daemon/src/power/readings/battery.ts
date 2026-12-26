@@ -45,7 +45,7 @@ export function parseBattery(pmset: string, ioreg: string): BatteryReading {
     return { kind: 'unknown', reason: 'battery presence' };
 
   const status =
-    /^\s*-InternalBattery-\d+\s+\(id=\d+\)\s+(\d{1,3})%;\s+(?:charging|discharging|charged|finishing charge|not charging|AC attached);\s*(?:(\d+):([0-5]\d) remaining|\(no estimate\)|no estimate)(?:\s+present: true)?$/.exec(
+    /^\s*-InternalBattery-\d+\s+\(id=\d+\)\s+(\d{1,3})%;\s+(?:(?:charging|discharging|charged|finishing charge|not charging|AC attached);\s*(?:(\d+):([0-5]\d) remaining|\(no estimate\)|no estimate)(?:\s+present: true)?|AC attached;\s+not charging\s+present: true)$/.exec(
       lines[0] ?? '',
     );
   if (!status) return { kind: 'unknown', reason: 'battery status' };

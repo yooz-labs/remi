@@ -2,10 +2,11 @@
  * Keep-awake wiring (#1773): the production `AwakeWiring` (the glue `cli.ts`
  * runs) over a real `SessionRegistry` built through `registryEvents`, a real
  * `MessageAPI`, the real hook bridge behind a real `HookServer`, and the real
- * policy and `AwakeSession`. Only the caffeinate process is replaced, by a holder
+ * policy and `AwakeSession`. The caffeinate process is replaced by a holder
  * that records its starts and stops (the real one is covered by
  * `awake-holder.test.ts`), and the cases that wait out a bound drive the
- * session's clock by hand. The PTY output and Codex feeds are pinned in
+ * session's clock by hand. Battery cases supply controlled readings to the
+ * shared reader in `AwakeWiring`. The PTY output and Codex feeds are pinned in
  * `harness/claude-pty-output.test.ts` and `harness/codex/codex-session.test.ts`.
  */
 
@@ -172,10 +173,10 @@ async function buildFixture(
     platform: 'darwin',
     config: options.config ?? DEFAULTS,
     log: (message) => logs.push(message),
+    ...(options.readBattery && { readBattery: options.readBattery }),
     session: {
       createHolder: () => holder,
       ...(options.clock && { clock: options.clock }),
-      ...(options.readBattery && { readBattery: options.readBattery }),
     },
   });
   const registry = new SessionRegistry({ orphanTimeoutMs: 60_000 }, wiring.registryEvents({}));
@@ -851,6 +852,123 @@ test('level 1 observation (#1805 MH4): level1 off and other platforms publish th
     'unsupported',
     undefined,
   ]);
+});
+
+function attachWorkingSession(wiring: AwakeWiring, sessionId: UUID): AwakeSession {
+  const api = new MessageAPI({ sessionId });
+  const awake = wiring.attach(sessionId, api);
+  if (!awake) throw new Error('keep-awake did not attach on darwin');
+  api.handleStatusChange('executing');
+  return awake;
+}
+
+test('two working sessions share one in-flight battery read', async () => {
+  const pending = Promise.withResolvers<BatteryReading>();
+  let reads = 0;
+  const wiring = new AwakeWiring({
+    serveMode: false,
+    platform: 'darwin',
+    config: DEFAULT_CONFIG.awake,
+    log: () => {},
+    readBattery: () => {
+      reads += 1;
+      return pending.promise;
+    },
+    session: { createHolder: () => new RecordingHolder(), clock: new ManualClock() },
+  });
+  try {
+    const first = attachWorkingSession(wiring, generateId());
+    const second = attachWorkingSession(wiring, generateId());
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(reads).toBe(1);
+    expect([first.isHolding, second.isHolding]).toEqual([false, false]);
+    pending.resolve({ kind: 'battery', source: 'ac', percent: 100, remainingMinutes: 0 });
+    await waitUntil(() => first.isHolding && second.isHolding);
+    expect(reads).toBe(1);
+  } finally {
+    wiring.disposeAll();
+  }
+});
+
+test('a batteryless read stays cached after the original session closes', async () => {
+  let reads = 0;
+  const wiring = new AwakeWiring({
+    serveMode: false,
+    platform: 'darwin',
+    config: DEFAULT_CONFIG.awake,
+    log: () => {},
+    readBattery: async () => {
+      reads += 1;
+      return { kind: 'none' };
+    },
+    session: { createHolder: () => new RecordingHolder(), clock: new ManualClock() },
+  });
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const sessionId = generateId();
+      const awake = attachWorkingSession(wiring, sessionId);
+      await waitUntil(() => awake.isHolding);
+      expect(reads).toBe(1);
+      wiring.close(sessionId);
+    }
+  } finally {
+    wiring.disposeAll();
+  }
+});
+
+test.each([
+  [
+    { kind: 'battery', source: 'battery', percent: 19, remainingMinutes: null },
+    'battery floor: 19% on battery, floor 20%',
+  ],
+  [{ kind: 'unknown', reason: 'timeout' }, 'battery unknown: timeout'],
+  [null, 'battery unknown: read failed'],
+] as const)('retries after refusing a hold for %s (%s)', async (reading, reason) => {
+  const clock = new ManualClock();
+  let reads = 0;
+  const fixture = await buildFixture({
+    config: { ...DEFAULT_CONFIG.awake, battery_check_seconds: 10 },
+    clock,
+    readBattery: async () => {
+      reads += 1;
+      if (reads > 1) return { kind: 'none' };
+      if (reading === null) throw new Error('private output');
+      return reading;
+    },
+  });
+  try {
+    fixture.awake.questionsChanged(1);
+    await waitUntil(() => fixture.logs.length > 0);
+    expect(fixture.awake.isHolding).toBe(false);
+    expect(reads).toBe(1);
+    expect(fixture.logs).toEqual([`[Awake] Hold refused for ${fixture.sessionId} (${reason})`]);
+
+    clock.advance(10_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(reads).toBe(2);
+    expect(fixture.awake.isHolding).toBe(true);
+  } finally {
+    await fixture.stop();
+  }
+});
+
+test('disposing a session before its queued battery check skips the read', async () => {
+  let reads = 0;
+  const fixture = await buildFixture({
+    config: DEFAULT_CONFIG.awake,
+    readBattery: async () => {
+      reads += 1;
+      return { kind: 'none' };
+    },
+  });
+  try {
+    fixture.awake.questionsChanged(1);
+    fixture.wiring.close(fixture.sessionId);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(reads).toBe(0);
+  } finally {
+    await fixture.stop();
+  }
 });
 
 test('a fixture-backed AC reading holds, and a rejected read releases at the configured tolerance', async () => {

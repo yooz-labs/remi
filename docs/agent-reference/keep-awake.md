@@ -64,7 +64,7 @@ The daemon log has one line when a hold starts, one when it ends and why, and on
 
 ## Readings for later slices
 
-`packages/daemon/src/power/readings/` holds three readers and their pure parsers for the guard-rails slice (#1773, ADR 0050).
+`packages/daemon/src/power/readings/` holds four readers and their pure parsers for the guard-rails slice (#1773, ADR 0050).
 Assertions, thermal and root-domain readings are available for later Level 2 wiring.
 
 - `readAssertions()` runs `pmset -g assertions` and returns the system-wide assertion counts and each holder (`pid`, process, type, name, and the `Created for PID` target when present).

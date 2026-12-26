@@ -17,7 +17,7 @@ export function setLongTimeout(
   options: { readonly unref?: boolean; readonly clock?: TimeoutClock } = {},
 ): () => void {
   const timerClock = options.clock ?? clock;
-  let remaining = delayMs;
+  let remaining = Number.isNaN(delayMs) ? 0 : delayMs;
   let startedAt = timerClock.now();
   let timer: ReturnType<typeof setTimeout>;
 

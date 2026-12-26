@@ -183,9 +183,15 @@ export class AwakeSession {
   private async checkBattery(): Promise<void> {
     // Defer delivery even for a synchronous boundary failure so we do not
     // re-enter handle() before it has scheduled the current step's deadline.
-    const reading = await Promise.resolve()
-      .then(this.readBattery)
-      .catch((): BatteryReading => ({ kind: 'unknown', reason: 'read failed' }));
+    await Promise.resolve();
+    if (this.disposed) return;
+    let reading: BatteryReading;
+    try {
+      reading = await this.readBattery();
+    } catch {
+      reading = { kind: 'unknown', reason: 'read failed' };
+    }
+    if (this.disposed) return;
     this.handle({ type: 'battery', reading });
   }
 
