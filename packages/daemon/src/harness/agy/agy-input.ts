@@ -7,25 +7,35 @@
  * signal also the cursor, which it hides while it draws a dialog. The evidence is in `docs/unified-composer-characterization.md`.
  */
 
-import { ManagedPtyWrapperDriver } from '../managed-pty-driver.ts';
-import type { ManagedPtyOptions } from '../managed-pty-driver.ts';
+import {
+  type ManagedPtyOptions,
+  ManagedPtyWrapperDriver,
+  isPromptUp,
+} from '../managed-pty-driver.ts';
 import { isModelArg } from '../model-args.ts';
 
 /** Makes agy report its state although no terminal answered its query. */
 export const AGY_STATE_REPORTS_ENV = { AGY_CLI_OSC7501: 'on' } as const;
 
+// Three CSI-u Escapes in one write, verified on agy 1.6.4 (composer characterization, E6).
+const AGY_CLEAR_BYTES = '\x1b[27u'.repeat(3);
+
 export function createAgyInput(
-  options: Pick<ManagedPtyOptions, 'pty' | 'decisions' | 'conversation'>,
+  options: Pick<ManagedPtyOptions, 'pty' | 'decisions' | 'conversation'> & {
+    readonly clearObservation: () => { readonly lastWorkAt: number; readonly lastStopAt: number };
+  },
   slashCommands = true,
 ): ManagedPtyWrapperDriver {
-  const { pty } = options;
+  const { pty, decisions, clearObservation, ...driverOptions } = options;
   let idleReported = false;
   // Both are read at the report itself: leaving the alternate screen later proves nothing about it.
   pty.onAgentState((report) => {
     if (report.state === 'idle' && !pty.modes.alternateScreen) idleReported = true;
   });
   return new ManagedPtyWrapperDriver({
-    ...options,
+    ...driverOptions,
+    pty,
+    decisions,
     ...(slashCommands && {
       modelPrompt: ({ model, effort }, text) =>
         effort === undefined &&
@@ -39,6 +49,19 @@ export function createAgyInput(
     }),
     // The trust dialog is drawn on the alternate screen (E2), where an `idle` does not count.
     started: () => idleReported && !pty.modes.alternateScreen,
+    clearSignals: {
+      clearBytes: AGY_CLEAR_BYTES,
+      observed: clearObservation,
+      atRest: () => {
+        const { lastWorkAt, lastStopAt } = clearObservation();
+        return (
+          !pty.modes.alternateScreen &&
+          pty.modes.cursorVisible &&
+          !isPromptUp(decisions) &&
+          pty.agentState.restingAfter(Math.max(lastWorkAt, pty.input.lastEnterAt), lastStopAt)
+        );
+      },
+    },
     blocked: (phase) => {
       // After the paste, only a dialog holds the Enter back (`reportsBlocked` in the prompt signal).
       if (phase === 'enter') return null;

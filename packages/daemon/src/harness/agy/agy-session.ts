@@ -248,6 +248,10 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   let disposed = false;
   let hookSeen = false;
+  let clearObservation = {
+    lastWorkAt: Number.NEGATIVE_INFINITY,
+    lastStopAt: Number.NEGATIVE_INFINITY,
+  };
   let boundConversationId: string | null = normalizeConversationId(checked.resumeConversationId);
   let turnStartedAtMs: number | null = null;
   let idleTurnStartedAtMs: number | null = null;
@@ -362,6 +366,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     // and it is real work, so it notes activity. It never binds: a subagent carries its
     // own conversationId and transcriptPath, and binding them would rotate the session's
     // identity off the root conversation and force-release its holds (#1883).
+    clearObservation = { ...clearObservation };
     if (!hookSeen) {
       hookSeen = true;
       cancelTrustNotice();
@@ -398,6 +403,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onPreInvocation: (payload) => {
+      clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       const root =
         !disposed &&
         boundConversationId !== null &&
@@ -450,6 +456,9 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   function handleStop(payload: AgyHookPayload): void {
     if (disposed) return;
     const reentry = payload.continuationActive === true;
+    clearObservation = reentry
+      ? { ...clearObservation, lastWorkAt: performance.now() }
+      : { ...clearObservation, lastStopAt: performance.now() };
     transcript.flushNow();
     if (!reentry) {
       decisions.handleStop();
@@ -571,7 +580,12 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   // It reports a dialog that no hook announced, and hides its cursor while it draws one.
   decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
   const input = createAgyInput(
-    { pty, decisions, conversation: () => boundConversationId },
+    {
+      pty,
+      decisions,
+      conversation: () => boundConversationId,
+      clearObservation: () => clearObservation,
+    },
     slashCommands,
   );
 

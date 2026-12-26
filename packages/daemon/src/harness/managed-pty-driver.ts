@@ -78,8 +78,12 @@ export interface ManagedPtyOptions {
   readonly putBack?: () => Promise<boolean>;
   /** How this program's message names an image file. Left out for a program that takes none. */
   readonly imageReference?: (path: string) => string;
-  /** This adapter has established what Ctrl-C does at rest and can tell when it is at rest. */
-  readonly clearSignals?: { readonly atRest: () => boolean; readonly observed: () => object };
+  /** This adapter has verified a clear sequence and can tell when the program is at rest. */
+  readonly clearSignals?: {
+    readonly atRest: () => boolean;
+    readonly observed: () => object;
+    readonly clearBytes?: string;
+  };
 }
 
 /** One submit that waits for the program to report its text. */
@@ -135,6 +139,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           signals.observed,
           () => this.context() === context && options.started() && this.takesPaste(),
           () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
+          signals.clearBytes,
         );
     }
     this.removers = [

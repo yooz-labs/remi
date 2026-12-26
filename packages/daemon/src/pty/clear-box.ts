@@ -7,7 +7,7 @@ export interface ClearObservations {
   readonly observed: () => object;
   readonly available: () => boolean;
   readonly atRest: () => boolean;
-  /** Includes terminal input and OSC reports. */
+  /** Includes terminal input, OSC reports and terminal mode changes other than cursor redraws. */
   readonly activity: () => number;
 }
 
@@ -19,7 +19,7 @@ export function beginBoxClear(
   input: WrapperInputArbitrator,
   signals: ClearObservations,
   commit: (effect: () => void) => boolean,
-  /** Throws unless the whole key was written. */
+  /** Throws unless the whole clear sequence was written. */
   write: () => void,
 ): ComposerClearOutcome | ((observedThroughEnd?: boolean) => ComposerClearOutcome) {
   const uncertain = { outcome: 'uncertain' } as const;
@@ -53,7 +53,7 @@ export function beginBoxClear(
     witnessed = undefined;
   }
   if (!attempted) return outcome;
-  // Even an attempted byte with an unknown result holds the write boundary for the window.
+  // Even an attempted write with an unknown result holds the boundary for the window.
   return (observedThroughEnd = true) => {
     try {
       return input.finishClear(observedThroughEnd && witnessed?.() === true)

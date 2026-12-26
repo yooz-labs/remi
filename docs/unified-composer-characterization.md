@@ -268,6 +268,31 @@ In the Claude Code queue probe, the program handled Enter after the next write, 
 Fourteen later Backspaces in the empty box left the queued message intact.
 See `bs-claude.txt`, `bs-agy.txt`, `shell.txt`, `keys.txt`, and `queue-probe.txt`.
 
+**Remote Clear probe, December 26, 2026 (Antigravity 1.6.4).**
+
+Receipt: `/tmp/remi-agy-clear.eebmrEXS/receipt.md`.
+`/Users/yahya/.local/bin/agy` ran in isolated 110×32 PTYs in fresh scratch Git repositories,
+with `TERM=xterm-256color` and `AGY_CLI_OSC7501=on`.
+Enter accepted the startup trust dialog. No draft was submitted.
+One write of three CSI-u Escape keys (`ESC [ 27 u` three times,
+hex `1b5b3237751b5b3237751b5b323775`) produced these results.
+
+| Starting state | Observed after the write |
+| --- | --- |
+| Empty box | Normal prompt, cursor at column 2 |
+| Single-line draft | Empty prompt, cursor at column 2 |
+| Cursor in the middle of a line | Entire line cleared, including text after the cursor |
+| Three pasted lines, cursor on the middle line | All three lines cleared, prompt back at its original row and column |
+| `!` shell mode with a draft | Returned to the empty normal prompt |
+| `/` popup | Returned to the empty normal prompt and took subsequent typing there |
+
+Antigravity emitted no OSC 7501 state report in the six cases.
+It hid and showed the cursor during redraw, stayed alive through the probe, and exited with status 0 during explicit cleanup.
+Ctrl-U left text in the mid-line and multiline cases.
+Ctrl-G opened a terminal editor.
+A bracketed sentinel paste followed by two CSI-u Escapes left text in the slash case.
+Other CLI versions, renderers, and user keymaps were outside this probe.
+
 ### E7
 
 **What is the first positive signal that a turn ended after Escape?**

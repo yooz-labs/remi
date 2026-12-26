@@ -255,17 +255,74 @@ test('loopback without authentication can clear, with the same cooldown', async 
   expect(await child.written()).toBe('draft\x03another draft');
 }, 30_000);
 
-for (const harness of ['codex', 'agy'] as const) {
-  test(`${harness} does not offer clear`, async () => {
-    const { client, child, request } = await start('direct', undefined, harness);
-    expect(client.ack?.capabilities).not.toContain('composer_clear');
-    expect(await clear(client, request())).toMatchObject({
+test('codex does not offer clear', async () => {
+  const { client, child, request } = await start('direct', undefined, 'codex');
+  expect(client.ack?.capabilities).not.toContain('composer_clear');
+  expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'unsupported' });
+  expect(await child.written()).toBe('');
+}, 30_000);
+
+const agyClear = '\x1b[27u\x1b[27u\x1b[27u';
+for (const mode of ['direct', 'relay'] as const) {
+  test(`agy clear retires a stale Enter and overlay over ${mode}`, async () => {
+    const { client, child, request } = await start(mode, undefined, 'agy');
+    const { launched } = child;
+    expect(client.ack?.capabilities).toContain('composer_clear');
+    await launched.start();
+    await Bun.sleep(1_000);
+    const stale = '/status\r';
+    await launched.type(stale);
+    expect(launched.pty.input.refusalReason('message')).toBe('pending');
+    await launched.type('/');
+    // Completion can leave an overlay whose contents the arbitrator cannot establish.
+    await launched.type('\x0f');
+    expect(launched.pty.input.refusalReason('message')).toBe('elsewhere');
+    expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'busy' });
+    await launched.print(report('idle'));
+    await Bun.sleep(1_000);
+    expect(await client.submit(client.request('phone draft'))).toMatchObject({
       outcome: 'refused',
-      code: 'unsupported',
+      code: 'tui_busy',
     });
-    expect(await child.written()).toBe('');
+    expect(await clear(client, request())).toMatchObject({ outcome: 'cleared' });
+    const cleared = `${stale}/\x0f${agyClear}`;
+    expect(await child.written()).toBe(cleared);
+    expect(launched.pty.input.mayWrite('exit')).toBe(true);
+    const submit = client.submit(client.request('phone draft'));
+    await client.until(
+      () => launched.bytes() === `${cleared}${paste('phone draft')}\r`,
+      'one new agy message',
+    );
+    await launched.took('phone draft');
+    expect(await submit).toMatchObject({ outcome: 'accepted', delivery: 'started' });
   }, 30_000);
 }
+
+test.each(['typing', 'agent report', 'alternate screen'] as const)(
+  'agy clear refuses a prompt and returns uncertain on %s during the clear',
+  async (interference) => {
+    const { client, child, request } = await start('direct', undefined, 'agy');
+    const { launched } = child;
+    await launched.start();
+    await launched.type('draft\r');
+    await launched.print(report('idle'));
+    await Bun.sleep(1_000);
+    await launched.print('\x1b[?25l');
+    expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'prompt_up' });
+    expect(await child.written()).toBe('draft\r');
+    await launched.print('\x1b[?25h');
+    const pending = clear(client, request());
+    await client.until(() => launched.bytes() === `draft\r${agyClear}`, 'agy clear sequence');
+    if (interference === 'typing') await launched.type('keep this');
+    else if (interference === 'agent report') await launched.print(report('working'));
+    else await launched.print('\x1b[?1049h\x1b[?1049l');
+    expect(await pending).toMatchObject({ outcome: 'uncertain' });
+    launched.pty.input.noteHarnessSubmit();
+    expect(launched.pty.input.mayWrite('message')).toBe(false);
+    expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'too_soon' });
+  },
+  30_000,
+);
 
 test('clear refuses while a send holds the write boundary', async () => {
   const { client, child, request } = await start('direct');

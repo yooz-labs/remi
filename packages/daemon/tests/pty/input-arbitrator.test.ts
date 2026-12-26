@@ -1026,6 +1026,29 @@ describe('shell-mode review regressions', () => {
     expect(input.refusalReason('message')).toBe('clearing');
   });
 
+  test('remote clear waits for rest and for both input parsers to finish', () => {
+    const input = typed('old draft\r');
+    expect(input.clearRefusal(false)).toBe('busy');
+    input.observeWrite('\x1b[', 'attach');
+    expect(input.clearRefusal(true)).toBe('busy');
+    input.observeWrite('12;40R', 'attach');
+    expect(input.clearRefusal(true)).toBeNull();
+  });
+
+  test('confirmed remote clear retires pending and uncounted Enters ahead of newer drafts', () => {
+    const input = typed('same text\r', '\x0f');
+    input.noteUnsent('possibly entered', 'message', true);
+    expect(input.clearRefusal(true)).toBeNull();
+    expect(input.finishClear(true)).toBe(true);
+    expect(may(input)).toEqual([true, true, true]);
+    input.observeWrite('same text\r', 'local');
+    expect(input.noteExactHarnessSubmit('same text')).toBe(false);
+    input.noteHarnessSubmit('possibly entered');
+    expect(input.refusalReason('message')).toBe('pending');
+    expect(input.noteExactHarnessSubmit('same text')).toBe(true);
+    expect(input.mayWrite('message')).toBe(true);
+  });
+
   test('a report of exactly what was typed ends a search and an Enter before it', () => {
     const input = typed('\x12\r', 'next\r');
     input.noteHarnessSubmit('next');

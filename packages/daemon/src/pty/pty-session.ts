@@ -481,12 +481,13 @@ export class PTYSession {
     if (this.process?.terminal?.write(data) !== bytes) throw new Error('Incomplete PTY write');
   }
 
-  /** The only remote clear byte. Authority and the box are checked at the serialized write. */
+  /** Write the adapter's clear sequence once, after checking authority and the box. */
   async clearBox(
     commit: (effect: () => void) => boolean,
     observed: () => object,
     available: () => boolean,
     atRest: () => boolean,
+    clearBytes = '\x03',
   ): Promise<ComposerClearOutcome> {
     if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
     this.clearPending = true;
@@ -497,11 +498,14 @@ export class PTYSession {
           {
             observed,
             atRest,
-            activity: () => this.writes + this.agentState.generation,
+            activity: () => this.writes + this.agentState.generation + this.modes.generation,
             available: () => this.state === 'running' && !!this.process?.terminal && available(),
           },
           commit,
-          () => this.termWrite('\x03'),
+          () => {
+            this.input.noteClearAttempt();
+            this.termWrite(clearBytes);
+          },
         );
         if (typeof result !== 'function') return result;
         try {
