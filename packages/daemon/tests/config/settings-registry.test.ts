@@ -6,6 +6,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
+  AWAKE_LOADER_KEYS,
   AWAKE_MAX_IDLE_GRACE_SECONDS,
   AWAKE_MAX_QUESTION_HOLD_MINUTES,
   AWAKE_MAX_STUCK_BUSY_MINUTES,
@@ -22,6 +23,9 @@ import {
   settingNamesInTable,
   settingsRegistry,
 } from '../../src/config/settings-registry.ts';
+import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
+
+const LEVEL2_SETTING_KEYS = Object.keys(LEVEL2_DEFAULTS).map((name) => `awake.${name}`);
 
 const load = (text: string) => parseConfigText(text, 'config.toml').config;
 const loads = (text: string) => () => load(text);
@@ -138,19 +142,16 @@ describe('drift against DEFAULT_CONFIG and the loader', () => {
     expect(isValidSettingValue(d, 'true')).toBe(false);
   });
 
-  test("the loader's supported [awake] keys are the registry's", () => {
-    expect(settingNamesInTable('awake')).toEqual([
-      'level1',
-      'question_hold_minutes',
-      'idle_grace_seconds',
-      'stuck_busy_minutes',
-      'ttl_minutes',
-    ]);
+  test('the loader accepts every registry [awake] name', () => {
+    expect(settingNamesInTable('awake').filter((name) => !AWAKE_LOADER_KEYS.has(name))).toEqual([]);
     for (const name of settingNamesInTable('awake')) {
       const value = name === 'level1' ? 'true' : '5';
       expect(loads(`[awake]\n${name} = ${value}\n`)).not.toThrow();
     }
-    expect(loads('[awake]\nlevel1_battery_floor_percent = 20\n')).toThrow();
+  });
+
+  test('Level 2 settings stay outside the wire registry', () => {
+    expect(SETTING_KEYS.filter((key) => LEVEL2_SETTING_KEYS.includes(key))).toEqual([]);
   });
 
   test('[display] keeps loading old files and tolerates unknown keys', () => {

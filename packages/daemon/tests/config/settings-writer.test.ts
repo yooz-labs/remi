@@ -20,6 +20,7 @@ import {
   validateChanges,
   writeSettings,
 } from '../../src/config/settings-writer.ts';
+import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
 import { editConfigFile } from '../../src/profiles/config-edit.ts';
 
 const SENTINEL = 'sentinel-not-a-token';
@@ -221,6 +222,20 @@ describe('read model', () => {
 });
 
 describe('validation before the file', () => {
+  test('Level 2 settings are absent from reads and unwritable', () => {
+    const original = '[awake]\nttl_minutes = 25\n';
+    put(original);
+    const model = read();
+    for (const name of Object.keys(LEVEL2_DEFAULTS)) {
+      const key = `awake.${name}`;
+      expect(model.settings.some((setting) => setting.key === key)).toBe(false);
+      expect(codes(write([{ key, reset: true }], { revision: model.revision }))).toEqual([
+        { code: 'CONFIG_KEY_NOT_WRITABLE', key: undefined },
+      ]);
+    }
+    expect(bytes()).toBe(original);
+  });
+
   test('registry keys, distinct keys, typed values, at most sixteen', () => {
     expect(validateChanges([{ key: 'awake.ttl_minutes', value: 30 }]).ok).toBe(true);
     const outside = validateChanges([{ key: 'telegram.bot_token', value: 1 }]);
@@ -389,6 +404,17 @@ describe('all or none', () => {
 });
 
 describe('byte identity', () => {
+  test('writing an awake setting preserves comments and its siblings byte for byte', () => {
+    const original =
+      '[awake]\n# keep this note\nlevel1 = false # mine\nttl_minutes   = 25  # keep\nidle_grace_seconds = 90\n# end\n';
+    put(original);
+    expect(write([{ key: 'awake.ttl_minutes', value: 30 }])).toMatchObject({
+      ok: true,
+      committed: true,
+    });
+    expect(bytes()).toBe(original.replace('25  # keep', '30  # keep'));
+  });
+
   test('CRLF: only the edited line changes and keeps its CRLF', () => {
     put('# top\r\n[awake]\r\nttl_minutes = 25\r\nlevel1 = true\r\n# end\r\n');
     expect(write([{ key: 'awake.ttl_minutes', value: 30 }]).ok).toBe(true);

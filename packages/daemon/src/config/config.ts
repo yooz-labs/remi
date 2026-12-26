@@ -23,7 +23,7 @@ import {
 } from '../profiles/profile-config.ts';
 import { parseClaudeModels } from './claude-models.ts';
 import { remiHome } from './remi-home.ts';
-import { registryTemplateTable, settingNamesInTable } from './settings-registry.ts';
+import { registryTemplateTable } from './settings-registry.ts';
 
 const REMI_DIR = remiHome();
 export const CONFIG_PATH = path.join(REMI_DIR, 'config.toml');
@@ -102,6 +102,15 @@ export interface AwakeConfig {
   readonly stuck_busy_minutes: number;
   readonly ttl_minutes: number;
 }
+
+/** Names accepted by the TOML loader, independently of the hub settings registry. */
+export const AWAKE_LOADER_KEYS: ReadonlySet<string> = new Set([
+  'level1',
+  'question_hold_minutes',
+  'idle_grace_seconds',
+  'stuck_busy_minutes',
+  'ttl_minutes',
+]);
 
 export const AWAKE_MAX_QUESTION_HOLD_MINUTES = 24 * 60;
 export const AWAKE_MAX_IDLE_GRACE_SECONDS = 60 * 60;
@@ -495,11 +504,15 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
         'require_local_auth' in parsed['daemon'],
     };
   } catch (err) {
-    throw new Error(
+    const ConfigError = err instanceof UnsupportedAwakeKeyError ? UnsupportedAwakeKeyError : Error;
+    throw new ConfigError(
       `Invalid TOML in ${configPath}: ${errorToString(err)}. Fix the syntax or delete the file to use defaults.`,
     );
   }
 }
+
+/** Lets the hub report unknown loader keys without forwarding their names. */
+export class UnsupportedAwakeKeyError extends Error {}
 
 function validateAwakeTable(table: unknown, configPath: string): void {
   if (table === undefined) return;
@@ -510,11 +523,11 @@ function validateAwakeTable(table: unknown, configPath: string): void {
   if (prototype !== Object.prototype && prototype !== null) {
     throw new Error(`Invalid awake in ${configPath}: expected a table`);
   }
-  // The supported names are the settings registry's `[awake]` entries (#1805, ADR 0052).
-  const supported = new Set(settingNamesInTable('awake'));
-  const unknown = Object.keys(table).filter((key) => !supported.has(key));
+  const unknown = Object.keys(table).filter((key) => !AWAKE_LOADER_KEYS.has(key));
   if (unknown.length > 0) {
-    throw new Error(`Invalid awake in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
+    throw new UnsupportedAwakeKeyError(
+      `Invalid awake in ${configPath}: unsupported key(s): ${unknown.join(', ')}`,
+    );
   }
 }
 
