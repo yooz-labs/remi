@@ -1,9 +1,28 @@
 import { expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+  type ProtocolMessage,
+  type SessionListResponseMessage,
+  createSessionListRequest,
+  createSessionListResponse,
+} from '@remi/shared';
+import { parseProfiles } from '../../src/profiles/profile-config.ts';
+import { readProfileSidecar } from '../../src/profiles/session-owner.ts';
 import { ClaudeSessionUsage } from '../../src/profiles/session-usage.ts';
 import { UsageStore } from '../../src/profiles/usage-store.ts';
-import { cleanupHub, makeIsolatedDirs, pollUntil, spawnDaemon } from './hub-test-utils.ts';
+import type { HubRelay } from '../../src/remote/hub-relay.ts';
+import { SessionProfilesFile } from '../../src/session/session-profiles-file.ts';
+import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
+import { SessionStore } from '../../src/session/session-store.ts';
+import { resumedHub } from '../remote/hub-relay-fixture.ts';
+import {
+  cleanupHub,
+  connectAndHello,
+  makeIsolatedDirs,
+  pollUntil,
+  spawnDaemon,
+} from './hub-test-utils.ts';
 
 test('real Claude launches share sanitized readings, fence auth changes and reach the live wait observer', async () => {
   const dirs = makeIsolatedDirs();
@@ -38,13 +57,14 @@ done
   fs.writeFileSync(path.join(bin, 'claude'), fake, { mode: 0o700 });
   fs.writeFileSync(
     path.join(remi, 'config.toml'),
-    '[profiles.work]\nlabel="Work"\n[profiles.work.claude]\nexpects="subscription"\n',
+    '[daemon.panes]\nterminal_view = true\n[profiles.work]\nlabel="Work"\n[profiles.work.claude]\nexpects="subscription"\n',
   );
   const env = { PATH: `${bin}:/usr/bin:/bin`, REMI_HOME: remi };
   const children: Array<Awaited<ReturnType<typeof spawnDaemon>> & { home: string; work: string }> =
     [];
   const stores = new UsageStore(remi);
   const read = () => stores.read('work');
+  const stops: Array<() => unknown> = [];
   const sample = async (directory: string, percent: number) => {
     fs.rmSync(path.join(directory, 'done'), { force: true });
     fs.writeFileSync(
@@ -157,8 +177,67 @@ done
     const waitFile = path.join(remi, 'profile-usage', 'sessions', remiId, 'wait.json');
     expect(fs.existsSync(waitFile)).toBe(false);
 
+    // One client on the daemon itself, one through a relay hub.
+    const direct = await connectAndHello(a.port);
+    stops.push(() => direct.ws.close());
+    const profiles = parseProfiles({
+      work: { label: 'Work', claude: { expects: 'subscription' } },
+    });
+    const holder: { relay?: HubRelay } = {};
+    const hub = await resumedHub(
+      {
+        registry: new SessionRegistryFile(path.join(remi, 'live-sessions')),
+        remotePolicy: {
+          sessionStore: new SessionStore(path.join(remi, 'sessions.json')),
+          snapshot: () => ({
+            profiles,
+            sidecar: readProfileSidecar(new SessionProfilesFile(remi)),
+          }),
+          run: (action) => action(),
+        },
+      },
+      {
+        // The daemon admits a local client by this key.
+        prepareDirectory: (dir) =>
+          fs.copyFileSync(path.join(remi, 'capability.key'), path.join(dir, 'capability.key')),
+        events: {
+          onSessionListRequest: (cid, id) => {
+            holder.relay?.sendRaw(cid, createSessionListResponse([], id));
+          },
+        },
+      },
+    );
+    holder.relay = hub.relay;
+    stops.push(hub.cleanup);
+    const relayed: ProtocolMessage[] = [];
+    void (async () => {
+      for (;;) {
+        const message = await hub.receive();
+        if (message) relayed.push(message);
+      }
+    })().catch(() => {});
+    await hub.send(createSessionListRequest());
+    const waits = (messages: ProtocolMessage[]) =>
+      messages
+        .filter(
+          (message): message is SessionListResponseMessage =>
+            message.type === 'session_list_response',
+        )
+        .map((list) => !!list.sessions.find((item) => item.sessionId === remiId)?.limitWait);
+    await pollUntil(() => waits(relayed).length > 0, 10000, 'first relayed list');
+    const listsBefore = waits(direct.received).length;
+    const told = async (waiting: boolean) => {
+      for (const messages of [direct.received, relayed])
+        await pollUntil(
+          () => waits(messages).at(-1) === waiting,
+          10000,
+          `a list, waiting ${waiting}`,
+        );
+    };
+
     fs.writeFileSync(path.join(first, 'screen'), '');
     await pollUntil(() => fs.existsSync(waitFile), 10000, 'live wait entry');
+    await told(true);
     expect(fs.readFileSync(waitFile, 'utf8')).not.toContain('Usage limit');
     for (const event of [
       'quota_auto_resume_fired',
@@ -167,11 +246,19 @@ done
     ]) {
       await post(claudeId, 'Notification', { notification_type: event, message: '' });
       await pollUntil(() => !fs.existsSync(waitFile), 5000, 'wait clear');
+      await told(false);
       await Bun.sleep(1200);
       expect(fs.existsSync(waitFile)).toBe(false);
       fs.writeFileSync(path.join(first, 'screen'), '');
       await pollUntil(() => fs.existsSync(waitFile), 10000, 'wait re-entry on new revision');
+      await told(true);
     }
+    // The observer runs each second, but only a change is told. The daemon's news of its sibling is
+    // another list, and can come at any time.
+    const lists = waits(direct.received).slice(listsBefore);
+    const changes = lists.filter((waiting, i) => waiting !== lists[i - 1]).join();
+    expect(changes).toBe('true,false,true,false,true,false,true');
+    expect(lists.length).toBeLessThanOrEqual(8);
 
     await post(claudeId, 'Notification', { notification_type: 'auth_success', message: '' });
     expect(read().claude).toBeUndefined();
@@ -214,6 +301,7 @@ done
       10000,
       'rotated binding',
     );
+    await told(false);
     await sample(first, 35);
     await post(rotatedId, 'Stop', { stop_hook_active: false });
     await pollUntil(
@@ -235,6 +323,7 @@ done
     if (fs.existsSync(path.join(remi, 'remi.log')))
       expect(fs.readFileSync(path.join(remi, 'remi.log'), 'utf8')).not.toContain('private_marker');
   } finally {
+    for (const stop of stops.reverse()) await stop();
     for (const dir of [first, second]) fs.writeFileSync(path.join(dir, 'release'), '');
     for (const child of children) {
       child.proc.kill('SIGTERM');

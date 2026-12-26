@@ -8,6 +8,7 @@ import {
   installStatusLineForLaunch,
   statusLineTarget,
 } from '../../src/cli/statusline-installer.ts';
+import { childEnv } from '../helpers/child-env.ts';
 
 test('targets a profile safely and preserves existing settings', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-statusline-'));
@@ -56,7 +57,7 @@ test('targets a profile safely and preserves existing settings', () => {
         model: { display_name: 'Fixture' },
         context_window: { used_percentage: 42 },
       }),
-      env: { PATH: process.env['PATH'], REMI_PORT: '19999' },
+      env: childEnv({ PATH: process.env['PATH'] ?? '/usr/bin:/bin', REMI_PORT: '19999' }),
       encoding: 'utf8',
     });
     expect(result.status).toBe(0);

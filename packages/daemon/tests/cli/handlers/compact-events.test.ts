@@ -13,6 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type CompactResultMessage,
+  type HandoffBriefRequest,
   type ProtocolMessage,
   type UUID,
   createCompactRequest,
@@ -20,6 +21,7 @@ import {
   createIdentity,
   deserialize,
   generateId,
+  now,
   serialize,
   unlockIdentity,
 } from '@remi/shared';
@@ -44,6 +46,7 @@ import { PTYSession } from '../../../src/pty/index.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry, ptySessionLaunch } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { childEnv } from '../../helpers/child-env.ts';
 import { headlessLaunch } from '../../helpers/headless-launch.ts';
 import { reserveRange } from '../../session/port-test-helpers.ts';
 
@@ -98,7 +101,7 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
         cwd: tmpDir,
         command: sinkScript,
         args: [],
-        env: { PATH: '/usr/bin:/bin' },
+        env: childEnv(),
       },
       {},
     );
@@ -645,6 +648,93 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       expect(launch.runtime.closeCalls).toBe(0);
     } finally {
       await headlessRegistry.shutdown();
+    }
+  });
+
+  test('both Direct action ledgers keep in-flight IDs and evict the oldest settled IDs', async () => {
+    const port = await reserveRange(1, 50, '127.0.0.1');
+    const compact: UUID[] = [];
+    const handoff: UUID[] = [];
+    const errors: Error[] = [];
+    const held = Promise.withResolvers<void>();
+    const adapter = new WebSocketAdapter(
+      { port, host: '127.0.0.1' },
+      {
+        onCompactRequest: async (_connection, _session, request) => {
+          compact.push(request);
+          if (compact.length === 1) await held.promise;
+          if (compact.length === 2) throw 'compact error';
+        },
+        onHandoffBrief: async (_connection, request) => {
+          handoff.push(request.id);
+          if (handoff.length === 1) await held.promise;
+          if (handoff.length === 2) throw new Error('handoff error');
+        },
+        onError: (_connection, error) => errors.push(error),
+      },
+    );
+    await adapter.start();
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const messages: ProtocolMessage[] = [];
+    try {
+      socket.onmessage = (event) => {
+        const message = deserialize(String(event.data));
+        if (message) messages.push(message);
+      };
+      await new Promise<void>((resolve, reject) => {
+        socket.onopen = () => resolve();
+        socket.onerror = reject;
+      });
+      socket.send(serialize(createHello(generateId(), 'test')));
+      await waitFor(() => messages.some((message) => message.type === 'ack'), 'hello ack');
+      const brief = (): HandoffBriefRequest => ({
+        type: 'handoff_brief_request',
+        id: generateId(),
+        timestamp: now(),
+        sessionId,
+      });
+      for (const [create, dispatched] of [
+        [() => createCompactRequest(sessionId), compact],
+        [brief, handoff],
+      ] as const) {
+        const first = create();
+        const oldestSettled = create();
+        const recent = create();
+        const last = create();
+        socket.send(serialize(first));
+        socket.send(serialize(oldestSettled));
+        for (let count = 2; count < 255; count++) socket.send(serialize(create()));
+        socket.send(serialize(recent));
+        socket.send(serialize(last));
+        socket.send(serialize(first));
+        socket.send(serialize(recent));
+        socket.send(serialize(oldestSettled));
+        await waitFor(() => dispatched.length === 258, 'action dispatch after eviction');
+        for (const request of [first, recent]) {
+          expect(dispatched.filter((id) => id === request.id)).toHaveLength(1);
+          expect(messages).toContainEqual(
+            expect.objectContaining({
+              type: 'error',
+              details: { requestId: request.id },
+              code: 'REQUEST_REFUSED',
+            }),
+          );
+        }
+        expect(dispatched.filter((id) => id === oldestSettled.id)).toHaveLength(2);
+        expect(dispatched).toContain(last.id);
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            type: first.type === 'compact_request' ? 'compact_result' : 'handoff_brief_result',
+            requestId: oldestSettled.id,
+            code: 'unavailable',
+          }),
+        );
+      }
+      expect(errors.map((error) => error.message)).toEqual(['compact error', 'handoff error']);
+    } finally {
+      held.resolve();
+      socket.close();
+      await adapter.stop();
     }
   });
 

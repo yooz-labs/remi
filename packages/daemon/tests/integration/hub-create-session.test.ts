@@ -425,7 +425,14 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'profile_usage',
       'subagent_board',
       'unified_composer',
+      'session_actions_relay',
+      'session_controls',
       'profile_status',
+      'terminal_view_relay',
+      'terminal_view_styled',
+      'terminal_view_history',
+      'composer_clear',
+      'chat_media',
     ]);
   }, 60000);
 
@@ -544,7 +551,14 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'profile_usage',
       'subagent_board',
       'unified_composer',
+      'session_actions_relay',
+      'session_controls',
       'profile_status',
+      'terminal_view_relay',
+      'terminal_view_styled',
+      'terminal_view_history',
+      'composer_clear',
+      'chat_media',
     ]);
     expect(response.success, why(r, response)).toBe(true);
     const dir = path.join(path.dirname(repo), 'remi-worktrees', 'project-feature-one');

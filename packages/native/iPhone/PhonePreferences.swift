@@ -18,6 +18,7 @@ struct PhonePreferencesSheet: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(PhonePreferenceKey.questionNotifications) private var notificationsEnabled = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteEnabled = false
+    @AppStorage(NativeNotificationPreferences.usageWarningKey) private var usageWarningEnabled = true
     @AppStorage(PhonePreferenceKey.notificationSounds) private var soundsEnabled = true
     @AppStorage(PhonePreferenceKey.haptics) private var hapticsEnabled = true
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
@@ -34,9 +35,12 @@ struct PhonePreferencesSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Chat") { RemiChatMediaSetting().pickerStyle(.inline) }
+
                 Section {
                     Toggle("Question notifications", isOn: $notificationsEnabled)
                     Toggle("Turn-complete notifications", isOn: $turnCompleteEnabled)
+                    RemiUsageWarningToggle(isOn: $usageWarningEnabled)
                     Toggle("Notification sounds", isOn: $soundsEnabled)
                         .disabled(!anyNotificationsEnabled)
                         .onChange(of: soundsEnabled) { _, enabled in
@@ -135,6 +139,11 @@ struct PhonePreferencesSheet: View {
                 guard enabled else { return }
                 Task { await requestAuthorization() }
             }
+            .onChange(of: usageWarningEnabled) { _, enabled in
+                NativeRelayNotifications.shared.notificationPreferencesDidChange()
+                guard enabled else { return }
+                Task { await requestAuthorization() }
+            }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
                 Task { await refreshAuthorizationState() }
@@ -143,11 +152,11 @@ struct PhonePreferencesSheet: View {
         }
     }
 
-    private var anyNotificationsEnabled: Bool { notificationsEnabled || turnCompleteEnabled }
+    private var anyNotificationsEnabled: Bool { notificationsEnabled || turnCompleteEnabled || usageWarningEnabled }
 
     private var notificationFooter: LocalizedStringResource {
         if !anyNotificationsEnabled {
-            return "Question and turn-complete alerts are off. Host-configured subagent alerts may still arrive."
+            return "Question, turn-complete and usage alerts are off. Host-configured subagent alerts may still arrive."
         }
         if authorizationState == .denied {
             return "Notifications are blocked by iOS. Open Settings to allow alerts when a connected session needs you."

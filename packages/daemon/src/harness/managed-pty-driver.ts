@@ -17,7 +17,11 @@
  * - `interrupted`: two seconds later still nothing did. A person's Send is allowed again.
  */
 
-import { startsWithShellCommand } from '@remi/shared';
+import {
+  type ComposerModelSelection,
+  startsWithShellCommand,
+  validComposerText,
+} from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
@@ -53,6 +57,10 @@ export interface ManagedPtyOptions {
   readonly conversation: () => string | null;
   /** What this program needs besides the common conditions, at each of the two writes. */
   readonly blocked?: (phase: InputPhase) => Exclude<InputReadiness, 'ready'> | null;
+  /** Formats a validated per-message choice. Undefined means this adapter cannot take it. */
+  readonly modelPrompt?: (model: ComposerModelSelection, text: string) => string | undefined;
+  /** Extra positive idle signal required at the Enter boundary for a selected message. */
+  readonly modelPromptIdle?: () => boolean;
   /** A message may be typed into a running turn that the program itself reported. */
   readonly joinsRunningTurn?: boolean;
   /**
@@ -69,19 +77,28 @@ export interface ManagedPtyOptions {
   readonly putBack?: () => Promise<boolean>;
   /** How this program's message names an image file. Left out for a program that takes none. */
   readonly imageReference?: (path: string) => string;
+  /** This adapter has established what Ctrl-C does at rest and can tell when it is at rest. */
+  readonly clearSignals?: { readonly atRest: () => boolean; readonly observed: () => object };
 }
 
 /** One submit that waits for the program to report its text. */
 interface Confirmation {
   readonly text: string;
-  readonly confirmed: Promise<boolean>;
-  readonly settle: (confirmed: boolean) => void;
+  readonly context: object;
+  readonly model?: ComposerModelSelection;
+  readonly confirmed: Promise<{ readonly model?: ComposerModelSelection } | null>;
+  readonly settle: (confirmed: { readonly model?: ComposerModelSelection } | null) => void;
 }
 
 export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   readonly tier = 'managed_pty';
   readonly steers = false;
   readonly takesImages: boolean;
+  get modelSelectionMode(): 'message' | undefined {
+    return this.options.modelPrompt ? 'message' : undefined;
+  }
+
+  readonly clear: HarnessInputDriver['clear'];
 
   private state: Turn = 'idle';
   /** The program reported `working` or `blocked` since the last turn ended or was claimed. */
@@ -109,6 +126,16 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   constructor(private readonly options: ManagedPtyOptions) {
     const { pty } = options;
     this.takesImages = options.imageReference !== undefined;
+    const signals = options.clearSignals;
+    if (signals) {
+      this.clear = (context, admission) =>
+        pty.clearBox(
+          (effect) => admission.commit(effect),
+          signals.observed,
+          () => this.context() === context && options.started() && this.takesPaste(),
+          () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
+        );
+    }
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),
@@ -130,14 +157,29 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   // --- What the adapter reports -----------------------------------------------------------------
 
   /** The program took a message, from Remi or from a person: a turn runs. */
-  turnStarted(text: string | undefined): void {
+  turnStarted(text: string | undefined, rootModel?: { readonly id: string | undefined }): void {
     this.settleEscape();
     this.unreported = Math.max(0, this.unreported - 1);
     this.state = 'running';
     this.confirmed = true;
     const waiting = this.confirmation;
-    if (waiting === null || text === undefined) return;
-    if ((this.options.sameText ?? ((a, b) => a === b))(waiting.text, text)) waiting.settle(true);
+    if (waiting === null) return;
+    if (waiting.model) {
+      // Only the first invocation of the bound root can identify a selected send.
+      if (!rootModel) return;
+      waiting.settle(
+        this.context() === waiting.context && waiting.text === text
+          ? rootModel.id === waiting.model.model
+            ? { model: { model: rootModel.id } }
+            : {}
+          : null,
+      );
+    } else if (
+      text !== undefined &&
+      (this.options.sameText ?? ((a, b) => a === b))(waiting.text, text)
+    ) {
+      waiting.settle({});
+    }
   }
 
   /** A message that joined the turn was taken without a turn of its own. */
@@ -167,6 +209,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
 
   /** The program replaced its conversation, such as with `/clear`. */
   conversationReplaced(): void {
+    this.confirmation?.settle(null);
     this.retireEnter();
     this.unreported = 0;
     this.turnEnded();
@@ -176,7 +219,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   dispose(): void {
     this.closed = true;
     this.settleEscape();
-    this.confirmation?.settle(false);
+    this.confirmation?.settle(null);
     for (const remove of this.removers) remove();
   }
 
@@ -213,18 +256,25 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
       readonly text: string;
       readonly idleOnly?: boolean;
       readonly attachments?: InputAttachments;
+      readonly modelSelection?: ComposerModelSelection;
     },
     admission: InputAdmission,
   ): Promise<InputOutcome> {
     const { attachments: images } = input;
     const { imageReference } = this.options;
-    const idleOnly = input.idleOnly === true;
+    const selection = input.modelSelection && { ...input.modelSelection };
+    const idleOnly = selection !== undefined || input.idleOnly === true;
+    if (selection && (images || !this.options.modelPrompt)) return refused('unsupported');
     if (images !== undefined && imageReference === undefined) return refused('unsupported');
     if (images === undefined && input.text.trim() === '') return refused('malformed');
     if (startsWithShellCommand(input.text)) return refused('shell_text');
     const references =
       imageReference === undefined ? [] : (images?.paths.map(imageReference) ?? []);
-    const text = input.text + references.join('');
+    const prepared = selection ? this.options.modelPrompt?.(selection, input.text) : input.text;
+    if (prepared === undefined || (selection && !validComposerText(prepared, false)))
+      return refused('malformed');
+    const text = prepared + references.join('');
+    const reportText = selection ? input.text : text;
     const context = this.context();
     if (context === null || !admission.current()) return refused('unavailable');
 
@@ -259,13 +309,20 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           if (send.refusal === null && phase === 'text' && images?.retire() === false) {
             send.refusal = 'attachment_unavailable';
           }
+          if (
+            send.refusal === null &&
+            selection &&
+            phase === 'enter' &&
+            (this.state !== 'claimed' || this.active || !this.options.modelPromptIdle?.())
+          )
+            send.refusal = 'busy';
           if (send.refusal !== null) return;
           if (phase === 'text') {
             send.joined = this.state === 'running';
             if (!send.joined) this.claim();
           } else if (!send.joined) {
             // Not before: a report that comes earlier is of another message with the same text.
-            send.waiting = this.awaitReport(text);
+            send.waiting = this.awaitReport(reportText, context, selection);
           }
           wrote = true;
           write();
@@ -299,10 +356,14 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           break;
       }
       if (send.broken) return { outcome: 'uncertain', code: 'delivery_unknown' };
-      const started = send.waiting !== null && (await send.waiting.confirmed);
-      return { outcome: 'accepted', delivery: started ? 'started' : 'pty_submitted' };
+      const report = await send.waiting?.confirmed;
+      return {
+        outcome: 'accepted',
+        delivery: report ? 'started' : 'pty_submitted',
+        ...(report?.model && { observedModelSelection: report.model }),
+      };
     } finally {
-      send.waiting?.settle(false);
+      send.waiting?.settle(null);
     }
   }
 
@@ -361,15 +422,23 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (this.state === 'claimed') this.command = command;
   }
 
-  private awaitReport(text: string): Confirmation {
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    const settle = (confirmed: boolean): void => {
+  private awaitReport(text: string, context: object, model?: ComposerModelSelection): Confirmation {
+    const { promise, resolve } = Promise.withResolvers<{
+      readonly model?: ComposerModelSelection;
+    } | null>();
+    const settle: Confirmation['settle'] = (confirmed) => {
       clearTimeout(timer);
       if (this.confirmation === waiting) this.confirmation = null;
       resolve(confirmed);
     };
-    const timer = setTimeout(() => settle(false), CONFIRM_MS);
-    const waiting: Confirmation = { text, confirmed: promise, settle };
+    const timer = setTimeout(() => settle(null), CONFIRM_MS);
+    const waiting: Confirmation = {
+      text,
+      context,
+      ...(model && { model }),
+      confirmed: promise,
+      settle,
+    };
     this.confirmation = waiting;
     return waiting;
   }

@@ -38,6 +38,7 @@ import { startsWithShellCommand } from '@remi/shared';
 export type TerminalInputOrigin = 'local' | 'attach';
 export type DraftState = 'clean' | 'draft';
 export type BareEscapeListener = (origin: TerminalInputOrigin) => void;
+export const CLEAR_COOLDOWN_MS = 5_000;
 
 /**
  * Who asks to write a text and an Enter.
@@ -60,6 +61,7 @@ export interface ProgramSignals {
   readonly boxLive?: (() => boolean) | undefined;
   /** The width of the terminal. */
   readonly columns?: (() => number) | undefined;
+  readonly now?: (() => number) | undefined;
 }
 
 const ESC = '\x1b';
@@ -222,6 +224,9 @@ export class WrapperInputArbitrator {
   /** A message may be coming back into the box; the driver is finding out. */
   private mayComeBack = false;
   private humanBytes = 0;
+  private lastCtrlC = Number.NEGATIVE_INFINITY;
+  clearing = false;
+  lastEnterAt = Number.NEGATIVE_INFINITY;
   private lastEscapeAt = -1;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
     local: newParser('local'),
@@ -234,8 +239,52 @@ export class WrapperInputArbitrator {
 
   constructor(private readonly program: ProgramSignals = {}) {}
 
+  /** The phone can clear only when one press can reach and empty the box. */
+  clearRefusal(atRest: boolean): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
+    if (this.isPromptUp()) return 'prompt_up';
+    if (this.now() - this.lastCtrlC < CLEAR_COOLDOWN_MS) return 'too_soon';
+    if (this.mayWrite('message')) return 'not_needed';
+    if (
+      !atRest ||
+      !this.boxLive() ||
+      this.elsewhere ||
+      this.mayComeBack ||
+      this.pendingEnters.length > 0 ||
+      this.uncounted > 0 ||
+      Object.values(this.parsers).some((parser) => parser.state !== 'ground')
+    )
+      return 'busy';
+    return null;
+  }
+
+  /** Record an attempted Ctrl-C before it can reach the PTY, even if the write fails. */
+  noteClearAttempt(): void {
+    this.lastCtrlC = this.now();
+  }
+
+  /**
+   * With no intervening signal, the phone's key ended every draft, including Remi's, and an open `/` or
+   * `@` list. Shell mode outlives it: `shell` stays, and the next message resets it (`beforeText`).
+   */
+  finishClear(unchanged: boolean): boolean {
+    if (!unchanged) {
+      this.markDraft(false);
+      return false;
+    }
+    this.current = emptyBox();
+    this.unsent = [];
+    this.lastWasInterrupt = false;
+    this.clears += 1;
+    return true;
+  }
+
+  private now(): number {
+    return this.program.now?.() ?? performance.now();
+  }
+
   /** The one question before the first byte of a text and its Enter, inside the queued write. */
   mayWrite(writer: BoxWriter): boolean {
+    if (this.clearing) return false;
     // Added to a draft in shell mode, the text would run as a command.
     if (writer === 'appended')
       return (
@@ -361,6 +410,7 @@ export class WrapperInputArbitrator {
 
   /** Record a message Enter. A dialog Enter waits for no submit report. */
   noteEnter(message = ''): void {
+    this.lastEnterAt = this.now();
     this.lastWasInterrupt = false;
     this.lastEscapeAt = -1;
     if (startsWithShellCommand(message)) this.shell = true;
@@ -379,7 +429,7 @@ export class WrapperInputArbitrator {
     this.current = emptyBox();
   }
 
-  private isPromptUp(): boolean {
+  isPromptUp(): boolean {
     let up = true;
     try {
       up = this.program.promptUp?.() ?? true;
@@ -814,6 +864,7 @@ export class WrapperInputArbitrator {
 
   /** Count an interrupt for every turn or overlay that could still consume it. */
   private interrupt(): void {
+    this.noteClearAttempt();
     this.lastWasInterrupt = !this.toPrompt;
     const sent = this.pendingEnters.length + this.uncounted;
     if (!this.toPrompt) {
@@ -926,6 +977,7 @@ export class WrapperInputArbitrator {
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
+    this.lastEnterAt = this.now();
     if (!this.current.draft) {
       // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
       if (this.mayComeBack) this.noteUncounted();

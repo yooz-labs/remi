@@ -15,7 +15,7 @@ import {
   type UUID,
   createRemiStatus,
 } from '@remi/shared';
-import { AdapterRegistry } from './adapters/index.ts';
+import { AdapterRegistry, WebSocketAdapter } from './adapters/index.ts';
 import { type ParsedArgs, parseArgs } from './cli/arg-parser.ts';
 import { HUB_ROUTE_CAPABILITIES } from './cli/capabilities.ts';
 import { createDelegationRuntime, createSubagentHub } from './cli/delegation-runtime.ts';
@@ -27,7 +27,9 @@ import {
 } from './cli/handlers/input-events.ts';
 import { createPtyMessageFanout } from './cli/handlers/pty-message-fanout.ts';
 import {
+  type HistoryLocatorDeps,
   type TranscriptHandlers,
+  createHistoryReader,
   createTranscriptHandlers,
 } from './cli/handlers/transcript-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
@@ -89,6 +91,7 @@ import {
 } from './cli/subcommand-dispatch.ts';
 import { createWrapperTerminal, startWrapperRuntime } from './cli/wrapper-runtime.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
+import { listAgyModelChoices } from './harness/agy/agy-model-choices.ts';
 import {
   agyLaunchRefusal,
   agyOlderRemiNotice,
@@ -100,6 +103,7 @@ import {
   validateClaudeLocalArgs,
   validateClaudeRemoteArgs,
 } from './harness/claude-args.ts';
+import { claudeModelChoices } from './harness/claude-model-choices.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
 import {
@@ -124,6 +128,7 @@ import {
   noAdapterRefusal,
 } from './harness/registry.ts';
 import { ForeignSessionEscalator } from './hooks/index.ts';
+import { ChatMediaService } from './media/service.ts';
 import { makeIsHiddenSessionOwner } from './profiles/session-owner.ts';
 import { sweepSessionUsage } from './profiles/session-usage-sweep.ts';
 import { AmbiguousSessionIdentityError, isClaudeRecord } from './session/index.ts';
@@ -236,6 +241,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     launchRefusal: claudeLaunchRefusal,
     remote: {
       validateRemoteArgs: validateClaudeRemoteArgs,
+      listSessionChoices: claudeModelChoices(remiConfig.claudeModels, log),
       // A resume of a Claude session a live remi session already holds would make two active records
       // of it (a wrapper and a child both claiming the id), so it is refused here, before a child is
       // spawned, whether or not the request names the harness. The requester is told that the session
@@ -277,6 +283,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     resumeCommand: codexResumeCommand,
     remote: {
       validateRemoteArgs: validateCodexRemoteArgs,
+      listSessionChoices: new CodexHarness().listSessionChoices,
       // A session the hub starts has no terminal, and Codex may stop at an Update or Trust prompt
       // that remi never answers (it types nothing into Codex); the hub cannot see that it did, or that
       // it has already exited (the hub answers once the child has registered, before it launches
@@ -341,6 +348,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     resumeCommand: agyResumeCommand,
     remote: {
       validateRemoteArgs: validateAgyRemoteArgs,
+      listSessionChoices: listAgyModelChoices,
       headlessNotice: ({ sessionId, port }) =>
         [
           'Antigravity was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at a startup or trust prompt, or may already have exited.',
@@ -516,6 +524,10 @@ const {
   turnFailedRoutes,
 } = securePush;
 const endpoints = createSessionEndpoints({
+  get sessionRegistry() {
+    return sessionRegistry;
+  },
+  harnessFor: (id) => harnessSessions.get(id),
   authEnabled,
   harnessId,
   nativeImagesEnabled,
@@ -630,9 +642,6 @@ const registries = createSessionRegistries({
   get visibleLivePorts() {
     return visibleLivePorts;
   },
-  get withReadinessGrant() {
-    return withReadinessGrant;
-  },
   endpoints,
   get delegation() {
     return delegation;
@@ -645,7 +654,10 @@ const {
   sessionStore,
   subagentViews,
   transcriptIndex,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
+  publishSessionControls,
+  publishContextUsage,
+  publishSessionList,
 } = registries;
 const delegation = createDelegationRuntime({
   bindingStore,
@@ -968,6 +980,7 @@ const {
   harnessSessions,
   liveSessionsRegistry,
   profileMetadata,
+  publishSessionList,
   REMI_DIR,
   remoteProfileSidecar,
   securePushRuntimes,
@@ -1045,6 +1058,9 @@ function createCodexHarness(): CodexHarness {
     currentPort: () => network.PORT,
     wsPort: () => remiStatus.wsPort,
     cleanup,
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
+    onContextUsage: publishContextUsage,
     // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
     // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
     turnEvents,
@@ -1061,6 +1077,8 @@ function createCodexHarness(): CodexHarness {
 function createAgyHarness(): AgyHarness {
   return new AgyHarness({
     hooksDir: path.join(REMI_DIR, 'hooks'),
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
     sessionRegistry,
     sessionStore,
     bindingStore,
@@ -1095,6 +1113,8 @@ function createAgyHarness(): AgyHarness {
 function createClaudeHarness(): ClaudeHarness {
   const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
     usageFor: prepareClaudeUsage,
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
     ...(profileMetadata && { profileMetadata }),
     ...(launchEnvironment && { profileEnv: launchEnvironment }),
     sessionRegistry,
@@ -1112,6 +1132,7 @@ function createClaudeHarness(): ClaudeHarness {
     pushTurnFailed: turnFailedRoutes.push,
     dismissTurnFailed: turnFailedRoutes.dismiss,
     chatAcceptance,
+    onMedia: (...news) => endpoints.chatMediaService?.live(...news),
     prompts: () => remiConfig.prompts,
     hookServer: () => hooks.hookServer,
     currentPort: () => network.PORT,
@@ -1202,7 +1223,7 @@ const { currentOwnedSession, createSessionHandlers_, recentRepositoryStore, sess
     endpoints,
   });
 
-const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
+const historySources: HistoryLocatorDeps = {
   isHiddenOwner: makeIsHiddenSessionOwner({ sessionStore, discovery: transcriptDiscovery }, () => ({
     profiles: remotePolicy.profiles(),
     sidecar: remotePolicy.sidecar(),
@@ -1212,8 +1233,11 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
   transcriptWatchers,
   bindingStore,
   transcriptIndex,
-  currentOwnedSession,
   subagentViews,
+};
+const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
+  ...historySources,
+  currentOwnedSession,
   // A harness that reads its own history (Codex's app-server, #1180) answers a transcript load
   // itself; Claude's sessions have no chat and take the transcript-file path.
   chatFor: (sessionId) => harnessSessions.get(sessionId)?.chat,
@@ -1221,6 +1245,7 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
     claudeHarness.openTranscriptChat(sessionId, filePath),
   // M2: a delegated worker's kept agent rows, for an opted-in requester of its history.
   extraRows: (id, sessionId) => subagentBoard.agentRowsFor(id, sessionId),
+  onHistoryLoaded: (...history) => endpoints.chatMediaService?.loaded(...history),
   send: sendToConnection,
 });
 
@@ -1255,6 +1280,7 @@ const { resumeSessionHandlers } = createResumeHandlers({
   sessionChatModeFor,
   sessionRegistry,
   sessionStore,
+  terminalViewService,
   transcriptDiscovery,
   endpoints,
 });
@@ -1272,7 +1298,6 @@ const { hubClientTracker } = createHubCensus({
 
 const {
   scheduleTerminalReadiness,
-  withReadinessGrant,
   publishSessionReadiness,
   publishDownloadReadiness,
   waitForBrowserStartup,
@@ -1284,7 +1309,7 @@ const {
   daemonTls,
   harnessRegistry,
   machineDescriptor,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
   registry,
   get relayChildAuthority() {
     return relayChildAuthority;
@@ -1334,7 +1359,10 @@ const { connectionHandlers } = createConnectionWiring({
   delegation,
 });
 
+// A hub has no session, and so no images of its own (ADR 0054).
+const servesChatMedia = !serveMode && harness.chatMedia === true;
 const eventRouting = createSharedEvents({
+  servesChatMedia,
   bindingStore,
   canServeNativeImageIngress,
   configEventHandlers,
@@ -1394,6 +1422,23 @@ const {
   relayIdentity,
 } = networkIdentity;
 
+if (servesChatMedia) {
+  const readsHistory = createHistoryReader(historySources);
+  endpoints.chatMediaService = new ChatMediaService({
+    authEnabled,
+    identityStore: relayTrust,
+    relayAuthority: relayChildAuthority,
+    sessions: sessionRegistry,
+    bindings: bindingStore,
+    directAdapter: () => {
+      const adapter = registry.getAdapter('websocket');
+      return adapter instanceof WebSocketAdapter ? adapter : undefined;
+    },
+    reads: (sessionId, { filePath }) => readsHistory(sessionId, filePath),
+    log,
+  });
+}
+
 await ensureLocalHub({
   cliDaemonMode,
   cliHost,
@@ -1412,6 +1457,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   cliSignalingUrl,
   daemonTls,
   harnessId,
+  harnessRegistry,
   harnessSessions,
   get hubRelay() {
     return networkIdentity.hubRelay;
@@ -1430,6 +1476,8 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   relayWanted,
   REMI_DIR,
   remiConfig,
+  remotePolicy,
+  sessionStore,
   securePushContexts,
   securePushRuntimes,
   serveMode,

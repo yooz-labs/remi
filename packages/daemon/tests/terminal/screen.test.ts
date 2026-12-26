@@ -1,3 +1,4 @@
+import { fullGC, heapStats } from 'bun:jsc';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -164,3 +165,173 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ).toBe('3474bccef5e42b233c8241e6b4fc2b78555f8a775a9e5a84d0d4b1cf724b20d9');
   });
 });
+
+test('T2 keeps SGR colors, resets, inverse and emulator columns', async () => {
+  const model = new BoundedScreen(8, 2);
+  try {
+    await write(model, '\x1b[31;48;5;196;7m界\x1b[27;38;2;1;2;3me\u0301\x1b[0m㊙\x1b[1;2H');
+    const picture = model.picture();
+    const row = picture?.[0];
+    expect(row?.text).toBe('界e\u0301㊙');
+    expect([...Buffer.from(row?.geometry ?? '', 'base64url')]).toEqual([0, 64, 2, 1, 3, 64]);
+    const palette = Buffer.from(row?.palette ?? '', 'base64url');
+    expect([0, 4, 8].map((offset) => palette.readUInt32LE(offset))).toEqual([
+      2,
+      197,
+      0x010203 + 257,
+    ]);
+    const runs = Buffer.from(row?.runs ?? '', 'base64url');
+    expect([0, 4, 8].map((offset) => runs.readUInt32LE(offset))).toEqual([
+      (1 << 8) | (2 << 17) | (1 << 26),
+      2 | (3 << 8) | (2 << 17),
+      3,
+    ]);
+    expect(model.snapshot()?.cursor).toEqual({ row: 0, column: 1 });
+    await write(model, '\x1b[2;7H界');
+    expect(model.picture()?.[1]?.geometry).toBe(Buffer.from([6, 64]).toString('base64url'));
+  } finally {
+    model.retire();
+  }
+});
+
+test('T2 retains only normal scroll-off rows with stable positions and bounded eviction', async () => {
+  const model = new BoundedScreen(20, 3);
+  try {
+    for (let i = 0; i < 126; i++) await write(model, `row ${i}\r\n`);
+    const position = model.historyPosition();
+    const expected = model.page(position);
+    expect(expected?.lines.map((row) => row.text)).toEqual(
+      Array.from({ length: 30 }, (_, index) => `row ${94 + index}`),
+    );
+    await write(model, '\x1b[?1049h\x1b[HALT\r\nALT\r\nALT\r\nALT\r\n\x1b[?1049l');
+    expect(model.page(position)).toEqual(expected);
+    await write(model, 'next\r\n');
+    expect(model.page(position)).toEqual(expected);
+    const oldest = model.page({ ...position, before: 10 });
+    expect(oldest?.lines[0]?.text).toBe('row 5');
+    expect(oldest?.expired).toBe(true);
+    await write(model, '\x1b[3J');
+    expect(model.page(position)).toMatchObject({ expired: true, lines: [] });
+    expect(model.historyPosition().before).toBe(0);
+    await write(model, 'new\r\n');
+    const reflowed = model.historyPosition();
+    expect(model.resize(19, 2)).toBe(true);
+    await model.whenIdle();
+    expect(model.page(reflowed)).toMatchObject({ expired: true, lines: [] });
+    await write(model, 'new\r\n');
+    const reset = model.historyPosition();
+    await write(model, '\x1bc');
+    expect(model.page(reset)).toMatchObject({ expired: true, lines: [] });
+    await write(model, '\x1b[8mconcealed');
+    expect(model.page(model.historyPosition())).toBeNull();
+  } finally {
+    model.retire();
+  }
+});
+
+test.each([
+  ['alternate-screen scrollback erase', '\x1b[?1049h\x1b[3J\x1b[?1049l'],
+  ['DECSTR', '\x1b[!p'],
+])('T2 %s starts fresh without recopying the last normal scroll-off', async (_, reset) => {
+  const model = new BoundedScreen(20, 3);
+  try {
+    await write(model, 'erased\r\nsecond\r\nthird\r\nfourth');
+    const old = model.historyPosition();
+    expect(model.page(old)?.lines.map((line) => line.text)).toEqual(['erased']);
+    await write(model, reset);
+    expect(model.page(old)).toMatchObject({ expired: true, lines: [] });
+    expect(model.historyPosition()).toEqual({ generation: old.generation + 1, before: 0 });
+    await write(model, '\x1b[3;1H\r\nfifth');
+    expect(model.page(model.historyPosition())?.lines.map((line) => line.text)).toEqual(['second']);
+  } finally {
+    model.retire();
+  }
+});
+
+test('T2 scrolling inside a partial region cannot add to normal history', async () => {
+  const model = new BoundedScreen(20, 5);
+  try {
+    await write(model, 'history\r\none\r\ntwo\r\nthree\r\nfour\r\nfive');
+    const before = model.historyPosition();
+    await write(model, '\x1b[2;4r\x1b[4;1H\r\nnew');
+    expect(model.snapshot()?.lines).toEqual(['one', 'three', 'four', 'new', 'five']);
+    expect(model.historyPosition()).toEqual(before);
+    expect(model.page(before)?.lines.map((line) => line.text)).toEqual(['history']);
+  } finally {
+    model.retire();
+  }
+});
+
+const denseHistoryRow = Array.from(
+  { length: 240 },
+  (_, index) => `\x1b[38;2;${index};25;17;48;2;99;${index};56mX`,
+).join('');
+const alternatingRow =
+  '\x1b[38;2;255;25;17;48;2;99;33;56mA\x1b[38;2;1;45;97;48;2;25;255;33mB'.repeat(120);
+
+async function fillDenseHistory(model: BoundedScreen): Promise<void> {
+  for (let i = 0; i < 180; i++) await write(model, `${denseHistoryRow}\r\n`);
+}
+
+test('T2 history evicts at 128 KiB before 120 rows and pages below the 30-row limit', async () => {
+  const model = new BoundedScreen(240, 60);
+  try {
+    await fillDenseHistory(model);
+    const head = model.historyPosition();
+    const page = model.page(head);
+    if (!page || !page.lines.length) throw new Error('Missing dense page');
+    const rowBytes = Buffer.byteLength(JSON.stringify(page.lines[0]));
+    const capacity = Math.floor(SCREEN_LIMITS.historyBytes / (rowBytes + 192));
+    expect(head.before).toBeGreaterThanOrEqual(120);
+    expect(capacity).toBeLessThan(120);
+    expect(page.lines).toHaveLength(Math.floor((SCREEN_LIMITS.frameBytes - 1025) / (rowBytes + 1)));
+    expect(page.lines.length).toBeLessThan(30);
+    expect(page.earlier).toBe(true);
+    const edge = model.page({ ...head, before: head.before - capacity + 1 });
+    expect(edge).toMatchObject({ expired: true, earlier: false, start: head.before - capacity });
+    expect(edge?.lines).toHaveLength(1);
+    expect(model.page({ ...head, before: head.before - capacity })?.lines).toEqual([]);
+  } finally {
+    model.retire();
+  }
+});
+
+test('ADR 0046 T2 retained primitive fits 1 MiB with full viewport, history and ingress', async () => {
+  const heap = () => {
+    fullGC();
+    fullGC();
+    return heapStats().heapSize;
+  };
+  const queue = encode('P'.repeat(8192));
+  async function exercise(measured: boolean): Promise<void> {
+    const baseline = heap();
+    const model = new BoundedScreen(240, 60);
+    try {
+      await fillDenseHistory(model);
+      for (let i = 0; i < 60; i++) await write(model, alternatingRow + (i < 59 ? '\r\n' : ''));
+      await write(model, '\x1b[?1049h\x1b[H');
+      for (let i = 0; i < 60; i++) await write(model, alternatingRow + (i < 59 ? '\r\n' : ''));
+      await write(model, '\x1b[?1049l');
+      const historyBytes = Reflect.get(model, 'historyBytes');
+      expect(historyBytes).toBeGreaterThan(124 * 1024);
+      expect(historyBytes).toBeLessThanOrEqual(128 * 1024);
+      const picture = model.picture();
+      const page = model.page(model.historyPosition());
+      for (let i = 0; i < 8; i++) expect(model.observe(queue)).toBe(true);
+      expect(model.pending).toEqual({ bytes: 65536, operations: 8 });
+      const delta = heap() - baseline;
+      expect(picture).toHaveLength(60);
+      expect(page?.lines.length).toBeGreaterThan(0);
+      if (measured) {
+        console.info('T2 primitive retained heap delta (bytes):', delta);
+        expect(delta).toBeLessThanOrEqual(1048576);
+      }
+    } finally {
+      model.retire();
+      await model.whenIdle();
+    }
+  }
+  await exercise(false);
+  await Bun.sleep(10);
+  await exercise(true);
+}, 20_000);

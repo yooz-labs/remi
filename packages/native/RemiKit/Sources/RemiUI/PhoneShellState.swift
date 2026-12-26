@@ -1,14 +1,6 @@
 import Foundation
 import RemiKit
 
-/// What a session shows. Chat always works; the terminal and files panes are offered only
-/// once the machine advertises the capability behind them (`RemiPaneAvailability`, #1639).
-public enum PhoneSessionPane: Hashable, Sendable {
-    case chat
-    case terminal
-    case files
-}
-
 /// Where a session screen points.
 ///
 /// `machineKey` is the machine id exactly as `MachineStore` uses it today, the profile
@@ -19,13 +11,11 @@ public struct PhoneSessionRoute: Hashable, Sendable {
     public var machineKey: String
     public var sessionID: String
     public var conversationID: String?
-    public var pane: PhoneSessionPane
 
-    public init(machineKey: String, sessionID: String, conversationID: String? = nil, pane: PhoneSessionPane = .chat) {
+    public init(machineKey: String, sessionID: String, conversationID: String? = nil) {
         self.machineKey = machineKey
         self.sessionID = sessionID
         self.conversationID = conversationID
-        self.pane = pane
     }
 }
 

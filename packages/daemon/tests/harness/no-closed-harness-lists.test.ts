@@ -102,12 +102,6 @@ const allowed: readonly Allowed[] = [
   },
   {
     file: 'cli/handlers/session-list-entries.ts',
-    within: 'pushCodexBindingCommit',
-    why: 'pushes the thread id of a Codex session once the app-server has named it',
-    matches: ["committed.harness !== 'codex'", "current.identity.harness !== 'codex'"],
-  },
-  {
-    file: 'cli/handlers/session-list-entries.ts',
     within: 'buildSessionList',
     why: 'the limit wait is read from Claude usage; every harness is named in the entry',
     matches: ["harnessName !== 'claude'"],
@@ -203,13 +197,8 @@ const allowed: readonly Allowed[] = [
   {
     file: 'cli/session-endpoints.ts',
     within: 'capabilitiesForConnection',
-    why: 'image insertion and chat acceptance (Claude), session compaction (Claude and Codex)',
-    matches: [
-      "harnessId === 'claude'",
-      "harnessId === 'claude'",
-      "harnessId === 'codex'",
-      "harnessId === 'claude'",
-    ],
+    why: 'image insertion and chat acceptance use the Claude terminal and hooks',
+    matches: ["harnessId === 'claude'", "harnessId === 'claude'"],
   },
   {
     file: 'cli/session-endpoints.ts',
@@ -224,16 +213,10 @@ const allowed: readonly Allowed[] = [
     matches: ["harnessId === 'claude'"],
   },
   {
-    file: 'cli/session-launcher.ts',
-    within: 'publishSessionReadiness',
-    why: 'avoids a second push of a Codex thread id',
-    matches: ["current.identity.harness === 'codex'"],
-  },
-  {
     file: 'cli/session-runtime.ts',
     within: 'afterHarnessIdentityCommit',
-    why: 'queues the push of a Codex thread id',
-    matches: ["committedHarness === 'codex'"],
+    why: 'queues the hello refresh when a Codex or Antigravity conversation binds',
+    matches: ["committedHarness === 'codex'", "committedHarness === 'agy'"],
   },
   {
     file: 'cli/wrapper-runtime.ts',

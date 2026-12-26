@@ -93,6 +93,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
    * the session row's `composer` say.
    */
   unified_composer: 'take a message through the shared message box',
+  composer_clear: 'clear unsent text at the computer',
   /**
    * `user_input_result`: a Claude session with the hook bridge (#1818) reports, per chat message,
    * that Claude Code submitted the prompt the message typed (its `UserPromptSubmit` hook carried
@@ -105,8 +106,20 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   notifications: 'manage paired-device background notifications',
   session_profiles: 'list profiles and start a session in a chosen profile',
   profile_usage: 'show or refresh profile usage',
+  session_controls: 'list launch choices and report session model and effort',
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
+  terminal_view_styled: 'read terminal colors and cell positions',
+  terminal_view_history: 'page terminal history',
+  terminal_view_relay: 'route terminal views through Relay',
+  /**
+   * ADR 0054: announce and serve the images of the attached session's history. A session lists it
+   * where it serves them, and a hub because it routes them; over the relay a client needs both.
+   */
+  chat_media: 'show the images of the attached session',
+  handoff_brief: 'read a handoff brief for the attached session',
+  session_actions_relay: 'forward actions to an attached session',
+  session_context_usage: 'report the context used by a session',
   session_compaction: 'compact the attached session on its current account',
   native_image_ingress: 'attach an image from the native app to the attached Claude session',
   subagent_board: 'show delegated workers, or take over and hand back a worker',

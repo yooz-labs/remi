@@ -399,6 +399,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       chat_submit_result: 'ignore',
       composer_submit_request: 'ignore',
       composer_submit_result: 'ignore',
+      composer_clear_request: 'ignore',
+      composer_clear_result: 'ignore',
       image_insert_result: 'ignore',
       image_upload_begin: 'ignore',
       image_upload_accepted: 'ignore',
@@ -474,6 +476,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       // #1818: a chat acceptance is for a client that shows pending sent text; attach sends raw keys.
       user_input_result: 'ignore',
       // #1751: session compaction is requested by remote clients, not terminal attach.
+      handoff_brief_request: 'ignore',
+      handoff_brief_result: 'ignore',
       compact_request: 'ignore',
       compact_result: 'ignore',
       // M2: Board worker state and control belong to remote clients, not terminal attach.
@@ -506,6 +510,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       recent_repositories_response: 'ignore',
       session_profiles_request: 'ignore',
       session_profiles_response: 'ignore',
+      session_choices_request: 'ignore',
+      session_choices_response: 'ignore',
       profile_status_request: 'ignore',
       profile_check_request: 'ignore',
       profile_status_response: 'ignore',

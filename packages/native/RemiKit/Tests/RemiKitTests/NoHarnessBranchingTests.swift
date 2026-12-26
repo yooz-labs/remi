@@ -20,8 +20,12 @@ struct NoHarnessBranchingTests {
     private static let hostFamily = "the host serves this frame family for these harnesses only (ADR 0045, 0047)"
     private static let offered = "what a machine offers for a new session when it does not say"
     private static let kit = "RemiKit/Sources/RemiKit/", ui = "RemiKit/Sources/RemiUI/"
+    private static let usageCopy = "names the source reported on the usage wire, independent of a session's harness"
+    private static let usagePresentation = kit + "Store/ProfileUsagePresentation.swift"
 
     static let exemptions = [
+        Exemption(file: usagePresentation, code: #""claude": ("#, why: usageCopy),
+        Exemption(file: usagePresentation, code: #""codex": ("#, why: usageCopy),
         Exemption(file: kit + "Store/LegacyComposer.swift", why: olderPath),
         Exemption(file: kit + "Protocol/HarnessLabel.swift", why: "names a harness on screen, and says which one a small card leaves out"),
         Exemption(file: ui + "PreviewData.swift", why: "previews"),
@@ -44,8 +48,7 @@ struct NoHarnessBranchingTests {
         Exemption(file: kit + "Protocol/TerminalViewProtocol.swift", code: "allowed: AttachedHarness.terminalView", why: hostFamily),
         Exemption(file: kit + "Protocol/FileFetchProtocol.swift", code: "AttachedHarness.fileFetch", why: hostFamily),
         Exemption(file: kit + "Protocol/FileFetchProtocol.swift", code: "static let fileFetch: Set<AttachedHarness>", why: hostFamily),
-        Exemption(file: kit + "Store/MachinePanes.swift", code: "!AttachedHarness.terminalView.contains(harness)", why: hostFamily),
-        Exemption(file: kit + "Store/MachinePanes.swift", code: "!AttachedHarness.fileFetch.contains(binding.harness)", why: hostFamily),
+        Exemption(file: kit + "Store/MachinePanes.swift", code: "AttachedHarness.fileFetch.contains(binding.harness)", why: hostFamily),
 
         Exemption(file: kit + "Store/MachinePanes.swift", code: "session.harness ?? LegacyComposer.unnamedHarness", why: unnamed),
         Exemption(file: kit + "Store/MachinePanes.swift", code: "session.claudeSessionId", why: "an older daemon sends this harness's id in a field of its own"),
@@ -59,6 +62,7 @@ struct NoHarnessBranchingTests {
         Exemption(file: kit + "Store/MachineStore.swift", code: "?? NewSessionDraft.defaultHarnesses", why: offered),
         Exemption(file: kit + "Store/MachineStoreModels.swift", code: "harnesses = NewSessionDraft.defaultHarnesses", why: offered),
         Exemption(file: kit + "Store/NewSessionDraft.swift", code: "availableHarnesses.contains(harness)", why: "the machine's own list decides"),
+        Exemption(file: ui + "RemiProfileGuideViews.swift", code: "profileGuideHarnesses", why: "the host's profile_guide_request accepts only these harnesses (ADR 0051 A4)"),
     ]
 
     /// The apps' sources by path, as the scan reads them.

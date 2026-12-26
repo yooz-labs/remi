@@ -7,6 +7,7 @@
  * Connections are keyed by host:port; connecting to the same endpoint replaces any existing connection.
  */
 
+import type { NewSessionOptions } from '@/lib/profile-requests';
 import {
   checkKnownHost,
   ensureIdentity,
@@ -48,6 +49,7 @@ import {
   usesStructuredChat,
 } from '@/lib/legacy-composer';
 import {
+  type ClearComputerDraft,
   type ComposerHandoff,
   type ComposerImage,
   ComposerImages,
@@ -55,6 +57,9 @@ import {
   type TakenImages,
   UnifiedComposerController,
 } from '@/lib/unified-composer';
+import { type SentImage, SentImages } from '@/lib/sent-images';
+import { ChatMediaClient } from '@/lib/chat-media-client';
+import { ChatMediaStore, type ChatMediaView, type SessionChatMedia } from '@/lib/chat-media-store';
 import { STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
@@ -246,6 +251,9 @@ interface ManagedConnection {
   /** The acks of this socket: which session goes which way (ADR 0053). */
   readonly composerRoutes: ComposerRoutes;
   composer?: UnifiedComposerController;
+  chatMedia?: ChatMediaClient;
+  /** Priority release handles keyed by requestId/questionId while answers are in flight. */
+  priorityReleases?: Map<string, () => void>;
   browserLinkController?: BrowserLinkController;
   relayBrowserLinks?: RelayBrowserLinks;
   relayFileDownloads?: RelayFileDownloads;
@@ -328,6 +336,7 @@ function invalidateIdentityConnection(mc: ManagedConnection, message = 'Identity
   mc.relayCancel?.(); mc.relayRequests?.closed(); mc.client.disconnect();
   mc.status = 'disconnected'; mc.helloSent = false; mc.pendingChallenge = null; mc.authAttempt = null;
   mc.composer?.disconnect(); mc.composerRoutes.clear();
+  mc.chatMedia?.disconnect();
   clearRelaySessionState(mc); mc.error = new Error(message);
 }
 
@@ -395,17 +404,77 @@ function createComposer(
   mc: ManagedConnection,
   alive: () => boolean,
   send: ConstructorParameters<typeof UnifiedComposerController>[0]['send'],
+  sendClear: NonNullable<ConstructorParameters<typeof UnifiedComposerController>[0]['sendClear']>,
 ): UnifiedComposerController {
   return new UnifiedComposerController({
     send: (request) => alive() && send(request),
+    sendClear: (request) => alive() && sendClear(request),
     target: (sessionId) => {
       const route = mc.composerRoutes.get(sessionId);
       const generation = liveGeneration(mc);
+      const attachment = route?.clear ? mc.composerRoutes.attachment(sessionId) : undefined;
       return alive() && generation && mc.status === 'connected' && route?.path === 'unified' &&
         route.attachState === 'attached' && route.composer?.input
-        ? { generation, binding: route.binding } : null;
+        ? { generation, binding: route.binding, ...(attachment && { clearAttachment: attachment }),
+          ...(route.modelSelection && { modelEpoch: route.modelSelection.epoch }) } : null;
     },
   });
+}
+
+/** Create the ADR 0054 chat media protocol client for one connection. */
+function createChatMedia(
+  mc: ManagedConnection,
+  alive: () => boolean,
+  mediaStore: ChatMediaStore,
+): ChatMediaClient {
+  const client = new ChatMediaClient(
+    {
+      mode: mc.mode,
+      send: (request) => (alive() ? mc.client.sendChatMedia(request) : false),
+    },
+    {
+      onItems: (sessionId, update) => {
+        if (alive()) mediaStore.applyItems(mc.connectionId, sessionId, update);
+      },
+      onLoadRefused: (sessionId, requestId, code) => {
+        if (alive()) mediaStore.applyLoadRefused(mc.connectionId, sessionId, requestId, code);
+      },
+      onListState: (sessionId, state) => {
+        if (alive()) mediaStore.applyListState(mc.connectionId, sessionId, state);
+      },
+      onFetchStatus: (sessionId, ref, status) => {
+        if (alive()) mediaStore.applyFetchStatus(mc.connectionId, sessionId, ref, status);
+      },
+      onFetched: (sessionId, fetched) => {
+        if (alive()) void mediaStore.applyFetched(mc.connectionId, sessionId, fetched);
+      },
+      onSessionReset: (sessionId) => {
+        if (alive()) mediaStore.handleSessionReset(mc.connectionId, sessionId);
+      },
+      onDisconnected: () => {
+        if (alive()) mediaStore.disconnectConnection(mc.connectionId);
+      },
+      onSessionReady: (sessionId) => {
+        if (alive()) mediaStore.sessionReady(mc.connectionId, sessionId);
+      },
+    },
+  );
+  mediaStore.attachClient(mc.connectionId, client);
+  return client;
+}
+
+/** Release a tracked priority handle (e.g. when an answer or question resolves). */
+function releasePriority(mc: ManagedConnection, ...keys: readonly (string | undefined)[]): void {
+  const map = mc.priorityReleases;
+  if (!map) return;
+  for (const key of keys) {
+    if (!key) continue;
+    const release = map.get(key);
+    if (release) {
+      map.delete(key);
+      release();
+    }
+  }
 }
 
 /** Hook options */
@@ -421,6 +490,8 @@ export interface UseConnectionManagerOptions {
   clientVersion?: string;
   /** Whether to automatically reconnect on connection drop (default: true) */
   autoReconnect?: boolean;
+  /** Whether the chat shows previews of sent images without a tap (default: true) */
+  imagePreviews?: boolean;
 }
 
 /** Hook return value */
@@ -471,6 +542,38 @@ export interface UseConnectionManagerReturn {
   removeComposerImage: (sessionId: UUID, imageId: string) => void;
   /** The session is reached over this connection now: images from another one expire. */
   routeComposerImages: (connectionId: ConnectionId, sessionId: UUID) => void;
+  /** Previews of the images that this page sent, by the request ID of their message. */
+  sentImages: ReadonlyMap<string, readonly SentImage[]>;
+  /** Make the previews of one message, when that waited for a person. */
+  loadSentImages: (requestId: string) => void;
+  /** A message, or a session with all of them, is gone from this page. */
+  forgetSentImages: (
+    gone: { readonly requestId: string } | { readonly sessionId: string },
+  ) => void;
+  /** Chat history images (ADR 0054) by session id (updates on structure changes only). */
+  chatMedia: ReadonlyMap<string, SessionChatMedia>;
+  /** Read the latest phase/URL for one history image without subscribing to whole-list updates. */
+  getChatMediaItem: (sessionId: string, ref: string) => ChatMediaView | undefined;
+  /** Subscribe to phase/URL changes for one history image without re-rendering MessageList. */
+  subscribeChatMediaItem: (sessionId: string, ref: string, listener: () => void) => () => void;
+  /** Report whether a history image tile is on or near screen. */
+  setChatMediaVisible: (sessionId: string, ref: string, visible: boolean) => void;
+  /** Report which history image is currently open in the full-screen dialog (null when closed). */
+  setChatMediaDialogOpen: (sessionId: string, ref: string | null) => void;
+  /** Explicitly load one idle history image (One line tap, opening, or dialog navigation). */
+  loadChatMedia: (sessionId: string, ref: string) => void;
+  /** Explicitly retry one failed history image ("Try again"). */
+  retryChatMedia: (sessionId: string, ref: string) => void;
+  /** Request one page of older history images for a session. */
+  loadOlderChatMedia: (sessionId: string) => boolean;
+  /** Re-enter a previously left session so live updates and fetches resume. */
+  enterChatMediaSession: (sessionId: string) => void;
+  /** Cancel active transfers and drop previews when leaving a session. */
+  leaveChatMediaSession: (sessionId: string) => void;
+  /** Hide currently known history images when Clear Messages removes their rows. */
+  clearChatMediaMessages: (sessionId: string) => void;
+  /** Forget all history images for a session that ended or was removed. */
+  forgetChatMediaSession: (sessionId: string) => void;
   /**
    * Send the text and every image of the draft in one request, on the unified path only. `report`
    * gets each outcome, and the images that went out with it.
@@ -481,7 +584,9 @@ export interface UseConnectionManagerReturn {
     content: string,
     id: UUID,
     report: (outcome: ComposerOutcome, images: TakenImages) => void,
+    model?: Parameters<UnifiedComposerController['begin']>[5],
   ) => ComposerHandoff;
+  clearComputerDraft: (connectionId: ConnectionId, sessionId: string) => ClearComputerDraft | undefined;
   /** Validate resolved chatMode and readiness on the live connection before starting a structured send. */
   submitStructuredChat: (
     connectionId: ConnectionId,
@@ -516,6 +621,8 @@ export interface UseConnectionManagerReturn {
   ) => boolean;
   /** Send a raw protocol message to a specific connection */
   sendMessage: (connectionId: ConnectionId, message: ProtocolMessage) => boolean;
+  sessionActionScope: (connectionId: ConnectionId, sessionId: string) => object | undefined;
+  sendSessionAction: (connectionId: ConnectionId, attachment: object, message: ProtocolMessage) => boolean;
   /** Request bullet expand via a specific connection */
   requestBulletExpand: (connectionId: ConnectionId, sessionId: UUID, bulletId: number) => boolean;
   /** Request session list from a specific connection */
@@ -526,7 +633,7 @@ export interface UseConnectionManagerReturn {
   requestNewSession: (
     connectionId: ConnectionId,
     directory?: string,
-    options?: { readonly profile?: string | undefined },
+    options?: NewSessionOptions,
   ) => UUID | null;
   requestSessionProfiles: (connectionId: ConnectionId, directory?: string) => UUID | null;
   /** Request resume session via a specific connection */
@@ -637,6 +744,7 @@ export function useConnectionManager(
     clientId = 'remi-web',
     clientVersion = '0.0.1',
     autoReconnect = true,
+    imagePreviews = true,
   } = options;
 
   const connectionsMapRef = useRef<Map<ConnectionId, ManagedConnection>>(new Map());
@@ -644,6 +752,39 @@ export function useConnectionManager(
   const [composerImages, setComposerImages] = useState<ReadonlyMap<string, readonly ComposerImage[]>>(
     new Map(),
   );
+  const [sentImages, setSentImages] = useState<ReadonlyMap<string, readonly SentImage[]>>(new Map());
+  const previewsRef = useRef<SentImages | null>(null);
+  previewsRef.current ??= new SentImages(() => setSentImages(previewsRef.current?.all ?? new Map()));
+  const previews = previewsRef.current;
+  const [chatMedia, setChatMedia] = useState<ReadonlyMap<string, SessionChatMedia>>(new Map());
+  const retryTranscriptLoadRef = useRef<((connectionId: ConnectionId, sessionId: string) => boolean) | null>(
+    null,
+  );
+  const mediaStoreRef = useRef<ChatMediaStore | null>(null);
+  mediaStoreRef.current ??= new ChatMediaStore(
+    () => setChatMedia(mediaStoreRef.current?.snapshot ?? new Map()),
+    {
+      onRetryLoad: (connId, sid) => retryTranscriptLoadRef.current?.(connId, sid) ?? false,
+    },
+  );
+  const mediaStore = mediaStoreRef.current;
+  /** The sessions that a person asked to stop, by request. */
+  const stopsRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    previews.eager = imagePreviews;
+    mediaStore.eager = imagePreviews;
+  }, [previews, mediaStore, imagePreviews]);
+  // The identity was removed, here or in another tab.
+  useEffect(() => {
+    const signedOut = (event: Event) => {
+      if ((event as CustomEvent<string | null>).detail === null) {
+        previews.clear();
+        mediaStore.clear();
+      }
+    };
+    window.addEventListener('remi:identity-changed', signedOut);
+    return () => window.removeEventListener('remi:identity-changed', signedOut);
+  }, [previews, mediaStore]);
   const imagesRef = useRef<ComposerImages | null>(null);
   imagesRef.current ??= new ComposerImages({
     context: (connectionId, sessionId) =>
@@ -655,6 +796,7 @@ export function useConnectionManager(
         ? mc.client.sendImageStaging(request) : mc.client.send(request);
     },
     changed: () => setComposerImages(imagesRef.current?.all ?? new Map()),
+    previews,
   });
   const images = imagesRef.current;
   const onMessageRef = useRef(onMessage);
@@ -689,11 +831,13 @@ export function useConnectionManager(
   useEffect(() => {
     if (usesNativeIdentity() && !unlockedIdentity) {
       identityRef.current = null;
+      previews.clear();
+      mediaStore.clear();
       for (const mc of connectionsMapRef.current.values()) {
         mc.imageUploadAuthenticated = false;
         mc.browserStopRequests?.clear();
         mc.browserStopSaturatedSession = undefined;
-        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc); mc.chatMedia?.disconnect();
         retireIdentity(mc, false);
       }
       syncState();
@@ -745,6 +889,7 @@ export function useConnectionManager(
       const identity = identityRef.current;
       if (!identity || !('kind' in identity) || !identity.requiresAppUnlock) return;
       identityRef.current = null;
+      mediaStore.clear();
       for (const mc of connectionsMapRef.current.values()) {
         invalidateIdentityConnection(mc, 'Unlock Identity in the foreground before reconnecting.');
       }
@@ -1074,23 +1219,57 @@ export function useConnectionManager(
           if (mc.client && !mc.client.isConnected) {
             mc.client.setConnected();
           }
+          mc.chatMedia?.hello(
+            message,
+            binding.harnessSessionId
+              ? { harness: binding.harness, harnessSessionId: binding.harnessSessionId }
+              : null,
+            liveGeneration(mc),
+          );
           syncState();
+        }
+
+        if (message.type === 'question_resolved') {
+          releasePriority(mc, message.questionId);
+        }
+        if (message.type === 'answer_result') {
+          releasePriority(mc, message.requestId, message.questionId);
+        }
+        if (message.type === 'transcript_load_complete') {
+          mediaStore.noteTranscriptLoadComplete(
+            mc.connectionId,
+            message.sessionId,
+            message.requestId,
+          );
         }
 
         if (message.type === 'session_rotated') {
           const known = mc.composerRoutes.get(message.sessionId);
-          if (known) mc.composerRoutes.bind(message.sessionId,
-            { ...known.binding, harnessSessionId: message.newClaudeSessionId });
+          if (known) {
+            const rotatedBinding = { ...known.binding, harnessSessionId: message.newClaudeSessionId };
+            mc.composerRoutes.bind(message.sessionId, rotatedBinding);
+          }
+          mc.chatMedia?.rotateSession(
+            message.sessionId,
+            message.newClaudeSessionId,
+            known?.binding.harness ?? mc.harness,
+          );
           if (mc.mode === 'relay') syncState();
         }
         if (message.type === 'detach_session_ack' && message.success) {
           mc.composerRoutes.detach(message.sessionId);
+          mc.chatMedia?.forgetSession(message.sessionId);
           syncState();
         }
         if (message.type === 'error' && mc.mode === 'relay') mc.composerRoutes.lost(message);
         if (message.type === 'error' && message.code === 'SESSION_ENDED' && mc.mode === 'direct' && mc.sessionId) {
           mc.composerRoutes.detach(mc.sessionId);
+          mc.chatMedia?.forgetSession(mc.sessionId);
           syncState();
+        }
+        if (message.type === 'error' && message.code === 'SESSION_ENDED' && mc.mode === 'relay') {
+          const endedId = message.details?.['sessionId'];
+          if (typeof endedId === 'string') mc.chatMedia?.forgetSession(endedId);
         }
 
         if (
@@ -1103,6 +1282,14 @@ export function useConnectionManager(
           syncState();
         }
 
+        if (message.type === 'kill_session_response') {
+          const stopped = stopsRef.current.get(message.requestId);
+          stopsRef.current.delete(message.requestId);
+          if (message.success && stopped) {
+            previews.forgetSession(stopped);
+            mediaStore.forgetSession(stopped);
+          }
+        }
         const browserStop = message.type === 'kill_session_response'
           ? mc.browserStopRequests?.get(message.requestId) : undefined;
         if (message.type === 'kill_session_response') mc.browserStopRequests?.delete(message.requestId);
@@ -1133,6 +1320,7 @@ export function useConnectionManager(
           mc.structuredChatController?.invalidateSession(message.session.id);
           mc.composer?.disconnect(message.session.id);
           mc.composerRoutes.detach(message.session.id);
+          mc.chatMedia?.forgetSession(message.session.id);
           images.forget(message.session.id);
           mc.relayChatSessions?.delete(message.session.id);
           if (mc.relayResumeSessionId === message.session.id) mc.relayResumeSessionId = undefined;
@@ -1149,8 +1337,18 @@ export function useConnectionManager(
         if (message.type === 'session_list_response') {
           // A row can say which conversation the session is in now. It decides nothing else here.
           for (const entry of message.sessions)
-            if (entry.source === 'daemon' && entry.harness !== undefined)
-              mc.composerRoutes.bind(entry.sessionId, harnessBindingOf(entry));
+            if (entry.source === 'daemon' && entry.harness !== undefined) {
+              const rowBinding = harnessBindingOf(entry);
+              mc.composerRoutes.bind(entry.sessionId, rowBinding);
+              if (entry.status === 'orphaned') mc.chatMedia?.forgetSession(entry.sessionId);
+              else
+                mc.chatMedia?.bind(
+                  entry.sessionId,
+                  rowBinding.harnessSessionId
+                    ? { harness: rowBinding.harness, harnessSessionId: rowBinding.harnessSessionId }
+                    : null,
+                );
+            }
           if (mc.mode === 'relay') {
             for (const entry of message.sessions) {
               if (entry.source !== 'daemon') continue;
@@ -1279,7 +1477,7 @@ export function useConnectionManager(
           return connectionId;
         }
         // Tear down the rest (error / disconnected / unreachable) before reconnecting.
-        existing.imageUploadController?.dispose(); existing?.structuredChatController?.dispose(); existing.composer?.dispose(); existing?.browserLinkController?.dispose(); existing?.relayBrowserLinks?.dispose(); disposeFileDownload(existing);
+        existing.imageUploadController?.dispose(); existing?.structuredChatController?.dispose(); existing.composer?.dispose(); existing?.browserLinkController?.dispose(); existing?.relayBrowserLinks?.dispose(); disposeFileDownload(existing); existing.chatMedia?.dispose(); mediaStore.detachClient(connectionId);
         existing.client.disconnect();
         connectionsMapRef.current.delete(connectionId);
         // Free its stagger slot: this connection may be recreated repeatedly
@@ -1363,7 +1561,7 @@ export function useConnectionManager(
             mc.imageUploadAuthenticated = false;
             mc.browserStopRequests?.clear();
             mc.browserStopSaturatedSession = undefined;
-            mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.composer?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+            mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.composer?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc); mc.chatMedia?.disconnect();
             mc.sessionId = null;
             mc.attachState = undefined;
             mc.boardAttachment = undefined;
@@ -1401,6 +1599,13 @@ export function useConnectionManager(
         onComposerResult: (message) => {
           if (connectionsMapRef.current.get(connectionId) !== mc) return;
           mc.composer?.receive(message);
+        },
+        onChatMedia: (message) => {
+          if (connectionsMapRef.current.get(connectionId) !== mc) return;
+          mc.chatMedia?.receive(message);
+        },
+        onComposerClearResult: (message) => {
+          if (connectionsMapRef.current.get(connectionId) === mc) mc.composer?.receiveClear(message);
         },
         onImageInsertionMessage: (message) => {
           if (connectionsMapRef.current.get(connectionId) !== mc) return;
@@ -1484,6 +1689,12 @@ export function useConnectionManager(
         mc,
         () => connectionsMapRef.current.get(connectionId) === mc,
         (request) => client.sendComposer(request),
+        (request) => client.sendComposerClear(request),
+      );
+      mc.chatMedia = createChatMedia(
+        mc,
+        () => connectionsMapRef.current.get(connectionId) === mc,
+        mediaStore,
       );
       mc.imageUploadController = new ImageUploadController(
         {
@@ -1555,7 +1766,7 @@ export function useConnectionManager(
     const connectionId = makeConnectionId(`relay:${pin.machinePublicKey}`);
     const existing = connectionsMapRef.current.get(connectionId);
     if (existing && !isConnectionReplaceable(existing.status)) { await first?.close(); return connectionId; }
-    existing?.imageUploadController?.dispose(); existing?.structuredChatController?.dispose(); existing?.composer?.dispose(); existing?.browserLinkController?.dispose(); existing?.relayBrowserLinks?.dispose(); disposeFileDownload(existing);
+    existing?.imageUploadController?.dispose(); existing?.structuredChatController?.dispose(); existing?.composer?.dispose(); existing?.browserLinkController?.dispose(); existing?.relayBrowserLinks?.dispose(); disposeFileDownload(existing); existing?.chatMedia?.dispose(); mediaStore.detachClient(connectionId);
     existing?.relayCancel?.(); existing?.relayRequests?.closed(); existing?.client.disconnect();
     const mc: ManagedConnection = {
       client: null as unknown as ConnectionTransport, connectionId, url: pin.relayUrl, mode: 'relay',
@@ -1574,7 +1785,10 @@ export function useConnectionManager(
     };
     const messages = createMessageHandler(mc);
     mc.relayRequests = new RelayRequests(message => mc.client.send(message), status => {
-      if (connectionsMapRef.current.get(connectionId) === mc) answerOutcomeRef.current?.(connectionId, status);
+      if (connectionsMapRef.current.get(connectionId) === mc) {
+        releasePriority(mc, status.requestId, status.questionId);
+        answerOutcomeRef.current?.(connectionId, status);
+      }
     });
     mc.client = new RelayTransport(async (events, resume) => {
       cancelNativeAttempt();
@@ -1604,6 +1818,10 @@ export function useConnectionManager(
           mc.composer?.receive(message);
           return;
         }
+        if (message.type === 'composer_clear_result') {
+          mc.composer?.receiveClear(message);
+          return;
+        }
         if (message.type === 'image_upload_accepted' || message.type === 'image_upload_chunk_ack' ||
           message.type === 'image_upload_result' || message.type === 'image_upload_cancel_result' ||
           message.type === 'image_upload_refused') {
@@ -1611,6 +1829,10 @@ export function useConnectionManager(
           return;
         }
         messages(message);
+      },
+      onChatMedia: message => {
+        if (!alive()) return;
+        mc.chatMedia?.receive(message);
       },
       onPhase: (phase, fingerprint) => {
         if (!alive()) return;
@@ -1636,6 +1858,7 @@ export function useConnectionManager(
           mc.composer?.disconnect(); mc.composerRoutes.clear();
           mc.relayBrowserLinks?.disconnect();
           invalidateFileDownload(mc);
+          mc.chatMedia?.disconnect();
           clearRelaySessionState(mc);
         }
       },
@@ -1654,6 +1877,7 @@ export function useConnectionManager(
           mc.composer?.disconnect(); mc.composerRoutes.clear();
           mc.relayBrowserLinks?.disconnect();
           invalidateFileDownload(mc);
+          mc.chatMedia?.disconnect();
           clearRelaySessionState(mc);
         }
         if (status === 'disconnected') { mc.helloSent = false; clearRelaySessionState(mc); }
@@ -1672,7 +1896,8 @@ export function useConnectionManager(
         return {generation,sessionId,threadId};
       },
     });
-    mc.composer = createComposer(mc, alive, (request) => mc.client.send(request));
+    mc.composer = createComposer(mc, alive, (request) => mc.client.send(request), (request) => mc.client.send(request));
+    mc.chatMedia = createChatMedia(mc, alive, mediaStore);
     mc.relayBrowserLinks = new RelayBrowserLinks({
       context: () => {
         const generation = mc.client.structuredChatGeneration;
@@ -1711,6 +1936,8 @@ export function useConnectionManager(
         mc.relayCancel?.();
         mc.relayBrowserLinks?.dispose();
         disposeFileDownload(mc);
+        mc.chatMedia?.dispose();
+        mediaStore.detachClient(connectionId);
         mc.relayRequests?.closed(); mc.client.disconnect();
         void first?.close(); first = null; tokenOrPin = pin;
         if (connectionsMapRef.current.get(connectionId) === mc) connectionsMapRef.current.delete(connectionId);
@@ -1791,30 +2018,34 @@ export function useConnectionManager(
     (connectionId: ConnectionId) => {
       const mc = connectionsMapRef.current.get(connectionId);
       if (!mc) return;
-      mc.imageUploadController?.dispose(); mc?.structuredChatController?.dispose(); mc.composer?.dispose(); mc.browserLinkController?.dispose(); mc.relayBrowserLinks?.dispose(); disposeFileDownload(mc);
+      mc.imageUploadController?.dispose(); mc?.structuredChatController?.dispose(); mc.composer?.dispose(); mc.browserLinkController?.dispose(); mc.relayBrowserLinks?.dispose(); disposeFileDownload(mc); mc.chatMedia?.dispose();
       mc.relayCancel?.();
       mc.relayRequests?.closed();
       mc.client.disconnect();
       connectionsMapRef.current.delete(connectionId);
       // Free the stagger slot (#685) so a later connection can reuse it.
       usedStaggerSlotsRef.current.delete(mc.staggerSlot);
+      previews.forgetConnection(connectionId);
+      mediaStore.detachClient(connectionId);
       syncState();
     },
-    [syncState],
+    [previews, mediaStore, syncState],
   );
 
   // Disconnect all
   const disconnectAll = useCallback(() => {
     for (const mc of connectionsMapRef.current.values()) {
-      mc.imageUploadController?.dispose(); mc?.structuredChatController?.dispose(); mc.composer?.dispose(); mc.browserLinkController?.dispose(); mc.relayBrowserLinks?.dispose(); disposeFileDownload(mc);
+      mc.imageUploadController?.dispose(); mc?.structuredChatController?.dispose(); mc.composer?.dispose(); mc.browserLinkController?.dispose(); mc.relayBrowserLinks?.dispose(); disposeFileDownload(mc); mc.chatMedia?.dispose();
       mc.relayCancel?.();
       mc.relayRequests?.closed();
       mc.client.disconnect();
     }
     connectionsMapRef.current.clear();
     usedStaggerSlotsRef.current.clear();
+    previews.clear();
+    mediaStore.detachAll();
     syncState();
-  }, [syncState]);
+  }, [previews, mediaStore, syncState]);
 
   const sendToConnection = useCallback(
     (connectionId: ConnectionId, message: ProtocolMessage): boolean => {
@@ -1825,12 +2056,29 @@ export function useConnectionManager(
         );
         return false;
       }
-      if (mc.mode === 'relay' && message.type === 'answer') return mc.relayRequests?.answer(message) ?? false;
+      if (message.type === 'answer') {
+        const release = mc.chatMedia?.beginPriority();
+        if (release) {
+          const map = (mc.priorityReleases ??= new Map());
+          map.set(message.id, release);
+          map.set(message.questionId, release);
+        }
+      } else if (message.type === 'user_input') {
+        mc.chatMedia?.yieldPriority(100);
+      }
+      if (mc.mode === 'relay' && message.type === 'answer') {
+        const ok = mc.relayRequests?.answer(message) ?? false;
+        if (!ok) releasePriority(mc, message.id, message.questionId);
+        return ok;
+      }
       if (mc.mode === 'relay') {
         mc.relayBrowserLinks?.beforeSend(message);
         mc.relayFileDownloads?.beforeSend(message);
       }
       const sent = mc.client.send(message);
+      if (!sent && message.type === 'answer') {
+        releasePriority(mc, message.id, message.questionId);
+      }
       if (sent && message.type === 'kill_session_request' &&
         message.sessionId === mc.sessionId && mc.browserAttachment) {
         const pending = mc.browserStopRequests ??= new Map();
@@ -1845,6 +2093,8 @@ export function useConnectionManager(
           pending.set(message.id, { sessionId: message.sessionId, attachment: mc.browserAttachment });
         }
       }
+      if (sent && message.type === 'kill_session_request')
+        stopsRef.current.set(message.id, message.sessionId);
       if (
         sent &&
         message.type === 'kill_session_request' &&
@@ -1961,6 +2211,7 @@ export function useConnectionManager(
       const outcome = { outcome: 'refused', code: 'unsupported' } as const;
       return { started: false, outcome, reason: chatSubmissionLabel(outcome) };
     }
+    const release = mc.chatMedia?.beginPriority();
     const handoff = submitStructuredChatWithConnection(
       toConnectionState(mc),
       mc.structuredChatController,
@@ -1970,7 +2221,12 @@ export function useConnectionManager(
     );
     syncState();
     if (handoff.started) {
-      void handoff.result.finally(() => syncState());
+      void handoff.result.finally(() => {
+        release?.();
+        syncState();
+      });
+    } else {
+      release?.();
     }
     return handoff;
   }, [syncState]);
@@ -1981,6 +2237,7 @@ export function useConnectionManager(
     content: string,
     id: UUID,
     report: (outcome: ComposerOutcome, taken: TakenImages) => void,
+    model?: Parameters<UnifiedComposerController['begin']>[5],
   ): ComposerHandoff => {
     const mc = connectionsMapRef.current.get(connectionId);
     if (!mc?.composer) return { started: false, code: 'unavailable', message: 'Not connected.' };
@@ -1991,26 +2248,34 @@ export function useConnectionManager(
         code: 'unavailable',
         message: 'message' in readiness ? readiness.message : 'Not connected.',
       };
-    const taken = images.take(connectionId, session.id);
+    const taken = images.take(connectionId, session.id, id);
     if (!taken)
       return {
         started: false,
         code: 'attachment_unavailable',
         message: 'Wait until every image is uploaded, or remove it. Your message was not sent.',
       };
+    const release = mc.chatMedia?.beginPriority();
     const bound = mc.composerRoutes.get(session.id)?.binding.harnessSessionId != null;
     const handoff = mc.composer.begin(session.id, content, taken.artifactIds, (outcome) => {
+      release?.();
       // The session is in a conversation that this client does not know yet. A row names it.
       if ((outcome.outcome === 'refused' && outcome.code === 'binding_changed') ||
         (outcome.outcome === 'accepted' && !bound))
         sendToConnection(connectionId, createSessionListRequest(true));
       syncState();
       report(outcome, taken);
-    }, id);
-    if (!handoff.started) taken.giveBack(false);
+    }, id, model);
+    if (!handoff.started) {
+      release?.();
+      taken.giveBack(false);
+    }
     syncState();
     return handoff;
   }, [images, sendToConnection, syncState]);
+
+  const clearComputerDraft = useCallback((id: ConnectionId, sessionId: string) =>
+    connectionsMapRef.current.get(id)?.composer?.clearAction(sessionId), []);
 
   const requestBulletExpand = useCallback(
     (connectionId: ConnectionId, sessionId: UUID, bulletId: number): boolean => {
@@ -2028,16 +2293,21 @@ export function useConnectionManager(
 
   const requestTranscriptLoad = useCallback(
     (connectionId: ConnectionId, sessionId: string): boolean => {
-      return sendToConnection(connectionId, createTranscriptLoadRequest(sessionId));
+      const request = createTranscriptLoadRequest(sessionId);
+      connectionsMapRef.current
+        .get(connectionId)
+        ?.chatMedia?.noteTranscriptLoad(sessionId, request.id);
+      return sendToConnection(connectionId, request);
     },
     [sendToConnection],
   );
+  retryTranscriptLoadRef.current = requestTranscriptLoad;
 
   const requestNewSession = useCallback(
     (
       connectionId: ConnectionId,
       directory?: string,
-      options?: { readonly profile?: string | undefined },
+      options?: NewSessionOptions,
     ): UUID | null => {
       const mc = connectionsMapRef.current.get(connectionId);
       if (!mc) return null;
@@ -2099,6 +2369,10 @@ export function useConnectionManager(
         mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
       }
       if (identityRef.current?.publicKeyRaw !== identity.publicKeyRaw) {
+        if (identityRef.current) {
+          previews.clear();
+          mediaStore.clear();
+        }
         for (const mc of connectionsMapRef.current.values()) {
           mc.approval.reset();
           mc.authAttempt = null;
@@ -2177,6 +2451,61 @@ export function useConnectionManager(
   const routeComposerImages = useCallback(
     (connectionId: ConnectionId, sessionId: UUID) => images.route(connectionId, sessionId),
     [images],
+  );
+
+  const loadSentImages = useCallback((requestId: string) => previews.load(requestId), [previews]);
+  const forgetSentImages = useCallback(
+    (gone: { readonly requestId: string } | { readonly sessionId: string }) =>
+      'requestId' in gone
+        ? previews.forgetMessage(gone.requestId)
+        : previews.forgetSession(gone.sessionId),
+    [previews],
+  );
+  const getChatMediaItem = useCallback(
+    (sessionId: string, ref: string) => mediaStore.getItem(sessionId, ref),
+    [mediaStore],
+  );
+  const subscribeChatMediaItem = useCallback(
+    (sessionId: string, ref: string, listener: () => void) =>
+      mediaStore.subscribeItem(sessionId, ref, listener),
+    [mediaStore],
+  );
+  const setChatMediaVisible = useCallback(
+    (sessionId: string, ref: string, visible: boolean) =>
+      mediaStore.setVisible(sessionId, ref, visible),
+    [mediaStore],
+  );
+  const setChatMediaDialogOpen = useCallback(
+    (sessionId: string, ref: string | null) => mediaStore.setDialogOpen(sessionId, ref),
+    [mediaStore],
+  );
+  const loadChatMedia = useCallback(
+    (sessionId: string, ref: string) => mediaStore.loadNow(sessionId, ref),
+    [mediaStore],
+  );
+  const retryChatMedia = useCallback(
+    (sessionId: string, ref: string) => mediaStore.loadNow(sessionId, ref, { retry: true }),
+    [mediaStore],
+  );
+  const loadOlderChatMedia = useCallback(
+    (sessionId: string) => mediaStore.loadOlder(sessionId),
+    [mediaStore],
+  );
+  const enterChatMediaSession = useCallback(
+    (sessionId: string) => mediaStore.enterSession(sessionId),
+    [mediaStore],
+  );
+  const leaveChatMediaSession = useCallback(
+    (sessionId: string) => mediaStore.leaveSession(sessionId),
+    [mediaStore],
+  );
+  const clearChatMediaMessages = useCallback(
+    (sessionId: string) => mediaStore.clearShownItems(sessionId),
+    [mediaStore],
+  );
+  const forgetChatMediaSession = useCallback(
+    (sessionId: string) => mediaStore.forgetSession(sessionId),
+    [mediaStore],
   );
 
   const takeImageDraftForSend = useCallback(
@@ -2286,7 +2615,7 @@ export function useConnectionManager(
   useEffect(() => {
     return () => {
       for (const mc of connectionsMapRef.current.values()) {
-        mc.imageUploadController?.dispose(); mc?.structuredChatController?.dispose(); mc.composer?.dispose(); mc.browserLinkController?.dispose(); mc.relayBrowserLinks?.dispose(); disposeFileDownload(mc);
+        mc.imageUploadController?.dispose(); mc?.structuredChatController?.dispose(); mc.composer?.dispose(); mc.browserLinkController?.dispose(); mc.relayBrowserLinks?.dispose(); disposeFileDownload(mc); mc.chatMedia?.dispose();
         mc.relayCancel?.();
         mc.relayRequests?.closed();
         mc.client.disconnect();
@@ -2294,8 +2623,10 @@ export function useConnectionManager(
       connectionsMapRef.current.clear();
       usedStaggerSlotsRef.current.clear();
       images.dispose();
+      previews.clear();
+      mediaStore.detachAll();
     };
-  }, [images]);
+  }, [images, previews, mediaStore]);
 
   return {
     connections: connectionsState,
@@ -2316,6 +2647,15 @@ export function useConnectionManager(
     sendAuqAnswer,
     sendCancelQuestion,
     sendMessage,
+    sessionActionScope: (id, sessionId) => getMc(id)?.composerRoutes.get(sessionId)?.actionScope,
+    sendSessionAction: (id: ConnectionId, attachment: object, message: ProtocolMessage) => {
+      if (message.type !== 'compact_request' && message.type !== 'handoff_brief_request') return false;
+      const mc = getMc(id);
+      const route = mc?.composerRoutes.get(message.sessionId);
+      if (route?.actionScope !== attachment || !(message.type === 'compact_request' ? route.compact : route.brief))
+        return false;
+      return sendToConnection(id, message);
+    },
     downloadFile: (id, sessionId, relativePath) => {
       const mc = connectionsMapRef.current.get(id);
       if (!mc || (mc.mode === 'direct' && mc.sessionId !== sessionId)) return;
@@ -2376,7 +2716,23 @@ export function useConnectionManager(
     addComposerImage: (id, sessionId, file) => images.add(id, sessionId, file),
     removeComposerImage: (sessionId, imageId) => images.remove(sessionId, imageId),
     routeComposerImages,
+    sentImages,
+    loadSentImages,
+    forgetSentImages,
+    chatMedia,
+    getChatMediaItem,
+    subscribeChatMediaItem,
+    setChatMediaVisible,
+    setChatMediaDialogOpen,
+    loadChatMedia,
+    retryChatMedia,
+    loadOlderChatMedia,
+    enterChatMediaSession,
+    leaveChatMediaSession,
+    clearChatMediaMessages,
+    forgetChatMediaSession,
     submitComposer,
+    clearComputerDraft,
     requestBulletExpand,
     requestSessionList,
     requestTranscriptLoad,

@@ -4,6 +4,7 @@ import { isTerminalViewCandidate } from '../src/image-staging-ingress.ts';
 import { MESSAGE_DIRECTION, deserialize, isValidMessage, serialize } from '../src/protocol.ts';
 import {
   type SessionTerminalSnapshot,
+  TERMINAL_VIEW_DIRECTIONS,
   TERMINAL_VIEW_HARNESSES,
   TERMINAL_VIEW_LIMITS,
   TERMINAL_VIEW_OPERATIONS,
@@ -26,10 +27,17 @@ describe('terminal view structural codec/registry (NOT host/transport/native)', 
       expect(decodeTerminalViewFrame(vector.raw)).toEqual(expected);
       expect(decodeTerminalViewFrame(new TextEncoder().encode(vector.raw))).toEqual(expected);
       expect(encodeTerminalViewFrame(expected)).toBe(vector.raw);
-      expect(deserialize(vector.raw)).toEqual(expected);
-      expect(serialize(expected)).toBe(vector.raw);
-      expect(isValidMessage(expected)).toBe(true);
-      expect(MESSAGE_DIRECTION[expected.type]).toBe(
+      const legacy = deserialize(vector.raw);
+      if (expected.type in MESSAGE_DIRECTION) {
+        expect(legacy as unknown).toEqual(expected);
+        if (!legacy) throw new Error('Missing legacy terminal frame');
+        expect(serialize(legacy)).toBe(vector.raw);
+        expect(isValidMessage(expected)).toBe(true);
+      } else {
+        expect(legacy).toBeNull();
+        expect(isValidMessage(expected)).toBe(false);
+      }
+      expect(TERMINAL_VIEW_DIRECTIONS[expected.type]).toBe(
         TERMINAL_VIEW_OPERATIONS.some((type) => type === expected.type) ? 'c2d' : 'd2c',
       );
     });
@@ -188,4 +196,14 @@ describe('terminal view structural codec/registry (NOT host/transport/native)', 
     const frozen = Object.freeze({ ...snapshot, lines: Object.freeze([...snapshot.lines]) });
     expect(decodeTerminalViewFrame(encode(frozen))).toEqual(snapshot);
   });
+});
+
+test('T2 styled and history frames include envelope bytes in the ceiling', () => {
+  for (const name of ['styled-wide-color', 'history-page']) {
+    const original = vectors.positive.find((v) => v.name === name)?.raw;
+    if (!original) throw new Error('Missing T2 vector');
+    const pad = ' '.repeat(TERMINAL_VIEW_LIMITS.frameBytes - Buffer.byteLength(original));
+    expect(decodeTerminalViewFrame(original + pad)).not.toBeNull();
+    expect(decodeTerminalViewFrame(`${original + pad} `)).toBeNull();
+  }
 });

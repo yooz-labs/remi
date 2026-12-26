@@ -2,20 +2,94 @@ import Foundation
 
 // MARK: - Account profiles (#1788, ADR 0051 A5)
 
+/// Thread-safe revocable token bound to one store route admission. Revoked synchronously on the
+/// main actor whenever that admission is replaced, disconnected, or superseded by another route,
+/// and checked synchronously at `RemiConnection`'s final seal/write boundary.
+final class ProfileRouteAdmissionToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revoked = false
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !revoked
+    }
+
+    func revoke() {
+        lock.lock()
+        revoked = true
+        lock.unlock()
+    }
+
+    /// Runs `body` while holding the admission lock if and only if this admission has not been
+    /// revoked, preventing a concurrent `revoke()` on the main actor from racing between the
+    /// active check, relay sealing, and socket enqueue.
+    func withActiveLock<R>(_ body: () throws -> R) throws -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !revoked else { throw RelayFailure.closed }
+        return try body()
+    }
+}
+
 /// One admission of a route: a reconnect on the same connection is a new admission.
 struct AccountProfileAdmission: Equatable {
     let generation: UUID
     let id: UUID
+    let token: ProfileRouteAdmissionToken
+
+    init(generation: UUID, id: UUID = UUID(), token: ProfileRouteAdmissionToken = ProfileRouteAdmissionToken()) {
+        self.generation = generation
+        self.id = id
+        self.token = token
+    }
+
+    static func == (lhs: AccountProfileAdmission, rhs: AccountProfileAdmission) -> Bool {
+        lhs.generation == rhs.generation && lhs.id == rhs.id
+    }
 }
 
 /// The admitted, active machine route a profile lookup or create is bound to. Two values are
 /// equal only for the same machine lifetime, route, connection generation and admission.
-public struct AccountProfileRoute: Sendable, Equatable {
+public struct AccountProfileRoute: Sendable, Equatable, Hashable {
     public let machineID: String
     public let endpoint: MachineEndpoint
     let lifetime: UUID
     let generation: UUID
     let admission: UUID
+    let admissionToken: ProfileRouteAdmissionToken
+
+    init(
+        machineID: String,
+        endpoint: MachineEndpoint,
+        lifetime: UUID,
+        generation: UUID,
+        admission: UUID,
+        admissionToken: ProfileRouteAdmissionToken = ProfileRouteAdmissionToken()
+    ) {
+        self.machineID = machineID
+        self.endpoint = endpoint
+        self.lifetime = lifetime
+        self.generation = generation
+        self.admission = admission
+        self.admissionToken = admissionToken
+    }
+
+    public static func == (lhs: AccountProfileRoute, rhs: AccountProfileRoute) -> Bool {
+        lhs.machineID == rhs.machineID
+            && lhs.endpoint == rhs.endpoint
+            && lhs.lifetime == rhs.lifetime
+            && lhs.generation == rhs.generation
+            && lhs.admission == rhs.admission
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(machineID)
+        hasher.combine(endpoint)
+        hasher.combine(lifetime)
+        hasher.combine(generation)
+        hasher.combine(admission)
+    }
 }
 
 /// Whether a machine can take a profile lookup or a create in a chosen profile right now.
@@ -65,6 +139,8 @@ public enum AccountProfileCreateOutcome: Sendable, Equatable {
     case created(sessionID: String?)
     /// The machine's own refusal text, unescaped; the view escapes it.
     case refused(String)
+    /// The requested model or effort is no longer offered (`CHOICE_UNAVAILABLE`, ADR 0056).
+    case choiceUnavailable
     /// Proven not to have reached the socket; nothing was started.
     case notSent
     /// The request may have reached the machine before the connection was lost or the wait ended.
@@ -126,6 +202,14 @@ public final class AccountProfileReplyGate<Outcome: Sendable> {
     }
 }
 
+/// Callers of profile requests run app code that may change the store, also remove the machine. So a
+/// result found in the middle of a store change waits here until that change is complete.
+struct ProfileReports {
+    var depth = 0
+    var isDraining = false
+    var waiting: [@MainActor () -> Void] = []
+}
+
 struct PendingAccountProfileLookup {
     let route: AccountProfileRoute
     let onResult: @MainActor (AccountProfileLookupOutcome) -> Void
@@ -136,6 +220,7 @@ struct PendingAccountProfileCreate {
     let route: AccountProfileRoute
     let onResult: @MainActor (AccountProfileCreateOutcome) -> Void
     let timeout: Task<Void, Never>?
+    var awaitingSend: Bool = true
 }
 
 extension MachineStore {
@@ -143,16 +228,23 @@ extension MachineStore {
     /// the active route must be connected and admitted, and its current `hello_ack` must list
     /// `session_profiles` (`HubSupport.check`).
     public func accountProfileSupport(machineID: String) -> AccountProfileSupport {
-        guard let machine = machine(withIdentifier: machineID) else { return .unavailable }
+        guard let (route, ack) = admittedProfileRoute(machineID: machineID) else { return .unavailable }
+        let support = HubSupport.check(ack, needs: [HubCapability.sessionProfiles])
+        guard support.isSupported else { return .incapable(message: support.message ?? "") }
+        return .capable(route)
+    }
+
+    /// The machine's active route while it is connected and admitted, with its current `hello_ack`.
+    func admittedProfileRoute(machineID: String) -> (route: AccountProfileRoute, ack: HubSupportAck)? {
+        guard let machine = machine(withIdentifier: machineID) else { return nil }
         let endpoint = machine.endpoint
         guard machine.status == .connected, let generation = connectionGenerations[endpoint],
               connections[endpoint] != nil, let admission = profileAdmissions[endpoint],
               admission.generation == generation, let ack = machine.helloAck
-        else { return .unavailable }
-        let support = HubSupport.check(ack, needs: [HubCapability.sessionProfiles])
-        guard support.isSupported else { return .incapable(message: support.message ?? "") }
-        return .capable(AccountProfileRoute(machineID: machine.id, endpoint: endpoint,
-            lifetime: machine.pairingLifetime, generation: generation, admission: admission.id))
+        else { return nil }
+        return (AccountProfileRoute(machineID: machine.id, endpoint: endpoint,
+            lifetime: machine.pairingLifetime, generation: generation, admission: admission.id,
+            admissionToken: admission.token), ack)
     }
 
     /// Whether the machine's latest admitted `hello_ack` lists `session_profiles`. Session surfaces
@@ -200,7 +292,7 @@ extension MachineStore {
             await MainActor.run { self?.finishProfileLookup(request.id, .failed(.timedOut)) }
         }
         pendingProfileLookups[request.id] = PendingAccountProfileLookup(route: route, onResult: onResult, timeout: timer)
-        sendProfileFrame(request, on: route) { [weak self] result in
+        sendProfileFrame(request, on: route, isCurrent: { [weak self] in self?.isCurrentProfileRoute(route) == true }) { [weak self] result in
             switch result {
             case .handedOff: break
             case .notInvoked, .deviceKeyUnproven: self?.finishProfileLookup(request.id, .failed(.notSent))
@@ -225,6 +317,13 @@ extension MachineStore {
             onResult(.routeChanged)
             return nil
         }
+        let requiresSessionControls = submission.model != nil || submission.effort != nil
+        if requiresSessionControls {
+            guard sessionControlsSupport(machineID: route.machineID) == .capable(route) else {
+                onResult(.routeChanged)
+                return nil
+            }
+        }
         let request = CreateSessionRequestMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
@@ -232,7 +331,9 @@ extension MachineStore {
             harness: submission.harness,
             args: submission.arguments.isEmpty ? nil : submission.arguments,
             workspace: submission.workspace,
-            profile: profileID
+            profile: profileID,
+            model: submission.model,
+            effort: submission.effort
         )
         let timeout = profileCreateTimeout
         let timer = Task { [weak self] in
@@ -241,11 +342,27 @@ extension MachineStore {
             await MainActor.run { self?.finishProfileCreate(request.id, .uncertain) }
         }
         pendingProfileCreates[request.id] = PendingAccountProfileCreate(route: route, onResult: onResult, timeout: timer)
-        sendProfileFrame(request, on: route) { [weak self] result in
+        sendProfileFrame(
+            request,
+            on: route,
+            requiresSessionControls: requiresSessionControls,
+            isCurrent: { [weak self] in
+                guard let self else { return false }
+                guard self.isCurrentProfileRoute(route) else { return false }
+                return !requiresSessionControls || self.sessionControlsSupport(machineID: route.machineID) == .capable(route)
+            }
+        ) { [weak self] result in
+            guard let self else { return }
+            self.pendingProfileCreates[request.id]?.awaitingSend = false
             switch result {
-            case .handedOff: break
-            case .notInvoked, .deviceKeyUnproven: self?.finishProfileCreate(request.id, .notSent)
-            case .uncertain: self?.finishProfileCreate(request.id, .uncertain)
+            case .handedOff:
+                if !route.admissionToken.isActive {
+                    self.finishProfileCreate(request.id, .uncertain)
+                }
+            case .notInvoked, .deviceKeyUnproven:
+                self.finishProfileCreate(request.id, route.admissionToken.isActive ? .notSent : .routeChanged)
+            case .uncertain:
+                self.finishProfileCreate(request.id, .uncertain)
             }
         }
         return request.id
@@ -269,37 +386,87 @@ extension MachineStore {
         uncertainProfileCreateOrder.removeAll { uncertainProfileCreates[$0] == nil }
     }
 
-    private func sendProfileFrame<T: Encodable & Sendable>(
+    /// Writes one frame to the socket of `route`, while `isCurrent` and the route's revocable
+    /// admission token still hold all the way through `RemiConnection`'s final seal/write boundary.
+    func sendProfileFrame<T: Encodable & Sendable>(
         _ message: T,
         on route: AccountProfileRoute,
+        requiresSessionControls: Bool = false,
+        isCurrent: @escaping @MainActor () -> Bool,
         completion: @escaping @MainActor (RemiConnection.ChatSendResult) -> Void
     ) {
         #if DEBUG
         if let profileFrameSender {
+            guard isCurrent(), route.admissionToken.isActive else { completion(.notInvoked); return }
             guard let data = try? JSONEncoder().encode(message) else { completion(.notInvoked); return }
             completion(profileFrameSender(data))
             return
         }
         #endif
-        guard let connection = connections[route.endpoint] else { completion(.notInvoked); return }
+        guard let connection = connections[route.endpoint], route.admissionToken.isActive else {
+            completion(.notInvoked)
+            return
+        }
+        let gate = RemiConnection.ProfileSendGate(
+            admissionToken: route.admissionToken,
+            requiresSessionControls: requiresSessionControls
+        )
         Task {
-            // Bind the send to the socket admitted when the route is checked, as chat does.
+            // Bind the send to the socket admitted when the route is checked, and carry the
+            // revocable route admission into `sendOnce` so a route switch while queued cannot send.
             guard let origin = await connection.chatOrigin(),
                   connections[route.endpoint] === connection,
-                  accountProfileSupport(machineID: route.machineID) == .capable(route)
+                  route.admissionToken.isActive,
+                  isCurrent()
             else {
                 completion(.notInvoked)
                 return
             }
-            let result = await connection.sendOnce(message, origin: origin)
+            let result = await connection.sendOnce(message, origin: origin, profileGate: gate)
             completion(result)
         }
+    }
+
+    /// Starts a store change that may end profile requests. Pair it with `releaseProfileReports`, and hold
+    /// before anything else in the function, so that its own `defer` blocks run first.
+    func holdProfileReports() { profileReports.depth += 1 }
+
+    /// Ends the change. The outermost one reports, in order.
+    func releaseProfileReports() {
+        profileReports.depth -= 1
+        drainProfileReports()
+    }
+
+    /// One caller at a time: what a running caller sets off waits until that caller has returned.
+    private func drainProfileReports() {
+        guard profileReports.depth == 0, !profileReports.isDraining else { return }
+        profileReports.isDraining = true
+        while !profileReports.waiting.isEmpty { profileReports.waiting.removeFirst()() }
+        profileReports.isDraining = false
+    }
+
+    /// Ends the requests of a route whose connection was retired or replaced, in the step that every such
+    /// place shares. A change that holds the reports tells the callers at its end. Without one this may be
+    /// the middle of a change, so they are told on the next turn of the main actor.
+    func endProfileRequests(on route: MachineEndpoint, generation: UUID) {
+        if profileAdmissions[route]?.generation == generation { profileAdmissions[route] = nil }
+        profileReports.depth += 1
+        failAccountProfileRequests { $0.endpoint == route && $0.generation == generation }
+        profileReports.depth -= 1
+        guard profileReports.depth == 0, !profileReports.waiting.isEmpty else { return }
+        Task { [weak self] in self?.drainProfileReports() }
+    }
+
+    func reportProfile(_ report: @escaping @MainActor () -> Void) {
+        holdProfileReports()
+        profileReports.waiting.append(report)
+        releaseProfileReports()
     }
 
     private func finishProfileLookup(_ requestID: String, _ outcome: AccountProfileLookupOutcome) {
         guard let pending = pendingProfileLookups.removeValue(forKey: requestID) else { return }
         pending.timeout?.cancel()
-        pending.onResult(outcome)
+        reportProfile { pending.onResult(outcome) }
     }
 
     private func finishProfileCreate(_ requestID: String, _ outcome: AccountProfileCreateOutcome) {
@@ -313,17 +480,26 @@ extension MachineStore {
             }
             uncertainProfileCreateMachines.insert(pending.route.machineID)
         }
-        pending.onResult(outcome)
+        reportProfile { pending.onResult(outcome) }
     }
 
-    /// Fails every pending profile request whose route matches: a lookup as lost, a create as
-    /// uncertain, because it may already have reached the machine.
+    private func isCurrentProfileRoute(_ route: AccountProfileRoute) -> Bool {
+        accountProfileSupport(machineID: route.machineID) == .capable(route)
+    }
+
+    /// Fails every pending profile request whose route matches: a create as uncertain, because it may
+    /// already have reached the machine, and any other request as lost.
     func failAccountProfileRequests(where matches: (AccountProfileRoute) -> Bool) {
+        failProfileStatusRequests(where: matches)
+        failProfileUsageRequests(where: matches)
+        failSessionChoicesRequests(where: matches)
         for (id, pending) in pendingProfileLookups where matches(pending.route) {
             finishProfileLookup(id, .failed(.connectionLost))
         }
         for (id, pending) in pendingProfileCreates where matches(pending.route) {
-            finishProfileCreate(id, .uncertain)
+            if !pending.awaitingSend {
+                finishProfileCreate(id, .uncertain)
+            }
         }
     }
 
@@ -390,6 +566,8 @@ extension MachineStore {
                     origin: createdOrigin(response, parent: parent))
             }
             finishProfileCreate(response.requestId, .created(sessionID: response.sessionId))
+        } else if response.code == SessionChoicesCopy.choiceUnavailableCode {
+            finishProfileCreate(response.requestId, .choiceUnavailable)
         } else {
             // Shown in the sheet, not as a second, global banner.
             finishProfileCreate(response.requestId, .refused(response.error ?? AccountProfileCopy.genericRefusal))

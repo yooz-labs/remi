@@ -6,7 +6,11 @@ import { loadConfig } from '../../src/config/config.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
 import { PROFILE_CREDENTIAL_ENV, profileEnvironment } from '../../src/profiles/profile-env.ts';
 import { resolveProfile } from '../../src/profiles/resolve-profile.ts';
-import developBaseline from './develop-config-baseline.json';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
+import capturedDevelopBaseline from './develop-config-baseline.json';
+
+// Captured on origin/develop fbd2841d, with updates for hub autostart, `[agy]` (#1881), and S4's empty Claude model list.
+const developBaseline = { ...capturedDevelopBaseline, claudeModels: [] };
 
 function config(raw: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-model-'));
@@ -34,7 +38,7 @@ function parseInHome(home: string, remi: string, raw: unknown): ReturnType<typeo
   const modulePath = path.resolve(import.meta.dir, '../../src/profiles/profile-config.ts');
   const program = `import {parseProfiles} from ${JSON.stringify(modulePath)}; console.log(JSON.stringify(parseProfiles(JSON.parse(process.argv[1]))));`;
   const child = Bun.spawnSync([process.execPath, '-e', program, JSON.stringify(raw)], {
-    env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remi },
+    env: { ...NO_AGENT_STATE, HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remi },
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -132,7 +136,7 @@ describe('profile configuration', () => {
     const modulePath = path.resolve(import.meta.dir, '../../../shared/src/profile-label.ts');
     const program = `delete String.prototype.isWellFormed; const {validateProfileLabel} = await import(${JSON.stringify(modulePath)}); console.log(JSON.stringify(['Work 😀', 'Work ' + String.fromCharCode(0xd83d), 'Work ' + String.fromCharCode(0xde00)].map(validateProfileLabel)));`;
     const child = Bun.spawnSync([process.execPath, '-e', program], {
-      env: { HOME: os.tmpdir(), PATH: '/usr/bin:/bin' },
+      env: { ...NO_AGENT_STATE, HOME: os.tmpdir(), PATH: '/usr/bin:/bin' },
       stdout: 'pipe',
       stderr: 'pipe',
     });
@@ -315,7 +319,6 @@ describe('profile configuration', () => {
     const result = config('');
     const { profiles, ...rest } = result;
     expect(profiles).toEqual({ entries: {}, notices: [] });
-    // Captured on origin/develop fbd2841d, updated for the hub autostart and `[agy]` defaults (#1881).
     expect<unknown>(rest).toEqual(developBaseline);
   });
 });
@@ -563,7 +566,7 @@ test('profile directories do not overlap either built-in directory', () => {
       const child = Bun.spawnSync(
         [process.execPath, '-e', program, JSON.stringify({ raw, cwd: project })],
         {
-          env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remiHome },
+          env: { ...NO_AGENT_STATE, HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remiHome },
           stdout: 'pipe',
           stderr: 'pipe',
         },
@@ -684,7 +687,12 @@ test('profile directories reject lexical, default and remi-home aliases', () => 
     // Bun caches os.homedir at process start, so set HOME on a fresh process.
     const program = `import {parseProfiles} from ${JSON.stringify(path.resolve(import.meta.dir, '../../src/profiles/profile-config.ts'))}; console.log(JSON.stringify(parseProfiles({one:{label:'One',claude:{dir:${JSON.stringify(path.join(root, 'default-alias'))},expects:'subscription'}}})));`;
     const child = Bun.spawnSync([process.execPath, '-e', program], {
-      env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: path.join(root, 'remi-alias') },
+      env: {
+        ...NO_AGENT_STATE,
+        HOME: home,
+        PATH: '/usr/bin:/bin',
+        REMI_HOME: path.join(root, 'remi-alias'),
+      },
       stdout: 'pipe',
       stderr: 'pipe',
     });

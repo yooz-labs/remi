@@ -176,8 +176,11 @@ describe('a Claude daemon on the wire (#1179)', () => {
           'acceptsTypedChat',
           'chatMode',
           'composer',
+          'terminalUnavailable',
         ]),
       ).toEqual(LEGACY_HELLO_ACK);
+      // T1b: terminal viewing is off by default, and the session says so.
+      expect(ack.terminalUnavailable).toBe('off');
       // ADR 0053: a local peer of a daemon without authentication sends text, and no images.
       expect(ack.composer).toEqual({ input: true, attachments: false });
       expect(ack.claudeSessionId).toBe(d.claudeSessionId);
@@ -210,15 +213,20 @@ describe('a Claude daemon on the wire (#1179)', () => {
     try {
       const ack = received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
       expect(ack?.protocolVersion).toBe(1);
-      // A Claude daemon with its hook server also lists chat_acceptance (#1818) and session_compaction (#1751).
+      // A Claude daemon serves the images of its history (ADR 0054), here to this computer. With its
+      // hook server it lists chat_acceptance (#1818). The live, bound attachment advertises
+      // session_compaction and handoff_brief (#1791).
       expect(ack?.capabilities).toEqual([
         'workspaces',
         'session_profiles',
         'profile_usage',
         'subagent_board',
         'unified_composer',
+        'chat_media',
         'chat_acceptance',
         'session_compaction',
+        'handoff_brief',
+        'composer_clear',
       ]);
     } finally {
       ws.close();

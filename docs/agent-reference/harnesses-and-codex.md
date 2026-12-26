@@ -178,6 +178,12 @@ Only the managed input driver (next section) acts on them. Typed chat, card answ
 - **Turns.** A message Enter that Remi writes on any path claims a turn, and the claim is `busy` until the program reports something. `started` needs the program's own report of the same text within two seconds after the Enter; otherwise the result is `pty_submitted`. A report between the paste and the Enter is of another message and does not count.
 - **Claude (`harness/claude-input.ts`).** Started by `SessionStart` or any later hook of the same Claude, because a delegated worker registers no `SessionStart`. `UserPromptSubmit` starts a turn, and `Stop` or `StopFailure` ends it. A message during a turn that `UserPromptSubmit` reported is typed at once (the owner's choice, Q6). Nothing else opens a turn to it: a tool call or a `working` report after an Escape leaves an unreported claim `busy`. `SessionStart` with source `compact` or `clear` ends the claim of a command that starts no turn.
 - **Claude after an Escape.** No hook comes. An OSC 7501 `idle` report ends the turn if `working` or `blocked` came before it. In a session without reports, a direct send is allowed again after two seconds without a hook; this also holds for a claim since which nothing at all was reported, such as a command that opened a picker. The box counts as a draft until the transcript shows that an answer had begun, for at most one second, and stays a draft if it did not, because Claude then puts the message back. It also stays one if a message was still waiting for its turn; that Claude puts such a message back is an assumption. The one exception is a command that starts no turn, `/clear`, `/compact` or `/model`, when no other message waits and the box was known to be empty before it (an older client's text is appended to a draft, and the two are then one message): no time without a report proves one, and any other text with a `/` counts as a message. Only entry types are read.
+- **Claude remote clear (#2008).** The last main-agent OSC 7501 report must be `idle` or `done` and newer than the last message, Enter, and tool hook.
+  Clear waits one second from the later of that report and the last main-agent Stop or StopFailure.
+  The existing prompt signal, terminal input history, five-second Ctrl-C cooldown and current authority must permit the one byte at the write.
+  A change during the next 300 ms leaves the draft uncertain.
+  Without the main-agent report the action refuses while a draft remains.
+  The prompt signal can miss a dialog that Claude has opened but Remi has yet to observe.
 - **agy (`harness/agy/agy-input.ts`).** Only while agy waits for a message (the owner's choice, Q5). It starts with an OSC 7501 `idle` report that arrives while the alternate screen is already off; one from before does not count later. Remi sets `AGY_CLI_OSC7501=on` for this. The cursor must be visible at both writes, and the last report must be `idle` or `done` before the paste. A turn runs from the first `PreInvocation` to `Stop`.
 - **The queue (`composer/turn-queue.ts`).** With the option `queueWhenBusy`, a message sent during a turn waits for its end: at most 8 messages and 64 KiB, for 30 minutes, in memory. The time also ends one whose release waits for the terminal: `queue_expired` before the paste, also when the sender's authority denies that write, and `partial_input` after it. **No shipped session turns it on**, and a test pins that.
 - **A known limit of agy's start.** In 4 of the 13 recorded starts of agy 1.6.3 that reported their state and got past startup (U0 receipts `agy-04`, `06`, `08` and `11`), the only `idle` report came about 280 bytes before agy left the alternate screen, and no other followed until after a turn. Such a session stays `starting` until agy reports `idle` again. A turn that ends normally reports `done`, which does not count.
@@ -214,3 +220,23 @@ Some existing tests pin today's three harnesses, or say that `opencode` has no a
 It also catches single entries in named arrays of ids or map entries, array literals used as receivers or passed to `new Set` or `new Map`, and object literals indexed directly.
 The guard checks exact counts for the entries in `allowed` and counts `harnessEntries` and `harnessHelp` as one match each regardless of their member counts.
 The exact-count scan skips `harness/` and the individual profile and delegation paths named in `featureFiles`, which have a separate check that each still names a harness.
+
+## Model and effort at session creation
+
+A hub that advertises `session_controls` accepts `session_choices_request` for a remotely selectable profile and harness.
+Opt in with `session_controls` in `hello.clientCapabilities` on Direct and Relay.
+Use the returned profile's catalog to choose a model and, optionally, one of that model's reported efforts.
+When a person changes profiles, reset both choices.
+Without a usable catalog, start with the profile's normal configuration by omitting both fields.
+
+Codex paginates `model/list` on a running session's profile app-server or opens a short-lived stdio app-server to read it.
+Listing and creation share the hub's in-memory observations for ten minutes.
+The hub refuses a choice it cannot validate with `CHOICE_UNAVAILABLE` before it reserves a port or creates a worktree.
+An effort choice requires a model because the catalog's default can differ from the machine's configured model.
+
+A Codex launch passes the selected model through `--model`.
+Remi sets the effort after binding the new thread, before sending a first remote message.
+The message writer waits up to two seconds for the reply.
+Codex reports configured controls on the attached session and its list row.
+A terminal model change updates the row through the same thread settings notification.
+See [ADR 0056](../../.context/decisions/0056-session-controls.md).

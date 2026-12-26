@@ -14,6 +14,12 @@ public struct RemiNavigationDestination: Codable, Sendable, Hashable {
     }
 }
 
+/// A harness waits by itself for a usage reset (`ProfileLimitWait`); both times are Unix milliseconds.
+public struct ProfileLimitWait: Codable, Sendable, Equatable {
+    public let since: Double
+    public let continuesAt: Double?
+}
+
 /// A session a machine can show (`DiscoverableSession` in `packages/shared/src/types.ts`).
 public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     public var id: String { sessionId }
@@ -56,12 +62,18 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// while the session is a live delegated worker, so its presence alone marks a worker whose
     /// parent is hidden.
     public var humanActive: Bool?
+    /// Configured model and optional effort reported by the session (ADR 0056). Nil when absent
+    /// or unreadable.
+    public var contextUsage: SessionContextUsage?
+    public var controls: SessionControls?
+    /// The harness's own wait for a usage reset (#1790); absent when the session does not wait.
+    public var limitWait: ProfileLimitWait?
 
     enum CodingKeys: String, CodingKey {
         case sessionId, name, projectPath, status, lastActivity, source, lastMessage, harness
         case canAttach, chatAcceptance, wsPort, claudeSessionId, transcriptPath, canResume
         case machineId, harnessSessionId, profile, acceptsTypedChat, chatMode
-        case parentSessionId, humanActive
+        case parentSessionId, humanActive, controls, contextUsage, limitWait
     }
 
     public init(
@@ -85,7 +97,10 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         acceptsTypedChat: Bool? = nil,
         chatMode: SessionChatMode? = nil,
         parentSessionId: String? = nil,
-        humanActive: Bool? = nil
+        humanActive: Bool? = nil,
+        controls: SessionControls? = nil,
+        contextUsage: SessionContextUsage? = nil,
+        limitWait: ProfileLimitWait? = nil
     ) {
         self.sessionId = sessionId
         self.name = name
@@ -108,6 +123,9 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         self.chatMode = chatMode
         self.parentSessionId = parentSessionId
         self.humanActive = humanActive
+        self.contextUsage = contextUsage
+        self.controls = controls
+        self.limitWait = limitWait
     }
 
     public init(from decoder: Decoder) throws {
@@ -134,6 +152,11 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
             .flatMap(SessionChatMode.init(rawValue:))
         parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)
         humanActive = try values.decodeIfPresent(Bool.self, forKey: .humanActive)
+        // Malformed or unknown controls decode as nil ("not reported"), never failing the row.
+        contextUsage = try? values.decodeIfPresent(SessionContextUsage.self, forKey: .contextUsage)
+        controls = (try? values.decodeIfPresent(SessionControls.self, forKey: .controls)) ?? nil
+        // An unreadable wait hides the sentence, never the session.
+        limitWait = try? values.decodeIfPresent(ProfileLimitWait.self, forKey: .limitWait)
     }
 
     /// Whether this row is a live delegated worker (M2): either delegation field is present.

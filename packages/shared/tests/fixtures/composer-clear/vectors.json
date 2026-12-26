@@ -1,0 +1,190 @@
+{
+  "positive": [
+    {
+      "name": "request",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\"}}",
+      "expected": {
+        "type": "composer_clear_request",
+        "id": "00112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "binding": {
+          "harness": "claude",
+          "harnessSessionId": "11112233-4455-7677-8899-aabbccddeeff"
+        }
+      }
+    },
+    {
+      "name": "request-null-binding",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":null}}",
+      "expected": {
+        "type": "composer_clear_request",
+        "id": "00112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "binding": {
+          "harness": "claude",
+          "harnessSessionId": null
+        }
+      }
+    },
+    {
+      "name": "cleared",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"cleared\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "cleared"
+      }
+    },
+    {
+      "name": "uncertain",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"uncertain\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "uncertain"
+      }
+    },
+    {
+      "name": "refused-busy",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"busy\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "refused",
+        "code": "busy"
+      }
+    },
+    {
+      "name": "refused-prompt_up",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"prompt_up\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "refused",
+        "code": "prompt_up"
+      }
+    },
+    {
+      "name": "refused-too_soon",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"too_soon\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "refused",
+        "code": "too_soon"
+      }
+    },
+    {
+      "name": "refused-not_needed",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"not_needed\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "refused",
+        "code": "not_needed"
+      }
+    },
+    {
+      "name": "refused-unsupported",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"unsupported\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "refused",
+        "code": "unsupported"
+      }
+    },
+    {
+      "name": "refused-unavailable",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"unavailable\"}",
+      "expected": {
+        "type": "composer_clear_result",
+        "id": "22112233-4455-4677-8899-aabbccddeeff",
+        "timestamp": "2026-12-23T12:00:00.000Z",
+        "sessionId": "00112233-4455-7677-8899-aabbccddeeff",
+        "seq": 1,
+        "requestId": "00112233-4455-4677-8899-aabbccddeeff",
+        "outcome": "refused",
+        "code": "unavailable"
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "raw-key",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\"},\"content\":\"\\u0003\"}"
+    },
+    {
+      "name": "extra-binding-field",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\",\"extra\":true}}"
+    },
+    {
+      "name": "bad-sequence",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":0,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\"}}"
+    },
+    {
+      "name": "bad-session",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"terminal\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\"}}"
+    },
+    {
+      "name": "missing-binding",
+      "raw": "{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1}"
+    },
+    {
+      "name": "unknown-refusal",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\",\"code\":\"tui_busy\"}"
+    },
+    {
+      "name": "missing-code",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"refused\"}"
+    },
+    {
+      "name": "uncertain-with-code",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"uncertain\",\"code\":\"unavailable\"}"
+    },
+    {
+      "name": "cleared-with-code",
+      "raw": "{\"type\":\"composer_clear_result\",\"id\":\"22112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"requestId\":\"00112233-4455-4677-8899-aabbccddeeff\",\"outcome\":\"cleared\",\"code\":\"busy\"}"
+    },
+    {
+      "name": "duplicate-type",
+      "raw": "{\"type\":\"composer_clear_request\",\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\"}}"
+    },
+    {
+      "name": "leading-bom",
+      "raw": "﻿{\"type\":\"composer_clear_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"11112233-4455-7677-8899-aabbccddeeff\"}}"
+    }
+  ]
+}

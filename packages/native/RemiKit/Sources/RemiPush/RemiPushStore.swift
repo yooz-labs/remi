@@ -52,6 +52,8 @@ public struct VerifiedPushOption: Sendable, Equatable {
 public struct VerifiedPushNotification: @unchecked Sendable {
     public enum Kind: Sendable { case question, information, dismiss }
     public let kind: Kind
+    /// Opens the usage of its machine; it names no session.
+    public let isUsageWarning: Bool
     public let title: String
     public let body: String
     public let sessionID: String?
@@ -72,6 +74,7 @@ public struct VerifiedPushNotification: @unchecked Sendable {
         self.owner = owner; self.prepared = prepared
         let push = prepared.push
         machine = try .init(push.trust)
+        isUsageWarning = push.record.kind == NativePushCodec.Kind.usageWarning.byte
         collapseID = push.record.collapseId; revision = push.record.revision
         contentDigest = push.record.digest; expiresAt = push.record.expiresAt
         originalCarrier = try JSONSerialization.data(withJSONObject: push.originalCarrier.userInfo, options: [.sortedKeys])

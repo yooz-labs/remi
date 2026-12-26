@@ -1,5 +1,7 @@
+import { HANDOFF_BRIEF_CAPABILITY } from '@remi/shared';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
+  CHAT_MEDIA_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
@@ -20,9 +22,15 @@ import type { TranscriptContentMessage } from '@remi/shared';
 import type { ProfileLimitWait } from '@remi/shared';
 import type { ConfigReadRequestMessage } from '@remi/shared';
 import type { ConfigWriteRequestMessage } from '@remi/shared';
-import type { FileDownloadIngressResult } from '@remi/shared';
+import type { ChatMediaIngress, FileDownloadIngressResult } from '@remi/shared';
 import type { ChatSubmitRequest } from '@remi/shared';
-import type { ComposerSubmitRequest, ComposerSubmitResult } from '@remi/shared';
+import {
+  COMPOSER_CLEAR_CAPABILITY,
+  type ComposerClearRequest,
+  type ComposerClearResult,
+  type ComposerSubmitRequest,
+  type ComposerSubmitResult,
+} from '@remi/shared';
 import type { ImageInsertionIngressResult } from '@remi/shared';
 import type { ImageStagingIngressResult } from '@remi/shared';
 import type { ImageStagingMessage } from '@remi/shared';
@@ -37,10 +45,11 @@ import type { RemiConfig } from '../config/config.ts';
 import { CONFIG_PATH } from '../config/index.ts';
 import { newRevisionKey } from '../config/settings-writer.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
-import { composerResult } from '../harness/submission-sequence.ts';
+import { composerClearResult, composerResult } from '../harness/submission-sequence.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
 import type { HookServer } from '../hooks/hook-server.ts';
+import type { ChatMediaService } from '../media/service.ts';
 import type { DeviceTokenStore } from '../notifications/device-token-store.ts';
 import type { LocalPushForwardService } from '../notifications/local-push-forward.ts';
 import type { NotificationHostService } from '../notifications/notification-host-service.ts';
@@ -49,6 +58,7 @@ import { currentProfilesStrict } from '../profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from '../profiles/in-process-resume.ts';
 import type { Profile } from '../profiles/profile-config.ts';
 import type { Profiles } from '../profiles/profile-config.ts';
+import { createSessionChoices } from '../profiles/session-choices.ts';
 import { makeResumeOwner, sessionProfileOwner } from '../profiles/session-owner.ts';
 import type { RemotePolicyScope } from '../profiles/session-owner.ts';
 import { sessionProfileRef } from '../profiles/session-profile-ref.ts';
@@ -86,6 +96,7 @@ import {
   type CreateSessionHandlers,
   createCreateSessionHandlers,
 } from './handlers/create-session-events.ts';
+import { createHandoffHandler } from './handlers/handoff-events.ts';
 import { createImageInsertionHandlers } from './handlers/image-insertion-events.ts';
 import type { InputHandlers } from './handlers/input-events.ts';
 import { createProfileStatusHandlers } from './handlers/profile-status-events.ts';
@@ -100,10 +111,7 @@ import {
 import { type SessionHandlers, createSessionHandlers } from './handlers/session-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './handlers/session-profiles-events.ts';
-import type {
-  AuthorizationEpochAcquirer,
-  StructuredChatService,
-} from './handlers/structured-chat-events.ts';
+import type { StructuredChatService } from './handlers/structured-chat-events.ts';
 import type { BoardDelegation } from './handlers/subagent-board-events.ts';
 import type { SubagentControlReply } from './handlers/subagent-control-events.ts';
 import type { SubagentControlTarget } from './handlers/subagent-control-events.ts';
@@ -119,9 +127,7 @@ interface CreateConnectionWiringDeps {
   readonly cancelOrphanTimeout: () => void;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly forgetConnectionToken: (connectionId: string) => void;
@@ -176,6 +182,7 @@ interface CreateConnectionWiringDeps {
   readonly waitForBrowserStartup: (id: string) => Promise<boolean>;
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
+    readonly chatMediaService?: ChatMediaService | undefined;
     readonly composerService: SessionComposerService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
@@ -221,7 +228,12 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     harnesses: () => harnessRegistry.available(),
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    contextUsage: (sid) => deps.sessionRegistry.getSession(sid)?.contextUsage,
+    controls: (sid) => deps.sessionRegistry.getSession(sid)?.controls,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+    composerModelSelection: (connId, sid) =>
+      deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+    terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
     subagentBoard: subagentBoardFor,
     // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
     afterAttach: (id, sessionId) => subagentBoard.replayAgentRows(id, sessionId),
@@ -245,6 +257,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
       deps.endpoints.fileDownloadSessionHost?.invalidateConnection(id);
       deps.endpoints.browserLinkService?.forgetConnection(id);
       terminalViewService.current?.forgetConnection(id);
+      deps.endpoints.chatMediaService?.forgetConnection(id);
       deps.endpoints.structuredChatService?.forgetConnection(id);
       deps.delegation.subagentControlService?.forgetConnection(id);
       forgetConnectionToken(id);
@@ -256,6 +269,8 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
 }
 
 interface CreateSessionEndpointsDeps {
+  readonly sessionRegistry?: SessionRegistry;
+  readonly harnessFor?: (id: UUID) => RegisteredHarnessSession | undefined;
   readonly authEnabled: boolean;
   readonly harnessId: HarnessId;
   readonly nativeImagesEnabled: boolean;
@@ -280,6 +295,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     browserLinkService: BrowserLinkService | undefined;
     browserSessionHost: BrowserLinkSessionHost | undefined;
     fileDownloadSessionHost: FileDownloadSessionHost | undefined;
+    chatMediaService: ChatMediaService | undefined;
   } = {
     nativeAnswerLedger: undefined,
     notificationHostService: undefined,
@@ -291,6 +307,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     browserLinkService: undefined,
     browserSessionHost: undefined,
     fileDownloadSessionHost: undefined,
+    chatMediaService: undefined,
   };
   const terminalViewService: { current?: TerminalViewService } = {};
   const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
@@ -339,15 +356,18 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
       directConnectionFor(id)?.allowsNativeImageUpload === true);
   const capabilitiesForConnection = (
     id: UUID,
-    options?: { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer },
+    options?: { terminalView?: boolean; fileDownload?: boolean },
   ): readonly string[] => [
     ...DAEMON_CAPABILITIES,
     ...(serveMode ? HUB_CAPABILITIES : []),
-    ...(services.fileDownloadSessionHost?.service?.isAvailable(id) ? ['file_download'] : []),
+    ...((options?.fileDownload ?? services.fileDownloadSessionHost?.service?.isAvailable(id))
+      ? ['file_download']
+      : []),
     ...(services.browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
     ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
-      ? ['terminal_view']
+      ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history']
       : []),
+    ...(services.chatMediaService?.isAvailable(id) ? [CHAT_MEDIA_CAPABILITY] : []),
     ...(isNativeImageCaller(id)
       ? canServeNativeImageIngress(id)
         ? [IMAGE_STAGING_CAPABILITY, IMAGE_INSERTION_CAPABILITY, NATIVE_IMAGE_INGRESS_CAPABILITY]
@@ -358,22 +378,26 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
             ...(services.imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
           ]
         : []),
-    ...(services.structuredChatService?.isAvailable(
-      id,
-      options?.structuredChatAcquire ? { acquire: options.structuredChatAcquire } : undefined,
-    )
-      ? [STRUCTURED_CHAT_CAPABILITY]
-      : []),
+    ...(services.structuredChatService?.isAvailable(id) ? [STRUCTURED_CHAT_CAPABILITY] : []),
     // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
     // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
     ...(harnessId === 'claude' && deps.hooks.hookServer !== null
       ? [CHAT_ACCEPTANCE_CAPABILITY]
       : []),
-    // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
-    ...(!serveMode &&
-    (harnessId === 'codex' || (harnessId === 'claude' && deps.hooks.hookServer !== null))
-      ? [SESSION_COMPACTION_CAPABILITY]
-      : []),
+    ...(() => {
+      if (serveMode) return [];
+      const session = deps.sessionRegistry?.getSessionForConnection(id);
+      if (!session || !services.composerService?.captureSessionAction(id, session.sessionId))
+        return [];
+      const harness = deps.harnessFor?.(session.sessionId);
+      return [
+        ...(harness?.compact && harness.compactAvailable?.() !== false
+          ? [SESSION_COMPACTION_CAPABILITY]
+          : []),
+        ...(harness?.readBrief ? [HANDOFF_BRIEF_CAPABILITY] : []),
+      ];
+    })(),
+    ...(!serveMode && services.composerService?.canClearFor(id) ? [COMPOSER_CLEAR_CAPABILITY] : []),
     ...(services.notificationHostService?.isAvailable(id) ? ['notifications'] : []),
     ...(configEventHandlers?.capabilitiesFor(id) ?? []),
   ];
@@ -391,9 +415,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
 interface CreateInputSupportDeps {
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly connectionTokens: Map<string, string>;
   readonly deviceTokenStore: DeviceTokenStore;
@@ -457,7 +479,10 @@ export function createInputSupport(deps: CreateInputSupportDeps) {
     // Both sides must agree: this daemon lists the capability for the connection, and the client's
     // own hello asked for it. A hub's older child proxy sends no such list, so it never gets one.
     canReceive: (id) => {
-      if (!capabilitiesForConnection(id).includes(CHAT_ACCEPTANCE_CAPABILITY)) return false;
+      if (
+        !capabilitiesForConnection(id, { fileDownload: false }).includes(CHAT_ACCEPTANCE_CAPABILITY)
+      )
+        return false;
       const adapter = registry.getAdapter('websocket');
       if (!(adapter instanceof WebSocketAdapter)) return false;
       return (
@@ -594,6 +619,15 @@ export function createSessionManagement(deps: CreateSessionManagementDeps) {
   const recentRepositoryStore = new RecentRepositoryStore();
   const createSessionHandlers_: CreateSessionHandlers = createCreateSessionHandlers({
     harnesses: harnessRegistry,
+    ...(serveMode && {
+      choices: createSessionChoices({
+        profiles: remotePolicy.profiles,
+        sidecar: remotePolicy.sidecar,
+        harnesses: harnessRegistry,
+        live: liveSessionsRegistry,
+        sessions: sessionStore,
+      }),
+    }),
     liveSessionsRegistry,
     spawningPorts,
     basePort: remiConfig.daemon.base_port,
@@ -636,9 +670,7 @@ interface CreateResumeHandlersDeps {
   readonly bindingStore: SessionBindingStore;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly createNewSession: (
     sessionId: string,
@@ -667,6 +699,7 @@ interface CreateResumeHandlersDeps {
   ) => 'pty_guarded' | 'structured' | 'read_only' | undefined;
   readonly sessionRegistry: SessionRegistry;
   readonly sessionStore: SessionStore;
+  readonly terminalViewService: { readonly current?: TerminalViewService };
   readonly endpoints: { readonly composerService: SessionComposerService | undefined };
   readonly transcriptDiscovery: TranscriptDiscovery;
 }
@@ -717,6 +750,9 @@ export function createResumeHandlers(deps: CreateResumeHandlersDeps) {
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+    composerModelSelection: (connId, sid) =>
+      deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+    terminalUnavailable: (sid) => deps.terminalViewService.current?.whyUnavailable(sid),
     // `remi serve` is session-less and must never run Claude (#1124): a resume there starts a child
     // session daemon with `--resume` through the create-session path (#1129). Every other process
     // resumes in its own.
@@ -783,6 +819,8 @@ interface CreateSharedEventsDeps {
   readonly selectedProfile: Profile | undefined;
   readonly sendToConnection: (connectionId: string, message: ProtocolMessage) => boolean;
   readonly serveMode: boolean;
+  /** Whether this process has a session whose harness gives its images (ADR 0054). */
+  readonly servesChatMedia: boolean;
   readonly sessionHandlers: SessionHandlers;
   readonly sessionRegistry: SessionRegistry;
   readonly sessionStore: SessionStore;
@@ -798,6 +836,7 @@ interface CreateSharedEventsDeps {
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
+    readonly chatMediaService: ChatMediaService | undefined;
     readonly composerService: SessionComposerService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
@@ -837,6 +876,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     selectedProfile,
     sendToConnection,
     serveMode,
+    servesChatMedia,
     sessionHandlers,
     sessionRegistry,
     sessionStore,
@@ -877,6 +917,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         sessionStore,
         send: sendToConnection,
         log: logError,
+        onCheckChanged: createSessionHandlers_.noteChoiceProfileCheck,
       })
     : undefined;
 
@@ -887,6 +928,12 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
   let sharedEvents: Partial<AdapterEvents> = {
     onTerminalView: (id: string, ingress: TerminalIngress) =>
       terminalViewService.current?.handle(id, ingress),
+    // Every other process answers `unavailable` itself (`Connection.handleChatMediaFrame`).
+    ...(servesChatMedia && {
+      onChatMedia: inPolicyScope(async (id: UUID, ingress: ChatMediaIngress) =>
+        deps.endpoints.chatMediaService?.handle(id, ingress),
+      ),
+    }),
     ...(deps.endpoints.fileDownloadSessionHost && {
       onFileDownload: async (
         id: UUID,
@@ -954,6 +1001,14 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
       if (deps.endpoints.composerService)
         await deps.endpoints.composerService.handle(connectionId, request, deliver);
       else deliver(composerResult(request, { outcome: 'refused', code: 'unavailable' }));
+    },
+    onComposerClear: async (connectionId: UUID, request: ComposerClearRequest) => {
+      const deliver = (result: ComposerClearResult) => {
+        sendToConnection(connectionId, result);
+      };
+      if (deps.endpoints.composerService)
+        await deps.endpoints.composerService.handleClear(connectionId, request, deliver);
+      else deliver(composerClearResult(request, { outcome: 'refused', code: 'unavailable' }));
     },
     ...(() => {
       const base = createImageInsertionHandlers({
@@ -1029,7 +1084,15 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     ...trivialHandlers,
     ...inputHandlers,
     ...(!serveMode && {
+      onHandoffBrief: createHandoffHandler(
+        sessionRegistry,
+        (id) => harnessSessions.get(id),
+        (connection, session) =>
+          deps.endpoints.composerService?.captureSessionAction(connection, session) ?? null,
+      ),
       onCompactRequest: createCompactEventHandlers({
+        capture: (connection, session) =>
+          deps.endpoints.composerService?.captureSessionAction(connection, session) ?? null,
         sessionRegistry,
         bindingStore,
         harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),
@@ -1109,6 +1172,11 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         );
     },
     ...sessionHandlers,
+    onDetachSession: (connectionId, sessionId, requestId) => {
+      sessionHandlers.onDetachSession(connectionId, sessionId, requestId);
+      terminalViewService.current?.forgetSession(sessionId);
+      deps.endpoints.chatMediaService?.forgetConnection(connectionId);
+    },
     ...connectionHandlers,
     ...transcriptHandlers,
     ...resumeSessionHandlers,
@@ -1126,6 +1194,9 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
       onProfileCheckRequest: inPolicyScope(profileStatusHandlers.onProfileCheckRequest),
       onProfileSettingsRequest: inPolicyScope(profileStatusHandlers.onProfileSettingsRequest),
       onProfileGuideRequest: inPolicyScope(profileStatusHandlers.onProfileGuideRequest),
+    }),
+    ...(createSessionHandlers_.onSessionChoicesRequest && {
+      onSessionChoicesRequest: inPolicyScope(createSessionHandlers_.onSessionChoicesRequest),
     }),
     onCreateSessionRequest: inPolicyScope(createSessionHandlers_.onCreateSessionRequest),
     onResumeSessionRequest: inPolicyScope(resumeSessionHandlers.onResumeSessionRequest),

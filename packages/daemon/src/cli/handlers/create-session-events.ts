@@ -16,19 +16,32 @@
  */
 
 import {
+  DEFAULT_HARNESS,
   createCreateSessionResponse,
+  createSessionChoicesResponse,
   errorToString,
   escapeUnsafeText,
   isHarnessId,
 } from '@remi/shared';
-import type { HarnessId, SessionProfileRef, SessionWorkspace, UUID } from '@remi/shared';
+import type {
+  HarnessId,
+  SessionChoiceSelection,
+  SessionChoicesRequestMessage,
+  SessionProfileRef,
+  SessionWorkspace,
+  UUID,
+} from '@remi/shared';
 import { noAdapterRefusal } from '../../harness/registry.ts';
 
 import type { HarnessRegistry, StartedSession } from '../../harness/registry.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
+import { type ReadSessionChoices, selectionIsListed } from '../../profiles/session-choices.ts';
 import type { ProfilePolicySnapshot, ProfileSidecar } from '../../profiles/session-owner.ts';
 import { deviceDefault, isProfileHidden, isProfileSelectable } from '../../profiles/visibility.ts';
-import type { CreateSessionExtra } from '../../server/client-message-events.ts';
+import type {
+  CreateSessionExtra,
+  SessionChoiceAuthority,
+} from '../../server/client-message-events.ts';
 import type { SessionRegistryFile } from '../../session/index.ts';
 import { findAvailableTcpPort as defaultFindAvailableTcpPort } from '../../session/port-utils.ts';
 import {
@@ -66,7 +79,7 @@ export type StartSessionOutcome =
       readonly workspace?: SessionWorkspace;
       readonly profile?: SessionProfileRef;
     }
-  | { readonly ok: false; readonly error: string };
+  | { readonly ok: false; readonly error: string; readonly code?: 'CHOICE_UNAVAILABLE' };
 
 /** Starts a child session daemon for a directory and request, and says how it went. */
 export type StartChildSession = (
@@ -74,6 +87,7 @@ export type StartChildSession = (
   extra?: CreateSessionExtra,
   policy?: ProfilePolicySnapshot,
   delegated?: DelegatedSpawn,
+  allowed?: SessionChoiceAuthority,
 ) => Promise<StartSessionOutcome>;
 
 /** What a requester is told when the child could not be started: the cause is in the host's log (G8). */
@@ -177,13 +191,13 @@ export function checkHarnessRequest(
   | { ok: false; error: string; detail?: string } {
   const { harness, args } = extra ?? {};
   if (harness === undefined && args === undefined) {
-    return { ok: true, spawnArgs: ['--harness', 'claude'], resumeId: null };
+    return { ok: true, spawnArgs: ['--harness', DEFAULT_HARNESS], resumeId: null };
   }
 
   if (harness !== undefined && !isHarnessId(harness)) {
     return { ok: false, error: 'Unknown harness; the request was not started.' };
   }
-  const id = harness ?? 'claude';
+  const id = harness ?? DEFAULT_HARNESS;
   const spec = registry.get(id);
   if (spec === undefined) {
     return { ok: false, error: noAdapterRefusal(id, true) };
@@ -223,6 +237,7 @@ function joinNotices(...notices: readonly (string | undefined)[]): string | unde
 export interface CreateSessionHandlerDeps {
   /** The harnesses a request may name, and what each allows (`cli.ts` builds it). */
   harnesses: HarnessRegistry;
+  choices?: ReadSessionChoices;
   liveSessionsRegistry: SessionRegistryFile;
   /** In-flight spawn ports; shared with cli.ts daemon-mode startup. */
   spawningPorts: Set<number>;
@@ -266,6 +281,8 @@ export interface CreateSessionHandlerDeps {
     directory: string | undefined,
     extraArgs: string[],
     delegated?: DelegatedSpawn,
+    selection?: SessionChoiceSelection,
+    allowed?: () => boolean,
   ) => Promise<SpawnResult>;
 }
 
@@ -282,14 +299,16 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
     inheritedArgs,
     send,
     findAvailableTcpPort = defaultFindAvailableTcpPort,
-    spawnDaemon = (port, directory, extraArgs, delegated) =>
-      defaultSpawnRemiDaemon(port, directory, extraArgs, undefined, delegated),
+    spawnDaemon = (port, directory, extraArgs, delegated, selection, allowed) =>
+      defaultSpawnRemiDaemon(port, directory, extraArgs, undefined, delegated, selection, allowed),
   } = deps;
 
   // Only serialize the snapshot/probe/reserve step. Child preparation and startup can take much
   // longer, and must be allowed to proceed concurrently once each port is reserved.
   let portSelectionTail: Promise<void> = Promise.resolve();
-  const reserveChildPort = async (): Promise<number | null> => {
+  const reserveChildPort = async (
+    allowed?: SessionChoiceAuthority,
+  ): Promise<number | null | undefined> => {
     let releaseSelection!: () => void;
     const previousSelection = portSelectionTail;
     portSelectionTail = new Promise<void>((resolve) => {
@@ -297,6 +316,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
     });
     await previousSelection;
     try {
+      if (allowed && !(await allowed.wait())) return undefined;
       // Take this snapshot only after the previous caller reserved its candidate.
       const liveUsed = new Set([
         ...liveSessionsRegistry.listLive().map((entry) => entry.wsPort),
@@ -304,6 +324,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         basePort,
       ]);
       const freePort = await findAvailableTcpPort(basePort, portRange, liveUsed, bindHost);
+      if (allowed && !(await allowed.wait())) return undefined;
       if (freePort !== null) spawningPorts.add(freePort);
       return freePort;
     } finally {
@@ -322,7 +343,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
    * private IPC channel, and only the hub's subagent code passes it. A public create or resume
    * request reaches this function without it, so it can never produce a delegated launch.
    */
-  const startSession: StartChildSession = async (directory, extra, policy, delegated) => {
+  const startSession: StartChildSession = async (directory, extra, policy, delegated, allowed) => {
     // A worktree made for this request, so a failed spawn can say where it was left.
     let made: SessionWorkspace | undefined;
     try {
@@ -352,7 +373,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         request.resumeId === null
           ? null
           : deps.resumeOwner(
-              isHarnessId(extra?.harness) ? extra.harness : 'claude',
+              isHarnessId(extra?.harness) ? extra.harness : DEFAULT_HARNESS,
               request.resumeId,
               sidecar,
               profiles,
@@ -428,7 +449,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
           };
       }
       const configured = 'entries' in profiles ? profiles.entries[chosen] : undefined;
-      const harness = isHarnessId(extra?.harness) ? extra.harness : 'claude';
+      const harness = isHarnessId(extra?.harness) ? extra.harness : DEFAULT_HARNESS;
       if (
         chosen !== 'default' &&
         configured &&
@@ -460,9 +481,27 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         return { ok: false, error: RESUME_INTO_WORKTREE_TEXT };
       }
 
+      const { model, effort } = extra ?? {};
+      const selection = model !== undefined || effort !== undefined ? { model, effort } : undefined;
+      if (
+        selection &&
+        (!deps.choices ||
+          delegated !== undefined ||
+          request.resumeId !== null ||
+          resumes(request.spawnArgs) ||
+          !selectionIsListed(selection, await deps.choices(chosen, harness, profiles)))
+      ) {
+        return {
+          ok: false,
+          code: 'CHOICE_UNAVAILABLE',
+          error: 'The requested model or effort is unavailable for this profile.',
+        };
+      }
+
       // Reserve before yielding to workspace preparation or child startup. The per-handler queue
       // keeps concurrent requests from selecting the same probed candidate (#1213).
-      const freePort = await reserveChildPort();
+      const freePort = await reserveChildPort(allowed);
+      if (freePort === undefined) return { ok: false, error: START_FAILED_TEXT };
       if (freePort === null) {
         const rangeEnd = basePort + portRange - 1;
         return {
@@ -474,6 +513,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       try {
         // The worktree is made only once a port is held, so a request that cannot start makes
         // none (#1236). The port stays reserved while git runs.
+        if (allowed && !(await allowed.wait())) return { ok: false, error: START_FAILED_TEXT };
         let workspace: SessionWorkspace | undefined;
         let workspaceNotice: string | undefined;
         if (workspaceRequest.workspace !== undefined) {
@@ -504,6 +544,12 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             : 'entries' in profiles && Object.keys(profiles.entries).length > 0
               ? chosen
               : undefined;
+        if (allowed && !(await allowed.wait())) return { ok: false, error: START_FAILED_TEXT };
+        const launchOptions: [
+          delegated?: DelegatedSpawn | undefined,
+          selection?: SessionChoiceSelection,
+          allowed?: (() => boolean) | undefined,
+        ] = selection ? [undefined, selection, allowed?.current] : delegated ? [delegated] : [];
         const result = await spawnDaemon(
           freePort,
           resolvedDirectory,
@@ -512,7 +558,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             ...(profile === undefined ? [] : ['--remi-profile', profile]),
             ...request.spawnArgs,
           ],
-          ...(delegated === undefined ? [] : [delegated]),
+          ...launchOptions,
         );
         try {
           await deps.rememberRepository?.(resolvedDirectory, workspace?.repository);
@@ -564,16 +610,31 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
     }
   };
 
+  const readChoices = deps.choices;
   return {
     startSession,
+    ...(readChoices && {
+      onSessionChoicesRequest: async (
+        connectionId: UUID,
+        request: SessionChoicesRequestMessage,
+        allowed: SessionChoiceAuthority,
+      ): Promise<void> => {
+        const observation = await readChoices(request.profileId, request.harness);
+        if (await allowed.wait())
+          send(connectionId, createSessionChoicesResponse(request, observation));
+      },
+      noteChoiceProfileCheck: readChoices.noteProfileCheck,
+    }),
     onCreateSessionRequest: async (
       connectionId: UUID,
       directory: string | undefined,
       requestId: UUID,
       extra?: CreateSessionExtra,
+      allowed?: SessionChoiceAuthority,
     ): Promise<void> => {
       log(`Create session request from ${connectionId}, spawning new daemon`);
-      const outcome = await startSession(directory, extra);
+      const outcome = await startSession(directory, extra, undefined, undefined, allowed);
+      if (allowed && !(await allowed.wait())) return;
       send(
         connectionId,
         outcome.ok
@@ -587,7 +648,19 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
               outcome.workspace,
               outcome.profile,
             )
-          : createCreateSessionResponse(false, requestId, undefined, outcome.error),
+          : outcome.code === undefined
+            ? createCreateSessionResponse(false, requestId, undefined, outcome.error)
+            : createCreateSessionResponse(
+                false,
+                requestId,
+                undefined,
+                outcome.error,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                outcome.code,
+              ),
       );
     },
   };

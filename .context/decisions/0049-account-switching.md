@@ -641,3 +641,22 @@ Harness seam and 60-second `not_confirmed` rule:
 - `CodexSession` verifies `client.state === 'ready'`, a live main `trackedId`, and no blocking Codex approval (`blocksStructuredChat` / `asyncQuestions.hasMainHold`), ignores `instructions`, sends `thread/compact/start` for `trackedId`, completes only on main-thread `item/completed` with `item.type === 'contextCompaction'` or deprecated `thread/compacted` (ignoring subagent and foreign threads, exposing no summary text), maps `AppServerRpcError` to `failed`/`rejected` and disconnects or timeouts to `failed`/`unavailable`, and settles `not_confirmed` untouched at 60,000 ms.
 
 J7 latency split: accountless latency is verified in an isolated scratch `REMI_HOME` (never port 18765 or `~/.remi`), measuring `HookConfigManager.install()` (`PostCompact` timeout 1 s, `PreCompact` and `SessionStart` absent), 20 sequential `PostCompact` POSTs against a closed loopback port (min 0.094 ms, median 0.123 ms, max 0.338 ms), and 20 sequential 32 KiB `PostCompact` POSTs against a live `HookServer` returning `200 {}` (min 0.117 ms, median 0.133 ms, max 0.942 ms). Real-account `/compact` against a stopped remi and one live `/compact` per harness remain owner gate `OG-P4`.
+
+
+## Amendment 5 (2026-12, #1791): attached actions and observed context
+
+The attached session advertises compaction and handoff independently from the live adapter.
+Direct and Relay check the original attachment and grant before each effect and result.
+Relay forwards only through the already attached verified child.
+If a reply's attachment retires after Relay assigns an outbound frame, the channel closes to preserve ordered delivery.
+
+Claude arms completion after Enter and accepts manual `PostCompact` only for the captured main binding.
+Codex arms completion at its compact RPC and accepts an eligible main-thread completion on the same app-server link.
+The app-server RPC response carries no compaction identifier. The harness signals cannot attribute an independently triggered manual compaction on the same binding during this interval.
+An unconfirmed outcome can still have taken effect. The apps send no automatic retry or terminal cleanup.
+
+The brief reads at most 2 MiB from the end of bound Claude history, or up to four descending pages of 50 Codex thread items.
+Git metadata shares one second.
+Status uses a scratch Git directory with the worktree, index, and objects from the session, so Git refresh cannot invoke repository-configured clean filters. The read has a five-second deadline and becomes unavailable when its authority retires.
+Context is a separate opt-in observation from Codex's latest bound-thread token report.
+The implementation provides no context observation for Claude Code or Antigravity.

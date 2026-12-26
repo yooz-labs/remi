@@ -100,6 +100,8 @@ extension MachineStore {
     /// full-key, machine-ID and session-less Hello verification on this socket.
     func admitRecovery(target: MachineRecoveryTarget, endpoint: MachineEndpoint, discovered: Bool,
                        connection: RemiConnection, generation: UUID, hello: HelloAckMessage, key: Data) throws -> PairingAdoption {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         // The caller rechecked all mutable authority immediately before this
         // synchronous commit. Never add an await between that check and install.
         guard let index = machines.firstIndex(where: { $0.id == target.id && $0.pairingLifetime == target.lifetime }) else {
@@ -179,6 +181,8 @@ extension MachineStore {
     /// A layer change is an explicit routing decision, never a replay of an
     /// outstanding operation. Retire generations before closing the sockets.
     public func setConnectionPreference(_ preference: MachineConnectionPreference, for endpoint: MachineEndpoint) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard let index = machineIndex(containing: endpoint) else { return }
         // A secure entry accepts only a choice that applies to its own wss:// routes (#1641).
         guard machines[index].applicableConnectionPreferences.contains(preference) else { return }
@@ -189,6 +193,8 @@ extension MachineStore {
                 owner: machines[index].policyOwner, explicit: true)
         }
         guard machines[index].connectionPreference != preference else { return }
+        endTerminals(of: machines[index].id)
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machines[index].id }
         recoveryCoordinator?.invalidate()
         machines[index].recoveryRevision &+= 1
         machines[index].connectionPreference = preference
@@ -210,6 +216,7 @@ extension MachineStore {
     func retireProfileConnections(machineIndex index: Int, reason: String) {
         defer { invalidateLocalConfigIfStale() }
         let machineID = machines[index].id
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machineID }
         machines[index].sessionActivity.removeAll()
         machines[index].helloAck = nil
         machines[index].capabilities = []
@@ -238,12 +245,13 @@ extension MachineStore {
             transcriptLoadedOn[key] = nil
             warmedPrioritizedTargets[key] = nil
         }
-        retireTerminalViews { key in
-            key.machineID == machineID || routeBySession[key].map(retiredSet.contains) == true
-        }
+        // A lost connection leaves the last picture for a moment; a new route decides what becomes of it.
+        for route in retired { terminalConnectionLost(route) }
         routeBySession = routeBySession.filter { !retiredSet.contains($0.value) }
         transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
         for route in retired {
+            profileAdmissions[route] = nil
+            loseChatMediaTransport(route)
             helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
@@ -310,6 +318,8 @@ extension MachineStore {
 
     @discardableResult
     private func retireForegroundState(invalidateAnswers: Bool) -> (connections: [RemiConnection], pairingCancellation: Task<Void, Never>?) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         selectLocalHubConfig(nil)
         let pairingCancellation = pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
@@ -335,6 +345,7 @@ extension MachineStore {
         for (endpoint, generation) in connectionGenerations {
             loseStructuredChatTransport(endpoint)
             loseComposerTransport(endpoint)
+            loseChatMediaTransport(endpoint)
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
             panesConnectionLost(endpoint)
             imageAttachmentsConnectionLost(endpoint)
@@ -343,13 +354,15 @@ extension MachineStore {
             }
         }
         retireImageAttachmentsForLifecycle()
+        if invalidateAnswers { clearLocalSentImages() }
+        composerClearStates.removeAll()
         for task in resumeTimeoutTasks.values { task.cancel() }
         resumeTimeoutTasks.removeAll()
         resumeAttemptsByRequest.removeAll()
         resumeRequestByChild.removeAll()
         resumingSessions.removeAll()
         resumeErrorsBySession.removeAll()
-        let activeConnections = Array(connections.values)
+        let activeConnections = Array(connections.values) + retireAllTerminals()
         connectionGenerations.removeAll()
         for owner in directChildOwners.values {
             owner.signingFence.retire()
@@ -361,13 +374,6 @@ extension MachineStore {
         chatAcceptanceGenerations.removeAll()
         routeBySession.removeAll()
         helloAcksByEndpoint.removeAll()
-        terminalViews.removeAll()
-        terminalAdmissions.removeAll()
-        terminalViewEpochs.removeAll()
-        activeTerminalOpenRequestIDs.removeAll()
-        abandonedTerminalOpenRequestIDs.removeAll()
-        for task in paneSendTails.values { task.cancel() }
-        paneSendTails.removeAll()
         transcriptRouteGenerations.removeAll()
         warmedPrioritizedTargets.removeAll()
         relayPairingContexts.removeAll()
@@ -387,6 +393,7 @@ extension MachineStore {
         for task in resolvedQuestionRemovalTasks.values { task.cancel() }
         resolvedQuestionRemovalTasks.removeAll()
         recentlyResolvedQuestions.removeAll()
+        firstSessionHelloControlsBySession.removeAll()
         profileAdmissions.removeAll()
         failAccountProfileRequests { _ in true }
         return (activeConnections, pairingCancellation)
@@ -540,7 +547,8 @@ extension MachineStore {
         if let refusal = SecureDirectIneligibility.routeRefusal(for: parent), !ownedLoopbackFixture {
             // A saved secure entry for this device's own address is stopped before any socket:
             // no dial, no retry and no other route (#1641).
-            retireTerminalViews { $0.machineID == machines[index].id }
+            endTerminals(of: machines[index].id)
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machines[index].id }
             machines[index].configurationIssue = refusal.unavailableMessage
             machines[index].status = .unavailable(reason: refusal.unavailableMessage)
             return
@@ -624,7 +632,8 @@ extension MachineStore {
                 expectedMachineID: machineIndex(containing: parent)
                     .flatMap { machines[$0].durableMachineID },
                 relayPin: endpoint.relayPin,
-                secureTransport: endpoint.secure
+                secureTransport: endpoint.secure,
+                advertiseChatMedia: chatMediaEnabled
             ),
             identity: identity,
             relayPairingSecret: pairing?.0,
@@ -708,10 +717,9 @@ extension MachineStore {
             finishAnswer(answer.id, outcome: "uncertain")
         }
         let machineID = machines[machineIndex].id
-        retireTerminalViews { key in
-            key.machineID == machineID && routeBySession[key].map(retired.contains) == true
-        }
+        retireTerminalViews(on: retired)
         for child in children {
+            loseChatMediaTransport(child)
             helloAcksByEndpoint[child] = nil
             if let request = resumeRequestByChild[child], deferredDirectChildren[parent]?[child]?.resumeRequestID != request {
                 finishResume(requestID: request, error: "The machine identity changed. Check the session before resuming again.")
@@ -818,12 +826,13 @@ extension MachineStore {
 
         // A merged profile is a different lifetime. Existing child signers
         // must not survive under its old owner, even when the routes match.
-        retireTerminalViews { $0.machineID == machines[fallbackIndex].id }
+        endTerminals(of: machines[fallbackIndex].id)
         for route in machines[fallbackIndex].routingRoutes {
             helloAcksByEndpoint[route] = nil
             retireChildrenWithOldAuthority(parent: route, key: nil, retireAll: true, machineIndex: fallbackIndex)
         }
         var target = machines[other]
+        let targetID = target.id
         let source = machines[fallbackIndex]
         if let sourceKey = outgoingAuthenticatedAuthorities[source.pairingLifetime],
            outgoingAuthenticatedAuthorities[target.pairingLifetime] == sourceKey {
@@ -879,6 +888,8 @@ extension MachineStore {
         let removed = fallbackIndex
         machines.remove(at: removed)
         let finalIndex = other > removed ? other - 1 : other
+        mergeProfileStatus(from: [source.id, targetID], into: machines[finalIndex])
+        forgetProfileUsage(machineIDs: [source.id, targetID])
         // #1561: both profiles' routes are retained. Keep each socket's actual
         // owning route so child discovery and dispatch follow that transport.
         return finalIndex
@@ -898,10 +909,9 @@ extension MachineStore {
         let machineID = machines[machineIndex].id
         let routes = parentByConnection.filter({ forbidden.contains($0.value) }).map(\.key)
         let routeSet = Set(routes)
-        retireTerminalViews { key in
-            key.machineID == machineID && routeBySession[key].map(routeSet.contains) == true
-        }
+        retireTerminalViews(on: routeSet)
         for route in routes {
+            profileAdmissions[route] = nil
             helloAcksByEndpoint[route] = nil
             machines[machineIndex].sessionActivity = machines[machineIndex].sessionActivity.filter { $0.value.origin != route }
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
@@ -923,6 +933,11 @@ extension MachineStore {
         let current = machines[machineIndex].endpoint
         let selected = connectedRoutes.contains(current) && current.connectionLayer == first.connectionLayer
             ? current : first
+        if selected.id != current.id {
+            // Switching active routes synchronously revokes any admission bound to the old route
+            // before any queued write on that old socket can seal or write.
+            profileAdmissions[current] = nil
+        }
         machines[machineIndex].activate(selected)
         if machines[machineIndex].routes.contains(where: { $0.id == selected.id }) {
             machines[machineIndex].lastHealthyRouteID = selected.id
@@ -931,8 +946,9 @@ extension MachineStore {
         // Once direct is authenticated, retire the relay generation before closing it;
         // late relay events therefore cannot duplicate state or operations.
         for relay in machines[machineIndex].routes where relay.relayPin != nil {
+            profileAdmissions[relay] = nil
             helloAcksByEndpoint[relay] = nil
-            retireTerminalViews { routeBySession[$0] == relay }
+            terminalConnectionLost(relay)
             connectedRoutes.remove(relay)
             guard let connection = connections.removeValue(forKey: relay) else { continue }
             if let key = brokerKey(relay), let generation = connectionGenerations[relay] {
@@ -1012,7 +1028,10 @@ extension MachineStore {
         machines[machineIndex].sessionActivity.removeAll()
         machines[machineIndex].helloAck = nil
         machines[machineIndex].capabilities = []
-        retireTerminalViews { $0.machineID == machineID }
+        endTerminals(of: machineID)
+        clearOwnImages(machineIDs: [machineID])
+        forgetSessionActionState(machineIDs: [machineID])
+        composerClearStates = composerClearStates.filter { $0.key.machineID != machineID }
         retireImageAttachments(where: { $0.machineID == machineID })
         fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }
         let roots = Set(machines[machineIndex].routingRoutes)
@@ -1020,6 +1039,7 @@ extension MachineStore {
             helloAcksByEndpoint[root] = nil
         }
         for route in parentByConnection.filter({ roots.contains($0.value) }).map(\.key) {
+            loseChatMediaTransport(route)
             helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)

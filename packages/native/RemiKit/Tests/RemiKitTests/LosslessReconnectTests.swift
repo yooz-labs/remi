@@ -76,11 +76,13 @@ struct LosslessReconnectTests {
         )
     }
 
-    private func complete(sessionID: String) throws -> TranscriptLoadCompleteMessage {
+    private func complete(sessionID: String, store: MachineStore, machineID: String) throws -> TranscriptLoadCompleteMessage {
         var payload = try #require(
             try JSONSerialization.jsonObject(with: FixtureConformanceTests.fixture("transcript_load_complete")) as? [String: Any]
         )
         payload["sessionId"] = sessionID
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        payload["requestId"] = try #require(store.transcriptLoadTimers[key]?.requestID)
         return try JSONDecoder().decode(
             TranscriptLoadCompleteMessage.self,
             from: JSONSerialization.data(withJSONObject: payload)
@@ -238,7 +240,7 @@ struct LosslessReconnectTests {
         store.loadTranscript(machineID: storeMachineID, sessionId: sid)
         store.receive(.transcript(try entry(sessionID: sid, id: "u1", text: "first")), from: root, generation: generation)
         store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "second")), from: root, generation: generation)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: root, generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: storeMachineID)), from: root, generation: generation)
         #expect(store.transcriptsBySession[sessionKey]?.map(\.entryUuid) == ["u1", "u2"])
 
         let question = try questionMessage(sessionID: sid, questionID: "q-retire")
@@ -347,7 +349,7 @@ struct LosslessReconnectTests {
         store.receive(.transcript(try entry(sessionID: sid, id: "u1", text: "one")), from: route, generation: firstGeneration)
         store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "two")), from: route, generation: firstGeneration)
         store.receive(.transcript(try entry(sessionID: sid, id: "u3", text: "three")), from: route, generation: firstGeneration)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: firstGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: firstGeneration)
         #expect(store.transcriptsBySession[key]?.map(\.entryUuid) == ["u1", "u2", "u3"])
 
         // 1. Timed-out incomplete replay after [u1, u2] must NOT scramble [u1, u2, u3] to [u3, u1, u2].
@@ -376,7 +378,7 @@ struct LosslessReconnectTests {
         store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "two-final")), from: route, generation: secondGeneration)
         store.receive(.transcript(try entry(sessionID: sid, id: "u3", text: "three-final")), from: route, generation: secondGeneration)
         store.receive(.transcript(try entry(sessionID: sid, id: "u4", text: "four-final")), from: route, generation: secondGeneration)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: secondGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: secondGeneration)
         #expect(store.transcriptsBySession[key]?.map(\.entryUuid) == ["u1", "u2", "u3", "u4"])
         #expect(store.transcriptsBySession[key]?.map(\.content) == ["one-final", "two-final", "three-final", "four-final"])
         #expect(!store.ensureTranscript(machineID: fixture.ids.a, sessionId: sid))
@@ -387,7 +389,7 @@ struct LosslessReconnectTests {
         let emptyKey = MachineSessionKey(machineID: fixture.ids.a, sessionID: "empty-live")
         #expect(store.ensureTranscript(machineID: fixture.ids.a, sessionId: "empty-live"))
         await waitForRecorder(recorder, count: 5)
-        store.receive(.transcriptComplete(try complete(sessionID: "empty-live")), from: route, generation: secondGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: "empty-live", store: store, machineID: fixture.ids.a)), from: route, generation: secondGeneration)
         #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "empty-live"))
         #expect(store.transcriptsBySession[emptyKey] == nil)
         #expect(!store.ensureTranscript(machineID: fixture.ids.a, sessionId: "empty-live"))
@@ -415,7 +417,7 @@ struct LosslessReconnectTests {
         for (id, text) in [("u1", "one"), ("u2", "two"), ("u3", "three"), ("u4", "four")] {
             store.receive(.transcript(try entry(sessionID: sid, id: id, text: text)), from: route, generation: generation)
         }
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: route, generation: generation)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: fixture.ids.a)), from: route, generation: generation)
 
         #expect(store.transcriptsBySession[key]?.map(\.entryUuid) == ["u1", "u2", "u3", "u4"])
         #expect(store.transcriptsBySession[key]?.map(\.content) == ["one", "two", "three", "four"])
@@ -610,8 +612,8 @@ struct LosslessReconnectTests {
 
         // After transcriptComplete, repeated warmActiveTranscripts() on the same generation
         // must NOT re-request non-live prioritized subagent targets.
-        store.receive(.transcriptComplete(try complete(sessionID: "agent-open")), from: route, generation: nextGeneration)
-        store.receive(.transcriptComplete(try complete(sessionID: "warm-28")), from: route, generation: nextGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: "agent-open", store: store, machineID: fixture.ids.a)), from: route, generation: nextGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: "warm-28", store: store, machineID: fixture.ids.a)), from: route, generation: nextGeneration)
         #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "agent-open"))
         #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "warm-28"))
 
@@ -677,7 +679,7 @@ struct LosslessReconnectTests {
         store.receive(.transcript(try entry(sessionID: sid, id: "u1", text: "v1")), from: root, generation: gen)
         store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "v2")), from: root, generation: gen)
         store.receive(.transcript(try entry(sessionID: sid, id: "u3", text: "v3")), from: root, generation: gen)
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: root, generation: gen)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: storeMachineID)), from: root, generation: gen)
         #expect(store.transcriptsBySession[sessionKey]?.map(\.entryUuid) == ["u1", "u2", "u3"])
 
         // Starting a new load while an earlier load has staged entries must reconcile staged entries
@@ -909,7 +911,7 @@ struct LosslessReconnectTests {
             from: root,
             generation: secondGen
         )
-        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: root, generation: secondGen)
+        store.receive(.transcriptComplete(try complete(sessionID: sid, store: store, machineID: storeMachineID)), from: root, generation: secondGen)
 
         #expect(store.sessionViewsBySession[sessionKey]?.map(\.agentId) == ["sub-1"])
         #expect(store.machines.first?.questions.isEmpty == true)

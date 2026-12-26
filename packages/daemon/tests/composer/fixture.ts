@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { type ProtocolMessage, type UUID, createIdentity, generateId } from '@remi/shared';
+import type { ComposerModelSelection } from '@remi/shared';
 import { SubagentViewRegistry } from '../../src/api/subagent-view-registry.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { createInputHandlers } from '../../src/cli/handlers/input-events.ts';
@@ -15,6 +16,7 @@ import { promptUpDeps } from '../../src/cli/handlers/prompt-up.ts';
 import { createSessionHandlers } from '../../src/cli/handlers/session-events.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { createMessageApiForSession } from '../../src/cli/session-phases/message-api-setup.ts';
+import type { TranscriptMediaSink } from '../../src/cli/transcript-watcher-setup.ts';
 import {
   SessionComposer,
   type SessionComposerOptions,
@@ -64,6 +66,8 @@ const PASTE_ON = '\x1b[?2004h';
 const INERT = [
   '#!/bin/sh',
   'd="$INERT_DIR"',
+  // As under the Swift tests: a closed terminal ends nothing, so the fixture has to.
+  "trap '' HUP",
   'exec 3<&0',
   'stty raw -echo <&3',
   `printf '%s' "$${AGY_INSTANCE_ID_ENV}" > "$d/instance"`,
@@ -106,6 +110,7 @@ export interface Launched {
   readonly driver: HarnessInputDriver;
   readonly registry: SessionRegistry;
   readonly bindings: SessionBindingStore;
+  readonly store: SessionStore;
   readonly composer: SessionComposer;
   readonly directory: string;
   readonly server: FakeAppServer | null;
@@ -136,12 +141,18 @@ export interface Launched {
   send(
     text: string,
     admission?: InputAdmission,
-    more?: { id?: string; refuseKnownId?: boolean; conversationId?: string },
+    more?: {
+      id?: string;
+      refuseKnownId?: boolean;
+      conversationId?: string;
+      modelSelection?: ComposerModelSelection;
+    },
   ): ReturnType<SessionComposer['send']>;
   /** A composer of its own over the same driver, for an option that no shipped session has. */
   composerWith(options: SessionComposerOptions): SessionComposer;
   /** Claude only: one hook of this session, over HTTP. */
   hook(event: string, fields?: Record<string, unknown>): Promise<void>;
+  readonly transcript: Transcript | null;
   /** Claude only: how many entries of the transcript the daemon has read, null until it reads live. */
   transcriptRead(): number | null;
   /** An older client's `user_input` with `raw: false`, through the real handler. */
@@ -152,10 +163,48 @@ export interface Launched {
   stop(): void;
 }
 
+interface LaunchOptions {
+  readonly profileMetadata?: Pick<
+    import('../../src/session/session-store.ts').StoredSession,
+    'profile' | 'profileSnapshot'
+  >;
+  readonly agyCatalog?: boolean | undefined;
+  readonly extraArgs?: string[];
+  readonly localTerminal?: boolean;
+  /** Claude only: a program with a real shell mode. */
+  readonly shellBox?: boolean;
+  /** Where the session's own messages go. */
+  readonly sendMessage?: HarnessLaunchContext['sendMessage'];
+  /** Claude only: the images that its live transcript brings. */
+  readonly onMedia?: TranscriptMediaSink;
+}
+
+/** Claude's transcript, which the inert program never writes, and what finds it. */
+export interface Transcript {
+  readonly file: string;
+  readonly discovery: TranscriptDiscovery;
+  readonly watchers: Map<UUID, TranscriptWatcher>;
+}
+
+/**
+ * End the `cat` of a program that ended by itself. It waits for a writer, so nothing else ends it:
+ * without this each session left one behind, thousands of them on one Mac.
+ */
+function letGo(pipe: string): void {
+  try {
+    fs.closeSync(fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+  } catch (error) {
+    // Nobody waits, or the launch failed before the FIFO was made.
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== 'ENXIO' && code !== 'ENOENT') throw error;
+  }
+}
+
 export class Fixtures {
   private readonly root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-composer-')));
   private readonly cleanups: Array<() => unknown> = [];
   private readonly sessions: HarnessSession[] = [];
+  private readonly pipes: string[] = [];
   private readonly env = { PATH: process.env['PATH'], INERT_DIR: process.env['INERT_DIR'] };
   private count = 0;
 
@@ -165,11 +214,14 @@ export class Fixtures {
 
   async close(): Promise<void> {
     for (const session of this.sessions) {
-      if (session.pty.isRunning) session.pty.signal('SIGKILL');
+      // The program leads a group of its own, with the `cat` that it may have started just now.
+      const pid = session.pty.childPid;
+      if (session.pty.isRunning && pid) process.kill(-pid, 'SIGKILL');
       session.dispose();
     }
     for (const cleanup of this.cleanups) await cleanup();
     await until(() => this.sessions.every((s) => !s.pty.isRunning), 'the programs to exit');
+    for (const pipe of this.pipes) letGo(pipe);
     for (const [key, value] of Object.entries(this.env)) {
       if (value === undefined) Reflect.deleteProperty(process.env, key);
       else process.env[key] = value;
@@ -208,10 +260,7 @@ export class Fixtures {
   }
 
   /** A session whose program runs and takes a paste, but has not said that it is ready. */
-  async launch(
-    name: HarnessName,
-    options: { localTerminal?: boolean; shellBox?: boolean } = {},
-  ): Promise<Launched> {
+  async launch(name: HarnessName, options: LaunchOptions = {}): Promise<Launched> {
     const directory = path.join(this.root, `s${this.count++}`);
     const work = path.join(directory, 'work');
     const inert = path.join(directory, 'inert');
@@ -226,8 +275,22 @@ export class Fixtures {
       );
       program = INERT.replace('cat <&3 >> "$d/input" &', `"$d/bun" "$d/box.ts" "$d" ${name} <&3 &`);
     }
+    if (name === 'agy' && options.agyCatalog) {
+      program = program.replace(
+        '#!/bin/sh',
+        [
+          '#!/bin/sh',
+          'if [ "$1" = models ]; then',
+          "  printf 'Fetching available models...\\ngpt-probe-a\\tProbe A\\ngpt-probe-b\\tProbe B\\n'",
+          '  exit 0',
+          'fi',
+        ].join('\n'),
+      );
+    }
     fs.writeFileSync(path.join(bin, name), program, { mode: 0o755 });
-    Bun.spawnSync(['/usr/bin/mkfifo', path.join(inert, 'print')]);
+    const pipe = path.join(inert, 'print');
+    Bun.spawnSync(['/usr/bin/mkfifo', pipe]);
+    this.pipes.push(pipe);
     process.env['PATH'] = `${bin}:/usr/bin:/bin`;
     process.env['INERT_DIR'] = inert;
 
@@ -250,14 +313,14 @@ export class Fixtures {
         pushConfig: () => ({ signalingUrl: 'http://127.0.0.1:1' }),
         updateRemiStatus: () => {},
         maxBulletLength: 500,
-        sendMessage: () => {},
+        sendMessage: options.sendMessage ?? (() => {}),
       },
       sessionId,
     );
     const context: HarnessLaunchContext = {
       sessionId,
       workingDirectory: work,
-      extraArgs: [],
+      extraArgs: options.extraArgs ?? [],
       passThrough: options.localTerminal ?? false,
       reservedRows: 0,
       messageApi,
@@ -276,10 +339,10 @@ export class Fixtures {
     };
     const parts =
       name === 'claude'
-        ? await this.claude(context, common, directory)
+        ? await this.claude(context, common, directory, options.onMedia)
         : name === 'codex'
           ? this.codex(context, common)
-          : this.agy(context, common, directory, inert);
+          : this.agy(context, common, directory, inert, options.profileMetadata);
     const { session } = parts;
     this.sessions.push(session);
     const launch = normalizeHarnessSession(session);
@@ -366,6 +429,7 @@ export class Fixtures {
       registered: launch,
       registry,
       bindings,
+      store,
       composer,
       directory: work,
       bytes,
@@ -396,6 +460,7 @@ export class Fixtures {
           conversationId:
             more.conversationId ?? bindings.getIdentity(sessionId)?.harnessSessionId ?? '',
           admission,
+          ...(more.modelSelection && { modelSelection: more.modelSelection }),
           ...(more.refuseKnownId !== undefined && { refuseKnownId: more.refuseKnownId }),
         }),
       composerWith: (more) => new SessionComposer(driver, more),
@@ -406,7 +471,12 @@ export class Fixtures {
     };
   }
 
-  private async claude(context: HarnessLaunchContext, common: Common, directory: string) {
+  private async claude(
+    context: HarnessLaunchContext,
+    common: Common,
+    directory: string,
+    onMedia?: TranscriptMediaSink,
+  ) {
     const server = new HookServer({ port: 0 });
     server.start();
     this.cleanups.push(() => server.stop());
@@ -437,6 +507,7 @@ export class Fixtures {
       hookServer: () => server,
       observeLocalPtyOutput: () => {},
       sessionNotifiers: new Map(),
+      ...(onMedia && { onMedia }),
     });
     const session = await harness.createSession(context);
     const claudeId = common.bindingStore.get(context.sessionId)?.claudeSessionId;
@@ -467,6 +538,7 @@ export class Fixtures {
       exitInput: harness.gracefulExitInput,
       server: null,
       beforeTurn: undefined,
+      transcript: { file: transcript, discovery, watchers },
       transcriptRead: () => {
         const watcher = watchers.get(context.sessionId);
         return watcher?.isTailing ? watcher.entryCount : null;
@@ -532,6 +604,7 @@ export class Fixtures {
       beforeTurn: (effect: () => unknown) => {
         beforeTurn = effect;
       },
+      transcript: null,
       transcriptRead: () => null,
       promptClosed: async () => {
         server.resolve(thread, approval);
@@ -558,10 +631,17 @@ export class Fixtures {
     };
   }
 
-  private agy(context: HarnessLaunchContext, common: Common, directory: string, inert: string) {
+  private agy(
+    context: HarnessLaunchContext,
+    common: Common,
+    directory: string,
+    inert: string,
+    profileMetadata: LaunchOptions['profileMetadata'],
+  ) {
     const harness = new AgyHarness({
       ...common,
       hooksDir: path.join(directory, 'hooks'),
+      ...(profileMetadata && { profileMetadata }),
       env: () => process.env,
       legacyWriters: () => [],
       permissionTimeoutSec: () => 90,
@@ -602,6 +682,7 @@ export class Fixtures {
       exitInput: harness.gracefulExitInput,
       server: null,
       beforeTurn: undefined,
+      transcript: null,
       transcriptRead: () => null,
       promptClosed: async () => {
         await run('PostToolUse', {

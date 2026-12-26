@@ -10,6 +10,8 @@ extension MachineStore {
     /// unsaved change is saved, and after another process wrote the file it is read again without
     /// restoring anything forgotten in this session.
     public func reconcileSecureProfiles(from store: SecureDirectProfileStore) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard !secureProfilesReconciled else {
             if secureSaveDirty { persistSecureProfiles() }
             return
@@ -87,8 +89,22 @@ extension MachineStore {
         }
         if !secureConflicts.isEmpty {
             secureProfileIssue = secureConflictIssue
-        } else if secureSaveDirty || secureProfileRecords != snapshot.profiles {
-            persistSecureProfiles()
+        } else {
+            if secureSaveDirty || secureProfileRecords != snapshot.profiles {
+                persistSecureProfiles()
+            }
+            pruneChatMediaAfterProfileLoad()
+        }
+    }
+
+    private func pruneChatMediaAfterProfileLoad() {
+        guard chatMediaEnabled, !chatMediaStartupPruned, secureProfilesReconciled, secureConflicts.isEmpty else { return }
+        chatMediaStartupPruned = true
+        scheduleDiskOp { [weak self] cache in
+            await cache.pruneAtStartup { [weak self] in
+                guard let self, self.secureProfilesReconciled, self.secureConflicts.isEmpty else { return nil }
+                return self.knownChatMediaMachineKeys()
+            }
         }
     }
 

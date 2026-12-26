@@ -1,6 +1,6 @@
 /**
  * Live Codex thread-binding propagation over Direct and encrypted Relay routes:
- * - Unit tests for `pushCodexBindingCommit`: per-connection capability scoping,
+ * - Unit tests for `pushHarnessBindingCommit`: per-connection capability scoping,
  *   failure isolation, and mismatched/failed/retired guards.
  * - Real Direct `cli.ts --daemon --harness codex` tests (both `--no-auth` non-TLS and
  *   signed authenticated Direct): already-attached client receives pushed `hello_ack`
@@ -23,13 +23,16 @@ import {
   type ProtocolMessage,
   type QuestionMessage,
   type QuestionResolvedMessage,
+  SESSION_CONTROLS_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   type SessionListResponseMessage,
   type StructuredAgentOutputMessage,
   type UUID,
   createAuthResponse,
+  createCreateSessionRequest,
   createHello,
   createIdentity,
+  createSessionChoicesRequest,
   createSessionListRequest,
   deserialize,
   fromBase64,
@@ -44,7 +47,7 @@ import { startWorker } from '../../../signaling/tests/e2e/harness.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
-import { pushCodexBindingCommit } from '../../src/cli/handlers/session-list-entries.ts';
+import { pushHarnessBindingCommit } from '../../src/cli/handlers/session-list-entries.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -58,6 +61,7 @@ import {
 } from '../helpers/codex-threads.ts';
 import { collect, installFakeAgents } from '../helpers/fake-agent-clis.ts';
 import { FakeAppServer } from '../helpers/fake-app-server.ts';
+import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { emptySidecar, noProfiles, noRecord } from '../helpers/no-profiles-policy.ts';
 import {
   CLI_TS,
@@ -108,6 +112,7 @@ function chatSubmitRequest(
 async function connectAuthenticatedDirect(
   port: number,
   device: Awaited<ReturnType<typeof unlockIdentity>>,
+  clientCapabilities?: readonly string[],
 ) {
   const received: ProtocolMessage[] = [];
   const chatResults: ChatSubmitResult[] = [];
@@ -135,7 +140,7 @@ async function connectAuthenticatedDirect(
       });
     } else if (msg.type === 'auth_result' && msg.success) {
       authed = true;
-      ws.send(serialize(createHello('signed-direct-test', '2.0.0')));
+      ws.send(serialize(createHello('signed-direct-test', '2.0.0', { clientCapabilities })));
     } else if (msg.type === 'hello_ack') {
       helloed = true;
     }
@@ -173,7 +178,7 @@ function wireStructuredChatHandlers(server: FakeAppServer): { turnStarts: unknow
   return { turnStarts };
 }
 
-describe('pushCodexBindingCommit unit guards and scoping', () => {
+describe('pushHarnessBindingCommit unit guards and scoping', () => {
   test('scopes capabilities per connection, isolates send failures, and skips invalid/retired commits', async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-codex-push-')));
     const registry = new SessionRegistry();
@@ -272,14 +277,16 @@ describe('pushCodexBindingCommit unit guards and scoping', () => {
     });
 
     // Guard checks: null commit, mismatched sessionId, mismatched threadId emit nothing.
-    pushCodexBindingCommit(makeDeps(), sessionId, THREAD_A, null);
-    pushCodexBindingCommit(makeDeps(), sessionId, THREAD_B, committed);
-    pushCodexBindingCommit(makeDeps(), generateId(), THREAD_A, committed);
+    pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_A, null);
+    pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_B, committed);
+    pushHarnessBindingCommit(makeDeps(), generateId(), THREAD_A, committed);
     expect(sent.size).toBe(0);
     expect(broadcasts).toHaveLength(0);
 
     // Valid commit: connFailing throws without blocking connSigned, connPlain, or the broadcast.
-    expect(() => pushCodexBindingCommit(makeDeps(), sessionId, THREAD_A, committed)).not.toThrow();
+    expect(() =>
+      pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_A, committed),
+    ).not.toThrow();
 
     const signedAcks = (sent.get(connSigned) ?? []).filter(isAck);
     const plainAcks = (sent.get(connPlain) ?? []).filter(isAck);
@@ -314,11 +321,103 @@ describe('pushCodexBindingCommit unit guards and scoping', () => {
     sent.clear();
     broadcasts.length = 0;
     await registry.shutdown();
-    pushCodexBindingCommit(makeDeps(), sessionId, THREAD_A, committed);
+    pushHarnessBindingCommit(makeDeps(), sessionId, THREAD_A, committed);
     expect(sent.size).toBe(0);
     expect(broadcasts).toHaveLength(0);
   });
 });
+
+test('a signed Antigravity session pushes model support when its first conversation binds', async () => {
+  const { home, work } = makeIsolatedDirs();
+  const remiDir = path.join(home, '.remi');
+  fs.mkdirSync(remiDir, { recursive: true, mode: 0o700 });
+  const trust = new IdentityStore(remiDir);
+  await trust.generate();
+  const device = await unlockIdentity(await createIdentity());
+  await trust.addAuthorizedKey(device.publicKeyRaw, 'model-selection-device');
+  const agents = installFakeAgents(home, {});
+  const release = path.join(work, 'bind-now');
+  const hooked = path.join(work, 'hooked');
+  fs.writeFileSync(
+    path.join(home, 'fake-bin', 'agy'),
+    `#!/usr/bin/env bun
+import fs from 'node:fs';
+while (!fs.existsSync(${JSON.stringify(release)})) await Bun.sleep(20);
+const hooks = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'));
+const key = Object.keys(hooks).find((name) => name.startsWith('remi-bridge-'));
+const command = hooks[key].SessionStart[0].command;
+const id = ${JSON.stringify(THREAD_A)};
+const result = Bun.spawnSync(['/bin/sh', '-c', command], {
+  stdin: Buffer.from(JSON.stringify({ hookEventName: 'SessionStart', conversationId: id, rootConversationId: id })),
+});
+fs.writeFileSync(${JSON.stringify(hooked)}, String(result.exitCode));
+await Bun.sleep(30000);
+`,
+    { mode: 0o755 },
+  );
+  const port = await reserveRange(1, 50, '127.0.0.1');
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      CLI_TS,
+      '--daemon',
+      '--port',
+      String(port),
+      '--no-relay',
+      '--no-telegram',
+      '--no-mdns',
+      '--auth',
+      '--harness',
+      'agy',
+    ],
+    {
+      cwd: work,
+      env: isolatedEnv(home, agents.env),
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  );
+  const output = { text: '' };
+  collect(proc.stdout, output);
+  collect(proc.stderr, output);
+  cleanups.push(() => cleanupHub({ proc, home, work, port }));
+  await pollUntil(
+    () => {
+      if (proc.exitCode !== null) throw new Error(output.text);
+      return (
+        fs.existsSync(path.join(work, '.agents', 'hooks.json')) &&
+        output.text.includes('WebSocket adapter listening')
+      );
+    },
+    10000,
+    'Antigravity session listener and hooks',
+  );
+  const client = await connectAuthenticatedDirect(port, device, [SESSION_CONTROLS_CAPABILITY]);
+  cleanups.push(async () => client.ws.close());
+  const initial = client.received.find(isAck);
+  expect(initial).toMatchObject({
+    harness: 'agy',
+    harnessSessionId: null,
+    attachState: 'attached',
+  });
+  expect(initial).not.toHaveProperty('composerModelSelection');
+
+  fs.writeFileSync(release, '');
+  await pollUntil(() => fs.existsSync(hooked), 5000, 'SessionStart hook exit');
+  expect(fs.readFileSync(hooked, 'utf8')).toBe('0');
+  await pollUntil(
+    () =>
+      client.received.some(
+        (message) =>
+          isAck(message) &&
+          message.harnessSessionId === THREAD_A &&
+          message.composerModelSelection === 'message',
+      ),
+    5000,
+    'pushed Antigravity hello_ack with model selection',
+  );
+}, 30000);
 
 describe('Direct live Codex binding propagation', () => {
   test('non-TLS --no-auth daemon pushes hello_ack + session_list_response on async bind without granting structured_chat', async () => {
@@ -632,7 +731,7 @@ describe('Direct live Codex binding propagation', () => {
     expect(initialAck.capabilities).toContain(STRUCTURED_CHAT_CAPABILITY);
 
     // Revoke the device grant before the Codex thread binds.
-    expect(trust.removeAuthorizedKey(device.fingerprint)).toBe(true);
+    revokeGrantInProcess(trust, device.fingerprint);
     const acksBeforeBind = client.received.filter(isAck).length;
 
     server.emit(
@@ -668,6 +767,20 @@ describe('Encrypted Relay live Codex binding propagation', () => {
     const agents = installFakeAgents(root, { codex: true });
     const server = FakeAppServer.start();
     const { turnStarts } = wireStructuredChatHandlers(server);
+    server.onRequest('account/read', () => ({ account: null, requiresOpenaiAuth: false }));
+    server.onRequest('model/list', () => ({
+      data: [
+        {
+          id: 'configured',
+          hidden: false,
+          displayName: 'Configured',
+          isDefault: true,
+          defaultReasoningEffort: 'low',
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+        },
+      ],
+      nextCursor: null,
+    }));
 
     const trust = new IdentityStore(remiHome);
     await trust.generate();
@@ -761,7 +874,7 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       'codex child initialized against fake app-server',
     );
 
-    async function openRelayPeer(signer: relayV2.Signer, label: string) {
+    async function openRelayPeer(signer: relayV2.Signer, label: string, controls = false) {
       const socket = await Socket.open(clientUrl(worker, Buffer.from(rid).toString('hex')));
       sockets.push(socket);
       await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
@@ -814,7 +927,11 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       const send = async (msg: ProtocolMessage | ChatSubmitRequest) => {
         await channel.send(new TextEncoder().encode(JSON.stringify(msg)));
       };
-      await send(createHello(label, '2.0.0'));
+      await send(
+        createHello(label, '2.0.0', {
+          ...(controls && { clientCapabilities: [SESSION_CONTROLS_CAPABILITY] }),
+        }),
+      );
       await pollUntil(
         () => received.some((m) => isAck(m) && m.sessionId === null),
         8000,
@@ -823,7 +940,7 @@ describe('Encrypted Relay live Codex binding propagation', () => {
       return { socket, channel, received, chatResults, send };
     }
 
-    const peer1 = await openRelayPeer(peer1Key.signer, 'relay-attached');
+    const peer1 = await openRelayPeer(peer1Key.signer, 'relay-attached', true);
     const peer2 = await openRelayPeer(peer2Key.signer, 'relay-unattached');
 
     // Both peers discover the live Codex child via session_list_request.
@@ -895,6 +1012,87 @@ describe('Encrypted Relay live Codex binding propagation', () => {
           ),
       15000,
       'relay async bind propagation to attached and unattached peers',
+    );
+
+    expect(peer1.received.find(isAck)?.capabilities).toContain(SESSION_CONTROLS_CAPABILITY);
+    const choices = createSessionChoicesRequest('default', 'codex');
+    await peer1.send(choices);
+    await pollUntil(
+      () =>
+        peer1.received.some(
+          (m) =>
+            m.type === 'session_choices_response' &&
+            m.requestId === choices.id &&
+            m.status === 'listed' &&
+            m.models[0]?.id === 'configured',
+        ),
+      8000,
+      'relayed catalog',
+    );
+    const invalidChoice = createCreateSessionRequest(work, { harness: 'codex', model: 'missing' });
+    await peer1.send(invalidChoice);
+    await pollUntil(
+      () =>
+        peer1.received.some(
+          (m) =>
+            m.type === 'create_session_response' &&
+            m.requestId === invalidChoice.id &&
+            m.code === 'CHOICE_UNAVAILABLE',
+        ),
+      8000,
+      'relayed choice validation',
+    );
+    await peer2.send(createSessionChoicesRequest('default', 'codex'));
+    await pollUntil(
+      () => peer2.received.some((m) => m.type === 'error' && m.code === 'UNSUPPORTED'),
+      8000,
+      'legacy relay peer cannot ask',
+    );
+    expect(peer2.received.some((m) => m.type === 'session_choices_response')).toBe(false);
+
+    server.emit(
+      {
+        method: 'thread/settings/updated',
+        params: { threadId: THREAD_A, threadSettings: { model: 'configured', effort: 'low' } },
+      },
+      { broadcast: true },
+    );
+    await pollUntil(
+      () =>
+        peer1.received.some(
+          (m) =>
+            isList(m) &&
+            m.sessions.some((s) => s.sessionId === codexSessionId && s.controls?.effort === 'low'),
+        ),
+      8000,
+      'live configured controls in an aggregate list',
+    );
+    const acksBeforeReopen = peer1.received.length;
+    await peer1.send(createHello('relay-attached', '2.0.0', { resumeSessionId: codexSessionId }));
+    await pollUntil(
+      () =>
+        peer1.received
+          .slice(acksBeforeReopen)
+          .some((m) => isAck(m) && m.sessionId === codexSessionId),
+      8000,
+      'hello_ack of the reopened child',
+    );
+    const reopenedAck = peer1.received
+      .slice(acksBeforeReopen)
+      .find((m): m is HelloAckMessage => isAck(m) && m.sessionId === codexSessionId);
+    expect(reopenedAck?.controls).toEqual({ model: { id: 'configured' }, effort: 'low' });
+    const oldListAfterControls = createSessionListRequest(false);
+    await peer2.send(oldListAfterControls);
+    await pollUntil(
+      () =>
+        peer2.received.some(
+          (m) =>
+            isList(m) &&
+            m.requestId === oldListAfterControls.id &&
+            m.sessions.some((s) => s.sessionId === codexSessionId && s.controls === undefined),
+        ),
+      8000,
+      'legacy relay row without controls',
     );
 
     const peer1BoundAck = peer1.received

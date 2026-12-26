@@ -298,6 +298,10 @@ export function isComposerCandidate(input: string | Uint8Array): boolean {
   return imageOperationCandidate(input, 'composer_submit_');
 }
 
+export function isComposerClearCandidate(input: string | Uint8Array): boolean {
+  return imageOperationCandidate(input, 'composer_clear_');
+}
+
 /** Optional browser service raw routing only; no registry or availability claim. */
 export function isBrowserLinkCandidate(input: string | Uint8Array): boolean {
   return imageOperationCandidate(input, 'browser_link_');
@@ -313,6 +317,11 @@ export function isTerminalViewCandidate(input: string | Uint8Array): boolean {
   return imageOperationCandidate(input, 'session_terminal_');
 }
 
+/** Selects the route of ADR 0054's family; shape and authority stay separate. */
+export function isChatMediaCandidate(input: string | Uint8Array): boolean {
+  return imageOperationCandidate(input, 'chat_media_');
+}
+
 function imageOperationCandidate(
   input: string | Uint8Array,
   prefix:
@@ -320,9 +329,11 @@ function imageOperationCandidate(
     | 'image_insert_'
     | 'chat_submit_'
     | 'composer_submit_'
+    | 'composer_clear_'
     | 'browser_link_'
     | 'file_fetch_'
-    | 'session_terminal_',
+    | 'session_terminal_'
+    | 'chat_media_',
 ): boolean {
   if (typeof input !== 'string' && !(input instanceof Uint8Array)) return false;
   // Read the received units directly: no input-sized copy, UTF-8/JSON/base64 conversion or cutoff.

@@ -55,6 +55,7 @@ extension MachineStore {
         if let previous = transcriptLoadTimers[key] { transcriptKeyByRequest[previous.requestID] = nil }
         transcriptLoadTimers[key]?.task.cancel()
         transcriptKeyByRequest[request.id] = key
+        noteChatMediaTranscriptLoadStarted(key: key, requestID: request.id)
         Task { [weak self] in
             do {
                 #if DEBUG
@@ -76,10 +77,12 @@ extension MachineStore {
     /// failure from a replaced request must not end the newer one.
     func finishTranscriptLoad(_ key: MachineSessionKey, requestID: String? = nil, completed: Bool = false) {
         if let requestID, transcriptLoadTimers[key]?.requestID != requestID { return }
+        let failedRequestID = completed ? nil : transcriptLoadTimers[key]?.requestID
         transcriptLoadTimers.removeValue(forKey: key)?.task.cancel()
         transcriptKeyByRequest = transcriptKeyByRequest.filter { $0.value != key }
         // What arrived is shown even when the load did not finish; only a complete one counts as cached.
-        if let staged = transcriptStaging.removeValue(forKey: key) {
+        let staged = transcriptStaging.removeValue(forKey: key)
+        if let staged {
             let transcript: RemiOrderedTranscript
             if let published = transcriptsBySession[key] {
                 transcript = published
@@ -109,6 +112,9 @@ extension MachineStore {
             transcriptLoadedOn[key] = generation
         }
         transcriptsLoading.remove(key)
+        if let id = requestID ?? failedRequestID {
+            noteChatMediaTranscriptLoadFinished(key: key, requestID: id, completed: completed, replay: staged)
+        }
     }
 
     /// Whether the key is a session of its machine's own daemon (listed with source "daemon").
@@ -211,6 +217,14 @@ extension MachineStore {
             latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
+        if composerClearStates[key]?.isWaiting == true { return false }
+        if case .disconnectedUncertain = composerClearStates[key] {
+            composerClearStates[key] = nil
+        }
+        if intent.modelChoice != nil && composerPath(for: key, machine: machine) != .unified {
+            reconcileComposerModel(machineID: key.machineID, sessionID: key.sessionID)
+            return refuseToSend(intent, .refused(.unsupported))
+        }
         switch composerPath(for: key, machine: machine) {
         case .legacy: return await sendLegacyChat(intent, machine: machine, claudeSessionId: claudeSessionId)
         case .unified: return await sendComposer(intent)
@@ -302,7 +316,7 @@ extension MachineStore {
     func trackOutgoing(key: MachineSessionKey, id: String, content: String, origin: OutgoingOrigin,
                        scope suppliedScope: OutgoingProfileScope? = nil,
                        relayAwaitsAcceptance: Bool? = nil, delivery: OutgoingMessage.Delivery = .sending,
-                       hasImage: Bool = false) -> Bool {
+                       hasImage: Bool = false, isImageOnly: Bool = false) -> Bool {
         let machine = machine(withIdentifier: key.machineID)
         guard let scope = suppliedScope ?? machine.map({ ensureOutgoingScope(for: $0) }) else { return false }
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
@@ -315,7 +329,8 @@ extension MachineStore {
             (chatAcceptanceGenerations[origin.endpoint] == origin.connection)
         guard outgoingByGroup[groupID, default: OutgoingMessages()].add(
             id: id, content: content, origin: origin, groupID: groupID, awaitsAcceptance: awaitsAcceptance,
-            delivery: delivery, arrivalAtSend: userArrivals[key]?.count ?? 0, hasImage: hasImage) else { return false }
+            delivery: delivery, arrivalAtSend: userArrivals[key]?.count ?? 0,
+            hasImage: hasImage, isImageOnly: isImageOnly) else { return false }
         if outgoingLabels[groupID] == nil {
             outgoingLabels[groupID] = (key, machine?.displayName ?? key.machineID,
                 machine?.sessions.first { $0.sessionId == key.sessionID }?.name ?? key.sessionID)
@@ -337,6 +352,7 @@ extension MachineStore {
 
     public func dismissOutgoing(groupID: OutgoingGroupID, messageID: String) {
         outgoingByGroup[groupID]?.dismiss(id: messageID)
+        forgetOwnImage(groupID: groupID, requestID: messageID)
         retireOutgoingGroupIfEmpty(groupID)
         dropSetAsideComposerImage(of: messageID)
     }
@@ -386,6 +402,7 @@ extension MachineStore {
         userArrivals[key] = arrivals
         for (groupID, ids) in retired {
             outgoingByGroup[groupID]?.removeAccepted(ids: ids)
+            forgetOwnImages(groupID: groupID, requestIDs: ids)
             retireOutgoingGroupIfEmpty(groupID)
         }
     }
@@ -393,7 +410,9 @@ extension MachineStore {
     /// The session is gone: its accepted messages were proven delivered and have nothing left to show.
     func dropAcceptedOutgoing(for key: MachineSessionKey) {
         for groupID in Array(outgoingByGroup.keys) where outgoingLabels[groupID]?.key == key {
+            let removed = Set((outgoingByGroup[groupID]?.acceptedMessages ?? []).map(\.id))
             outgoingByGroup[groupID]?.removeAccepted { _ in true }
+            forgetOwnImages(groupID: groupID, requestIDs: removed)
             retireOutgoingGroupIfEmpty(groupID)
         }
     }
@@ -445,7 +464,12 @@ extension MachineStore {
         guard outgoingFits(plan, groupID: groupID, scopes: scopes, sessionID: sessionID) else { return }
         let before = outgoingByGroup
         outgoingByGroup = plan
-        for id in before.keys where before[id]?.items.count != plan[id]?.items.count { retireOutgoingGroupIfEmpty(id) }
+        for id in before.keys where before[id]?.items.count != plan[id]?.items.count {
+            let previousIDs = Set(before[id]?.items.map(\.id) ?? [])
+            let remainingIDs = Set(plan[id]?.items.map(\.id) ?? [])
+            forgetOwnImages(groupID: id, requestIDs: previousIDs.subtracting(remainingIDs))
+            retireOutgoingGroupIfEmpty(id)
+        }
     }
 
     /// A group with no message left is forgotten, whether its last message was dismissed or accepted.
@@ -722,6 +746,9 @@ extension MachineStore {
             if session.source != "daemon", let known = sessions[session.sessionId] {
                 session.parentSessionId = known.parentSessionId
                 session.humanActive = known.humanActive
+                if session.controls == nil {
+                    session.controls = known.controls
+                }
             }
             sessions[session.sessionId] = session
         }

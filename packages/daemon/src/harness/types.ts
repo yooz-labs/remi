@@ -17,8 +17,12 @@
  */
 
 import type {
+  ChatMediaItem,
+  ChatMediaType,
   CompactResultCode,
   CompactResultOutcome,
+  ComposerClearOutcome,
+  ComposerModelSelection,
   ProtocolMessage,
   QuestionOption,
   TranscriptContentMessage,
@@ -123,6 +127,28 @@ export interface HistoryEntryOrigin {
   readonly timed: boolean;
 }
 
+/** The bytes of one image as the history has them, not checked, or why there are none. */
+export type HarnessMediaRead =
+  | { readonly bytes: Uint8Array; readonly mediaType: ChatMediaType }
+  | 'gone'
+  | 'unsupported'
+  | 'too_large';
+
+/**
+ * The images in one reading of a session's history (ADR 0054): what each entry has, and the bytes
+ * of one. A `ref` is the harness's own; `read` finds it only in this history and never as a path.
+ */
+export interface HarnessMedia {
+  /** The transcript file, if there is one. This counts only while a history load reads the same. */
+  readonly filePath?: string;
+  /** Oldest first. It grows while the history is read, and with a live session. */
+  readonly items: readonly ChatMediaItem[];
+  item(ref: string): ChatMediaItem | undefined;
+  /** False once the history that they were found in is another one, or gone. */
+  isCurrent(): boolean;
+  read(ref: string): Promise<HarnessMediaRead>;
+}
+
 /** History from a harness's session or transcript file. The harness sends live updates separately. */
 export interface HarnessChat {
   /**
@@ -133,6 +159,8 @@ export interface HarnessChat {
   readHistory(
     emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
   ): Promise<number>;
+  /** The images of that history, complete once `readHistory` has returned. Absent: none are served. */
+  readonly media?: HarnessMedia;
 }
 
 export type TranscriptFileReader = (sessionId: UUID, filePath: string) => HarnessChat;
@@ -197,6 +225,7 @@ export type InputOutcome =
       readonly outcome: 'accepted';
       readonly delivery: 'started' | 'steered' | 'pty_submitted';
       readonly turnId?: string;
+      readonly observedModelSelection?: ComposerModelSelection;
     }
   | { readonly outcome: 'refused'; readonly code: InputRefusal }
   | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' | 'partial_input' };
@@ -221,6 +250,7 @@ export interface HarnessInputDriver {
   readonly steers: boolean;
   /** Whether a message to this harness can carry staged images (D6). */
   readonly takesImages: boolean;
+  readonly modelSelectionMode?: 'message' | 'thread' | undefined;
   /** Replaced on runtime, link or main-conversation change; null while unavailable. */
   context(): object | null;
   readiness(): InputReadiness;
@@ -230,6 +260,9 @@ export interface HarnessInputDriver {
    * for a queued one.
    */
   turn?(): 'idle' | 'running' | 'interrupted';
+  readonly clear?:
+    | ((context: object, admission: InputAdmission) => Promise<ComposerClearOutcome>)
+    | undefined;
   submit(
     input: {
       readonly id: string;
@@ -240,6 +273,7 @@ export interface HarnessInputDriver {
       readonly idleOnly?: boolean;
       /** Only for a driver that `takesImages`. The text may then be blank. */
       readonly attachments?: InputAttachments;
+      readonly modelSelection?: ComposerModelSelection;
     },
     admission: InputAdmission,
   ): Promise<InputOutcome>;
@@ -262,7 +296,14 @@ export interface CodexUsageSink {
   update(generation: number, patch: CodexPatch): boolean;
 }
 
+export interface BriefHistory {
+  readonly users: readonly string[];
+  readonly final?: string;
+  readonly truncated: boolean;
+}
+
 export interface CompactionRequest {
+  readonly commit?: (effect: () => void) => boolean;
   readonly instructions?: string | undefined;
   readonly timeoutMs?: number | undefined;
 }
@@ -347,6 +388,10 @@ export interface HarnessSession {
    * on an idle thread and refuses `busy` while one runs, never steering it.
    */
   readonly agentChat?: HarnessStructuredChat | undefined;
+  /** A link-backed harness retires this identity on app-server loss. */
+  readonly actionContext?: () => object | null;
+  readonly readBrief?: (binding: string, signal: AbortSignal) => Promise<BriefHistory>;
+  readonly compactAvailable?: () => boolean;
   readonly compact?:
     | ((
         request: CompactionRequest,
@@ -369,7 +414,18 @@ export interface HarnessSession {
   dispose(): void;
 }
 
+export type ListSessionChoices = (context: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly command: string;
+  readonly running: boolean;
+  readonly signal: AbortSignal;
+}) => Promise<{
+  readonly status: import('@remi/shared').SessionChoicesStatus;
+  readonly models: readonly import('@remi/shared').SessionModelChoice[];
+}>;
+
 export interface Harness {
+  readonly listSessionChoices?: ListSessionChoices;
   /**
    * What a graceful Stop types into the harness's PTY (followed by Enter), or
    * `null` when the harness has no such input. `null` routes a Stop straight
@@ -393,6 +449,9 @@ export interface Harness {
    * Claude: `<projectsDir>/<project path with every "/" replaced by "-">/<id>.jsonl`.
    */
   transcriptPath(projectPath: string, harnessSessionId: string): string | null;
+
+  /** The histories of this harness give their images: `HarnessChat.media` is there (ADR 0054). */
+  readonly chatMedia?: boolean;
 
   /** Build a history reader for an already resolved transcript file. */
   openTranscriptChat?(sessionId: UUID, filePath: string): HarnessChat;

@@ -217,6 +217,7 @@ Refusal codes are exactly `malformed`, `unavailable`, `busy`, `conflict`, `seque
 Use `unavailable` for unknown IDs, another device/grant/session, revoked authority, missing binding or unreadable authority state; these cases share the same response shape without an existence oracle.
 Resolve identifiers only within the admitted device/grant/session namespace; never probe another owner's artifact and then report whether it exists.
 Other codes require the currently authorized owning device/grant: capacity is `busy`; conflicting request reuse is `conflict`; order/length is `sequence`; digest mismatch is `integrity`; content-kind mismatch is `unsupported_media`; decoder refusal is `decode_failed`.
+A decoder that ran out of time or was busy is `expired`, and one that did not start or gave no usable answer is `integrity`: the image itself was not refused, and the client may send it again (#1993, ADR 0041).
 An owned known transfer reaching its deadline, changing binding or failing deletion uses `expired`, `binding_changed` or `cleanup_failed`, respectively; changed binding grants no further effect.
 
 ### Retry, retirement and cleanup
@@ -282,6 +283,20 @@ files with zero failures, including held-No responsiveness during an active
 10 MiB pull. These results do not establish deployed Cloudflare behavior, Swift
 conformance, physical-device UI, empty-file support or larger payloads. Keep
 #1170 open for those scopes.
+
+### Images of the chat history (2026-12-24)
+
+[ADR 0054](../.context/decisions/0054-images-of-the-chat-history.md) adds a third use of the pull: the images that a session's own history holds.
+It takes the chunk size, the frame limit, the encodings, the refusal of a transfer without its owner and the lifetimes from the file download, and differs in four points:
+
+- It reads no project file and takes no path. A `ref` names an entry of the history and an image in it.
+- It writes nothing. The bytes stay in the memory of the session process, at most 64 MiB, so there is no reservation, journal or cleanup, and no completion message.
+- It is offered to a client that asks with `chat_media`, on the relay, on signed `wss://` and on the same computer, and never on plain `ws://` from another one.
+- On the relay it has its own lane behind every other message, and one transfer for each channel.
+
+The client checks the length and the SHA-256, and decodes the image itself.
+The source suite runs a 10 MiB image through the source Worker with a held "No" and a message sent beside it (`tests/integration/chat-media-relay.test.ts`).
+It does not establish deployed Worker, signed app or physical device behavior.
 
 ## Spike plan and Xcode handoff
 
@@ -716,7 +731,7 @@ No production child entry, startup caller, message registration or upload
 capability was added at this milestone.
 
 The controller retains owned input, its single busy slot, 4,096-byte output cap,
-at-most-5,000-ms deadline, SIGKILL cancellation and awaited child exit before
+at-most-5,000-ms deadline (12,000 ms since #1993), SIGKILL cancellation and awaited child exit before
 slot release. Its child environment still admits PATH, LANG and TMPDIR plus the
 fixed interpreter policy (removed on 2026-12-24; see the end of this document);
 the parent environment remains unchanged. Worker input
@@ -986,8 +1001,9 @@ and hardware protected-data lock behavior) remain separate owner gates.
 `decoderWorkerEnvironment()` in `packages/daemon/src/tunnel/image-process.ts`
 no longer sets `BUN_JSC_useJIT: '0'`. The worker keeps the same private
 environment (`PATH`, `LANG`, `TMPDIR`) so no parent `BUN_JSC_*` variable,
-credential or application configuration reaches it. The 5-second decode limit,
-size and pixel limits, and lack of crash retries are unchanged.
+credential or application configuration reaches it. Size and pixel limits and
+the lack of crash retries are unchanged. The decode limit is 12 seconds, which leaves
+room for a busy computer.
 
 That setting (#1417, #1453) worked around a macOS 27.0.1 startup trap in
 `pthread_jit_write_protect_np` seen on 1 of 100 starts under Bun 1.3.11;

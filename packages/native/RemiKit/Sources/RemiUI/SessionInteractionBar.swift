@@ -27,13 +27,10 @@ public extension RemiSessionInteractionState {
 
 /// The notice shown in place of the native composer.
 public enum RemiReadOnlyChat {
-    public static func notice(harness: String, terminalAvailable: Bool = false) -> String {
-        if LegacyComposer.sendsStructured(harness) {
-            let message = "Codex chat is unavailable on this connection."
-            return terminalAvailable ? message + " Terminal view is available." : message
-        }
-        let message = "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi."
-        return terminalAvailable ? message + " Terminal view is available." : message
+    public static func notice(harness: String) -> String {
+        LegacyComposer.sendsStructured(harness)
+            ? "Codex chat is unavailable on this connection."
+            : "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi."
     }
 
     static func symbol(harness: String) -> String {
@@ -43,11 +40,10 @@ public enum RemiReadOnlyChat {
 
 struct RemiStructuredChatNotice: View {
     let state: StructuredChatComposerState
-    var terminalAvailable = false
     var onReconnect: (() -> Void)?
 
-    static func message(for state: StructuredChatComposerState, terminalAvailable: Bool) -> String {
-        let message = switch state {
+    static func message(for state: StructuredChatComposerState) -> String {
+        switch state {
         case .connecting: "Connecting to Codex chat…"
         case .waitingForThread: "Waiting for Codex to bind a thread."
         case .ready: "Codex chat is ready."
@@ -55,15 +51,11 @@ struct RemiStructuredChatNotice: View {
         case .unavailable: "Codex chat is unavailable on this connection."
         case .needsReconnect: "Check the conversation and reconnect to send a new message."
         }
-        if terminalAvailable, state == .waitingForThread || state == .unavailable {
-            return message + " Terminal view is available."
-        }
-        return message
     }
 
     var body: some View {
         HStack(spacing: RemiTheme.Spacing.s) {
-            Text(Self.message(for: state, terminalAvailable: terminalAvailable))
+            Text(Self.message(for: state))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             if state == .needsReconnect, let onReconnect {
@@ -275,9 +267,9 @@ public struct RemiSessionInteractionBar: View {
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     private let draft: SessionDraft
     private let state: RemiSessionInteractionState
-    private let terminalAvailable: Bool
     /// The box of a session on the composer contract. Then `structuredChat` is nil and unused.
     private let composer: ComposerPresentation?
+    private let clearComputerDraft: RemiComposerClearActions
     private let structuredChat: StructuredChatComposerState?
     private let onReconnect: (() -> Void)?
     private let onSend: (SessionSendIntent) async -> Bool
@@ -285,6 +277,9 @@ public struct RemiSessionInteractionBar: View {
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
     private let imageAttachment: RemiImageAttachmentActions?
+    private let controls: SessionControls?
+    private let modelActions: RemiComposerModelActions?
+    private let profileUsage: RemiSessionProfileUsage?
     private let sendController: RemiSessionSendController?
     @State private var fallbackSendController = RemiSessionSendController()
 
@@ -295,26 +290,32 @@ public struct RemiSessionInteractionBar: View {
     public init(
         draft: SessionDraft,
         state: RemiSessionInteractionState,
-        terminalAvailable: Bool = false,
         composer: ComposerPresentation? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         structuredChat: StructuredChatComposerState? = nil,
         onReconnect: (() -> Void)? = nil,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
+        controls: SessionControls? = nil,
+        modelActions: RemiComposerModelActions? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil,
         sendController: RemiSessionSendController? = nil,
         onSend: @escaping (SessionSendIntent) async -> Bool,
         onInterrupt: (() -> Void)?
     ) {
         self.draft = draft
         self.state = state
-        self.terminalAvailable = terminalAvailable
         self.composer = composer
+        self.clearComputerDraft = clearComputerDraft
         self.structuredChat = structuredChat
         self.onReconnect = onReconnect
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.imageAttachment = imageAttachment
+        self.controls = controls
+        self.modelActions = modelActions
+        self.profileUsage = profileUsage
         self.sendController = sendController
         self.onSend = onSend
         self.onInterrupt = onInterrupt
@@ -331,7 +332,14 @@ public struct RemiSessionInteractionBar: View {
                 // One stack, so the banner sits under the composer and the bar's padding, column and
                 // material apply to the pair once.
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    if let clear = composer?.clear {
+                        RemiComposerClearNotice(clear: clear, actions: clearComputerDraft)
+                    }
                     imageStatus(promptWaiting: promptWaiting)
+                    if let notice = draft.modelChoiceNotice {
+                        Text(verbatim: notice).font(.caption).foregroundStyle(.secondary)
+                    }
+                    let showsModelChip = controls != nil || modelActions?.target != nil
                     RemiComposer(
                         text: draft.binding,
                         promptWaiting: promptWaiting,
@@ -343,9 +351,15 @@ public struct RemiSessionInteractionBar: View {
                         onJumpToLatest: onJumpToLatest,
                         onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting),
                         onSend: sendDraft,
-                        onInterrupt: onInterrupt
+                        onInterrupt: onInterrupt,
+                        controlsBelowField: showsModelChip
                     ) {
-                        attachControl
+                        HStack(spacing: RemiTheme.Spacing.xxs) {
+                            attachControl
+                            if showsModelChip {
+                                RemiComposerModelChip(controls: controls, draft: draft, actions: modelActions, usage: profileUsage)
+                            }
+                        }
                     }
                     if let composer, !promptWaiting {
                         RemiComposerSentence(composer: composer, onReconnect: onReconnect)
@@ -364,6 +378,12 @@ public struct RemiSessionInteractionBar: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
+                .onChange(of: modelActions?.target, initial: true) {
+                    modelActions?.reconcile()
+                }
+                #if os(macOS)
+                .remiEscapeScope()
+                #endif
             case .liveSubagent:
                 readOnlyLabel(
                     "Subagent conversations are read-only",
@@ -371,14 +391,19 @@ public struct RemiSessionInteractionBar: View {
                 )
             case .liveReadOnly(let harness):
                 if let composer {
-                    RemiComposerSentence(composer: composer, onReconnect: onReconnect)
-                        .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                    VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                        if let clear = composer.clear {
+                            RemiComposerClearNotice(clear: clear, actions: clearComputerDraft)
+                        }
+                        RemiComposerSentence(composer: composer, onReconnect: onReconnect)
+                            .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                    }
                 } else if let structuredChat {
-                    RemiStructuredChatNotice(state: structuredChat, terminalAvailable: terminalAvailable, onReconnect: onReconnect)
+                    RemiStructuredChatNotice(state: structuredChat, onReconnect: onReconnect)
                         .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
                 } else {
                     Label(
-                        RemiReadOnlyChat.notice(harness: harness, terminalAvailable: terminalAvailable),
+                        RemiReadOnlyChat.notice(harness: harness),
                         systemImage: RemiReadOnlyChat.symbol(harness: harness)
                     )
                     .font(.subheadline.weight(.medium))
@@ -403,6 +428,7 @@ public struct RemiSessionInteractionBar: View {
         .animation(RemiTheme.Motion.quick, value: activeSendController.sendFailed)
         // Said once when it appears, so VoiceOver does not depend on landing on the banner.
         .onChange(of: activeSendController.sendFailureCount) { _, _ in
+            guard composer?.clear == nil else { return }
             AccessibilityNotification.Announcement(composer?.sentence ?? Self.failureMessage).post()
         }
         // Clears itself; a new failure restarts the wait. A dismiss or a send clears the flag, so
@@ -457,7 +483,7 @@ public struct RemiSessionInteractionBar: View {
     }
 
     private var floatsOverTranscript: Bool {
-        if let composer, composer.sentence != nil || composer.image != .none { return false }
+        if let composer, composer.sentence != nil || composer.clear != nil || composer.image != .none { return false }
         let hasImageStrip = imageAttachment.map { $0.state.phase != .idle } ?? false
         guard !reduceTransparency, !activeSendController.sendFailed, !hasImageStrip else { return false }
         if case .liveMain = state { return true }
@@ -512,13 +538,16 @@ public extension View {
     func remiSessionInteractionBar(
         draft: SessionDraft,
         state: RemiSessionInteractionState,
-        terminalAvailable: Bool = false,
         composer: ComposerPresentation? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
         structuredChat: StructuredChatComposerState? = nil,
         onReconnect: (() -> Void)? = nil,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
+        controls: SessionControls? = nil,
+        modelActions: RemiComposerModelActions? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil,
         sendController: RemiSessionSendController? = nil,
         onSend: @escaping (SessionSendIntent) async -> Bool,
         onInterrupt: (() -> Void)?
@@ -528,13 +557,16 @@ public extension View {
                 RemiSessionInteractionBar(
                     draft: draft,
                     state: state,
-                    terminalAvailable: terminalAvailable,
                     composer: composer,
+                    clearComputerDraft: clearComputerDraft,
                     structuredChat: structuredChat,
                     onReconnect: onReconnect,
                     atLatest: atLatest,
                     onJumpToLatest: onJumpToLatest,
                     imageAttachment: imageAttachment,
+                    controls: controls,
+                    modelActions: modelActions,
+                    profileUsage: profileUsage,
                     sendController: sendController,
                     onSend: onSend,
                     onInterrupt: onInterrupt

@@ -10,6 +10,8 @@ enum PhoneShellSheet: Identifiable {
     case preferences
     case machines
     case messageOutcomes
+    /// The usage of a machine's profiles, or of one of them.
+    case usage(machineID: String, profileID: String?)
     /// A relay notification question. One presentation with the others: two `.sheet`
     /// modifiers on one host cannot both be up.
     case relayNotification
@@ -21,6 +23,7 @@ enum PhoneShellSheet: Identifiable {
         case .preferences: "preferences"
         case .machines: "machines"
         case .messageOutcomes: "messageOutcomes"
+        case .usage(let machineID, let profileID): "usage|\(machineID)|\(profileID ?? "")"
         case .relayNotification: "relayNotification"
         }
     }
@@ -165,7 +168,11 @@ struct PhoneLiveRootView: View {
         }
         // Secure (WSS) profiles live in their own file, read before any of them is dialed and
         // never written through the legacy store (#1641).
-        .task { store.reconcileSecureProfiles(from: .shared) }
+        .task {
+            store.reconcileSecureProfiles(from: .shared)
+            store.restoreProfileStatus(from: .shared)
+            store.restoreDismissedUsageNotices(from: .standard)
+        }
         // Retries a failed read (for example before first unlock) and any unsaved change.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -203,6 +210,12 @@ struct PhoneLiveRootView: View {
             relayNotifications.consumeNotificationSessionNavigation(destination)
             relayNotifications.closeNotification()
         }
+        .onChange(of: relayNotifications.notificationUsageNavigation, initial: true) { _, machineID in
+            guard let machineID else { return }
+            activeSheet = .usage(machineID: machineID, profileID: nil)
+            relayNotifications.consumeNotificationUsageNavigation()
+        }
+        .remiKeepsUsageSignalsCurrent(in: store)
         .onChange(of: activeSheet?.id) { old, new in
             // However the panel went away (swipe, Close, another sheet), tell the store.
             if old == PhoneShellSheet.relayNotification.id, new != old {
@@ -476,13 +489,22 @@ struct PhoneLiveRootView: View {
             onDismissNotice: dismissNotice,
             onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
+            clearComputerDraft: { RemiComposerClearActions(store: store, machineID: $0.machineID, sessionID: $0.id) },
             draft: draft(of:),
             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
             onRemoveImage: { session in
                 Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
             },
+            usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
+        .remiAsksForUsage(of: store)
+    }
+
+    private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
+        RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
+            present(.usage(machineID: machineID, profileID: profileID))
+        }
     }
 
     /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
@@ -499,9 +521,12 @@ struct PhoneLiveRootView: View {
             sessionMachines: store.machines,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
             noticeMessage: noticeMessage,
+            usageNotices: store.profileUsageNotices,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
             onCancel: { cancel(machineID: $0, sessionId: $1, questionId: $2) },
+            onOpenUsage: { activeSheet = .usage(machineID: $0.machineID, profileID: $0.profileID) },
+            onDismissUsage: store.dismissUsageNotice,
             onNewSession: { activeSheet = .newSession(machineID: nil, repository: nil) },
             onOpenQuestionSession: openQuestionSession,
             onPresentPairing: { activeSheet = .pairing },
@@ -510,6 +535,7 @@ struct PhoneLiveRootView: View {
             onDismissError: store.clearLatestError,
             onDismissNotice: dismissNotice
         )
+        .remiAsksForUsage(of: store)
     }
 
     private func drawerContent(sessions: [RemiSessionSummary], machines: [RemiMachineSummary]) -> some View {
@@ -517,7 +543,7 @@ struct PhoneLiveRootView: View {
             sessions: sessions,
             machines: machines,
             filter: shell.drawerFilter,
-            questionCount: store.machines.reduce(0) { $0 + $1.questions.count },
+            questionCount: RemiInboxPresentation.waitingCount(in: store),
             destination: shell.destination,
             canCreateSession: !availableSessionMachines.isEmpty,
             onClose: { shell.closeDrawer() },
@@ -526,6 +552,7 @@ struct PhoneLiveRootView: View {
             onManageMachines: { present(.machines) },
             onResumeSession: resumeSession,
             onNewSessionHere: { present(.newSession(machineID: $0, repository: $1)) },
+            usageAction: usageAction,
             onSelectBoard: { shell.select(.board) },
             onSelectInbox: { shell.select(.inbox) },
             onSelectSession: selectSession,
@@ -533,6 +560,8 @@ struct PhoneLiveRootView: View {
             onAddMachine: { present(.pairing) },
             onPreferences: { present(.preferences) }
         )
+        // A hidden sidebar can stay in the hierarchy; the compact drawer leaves it.
+        .remiAsksForUsage(of: store, isShown: !chrome.usesSidebar || sidebarPlacement.visibility != .detailOnly)
     }
 
     private func present(_ sheet: PhoneShellSheet) {
@@ -623,6 +652,8 @@ struct PhoneLiveRootView: View {
             RemiOutgoingHistoryView(groups: store.outgoingHistory) { key, id in
                 store.dismissOutgoing(groupID: key, messageID: id)
             }
+        case .usage(let machineID, let profileID):
+            RemiMachineUsageView(store: store, machineID: machineID, profileID: profileID)
         case .preferences:
             PhonePreferencesSheet(publicIdentity: store.publicIdentity, store: store,
                 relayNotifications: relayNotifications)
@@ -652,14 +683,28 @@ struct PhoneLiveRootView: View {
                 notificationStates: store.pairedNotificationStates,
                 onRevokeNotifications: relayNotifications.revoke,
                 profiles: PhoneMachineProfilesEntry(
+                    count: { state in store.lastKnownProfileStatus(machineID: state.id)?.profiles.count },
                     note: { state in
                         if case .incapable(let message) = store.accountProfileSupport(machineID: state.id) { return message }
                         return nil
                     },
-                    content: { state in AnyView(RemiMachineProfilesView(store: store, machineID: state.id)) }
+                    content: { state in
+                        AnyView(
+                            RemiProfileManagerView(
+                                store: store,
+                                machineID: state.id,
+                                sessions: allSessions.filter { $0.machineID == state.id },
+                                onOpenSession: { session in
+                                    activeSheet = nil
+                                    selectSession(session)
+                                },
+                                style: .adaptive
+                            )
+                        )
+                    }
                 )
             )
-            .presentationSizing(.form)
+            .presentationSizing(.page)
         }
     }
 
@@ -714,7 +759,8 @@ struct PhoneLiveRootView: View {
                 reachability: reachability(machine.status),
                 transport: .of(machine),
                 sessionCount: machine.activeSessions.count,
-                openQuestionCount: machine.questions.count
+                openQuestionCount: machine.questions.count,
+                hasCurrentSessionList: machine.hasCurrentSessionList
             )
         }
     }
@@ -757,6 +803,8 @@ struct PhoneLiveRootView: View {
                     )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
+                    controls: store.sessionControls(machineID: machine.id, sessionID: session.sessionId),
+                    usage: store.sessionUsageSignal(machineID: machine.id, session: session),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,
                     chatMode: session.chatMode,
@@ -1111,6 +1159,7 @@ struct PhoneLiveRootView: View {
         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
         return SessionScreen(
             session: session,
+            chatMediaStore: store,
             transcript: transcript(machineID: session.machineID, sessionID: session.id),
             questions: questions(machineID: session.machineID, sessionID: session.id),
             views: store.sessionViewsBySession[viewsKey] ?? [],
@@ -1142,11 +1191,16 @@ struct PhoneLiveRootView: View {
             restoredState: sessionViewStates.state(for: session.key),
             onViewStateChange: { state in sessionViewStates.update(session.key) { $0 = state } },
             panes: panes(for: session),
-            initialPane: route.pane,
             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? imageAttachment(for: session) : nil,
             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
-            onSubagentControl: { requestSubagentControl(session, $0) }
+            clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
+            onSubagentControl: { requestSubagentControl(session, $0) },
+            profileUsage: RemiSessionProfileUsage(store: store, session: session),
+            modelActions: RemiComposerModelActions(store: store, machineID: session.machineID, sessionID: session.id) {
+                present(.newSession(machineID: session.machineID, repository: session.projectPath))
+            }
         )
+        .remiAsksForUsage(of: store)
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
         .task(id: session.composerTransportID) {
@@ -1220,21 +1274,15 @@ struct PhoneLiveRootView: View {
         )
     }
 
-    /// The terminal and files panes this session's route can serve (#1639, #1641).
+    /// The terminal of this session, and its file download (#1639, #1641).
     private func panes(for session: RemiSessionSummary) -> SessionPanes {
         let machineID = session.machineID
         let sessionID = session.id
-        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
         return SessionPanes(
-            availability: RemiPaneAvailability(
-                ack: inputs.ack,
-                isConnected: inputs.isConnected,
-                terminalBlock: inputs.terminalBlock,
-                filesBlock: inputs.filesBlock),
-            terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
+            terminal: RemiSessionTerminal(store: store, machineID: machineID, sessionID: sessionID,
+                                          onPairRelay: { present(.pairing) }),
+            filesBlock: store.fileDownloadBlock(machineID: machineID, sessionID: sessionID),
             download: store.fileDownload(machineID: machineID, sessionID: sessionID),
-            openTerminal: { store.openTerminal(machineID: machineID, sessionID: sessionID) },
-            leaveTerminal: { store.leaveTerminal(machineID: machineID, sessionID: sessionID) },
             tick: { store.tickPanes() },
             beginDownload: { store.beginFileDownload(machineID: machineID, sessionID: sessionID, path: $0) },
             cancelDownload: { store.cancelFileDownload(machineID: machineID, sessionID: sessionID) },

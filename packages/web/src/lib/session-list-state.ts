@@ -42,6 +42,7 @@ export interface HelloAckSessionUpdate {
   readonly claudeSessionId: string | undefined;
   readonly transcriptPath: string | undefined;
   readonly profileDisplay: UISession['profileDisplay'];
+  readonly reportsModel?: boolean;
   readonly message: Pick<
     HelloAckMessage,
     | 'harness'
@@ -49,6 +50,8 @@ export interface HelloAckSessionUpdate {
     | 'acceptsTypedChat'
     | 'chatMode'
     | 'profile'
+    | 'controls'
+    | 'contextUsage'
     | 'attachState'
     | 'isResume'
     | 'parentSessionId'
@@ -58,7 +61,7 @@ export interface HelloAckSessionUpdate {
 
 /** The `hello_ack` update: patch the acked session, or add it. */
 export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionUpdate): UISession[] {
-  const { connectionId, sessionId, relayConnection, message, profileDisplay } = update;
+  const { connectionId, sessionId, relayConnection, message, profileDisplay, reportsModel } = update;
   const ackClaudeSessionId = update.claudeSessionId;
   const ackTranscriptPath = update.transcriptPath;
   const ackChatMode = validChatMode(message.chatMode);
@@ -87,6 +90,9 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
             ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
             ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
             profile: message.profile,
+            controls: message.controls,
+            contextUsage: message.contextUsage,
+            reportsModel,
             profileDisplay,
             // #662/#663: refresh on EVERY hello_ack, not just the
             // first -- this also fires when a queued connection is
@@ -117,6 +123,9 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
       ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
       ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
       profile: message.profile,
+      controls: message.controls,
+            contextUsage: message.contextUsage,
+      reportsModel,
       profileDisplay,
       ...(message.attachState !== undefined && { attachState: message.attachState }),
       ...(delegation !== undefined && { delegation }),
@@ -136,6 +145,7 @@ export interface SessionListContext {
   readonly activeSessionId: string | null;
   readonly helloAckSessionId: string | null;
   readonly profileDisplay: UISession['profileDisplay'];
+  readonly reportsModel?: boolean;
 }
 
 /** Map, filter, and sort a list response's DiscoverableSession[] to UISession[]. */
@@ -183,6 +193,9 @@ export function discoveredSessions(
         source: ds.source,
         canResume: showResume,
         profile: ds.profile,
+        controls: ds.controls,
+        contextUsage: ds.contextUsage,
+        reportsModel: isInteractable && context.reportsModel,
         profileDisplay,
         ...(ds.claudeSessionId !== undefined && { claudeSessionId: ds.claudeSessionId }),
         ...(ds.transcriptPath !== undefined && { transcriptPath: ds.transcriptPath }),
@@ -223,6 +236,7 @@ export interface SessionListMerge {
   readonly discovered: readonly UISession[];
   readonly evicted: ReadonlySet<string>;
   readonly helloAckSessionId: string | null;
+  readonly reportsModel?: boolean;
 }
 
 /**
@@ -243,7 +257,7 @@ export function mergeSessionList(prev: UISession[], merge: SessionListMerge): UI
   const result = [...otherConnSessions];
   // Add attached session if not already in discovered list
   if (attachedSession && !discoveredIds.has(attachedSession.id)) {
-    result.push(attachedSession);
+    result.push({ ...attachedSession, reportsModel: merge.reportsModel });
   }
   result.push(...discovered.map(session => {
     const previous = live.find(item => item.id === session.id && item.connectionId === connectionId);
@@ -252,7 +266,10 @@ export function mergeSessionList(prev: UISession[], merge: SessionListMerge): UI
       ? { ...session, acceptsTypedChat: previous.acceptsTypedChat } : session;
     const kept = keptAccepts.chatMode === undefined && previous?.chatMode !== undefined
       ? { ...keptAccepts, chatMode: previous.chatMode } : keptAccepts;
-    return previous?.attachState ? { ...kept, attachState: previous.attachState } : kept;
+    return {
+      ...kept,
+      ...(previous?.attachState && { attachState: previous.attachState }),
+    };
   }));
   // Ensure the hello_ack session is always marked connected
   if (helloAckSessionId) {

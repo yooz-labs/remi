@@ -127,16 +127,19 @@ public enum RemiSessionTriage {
     public static func filtered(
         sessions: [RemiSessionSummary],
         scope: RemiSessionScope,
-        query: String
+        query: String,
+        profileKey: RemiProfileFilterKey? = nil
     ) -> [RemiSessionSummary] {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return sessions.filter { session in
             guard scope.includes(session) else { return false }
+            guard RemiProfileFilter.matches(session, selection: profileKey) else { return false }
             guard !trimmedQuery.isEmpty else { return true }
             return session.name.localizedCaseInsensitiveContains(trimmedQuery)
                 || session.project.localizedCaseInsensitiveContains(trimmedQuery)
                 || session.projectPath.localizedCaseInsensitiveContains(trimmedQuery)
                 || session.harness.localizedCaseInsensitiveContains(trimmedQuery)
+                || (session.profileBadge?.headerText.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
                 || (session.lastMessage?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
         }
     }

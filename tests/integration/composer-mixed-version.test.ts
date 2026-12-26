@@ -39,6 +39,7 @@ import {
   type ComposerFixtureOptions,
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
+import { NO_AGENT_STATE } from '../../packages/daemon/tests/helpers/no-agent-state.ts';
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
 
 type Shared = typeof import('@remi/shared');
@@ -111,7 +112,13 @@ async function daemon(script: string, devices: readonly UnlockedIdentity[], stat
   if (devices.length === 0) args.push('--no-auth');
   const child = Bun.spawn([process.execPath, '--no-env-file', script, ...args], {
     cwd: work,
-    env: { HOME: root, REMI_HOME: home, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: tmpdir() },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: root,
+      REMI_HOME: home,
+      PATH: `${bin}:/usr/bin:/bin`,
+      TMPDIR: tmpdir(),
+    },
     stdin: 'ignore',
     stdout: 'ignore',
     stderr: 'ignore',
@@ -236,7 +243,11 @@ describe('an older client of this daemon', () => {
       expect(actual.answers).toEqual(expected.answers);
       expect(expected.bytes).toBe('one\rtwo\r\x1b');
       expect(actual.bytes).toMatch(/^\x7f?one\rtwo\r\x1b$/u);
-      expect(current.received.some(({ type }) => type === 'composer_submit_result')).toBe(false);
+      expect(
+        current.received.some(
+          ({ type }) => type === 'composer_submit_result' || type === 'composer_clear_result',
+        ),
+      ).toBe(false);
 
       // Its decoder ignores the new field and name, and decides as before.
       const shared: Shared = await import(join(legacy, 'packages/shared/src/index.ts'));
@@ -247,12 +258,16 @@ describe('an older client of this daemon', () => {
       for (const need of ['image_staging', 'image_insertion', 'chat_acceptance'])
         expect(shared.hubSupport(ack, [need])).toEqual({ supported: true });
       // Nothing but the additions differs.
-      const { composer, capabilities = [], ...rest } = JSON.parse(plain(text));
+      const { composer, terminalUnavailable, capabilities = [], ...rest } = JSON.parse(plain(text));
       const previous = JSON.parse(
         plain(old.texts.find((each) => typeOf(each) === 'hello_ack') ?? ''),
       );
       expect(composer).toEqual({ input: true, attachments: true });
-      expect(capabilities.filter((name: string) => name !== 'unified_composer')).toEqual(
+      expect(terminalUnavailable).toBe('off');
+      expect(capabilities).toContain('composer_clear');
+      expect(capabilities).toContain('handoff_brief');
+      const added = ['unified_composer', 'chat_media', 'composer_clear', 'handoff_brief'];
+      expect(capabilities.filter((name: string) => !added.includes(name))).toEqual(
         previous.capabilities,
       );
       expect(Object.keys(rest).sort()).toEqual(

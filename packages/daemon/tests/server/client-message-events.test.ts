@@ -47,10 +47,12 @@ import {
  *  `ServerEvents` / `AdapterEvents` per-message field names. */
 const GOLDEN_KEYS = [
   'onTerminalView',
+  'onChatMedia',
   'onFileDownload',
   'onBrowserLinkReceiver',
   'onStructuredChat',
   'onComposerSubmit',
+  'onComposerClear',
   'onConfigRequest', // #1805
   'onImageInsert',
   // Explicit R6 signed-proof event, added to the original 13 (#1201).
@@ -58,6 +60,7 @@ const GOLDEN_KEYS = [
   'onNativeAnswer',
   'onNotificationHostRequest',
   'onUserInput',
+  'onHandoffBrief',
   'onCompactRequest',
   'onSubagentControl', // M2
   'onAnswer',
@@ -66,6 +69,7 @@ const GOLDEN_KEYS = [
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
   'onProfileStatusRequest',
+  'onSessionChoicesRequest',
   'onProfileCheckRequest',
   'onProfileSettingsRequest',
   'onProfileGuideRequest',
@@ -127,10 +131,30 @@ test('the file download semantic event crosses the actual generic pick/bind forw
   expect(seen).toEqual([id, ingress]);
 });
 
+test('the chat media semantic event crosses the actual generic pick/bind forwarders', async () => {
+  const seen: unknown[] = [];
+  const source: Partial<ClientMessageEventsWithConnectionId> = {
+    async onChatMedia(id, ingress) {
+      seen.push(id, ingress);
+    },
+  };
+  const ingress = {
+    kind: 'malformed' as const,
+    correlation: {
+      operation: 'chat_media_fetch_read' as const,
+      requestId: generateId(),
+      sessionId: generateId(),
+    },
+  };
+  const id = generateId();
+  await bindConnectionId(id, pickClientMessageEvents(source)).onChatMedia?.(ingress);
+  expect(seen).toEqual([id, ingress]);
+});
+
 describe('CLIENT_MESSAGE_EVENT_KEYS', () => {
-  test('has exactly 33 entries with no duplicates', () => {
-    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(33);
-    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(33);
+  test('has exactly 37 entries with no duplicates', () => {
+    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(37);
+    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(37);
   });
 
   test('is exactly the golden key set, no more, no fewer', () => {

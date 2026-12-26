@@ -175,7 +175,13 @@ export class AppServerClient {
    * (`AppServerDisconnectedError`) or params that cannot be serialized (`AppServerSerializationError`,
    * with nothing sent and no id used).
    */
-  request<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
+  request<T = unknown>(
+    method: string,
+    params?: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const ws = this.live;
     if (this.currentState !== 'ready' || !ws) {
       return Promise.reject(new AppServerDisconnectedError('app-server is not connected'));
@@ -192,14 +198,34 @@ export class AppServerClient {
     }}`;
     return new Promise<T>((resolve, reject) => {
       const timeout = timeoutMs ?? this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+      const clean = () => signal?.removeEventListener('abort', abort);
+      const abort = () => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        clean();
+        reject(signal?.reason);
+      };
       const timer = setTimeout(() => {
+        clean();
         this.pending.delete(id);
         reject(new AppServerTimeoutError(`${method} timed out after ${timeout} ms`));
       }, timeout);
-      this.pending.set(id, { resolve: resolve as (v: never) => void, reject, timer });
+      this.pending.set(id, {
+        resolve: (value: never) => {
+          clean();
+          resolve(value);
+        },
+        reject: (error) => {
+          clean();
+          reject(error);
+        },
+        timer,
+      });
+      signal?.addEventListener('abort', abort, { once: true });
       try {
         ws.send(text);
       } catch {
+        clean();
         clearTimeout(timer);
         this.pending.delete(id);
         reject(new AppServerDisconnectedError('app-server is not connected'));

@@ -175,8 +175,10 @@ extension RemiPushStore {
     public static func isForegroundNotificationAction(_ identifier: String) -> Bool {
         identifier == reviewActionIdentifier || identifier == openSessionActionIdentifier
     }
+    /// Empty for a notice that names no session: there is nothing for an action to open.
     static func foregroundCategoryIdentifier(for notification: VerifiedPushNotification) -> String {
-        notification.kind == .question ? reviewCategoryIdentifier : openSessionCategoryIdentifier
+        if notification.kind == .question { return reviewCategoryIdentifier }
+        return notification.sessionID == nil ? "" : openSessionCategoryIdentifier
     }
     static var reviewCategory: UNNotificationCategory {
         .init(identifier: reviewCategoryIdentifier, actions: [
@@ -198,7 +200,8 @@ extension RemiPushStore {
         NativePushCategoryPublisher.queue.async {
             do {
                 try self.recheck(notification)
-                guard notification.kind != .dismiss else { completion(false); return }
+                guard notification.kind != .dismiss, !Self.foregroundCategoryIdentifier(for: notification).isEmpty
+                else { completion(false); return }
                 let category = notification.kind == .question ? Self.reviewCategory : Self.openSessionCategory
                 try NativePushCategoryPublisher.publish([category], lock: self.categoryLockURL,
                     validate: { try self.recheck(notification) })

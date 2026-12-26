@@ -39,6 +39,17 @@ scheme and full key. No discovery, recovery probe, relay or `ws://` fallback.
 `relaySemanticChild: false`). The positive system-trust receipt (OG-TRUST) is
 pending.
 
+For Relay terminal routing, the hub passes the same strict terminal frames to
+the capability-proved child of a fully enrolled device. The private child
+hop can use local WebSocket transport. The Worker sees ciphertext on the
+device hop. The startup flag stays off by default. The child releases its charge at its ordered native receipt and local drain.
+The hub keeps one snapshot lane until the device's matching encrypted pong.
+See [ADR 0048](../../.context/decisions/0048-terminal-stack-budget-and-policy.md).
+
+The images of a chat history (ADR 0054) take the same way, in a lane of their own.
+The child compares the grant, the enrollment, the attachment and the binding at each chunk, and the hub compares the first two again when a frame gets its counter.
+On a direct connection they need signed `wss://` or this computer, and never cross plain `ws://` to another one.
+
 Do NOT recommend `tailscale serve` as the workaround. It is a same-host reverse
 proxy, so every tailnet peer arrives as `127.0.0.1` and loses its actual
 peer address. #873 requires identity or a real local capability even on loopback;

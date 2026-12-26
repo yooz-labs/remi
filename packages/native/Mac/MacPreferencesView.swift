@@ -1,11 +1,31 @@
 import AppKit
+import Observation
 import RemiKit
 import RemiUI
 import SwiftUI
 
+/// Routes "Profiles and Usage…" and "Show Profiles and Usage" into Preferences -> Machines,
+/// and routes a tapped session from a profile detail back to the main window (#1789).
+@MainActor
+@Observable
+final class MacProfilesNavigation {
+    static let shared = MacProfilesNavigation()
+    var requestedMachineID: String?
+    var requestedSession: RemiSessionSummary?
+
+    func openProfiles(machineID: String) {
+        requestedMachineID = machineID
+    }
+
+    func openSession(_ session: RemiSessionSummary) {
+        requestedSession = session
+    }
+}
+
 struct MacPreferencesView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openWindow) private var openWindow
     let store: MachineStore
     let localDiscovery: MacThisMacDiscovery
     private let thisMacID = "this-mac"
@@ -16,6 +36,7 @@ struct MacPreferencesView: View {
     @State private var copiedValue: CopiedValue?
     @State private var notificationPermission = MacNotificationPermission.shared
     @State private var relayNotifications: NativeRelayNotifications
+    @State private var profilesNavigation = MacProfilesNavigation.shared
     @State private var selectedMachineID: String?
     @State private var machineToForget: MachineState?
     @State private var machineToRename: MachineState?
@@ -25,6 +46,7 @@ struct MacPreferencesView: View {
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
+    @AppStorage(NativeNotificationPreferences.usageWarningKey) private var usageWarningNotifications = true
 
     init(
         store: MachineStore,
@@ -80,6 +102,13 @@ struct MacPreferencesView: View {
             selectedMachineID = thisMacID
             machineToForget = machine
         }
+        .onChange(of: profilesNavigation.requestedMachineID, initial: true) { _, id in
+            guard let id else { return }
+            profilesNavigation.requestedMachineID = nil
+            guard store.machine(withIdentifier: id) != nil else { return }
+            tab = .machines
+            selectedMachineID = id
+        }
         .alert("Rename machine", isPresented: renamePresentation) {
             TextField("Machine name", text: $proposedName)
             Button("Cancel", role: .cancel) { machineToRename = nil }
@@ -105,6 +134,9 @@ struct MacPreferencesView: View {
             title: "General",
             subtitle: "Control how Remi gets your attention."
         ) {
+            PreferencesCard(title: "Chat", systemImage: "bubble.left") {
+                RemiChatMediaSetting()
+            }
             PreferencesCard(title: "Menu bar", systemImage: "menubar.rectangle") {
                 Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
             }
@@ -131,9 +163,11 @@ struct MacPreferencesView: View {
                     Divider()
                 }
 
-                MacNotificationSettingsControls(questions: $questionNotifications, turnComplete: $turnCompleteNotifications)
+                MacNotificationSettingsControls(questions: $questionNotifications, turnComplete: $turnCompleteNotifications,
+                                                usageWarning: $usageWarningNotifications)
                     .onChange(of: questionNotifications) { _, _ in relayNotifications.notificationPreferencesDidChange() }
                     .onChange(of: turnCompleteNotifications) { _, _ in relayNotifications.notificationPreferencesDidChange() }
+                    .onChange(of: usageWarningNotifications) { _, _ in relayNotifications.notificationPreferencesDidChange() }
                 Toggle("Concise question summaries", isOn: $summariesEnabled)
                     .font(.headline)
                 Text("Longer questions can be summarized on device when Apple Intelligence is available. The original conversation is never changed.")
@@ -283,8 +317,18 @@ struct MacPreferencesView: View {
                 recoveryCard(machine)
 
                 PreferencesCard(title: "Profiles", systemImage: "person.crop.rectangle.stack") {
-                    RemiMachineProfilesView(store: store, machineID: machine.id)
-                        .id(machine.id)
+                    RemiProfileManagerView(
+                        store: store,
+                        machineID: machine.id,
+                        sessions: profileSessions(for: machine),
+                        onOpenSession: { session in
+                            MacProfilesNavigation.shared.openSession(session)
+                            openWindow(id: "main")
+                            NSApp.activate(ignoringOtherApps: true)
+                        },
+                        style: .compactCard
+                    )
+                    .id(machine.id)
                 }
 
                 ViewThatFits(in: .horizontal) {
@@ -472,6 +516,30 @@ struct MacPreferencesView: View {
         if selectedMachineID != thisMacID && selectedMachine == nil {
             selectedMachineID = thisMacID
         }
+    }
+
+    private func profileSessions(for machine: MachineState) -> [RemiSessionSummary] {
+        machine.sessions
+            .filter { $0.source == "daemon" || $0.canResume == true }
+            .map { session in
+                RemiSessionSummary(
+                    id: session.sessionId,
+                    machineID: machine.id,
+                    machineIdentityID: machine.machineDescriptor?.id,
+                    machineName: machine.displayName,
+                    name: session.name ?? URL(fileURLWithPath: session.projectPath).lastPathComponent,
+                    harness: session.harness ?? "",
+                    project: URL(fileURLWithPath: session.projectPath).lastPathComponent,
+                    projectPath: session.projectPath,
+                    lastActivity: session.lastActivity,
+                    status: session.source == "daemon" ? .idle : .offline,
+                    isLive: session.source == "daemon",
+                    canResume: session.canResume == true,
+                    profileBadge: RemiSessionProfileBadge(
+                        evidence: store.sessionProfileEvidence(machineID: machine.id, sessionID: session.sessionId)
+                    )
+                )
+            }
     }
 
     private func beginRename(_ machine: MachineState) {

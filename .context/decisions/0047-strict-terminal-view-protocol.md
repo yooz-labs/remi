@@ -1,6 +1,6 @@
 # ADR 0047: Strict normalized terminal-view frames
 
-**Status:** accepted wire; amended 2026-12-10 for gated signed direct WSS advertisement (#1641); relay terminal and file downloads remain off
+**Status:** accepted wire with signed Direct WSS (#1641) and enrolled Relay child routing (T1a)
 **Date:** 2026-10-22
 **Owner:** Yahya
 
@@ -37,7 +37,7 @@ No field is optional.
   lowercase canonical UUID shape, identifying the actual attached session.
 - `timestamp`/`expiresAt`: real UTC instant in exact 24-character
   `YYYY-MM-DDTHH:mm:ss.sssZ` spelling. A client's clock grants no authority.
-- `binding`: exactly `{harness:"claude"|"codex", harnessSessionId:<text>}`;
+- `binding`: exactly `{harness:"claude"|"codex"|"agy", harnessSessionId:<text>}`;
   nonempty Unicode scalar text, at most 200 UTF-8 bytes, no C0/C1 controls.
   The harness ID is opaque and need not be a UUID.
 - `viewId`: host-generated collision-checked 16 random bytes, canonical
@@ -120,10 +120,10 @@ ADR 0047 and ADR 0048 remains unchanged:
   endpoints, plain `ws://`, unsigned/unauthenticated connections, mismatched
   child session acks, uncommitted Codex bindings and relay connections never
   advertise or admit it.
-- On the native client, `RemiPaneAvailability` checks each session's own
+- On the native client, `MachineStore.terminalRoute` checks each session's own
   admitted child route `hello_ack` and `PaneTransportPolicy.current`, N1
   `SecureDirectAdmission` validates and revalidates root/child ownership and key
-  pinning across `MachineStore` and `MachinePanes`, and `RemiConnection`
+  pinning in `MachineStore`, and `RemiConnection`
   enforces outgoing frame classification at the actor boundary before any byte
   touches the socket or relay channel.
 - File download UI and sends, image sends, relay pane operations, Mac pane
@@ -139,3 +139,89 @@ ADR 0047 and ADR 0048 remains unchanged:
   `openTerminal`.
 - Rendered UI (`OG-VIS`) and owner-provisioned system-trust hardware (`OG-TRUST`)
   verification remain separate explicit owner gates.
+
+## Amendment: enrolled Relay child routing (T1a and fix round 1)
+
+This replaces the Runtime boundary's B4 routing guard and real-caller prerequisite,
+and the signed-WSS amendment's statement that Relay never advertises or admits terminal views.
+The lead approved advertising the additive daemon routing capability before a real caller.
+The Mac, iPhone and iPad apps call it (T1b), also from a second relay channel beside a plain direct chat.
+That channel sends no message and no answer, so it takes no chat sequence.
+A session that shows its terminal to nobody names one closed reason in `hello_ack.terminalUnavailable`
+(`off`, `not_captured`, `no_terminal`, `no_place`).
+The field is about the session, not about the connection's right to a picture, and grants nothing.
+
+The eight frames and protocol version 1 stay in use.
+A Relay client checks `terminal_view_relay` on the hub's machine ack and
+`terminal_view` on the attached session's ack before sending an open.
+The hub strictly decodes both directions, forwards original terminal frames,
+and uses the direct ingress decoder for correlated `malformed` refusals.
+The Worker carries the existing encrypted channel frames.
+
+The hub verifies the local child socket and its live registration.
+The child uses the loopback upgrade capability and the existing Relay authority descriptor
+for the original enrolled device. The startup setting still defaults to off.
+Admission and snapshot send check the original grant, enrollment, connection, attachment,
+runtime, PTY, capture and binding. A local capability alone, a pairing ticket and plain
+Direct WS grant no view.
+
+The child settles its charge at the ordered native pong and local drain.
+The hub has a separate snapshot lane until the matching encrypted pong.
+A read that has yet to send a result expires after 15 seconds. A snapshot already sent
+is the read's single result. Its missing pong keeps the lane busy until matching proof
+or channel closure. Close and detach end an unanswered read immediately, while any
+assigned prefix stays in the lane. Chat and approvals retain priority.
+The hub spaces successful reads by at least one second on the same session attachment.
+A reconnect requires a fresh open.
+After 1.5 seconds without it, a read that needs the lane has the hub send one more challenge behind the same snapshot.
+The pong of any of these challenges is the same proof, and no time alone ever releases the lane.
+
+The existing refusal codes still apply. `unavailable` covers a disabled setting or a
+session without usable capture, including launch with all model slots occupied.
+An active view quota can return `busy`. An open immediately after a close or an
+ended view can also briefly return `busy` while the old reservation is released.
+The client retries the open after a brief delay. T2 owns any finer client explanation.
+
+## Amendment: optional styled reads and history (T2)
+
+Protocol version 1 retains the original eight shapes. The secure pane codec
+adds four shapes in its own strict direction registry. Legacy generic dispatch
+continues handling the original eight.
+
+| Type suffix | Direction | Additional fields |
+|---|---|---|
+| `read_styled` | Client to daemon | `viewId`, `afterRevision` |
+| `styled_snapshot` | Daemon to client | `viewId`, `revision`, `columns`, `rows`, `lines`, `cursor`, `history` |
+| `read_history` | Client to daemon | `viewId`, `position` |
+| `history_page` | Daemon to client | `viewId`, `position`, `start`, `columns`, `lines`, `earlier`, `expired` |
+
+The current attached child must list `terminal_view` and
+`terminal_view_styled` for styled reads. History also requires
+`terminal_view_history`. On Relay, the admitted hub supplies
+`terminal_view_relay` and the same optional capabilities as a routing
+advertisement. Signed Direct checks the current attached child on the signed
+WSS route. A styled read can still receive the original `unchanged` reply.
+Both new requests can receive a correlated `refused` naming their operation.
+
+Each styled line has `text` and three canonical, unpadded base64url buffers.
+`geometry` supplies two bytes per exceptional cell, the zero-based column and
+64 times the width minus one, plus the Unicode scalar count minus one.
+`palette` contains unsigned 32-bit little-endian words. Values 1 through 256
+represent ANSI indexes 0 through 255, and 257 through 16,777,472 represent RGB.
+In `runs`, each little-endian 32-bit word starts with an eight-bit column,
+followed by nine-bit foreground and background palette indexes, then the inverse
+bit. Palette index zero means the role's default color. Indexes start at one,
+the remaining high bits are zero, and run starts belong to cell origins.
+Omitted trailing blanks occupy one column each.
+
+History positions contain nonnegative safe integers `generation` and `before`.
+A page echoes the requested position and returns consecutive rows beginning
+at `start`, in increasing order. The retained oldest position can be marked
+`expired` when earlier rows were evicted. A stale generation or a position
+at or below an evicted boundary returns an empty expired page. The view
+checks issued positions, the original grant, attachment and binding, and
+the same lease that controls viewport reads.
+
+A current attached session hello can explain a proved reservation storage
+failure or a parser refusal with `storage_unavailable` or `unsupported_screen`.
+Older apps and unknown reason codes use the generic explanation.

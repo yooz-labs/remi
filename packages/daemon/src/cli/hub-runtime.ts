@@ -52,6 +52,7 @@ import type { DelegatedSession } from '../mcp/delegated-session.ts';
 import type { SubagentHub } from '../mcp/subagent-hub.ts';
 import { mdnsSuppression, mdnsSuppressionMessage } from '../mdns/advertise-decision.ts';
 import type { MdnsPublisher } from '../mdns/mdns-publisher.ts';
+import type { ChatMediaService } from '../media/service.ts';
 import {
   LocalPushForwardService,
   localHubPushForwarder,
@@ -67,6 +68,7 @@ import type { TurnTimer } from '../notifications/turn-timer.ts';
 import type { AwakeWiring } from '../power/awake-wiring.ts';
 import { currentProfilesStrict } from '../profiles/current-profiles.ts';
 import type { Profile } from '../profiles/profile-config.ts';
+import { composerCatalogOwner, createSessionChoices } from '../profiles/session-choices.ts';
 import type { RemotePolicyScope } from '../profiles/session-owner.ts';
 import type { ProfileSidecar } from '../profiles/session-owner.ts';
 import type { PTYSession } from '../pty/pty-session.ts';
@@ -870,6 +872,9 @@ interface RegisterNetworkAdaptersDeps {
   readonly cliSignalingUrl: string | undefined;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessId: HarnessId;
+  readonly harnessRegistry: HarnessRegistry;
+  readonly remotePolicy: RemotePolicyScope;
+  readonly sessionStore: SessionStore;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly hubRelay: HubRelay | undefined;
   readonly inputHandlers: InputHandlers;
@@ -1015,6 +1020,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
   }
   terminalViewService.current = new TerminalViewService({
     identityStore: relayTrust,
+    relayAuthority: relayChildAuthority,
     sessions: sessionRegistry,
     bindings: bindingStore,
     capture: terminalCaptureHost,
@@ -1023,7 +1029,8 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
       return adapter instanceof WebSocketAdapter ? adapter : undefined;
     },
     runtimeFor: (id) => harnessSessions.get(id),
-    enabled: () => terminalViewEnabled,
+    enabled: () => terminalViewEnabled && authEnabled,
+    turnedOff: () => !terminalViewEnabled,
   });
   const wsAdapter = new WebSocketAdapter(
     websocketConfigFor(deps.network.PORT),
@@ -1075,8 +1082,22 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
     return inbox.runHuman(effect);
   };
   if (!serveMode) {
+    const catalog = {
+      profiles: deps.remotePolicy.profiles,
+      sidecar: deps.remotePolicy.sidecar,
+      sessions: deps.sessionStore,
+    };
     deps.endpoints.composerService = new SessionComposerService({
       authEnabled,
+      modelCatalog: {
+        owner: (id, harness, conversation) =>
+          composerCatalogOwner(catalog, id, harness, conversation),
+        choices: createSessionChoices({
+          ...catalog,
+          harnesses: deps.harnessRegistry,
+          live: liveSessionsRegistry,
+        }),
+      },
       identityStore: relayTrust,
       relayAuthority: relayChildAuthority,
       sessions: sessionRegistry,
@@ -1272,6 +1293,7 @@ interface CreateCleanupRunnerDeps {
     statusBar: StatusBar | null;
   };
   readonly endpoints: {
+    readonly chatMediaService: ChatMediaService | undefined;
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHost | undefined;
@@ -1342,6 +1364,7 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
     deps.endpoints.browserSessionHost?.cancelAll();
     deps.endpoints.browserLinkService?.close();
     terminalViewService.current?.close();
+    deps.endpoints.chatMediaService?.close();
     deps.endpoints.imageInsertionCoordinator?.close();
     deps.endpoints.structuredChatService?.close();
     deps.endpoints.composerService?.close();

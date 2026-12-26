@@ -21,8 +21,10 @@ export interface ProfileCheckSchedulerOptions {
   readonly cwd?: () => string;
   readonly env?: () => NodeJS.ProcessEnv;
   readonly now?: () => number;
+  readonly monotonicNow?: () => number;
   readonly log?: (line: string) => void;
   readonly runCheckLogin?: typeof checkLogin;
+  readonly onChanged?: (profileId: string, harness: ProfileStatusHarness['harness']) => void;
 }
 
 export interface ProfileCheckScheduler {
@@ -48,6 +50,7 @@ export function createCheckScheduler(
   const getCwd = deps.cwd ?? (() => os.homedir());
   const getEnv = deps.env ?? (() => process.env);
   const now = deps.now ?? (() => Date.now());
+  const monotonicNow = deps.monotonicNow ?? (() => performance.now());
   const log = deps.log ?? logError;
   const runCheckLogin = deps.runCheckLogin ?? checkLogin;
   const states = new Map<string, RevisionCheckState>();
@@ -134,9 +137,19 @@ export function createCheckScheduler(
   ): Promise<readonly ProfileStatusHarness[]> {
     const run = executeCheck(id, profile, timeoutMs).then(
       (harnesses) => {
+        const previous = state.harnesses;
         state.harnesses = harnesses;
-        state.completedAt = now();
+        state.completedAt = monotonicNow();
         if (state.inFlight === run) state.inFlight = undefined;
+        if (previous && deps.onChanged && states.get(id) === state) {
+          for (const { checkedAt: _checkedAt, ...reported } of harnesses) {
+            const earlier = previous.find((row) => row.harness === reported.harness);
+            if (!earlier) continue;
+            const { checkedAt: _earlierAt, ...before } = earlier;
+            if (JSON.stringify(before) !== JSON.stringify(reported))
+              deps.onChanged(id, reported.harness);
+          }
+        }
         return harnesses;
       },
       (error) => {
@@ -162,7 +175,7 @@ export function createCheckScheduler(
       if (
         state.harnesses !== undefined &&
         state.completedAt !== undefined &&
-        now() - state.completedAt < options.intervalMs
+        monotonicNow() - state.completedAt < options.intervalMs
       ) {
         return state.harnesses;
       }

@@ -59,6 +59,29 @@ public struct ComposerBinding: Sendable, Equatable {
     }
 }
 
+public enum ComposerModelSelectionMode: String, Sendable {
+    case relay, thread, message
+}
+
+public struct ComposerModelSelection: Sendable, Equatable {
+    public let model: String
+    public let effort: String?
+
+    public init(model: String, effort: String? = nil) {
+        self.model = model
+        self.effort = effort
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard WireGuards.same(lhs.model, rhs.model) else { return false }
+        switch (lhs.effort, rhs.effort) {
+        case (nil, nil): return true
+        case let (one?, other?): return WireGuards.same(one, other)
+        default: return false
+        }
+    }
+}
+
 public struct ComposerRequest: Sendable {
     public let header: WireHeader
     public let sequence: UInt32
@@ -67,16 +90,18 @@ public struct ComposerRequest: Sendable {
     public let content: String
     /// Artifact ids from `image_upload_result`: 1 to 4, all different. Nil without images.
     public let attachments: [String]?
+    public let modelSelection: ComposerModelSelection?
 
     public init(
         header: WireHeader, sequence: UInt32, binding: ComposerBinding, content: String,
-        attachments: [String]? = nil
+        attachments: [String]? = nil, modelSelection: ComposerModelSelection? = nil
     ) {
         self.header = header
         self.sequence = sequence
         self.binding = binding
         self.content = content
         self.attachments = attachments
+        self.modelSelection = modelSelection
     }
 }
 
@@ -85,6 +110,16 @@ public struct ComposerResult: Sendable, Equatable {
     public let sequence: UInt32
     public let requestID: String
     public let outcome: ComposerOutcome
+    public let observedModelSelection: ComposerModelSelection?
+
+    init(header: WireHeader, sequence: UInt32, requestID: String, outcome: ComposerOutcome,
+         observedModelSelection: ComposerModelSelection? = nil) {
+        self.header = header
+        self.sequence = sequence
+        self.requestID = requestID
+        self.outcome = outcome
+        self.observedModelSelection = observedModelSelection
+    }
 }
 
 public enum ComposerFrame: Sendable {
@@ -128,8 +163,10 @@ public enum ComposerFrame: Sendable {
 
     private static func decodeRequest(_ value: WireJSON) throws -> ComposerRequest {
         let withAttachments = has("attachments", in: value)
+        let withModel = has("modelSelection", in: value)
         let fields = try WireFields(value, keys: wireKeys(
-            response: false, ["seq", "binding", "content"] + (withAttachments ? ["attachments"] : [])))
+            response: false, ["seq", "binding", "content"] + (withAttachments ? ["attachments"] : [])
+                + (withModel ? ["modelSelection"] : [])))
         let binding = try WireFields(fields.raw("binding"), keys: ["harness", "harnessSessionId"])
         let harness = try binding.string("harness")
         let content = try fields.string("content")
@@ -143,7 +180,8 @@ public enum ComposerFrame: Sendable {
         return .init(
             header: try fields.header(), sequence: try sequence(fields),
             binding: .init(harness: harness, harnessSessionID: harnessSessionID), content: content,
-            attachments: withAttachments ? try decodeAttachments(fields.raw("attachments")) : nil)
+            attachments: withAttachments ? try decodeAttachments(fields.raw("attachments")) : nil,
+            modelSelection: withModel ? try decodeModel(fields.raw("modelSelection")) : nil)
     }
 
     private static func decodeAttachments(_ value: WireJSON) throws -> [String] {
@@ -158,16 +196,40 @@ public enum ComposerFrame: Sendable {
         return ids
     }
 
+    private static func decodeModel(_ value: WireJSON) throws -> ComposerModelSelection {
+        let withEffort = has("effort", in: value)
+        let fields = try WireFields(value, keys: withEffort ? ["model", "effort"] : ["model"])
+        let model = try fields.string("model")
+        let effort = withEffort ? try fields.string("effort") : nil
+        guard SessionControlsWire.isText(model), effort.map(SessionControlsWire.isEffort) != false else {
+            throw malformed
+        }
+        return ComposerModelSelection(model: model, effort: effort)
+    }
+
+    private static func modelObject(_ selection: ComposerModelSelection) -> WireJSON {
+        .object(WireObject(members: [.init(key: "model", value: .string(selection.model))]
+            + (selection.effort.map { [.init(key: "effort", value: .string($0))] } ?? [])))
+    }
+
     private static func decodeResult(_ value: WireJSON) throws -> ComposerResult {
         let keys = wireKeys(response: true, ["seq", "outcome"])
         let fields: WireFields
         let outcome: ComposerOutcome
+        var observed: ComposerModelSelection?
         switch value.objectValue?.value(for: "outcome") {
         case .string("accepted"):
             let withTurn = has("turnId", in: value)
-            fields = try WireFields(value, keys: keys + ["delivery"] + (withTurn ? ["turnId"] : []))
+            let withModel = has("observedModelSelection", in: value)
+            fields = try WireFields(value, keys: keys + ["delivery"] + (withTurn ? ["turnId"] : [])
+                + (withModel ? ["observedModelSelection"] : []))
+            let delivery = try fields.oneOf("delivery", ComposerDelivery.self)
+            if withModel {
+                guard delivery == .started else { throw malformed }
+                observed = try decodeModel(fields.raw("observedModelSelection"))
+            }
             outcome = try .accepted(
-                fields.oneOf("delivery", ComposerDelivery.self),
+                delivery,
                 turnID: withTurn ? opaque(fields.string("turnId")) : nil)
         case .string("refused"):
             fields = try WireFields(value, keys: keys + ["code"])
@@ -180,7 +242,7 @@ public enum ComposerFrame: Sendable {
         }
         return try .init(
             header: fields.header(), sequence: sequence(fields), requestID: fields.uuid4("requestId"),
-            outcome: outcome)
+            outcome: outcome, observedModelSelection: observed)
     }
 
     /// The frame's text. A value that its own decoder would refuse throws, without its content.
@@ -198,7 +260,8 @@ public enum ComposerFrame: Sendable {
             value = wireObject(
                 type: Self.requestType, header: request.header,
                 [("seq", .number(Double(request.sequence))), ("binding", binding),
-                 ("content", .string(request.content))] + (attachments ?? []))
+                 ("content", .string(request.content))] + (attachments ?? [])
+                    + (request.modelSelection.map { [("modelSelection", Self.modelObject($0))] } ?? []))
         case .result(let result):
             let fields: [(String, WireJSON)]
             switch result.outcome {
@@ -212,7 +275,8 @@ public enum ComposerFrame: Sendable {
             }
             value = wireObject(
                 type: Self.resultType, header: result.header, requestId: result.requestID,
-                [("seq", .number(Double(result.sequence)))] + fields)
+                [("seq", .number(Double(result.sequence)))] + fields
+                    + (result.observedModelSelection.map { [("observedModelSelection", Self.modelObject($0))] } ?? []))
         }
         let frame = value.serialized()
         do { _ = try Self.decode(Data(frame.utf8)) } catch { throw Self.malformed }
@@ -257,5 +321,152 @@ public enum ComposerPath: String, Sendable, Equatable {
 
     private static func speaksComposer(_ ack: HubSupportAck) -> Bool {
         HubSupport.check(ack, needs: [HubCapability.unifiedComposer]).isSupported
+    }
+}
+
+/// Nothing was cleared. The list is closed: a new code needs a new capability (#2008).
+public enum ComposerClearRefusal: String, Sendable, Equatable, CaseIterable {
+    case busy
+    case promptUp = "prompt_up"
+    case tooSoon = "too_soon"
+    case notNeeded = "not_needed"
+    case unsupported
+    case unavailable
+}
+
+public enum ComposerClearOutcome: Sendable, Equatable {
+    case cleared
+    case refused(ComposerClearRefusal)
+    case uncertain
+}
+
+public struct ComposerClearRequest: Sendable, Equatable {
+    public let header: WireHeader
+    public let sequence: UInt32
+    public let binding: ComposerBinding
+
+    public init(header: WireHeader, sequence: UInt32, binding: ComposerBinding) {
+        self.header = header
+        self.sequence = sequence
+        self.binding = binding
+    }
+}
+
+public struct ComposerClearResult: Sendable, Equatable {
+    public let header: WireHeader
+    public let sequence: UInt32
+    public let requestID: String
+    public let outcome: ComposerClearOutcome
+
+    public init(header: WireHeader, sequence: UInt32, requestID: String, outcome: ComposerClearOutcome) {
+        self.header = header
+        self.sequence = sequence
+        self.requestID = requestID
+        self.outcome = outcome
+    }
+}
+
+/// Strict codec for `composer_clear_request` and `composer_clear_result` (#2008).
+/// Runs the shared corpus `packages/shared/tests/fixtures/composer-clear/vectors.json`.
+public enum ComposerClearFrame: Sendable, Equatable {
+    case request(ComposerClearRequest)
+    case result(ComposerClearResult)
+
+    public static let capability = HubCapability.composerClear.rawValue
+    public static let frameBytes = ComposerFrame.frameBytes
+    static let requestType = "composer_clear_request"
+    static let resultType = "composer_clear_result"
+    private static let malformed = WireFrameError.invalid("composer_clear")
+
+    public static func isSupported(route: ComposerPath.Route, hub: HubSupportAck?, session: HubSupportAck?) -> Bool {
+        guard ComposerPath.choose(route: route, hub: hub, session: session) == .unified, let session else { return false }
+        if route == .relay {
+            guard let hub, HubSupport.check(hub, needs: [HubCapability.composerClear]).isSupported else { return false }
+        }
+        return HubSupport.check(session, needs: [HubCapability.composerClear]).isSupported
+    }
+
+    public static func decode(_ data: Data) throws -> Self {
+        let value = try WireJSON.parse(data, maxBytes: frameBytes, maxNodes: 512)
+        switch wireType(value) {
+        case requestType: return .request(try decodeRequest(value))
+        case resultType: return .result(try decodeResult(value))
+        default: throw malformed
+        }
+    }
+
+    private static func sequence(_ fields: WireFields) throws -> UInt32 {
+        UInt32(try fields.integer("seq", in: 1...Int(UInt32.max)))
+    }
+
+    private static func decodeRequest(_ value: WireJSON) throws -> ComposerClearRequest {
+        let fields = try WireFields(value, keys: wireKeys(response: false, ["seq", "binding"]))
+        let binding = try WireFields(fields.raw("binding"), keys: ["harness", "harnessSessionId"])
+        let harness = try binding.string("harness")
+        guard WireGuards.isHarnessName(harness) else { throw malformed }
+        let harnessSessionID: String?
+        switch try binding.raw("harnessSessionId") {
+        case .null: harnessSessionID = nil
+        case .string(let text):
+            guard WireGuards.isHarnessSessionId(text) else { throw malformed }
+            harnessSessionID = text
+        default: throw malformed
+        }
+        return .init(
+            header: try fields.header(), sequence: try sequence(fields),
+            binding: .init(harness: harness, harnessSessionID: harnessSessionID))
+    }
+
+    private static func decodeResult(_ value: WireJSON) throws -> ComposerClearResult {
+        let keys = wireKeys(response: true, ["seq", "outcome"])
+        let fields: WireFields
+        let outcome: ComposerClearOutcome
+        switch value.objectValue?.value(for: "outcome") {
+        case .string("cleared"):
+            fields = try WireFields(value, keys: keys)
+            outcome = .cleared
+        case .string("uncertain"):
+            fields = try WireFields(value, keys: keys)
+            outcome = .uncertain
+        case .string("refused"):
+            fields = try WireFields(value, keys: keys + ["code"])
+            outcome = try .refused(fields.oneOf("code", ComposerClearRefusal.self))
+        default:
+            throw malformed
+        }
+        return try .init(
+            header: fields.header(), sequence: sequence(fields), requestID: fields.uuid4("requestId"),
+            outcome: outcome)
+    }
+
+    /// The frame's text. A value that its own decoder would refuse throws.
+    public func encode() throws -> String {
+        let value: WireJSON
+        switch self {
+        case .request(let request):
+            let binding = WireJSON.object(WireObject(members: [
+                .init(key: "harness", value: .string(request.binding.harness)),
+                .init(key: "harnessSessionId", value: request.binding.harnessSessionID.map(WireJSON.string) ?? .null),
+            ]))
+            value = wireObject(
+                type: Self.requestType, header: request.header,
+                [("seq", .number(Double(request.sequence))), ("binding", binding)])
+        case .result(let result):
+            let fields: [(String, WireJSON)]
+            switch result.outcome {
+            case .cleared:
+                fields = [("outcome", .string("cleared"))]
+            case .uncertain:
+                fields = [("outcome", .string("uncertain"))]
+            case .refused(let code):
+                fields = [("outcome", .string("refused")), ("code", .string(code.rawValue))]
+            }
+            value = wireObject(
+                type: Self.resultType, header: result.header, requestId: result.requestID,
+                [("seq", .number(Double(result.sequence)))] + fields)
+        }
+        let frame = value.serialized()
+        do { _ = try Self.decode(Data(frame.utf8)) } catch { throw Self.malformed }
+        return frame
     }
 }

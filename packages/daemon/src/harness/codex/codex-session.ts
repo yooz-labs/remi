@@ -1,4 +1,6 @@
+import { isContextUsage } from '@remi/shared';
 import type { StoredSession } from '../../session/session-store.ts';
+import { readCodexBrief } from './codex-brief.ts';
 /**
  * The Codex launch behind the harness seam (epic #1175; phase 3 #1177 launched
  * it and reported its status, phase 4 #1178 added the approvals, phase 6 #1180
@@ -104,12 +106,19 @@ import { createCodexInput } from './codex-input.ts';
 import { UntrustedSocketError, resolveCodexSocketPath } from './codex-socket.ts';
 import { CodexTextWriter } from './codex-text-writer.ts';
 import { createCodexTurns } from './codex-turns.ts';
+import { codexSessionControls } from './session-controls.ts';
 import { STARTUP_PIECE_CHARS, StartupOutput } from './startup-output.ts';
 import { TERMINAL, type TerminalWords, attachWords } from './terminal-words.ts';
 import type { ThreadStatus } from './thread-protocol.ts';
 import { ThreadClaimedError, ThreadTracker, type ThreadTrackerDeps } from './thread-tracker.ts';
 
 export interface CodexLaunchDeps {
+  selection?: import('@remi/shared').SessionChoiceSelection;
+  onContextUsage?: (id: UUID, usage: import('@remi/shared').ContextUsage | undefined) => void;
+  onControlsChanged?: (
+    id: UUID,
+    controls: import('@remi/shared').SessionControls | undefined,
+  ) => void;
   usage?: CodexUsageSink;
   profileMetadata?: Pick<StoredSession, 'profile' | 'profileSnapshot'>;
   completeEnv?: boolean;
@@ -296,11 +305,11 @@ export function findHeldThread(sessionStore: SessionStore, threadId: string): He
  * `realpath` resolves it, the one identity matching compares against.
  */
 export function checkCodexLaunch(
-  deps: Pick<CodexLaunchDeps, 'legacyWriters' | 'sessionStore'>,
+  deps: Pick<CodexLaunchDeps, 'legacyWriters' | 'sessionStore' | 'selection'>,
   userArgs: readonly string[],
   workingDirectory: string,
 ): CodexPreflight {
-  const parsed = validateCodexArgs(userArgs);
+  const parsed = validateCodexArgs(userArgs, deps.selection?.model);
   if (!parsed.ok) return { ok: false, exitCode: 2, message: parsed.error };
   const writers = deps.legacyWriters();
   if (writers.length > 0) return { ok: false, exitCode: 1, message: legacyWriterRefusal(writers) };
@@ -491,32 +500,58 @@ export function createCodexSession(
   };
 
   const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
+  let unconfirmedCompaction: { threadId: string; dispatchedAt: number } | null = null;
+  let modernCompactionObserved = false;
+  const completedCompactions = new Set<string>();
   let activeCompaction: {
     readonly threadId: string;
+    readonly epoch: object;
+    dispatchedAt: number | null;
     settle: (outcome: CompactionOutcome) => void;
     cancel: () => void;
   } | null = null;
   const handleCompactionNotification = (method: string, params: unknown): void => {
-    const waiter = activeCompaction;
-    if (!waiter || typeof params !== 'object' || params === null) return;
+    if (method !== 'item/completed' && method !== 'thread/compacted') return;
+    if (typeof params !== 'object' || params === null) return;
     const record = params as Record<string, unknown>;
     const threadId = record['threadId'];
-    if (typeof threadId !== 'string') return;
-    if (link.tracker?.role(threadId) !== 'main' || threadId !== waiter.threadId) return;
+    if (typeof threadId !== 'string' || link.tracker?.role(threadId) !== 'main') return;
+    const waiter = activeCompaction;
+    const unconfirmed = unconfirmedCompaction?.threadId === threadId ? unconfirmedCompaction : null;
     if (method === 'item/completed') {
-      const item = record['item'];
+      const item = record['item'] as { type?: unknown; id?: unknown } | null;
       if (
-        typeof item === 'object' &&
-        item !== null &&
-        (item as Record<string, unknown>)['type'] === 'contextCompaction'
-      ) {
-        waiter.settle({ outcome: 'completed' });
+        item?.type !== 'contextCompaction' ||
+        typeof item.id !== 'string' ||
+        !item.id ||
+        item.id.length > 200 ||
+        completedCompactions.has(item.id)
+      )
+        return;
+      modernCompactionObserved = true;
+      if (completedCompactions.size >= 128) {
+        const first = completedCompactions.values().next();
+        if (!first.done) completedCompactions.delete(first.value);
       }
+      completedCompactions.add(item.id);
+      const completedAt = record['completedAtMs'];
+      const dispatchedAt = unconfirmed?.dispatchedAt ?? waiter?.dispatchedAt;
+      if (
+        dispatchedAt != null &&
+        typeof completedAt === 'number' &&
+        (!Number.isSafeInteger(completedAt) || completedAt < dispatchedAt)
+      )
+        return;
+    } else if (modernCompactionObserved) {
+      // Older app-servers send only the deprecated notification, without an item id.
       return;
     }
-    if (method === 'thread/compacted') {
-      waiter.settle({ outcome: 'completed' });
+    if (unconfirmed) {
+      unconfirmedCompaction = null;
+      return;
     }
+    if (waiter?.dispatchedAt != null && waiter.threadId === threadId && waiter.epoch === chatEpoch)
+      waiter.settle({ outcome: 'completed' });
   };
 
   const client = new AppServerClient(
@@ -547,7 +582,16 @@ export function createCodexSession(
         const version = /^[^\s/]+\/(\d[^\s]*)/.exec(event.userAgent)?.[1];
         if (version !== undefined) log(`app-server ${version}`);
         link.tracker?.handleReady();
+        controls.ready();
       } else if (event.type === 'disconnected') {
+        if (activeCompaction?.dispatchedAt != null)
+          unconfirmedCompaction = {
+            threadId: activeCompaction.threadId,
+            dispatchedAt: activeCompaction.dispatchedAt,
+          };
+        activeCompaction?.settle({ outcome: 'not_confirmed' });
+        deps.onContextUsage?.(sessionId, undefined);
+        controls.disconnected();
         usage?.disconnected();
         chatEpoch = {};
         clearTimeout(stableTimer);
@@ -557,6 +601,25 @@ export function createCodexSession(
         link.tracker?.handleDisconnected();
         armWatchdog();
       } else if (event.type === 'notification') {
+        if (
+          event.method === 'thread/tokenUsage/updated' &&
+          trackedId &&
+          link.tracker?.role(trackedId) === 'main'
+        ) {
+          const report = event.params as {
+            threadId?: unknown;
+            tokenUsage?: { last?: { totalTokens?: unknown }; modelContextWindow?: unknown };
+          } | null;
+          if (report?.threadId === trackedId) {
+            const usage = {
+              usedTokens: report.tokenUsage?.last?.totalTokens,
+              windowTokens: report.tokenUsage?.modelContextWindow,
+              observedAt: Date.now(),
+            };
+            deps.onContextUsage?.(sessionId, isContextUsage(usage) ? usage : undefined);
+          }
+        }
+        controls.notification(event.method, event.params);
         usage?.notification(event.method, event.params);
         // #1773: app-server notifications are Codex's session activity stream.
         messageApi.noteWorkEvent({ type: 'activity' });
@@ -575,6 +638,13 @@ export function createCodexSession(
       }
     },
   );
+  const controls = codexSessionControls({
+    client,
+    effort: deps.selection?.effort,
+    publish: (value) => deps.onControlsChanged?.(sessionId, value),
+    notice: sendSystemMessage,
+  });
+  if (checked.resumeThreadId !== null) controls.bind(checked.resumeThreadId);
   const usage = deps.usage ? createAccountUsage(client, deps.usage, log) : undefined;
   const decisions = new CodexDecisions({
     sessionId,
@@ -690,11 +760,15 @@ export function createCodexSession(
       // nothing; a first identity has nothing stale to clear, and "unknown" is not "idle".
       const rotating = trackedId !== null;
       trackedId = threadId;
+      deps.onContextUsage?.(sessionId, undefined);
+      controls.bind(threadId);
       chatEpoch = {};
       identified = true;
       startupOutput.clear();
       statuses.clear();
       if (rotating) {
+        unconfirmedCompaction = null;
+        completedCompactions.clear();
         activeCompaction?.settle({
           outcome: 'failed',
           code: 'unavailable',
@@ -723,6 +797,7 @@ export function createCodexSession(
     },
     onAttachFailed: () => chat.attachFailed(),
     onAttached: () => {
+      controls.attached();
       usage?.attached();
       try {
         decisions.handleReattached();
@@ -744,15 +819,22 @@ export function createCodexSession(
       : null;
   const chatBlocked = () =>
     decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true;
-  const textWriter = new CodexTextWriter({ client, current: chatContext, blocked: chatBlocked });
+  const textWriter = new CodexTextWriter({
+    client,
+    current: chatContext,
+    blocked: chatBlocked,
+    beforeInput: controls.beforeInput,
+  });
   // M1: a delegated worker's agent input starts turns only; the human path keeps `textWriter`.
   const agentWriter = new CodexTextWriter({
     client: startOnlyClient(client),
+    beforeInput: controls.beforeInput,
     current: chatContext,
     blocked: chatBlocked,
   });
   const questionWriter = new CodexTextWriter({
     client,
+    beforeInput: controls.beforeInput,
     current: chatContext,
     blocked: () => decisions.blocksStructuredChat(),
   });
@@ -816,7 +898,12 @@ export function createCodexSession(
       sessionId,
       workingDirectory,
       // Host arguments (M1) precede the validated ones: those may end with `--` and prompt words.
-      extraArgs: ['--no-alt-screen', ...(ctx.hostArgs ?? []), ...checked.args],
+      extraArgs: [
+        '--no-alt-screen',
+        ...(ctx.hostArgs ?? []),
+        ...(deps.selection?.model === undefined ? [] : [`--model=${deps.selection.model}`]),
+        ...checked.args,
+      ],
       passThrough: ctx.passThrough,
       // Codex's inline mode manages its own scroll regions; the reserved status row was built for Claude's.
       reservedRows: 0,
@@ -844,6 +931,17 @@ export function createCodexSession(
           commit,
         ),
     },
+    actionContext: () => chatEpoch,
+    readBrief: (binding, signal) => {
+      const epoch = chatEpoch;
+      const current = () =>
+        !disposed &&
+        epoch === chatEpoch &&
+        client.state === 'ready' &&
+        trackedId === binding &&
+        link.tracker?.role(binding) === 'main';
+      return readCodexBrief(client, binding, signal, current);
+    },
     compact: async (
       request: CompactionRequest,
       guard: (phase: 'text' | 'enter') => CompactionGuardResult,
@@ -861,7 +959,7 @@ export function createCodexSession(
           reason: 'Codex session is not ready for compaction.',
         };
       }
-      if (activeCompaction !== null) {
+      if (activeCompaction !== null || trackedId === unconfirmedCompaction?.threadId) {
         return {
           outcome: 'refused',
           code: 'already_running',
@@ -896,6 +994,8 @@ export function createCodexSession(
       };
       const waiter = {
         threadId: targetThreadId,
+        epoch: chatEpoch,
+        dispatchedAt: null as number | null,
         settle: (outcome: CompactionOutcome) => {
           if (settled) return;
           settled = true;
@@ -910,7 +1010,18 @@ export function createCodexSession(
       };
       activeCompaction = waiter;
       try {
-        await client.request('thread/compact/start', { threadId: targetThreadId });
+        let rpc: Promise<unknown> | undefined;
+        const send = () => {
+          const sentAt = Date.now();
+          rpc = client.request('thread/compact/start', { threadId: targetThreadId });
+          waiter.dispatchedAt = sentAt;
+        };
+        if (!request.commit) send();
+        else if (!request.commit(send)) {
+          waiter.cancel();
+          return { outcome: 'refused', code: 'not_attached' };
+        }
+        await rpc;
       } catch (error) {
         if (settled) return waiterPromise;
         waiter.cancel();
@@ -921,15 +1032,18 @@ export function createCodexSession(
             reason: 'Codex rejected the compaction request.',
           };
         }
+        if (waiter.dispatchedAt !== null)
+          unconfirmedCompaction = { threadId: targetThreadId, dispatchedAt: waiter.dispatchedAt };
         return {
-          outcome: 'failed',
-          code: 'unavailable',
+          outcome: 'not_confirmed',
           reason: 'Codex app-server disconnected or timed out during compaction.',
         };
       }
       if (!settled) {
         const timeoutMs = request.timeoutMs ?? deps.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
         timer = setTimeout(() => {
+          if (waiter.dispatchedAt !== null)
+            unconfirmedCompaction = { threadId: targetThreadId, dispatchedAt: waiter.dispatchedAt };
           waiter.settle({
             outcome: 'not_confirmed',
             reason:
@@ -950,6 +1064,8 @@ export function createCodexSession(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      deps.onContextUsage?.(sessionId, undefined);
+      controls.close();
       activeCompaction?.settle({
         outcome: 'failed',
         code: 'unavailable',

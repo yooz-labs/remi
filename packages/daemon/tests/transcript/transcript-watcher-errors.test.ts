@@ -105,3 +105,118 @@ describe('TranscriptWatcher watcher-error handling (#903)', () => {
     watcher.stop();
   });
 });
+
+describe('TranscriptWatcher errors carry no conversation text', () => {
+  const MARKER = 'PRIVATE_MARKER';
+  const userLine = (uuid: string, content: string): string =>
+    JSON.stringify({ type: 'user', uuid, message: { role: 'user', content } });
+  let dir: string;
+  let file: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-watcher-text-'));
+    file = path.join(dir, 'live.jsonl');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('an unreadable line is reported by position and the next line is still read', async () => {
+    // Multibyte text first, so a character offset would not pass for a byte offset.
+    const first = userLine('u-1', 'h\u00e9llo \u4e16');
+    // The marker comes first, where a JSON.parse message quotes it.
+    const bad = `${MARKER} said \u00e9`;
+    fs.writeFileSync(file, `${first}\n${bad}\n${userLine('u-2', 'good')}\n`);
+
+    const errors: Error[] = [];
+    const seen: string[] = [];
+    const watcher = new TranscriptWatcher(
+      { filePath: file },
+      { onError: (e) => errors.push(e), onUserMessage: (e) => seen.push(e.uuid) },
+    );
+    await watcher.start();
+    watcher.stop();
+
+    expect(seen).toEqual(['u-1', 'u-2']);
+    expect(errors.map((e) => e.message)).toEqual([
+      `Failed to parse transcript line at byte ${Buffer.byteLength(first) + 1} (${Buffer.byteLength(bad)} bytes)`,
+    ]);
+    expect(Bun.inspect(errors)).not.toContain(MARKER);
+  });
+
+  test('a callback failure is reported as its own kind, with nothing from the thrown error', async () => {
+    fs.writeFileSync(file, `${userLine('u-1', MARKER)}\n${userLine('u-2', 'good')}\n`);
+
+    const errors: Error[] = [];
+    const seen: string[] = [];
+    const watcher = new TranscriptWatcher(
+      { filePath: file },
+      {
+        onError: (e) => errors.push(e),
+        onUserMessage: (e) => {
+          if (e.uuid === 'u-1') {
+            const error = new Error(`cannot send ${String(e.message.content)}`);
+            error.name = String(e.message.content);
+            throw error;
+          }
+          seen.push(e.uuid);
+        },
+      },
+    );
+    await watcher.start();
+    watcher.stop();
+
+    expect(seen).toEqual(['u-2']);
+    expect(errors.map((e) => e.message)).toEqual([
+      `Failed to handle transcript line at byte 0 (${Buffer.byteLength(userLine('u-1', MARKER))} bytes)`,
+    ]);
+    expect(errors[0]?.name).toBe('Error');
+    expect(Bun.inspect(errors)).not.toContain(MARKER);
+  });
+
+  test('positions are raw file bytes when a line is not valid UTF-8', async () => {
+    fs.writeFileSync(
+      file,
+      Buffer.concat([
+        Buffer.from([0xff, 0x0a]),
+        Buffer.from(`${MARKER}\n${userLine('u-1', 'good')}\n`),
+      ]),
+    );
+
+    const errors: Error[] = [];
+    const seen: string[] = [];
+    const watcher = new TranscriptWatcher(
+      { filePath: file },
+      { onError: (e) => errors.push(e), onUserMessage: (e) => seen.push(e.uuid) },
+    );
+    await watcher.start();
+    watcher.stop();
+
+    expect(errors.map((e) => e.message)).toEqual([
+      'Failed to parse transcript line at byte 0 (1 bytes)',
+      `Failed to parse transcript line at byte 2 (${MARKER.length} bytes)`,
+    ]);
+    expect(seen).toEqual(['u-1']);
+  });
+
+  test('a line whose first read ends inside a character is read whole later', async () => {
+    const line = Buffer.from(`${userLine('u-1', '\u4e16')}\n`);
+    const cut = line.indexOf(0xe4) + 1;
+    fs.writeFileSync(file, line.subarray(0, cut));
+
+    const errors: Error[] = [];
+    const seen: unknown[] = [];
+    const watcher = new TranscriptWatcher(
+      { filePath: file },
+      { onError: (e) => errors.push(e), onUserMessage: (e) => seen.push(e.message.content) },
+    );
+    await watcher.start();
+    fs.appendFileSync(file, line.subarray(cut));
+    await watcher.forceRead();
+    watcher.stop();
+
+    expect(errors).toEqual([]);
+    expect(seen).toEqual(['\u4e16']);
+  });
+});

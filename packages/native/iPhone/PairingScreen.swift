@@ -337,6 +337,7 @@ private struct PairingCapsuleButton: View {
                 .padding(.horizontal, RemiTheme.Spacing.xs)
             }
             .buttonStyle(.glassProminent)
+            .tint(RemiTheme.Color.accentFill)
             .controlSize(.large)
             Spacer(minLength: 0)
         }

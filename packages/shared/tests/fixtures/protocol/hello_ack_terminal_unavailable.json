@@ -1,0 +1,13 @@
+{
+  "type": "hello_ack",
+  "id": "e16fac21-58c3-43e1-8a9d-3a8f904988e9",
+  "timestamp": "2026-12-25T00:15:58.333Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": "fixture-session-id",
+  "harness": "codex",
+  "harnessSessionId": "fixture-codex-thread-id",
+  "transcriptPath": null,
+  "terminalUnavailable": "off",
+  "capabilities": ["workspaces"]
+}

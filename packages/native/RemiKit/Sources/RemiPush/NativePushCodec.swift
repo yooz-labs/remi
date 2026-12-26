@@ -8,13 +8,13 @@ enum NativePushCodecError: Error { case malformed, oversize, decrypt, badSignatu
 /// never creates keys, installs trust, records lifecycle state or grants actions.
 enum NativePushCodec {
     enum Kind: String {
-        case question, turnComplete = "turn_complete", subagentAlert = "subagent_alert", harnessDenied = "harness_denied", turnFailed = "turn_failed", dismiss
+        case question, turnComplete = "turn_complete", subagentAlert = "subagent_alert", harnessDenied = "harness_denied", turnFailed = "turn_failed", dismiss, usageWarning = "usage_warning"
         var byte: Int {
             switch self { case .question: return 1; case .turnComplete: return 2; case .subagentAlert: return 3
-            case .harnessDenied: return 4; case .turnFailed: return 5; case .dismiss: return 6 }
+            case .harnessDenied: return 4; case .turnFailed: return 5; case .dismiss: return 6; case .usageWarning: return 7 }
         }
         static func from(_ bytes: Data) throws -> Kind {
-            guard bytes.count == 1, let kind = [question, turnComplete, subagentAlert, harnessDenied, turnFailed, dismiss].first(where: { $0.byte == Int(bytes[0]) }) else { throw NativePushCodecError.malformed }
+            guard bytes.count == 1, let kind = [question, turnComplete, subagentAlert, harnessDenied, turnFailed, dismiss, usageWarning].first(where: { $0.byte == Int(bytes[0]) }) else { throw NativePushCodecError.malformed }
             return kind
         }
     }
@@ -123,8 +123,9 @@ enum NativePushCodec {
         switch parsed {
         case .dismiss:
             guard kind == .dismiss else { throw NativePushCodecError.malformed }; ttl = 3600
-        case .informational:
-            guard kind != .dismiss else { throw NativePushCodecError.malformed }; ttl = 300
+        case .informational(let information):
+            // A usage warning is about a profile, so it names no session.
+            guard kind != .dismiss, kind != .usageWarning || information.sessionId == nil else { throw NativePushCodecError.malformed }; ttl = 300
         case .question:
             guard kind == .question else { throw NativePushCodecError.malformed }; ttl = 3600
         }

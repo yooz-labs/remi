@@ -51,6 +51,7 @@ import type {
   ProtocolMessage,
   SessionChatMode,
   SessionProfileRef,
+  TerminalUnavailable,
   UUID,
 } from '@remi/shared';
 import { HARNESS_LAUNCH, type HarnessLaunchRow, launchRow } from '../../harness/registry.ts';
@@ -168,6 +169,13 @@ export interface ResumeSessionHandlerDeps {
   acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
+  composerModelSelection?:
+    | ((
+        connectionId: UUID,
+        sessionId: UUID,
+      ) => import('@remi/shared').ComposerModelSelectionMode | undefined)
+    | undefined;
+  terminalUnavailable?: ((sessionId: UUID) => TerminalUnavailable | undefined) | undefined;
   currentOwnedSession?: () => CurrentOwnedSession | null;
   profileForSession?: (id: UUID) => SessionProfileRef | undefined;
   sessionRegistry: SessionRegistry;
@@ -469,6 +477,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
           send(
             connectionId,
             createHelloAck('1.0.0', targetSessionId as UUID, {
+              contextUsage: sessionRegistry.getSession(targetSessionId as UUID)?.contextUsage,
               profile: deps.profileForSession?.(targetSessionId as UUID),
               resumeInfo: {
                 isResume: true,
@@ -479,7 +488,13 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               capabilities: selectedCapabilities,
               acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
               chatMode: deps.chatMode?.(targetSessionId as UUID),
+              controls: deps.sessionRegistry.getSession(targetSessionId as UUID)?.controls,
               composer: deps.composer?.(connectionId, targetSessionId as UUID),
+              composerModelSelection: deps.composerModelSelection?.(
+                connectionId,
+                targetSessionId as UUID,
+              ),
+              terminalUnavailable: deps.terminalUnavailable?.(targetSessionId as UUID),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();
@@ -581,6 +596,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
           send(
             connectionId,
             createHelloAck('1.0.0', newSessionId, {
+              contextUsage: sessionRegistry.getSession(newSessionId)?.contextUsage,
               // Creation writes a new record, so its ack is a separate read phase.
               profile: deps.profileForSession?.(newSessionId),
               resumeInfo: { isResume: false, replayCount: 0, nextBulletId: 1 },
@@ -588,7 +604,10 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               capabilities: selectedCapabilities,
               acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
               chatMode: deps.chatMode?.(newSessionId),
+              controls: deps.sessionRegistry.getSession(newSessionId)?.controls,
               composer: deps.composer?.(connectionId, newSessionId),
+              composerModelSelection: deps.composerModelSelection?.(connectionId, newSessionId),
+              terminalUnavailable: deps.terminalUnavailable?.(newSessionId),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();

@@ -15,6 +15,8 @@ struct PhoneProjectMenuContent: View {
     let onSelectOther: (RemiSessionSummary) -> Void
     let onResume: () -> Void
     let onNewSessionHere: () -> Void
+    /// Opens the usage of the session's profile; nil where its badge opens none.
+    var onShowUsage: (() -> Void)? = nil
     /// Hides the menu. Every choice calls it before it acts.
     let close: () -> Void
 
@@ -59,6 +61,7 @@ struct PhoneProjectMenuContent: View {
             }
 
             separator
+            if let onShowUsage { action("Show Usage", systemImage: remiNearLimitSymbol, onShowUsage) }
             action("Copy directory", systemImage: "doc.on.doc") { Self.copyLocally(session.projectPath) }
             action("Copy session ID", systemImage: "doc.on.doc") { Self.copyLocally(session.id) }
                 .padding(.bottom, RemiTheme.Spacing.xxs)

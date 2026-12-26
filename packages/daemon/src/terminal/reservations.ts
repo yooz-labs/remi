@@ -40,7 +40,11 @@ const MODEL_KEYS = 'host,id,kind,owner,pid,session';
 const VIEW_KEYS = 'connection,device,host,id,kind,model,owner,pid,session';
 
 export class TerminalReservationError extends Error {
-  constructor(readonly code: 'busy' | 'unavailable') {
+  constructor(
+    readonly code: 'busy' | 'unavailable',
+    /** Every place in this home is taken, as opposed to a ledger that is in use for a moment. */
+    readonly full = false,
+  ) {
     super(`terminal reservation ${code}`);
   }
 }
@@ -348,11 +352,9 @@ export class TerminalReservations {
     if (typeof session !== 'string' || !UUID.test(session)) unavailable();
     return this.transaction((rows) => {
       const count = rows.filter((row) => row.kind === 'model').length;
-      if (
-        count >= LIMIT.models ||
-        (count + 1) * LIMIT.modelBytes > LIMIT.homeBytes ||
-        rows.some((row) => row.kind === 'model' && row.session === session)
-      )
+      if (count >= LIMIT.models || (count + 1) * LIMIT.modelBytes > LIMIT.homeBytes)
+        throw new TerminalReservationError('busy', true);
+      if (rows.some((row) => row.kind === 'model' && row.session === session))
         throw new TerminalReservationError('busy');
       const id = this.id(rows);
       rows.push({ ...this.actor, kind: 'model', id, session });

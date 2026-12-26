@@ -1,3 +1,5 @@
+import type { SessionActionsView } from '@/hooks/useSessionActions';
+import { SessionActionSheet } from './SessionActionSheet';
 /**
  * ChatView component.
  *
@@ -22,6 +24,7 @@ import {
   usesStructuredChat,
 } from '@/lib/legacy-composer';
 import type { ReplyContext } from '@/lib/reply-format';
+import type { ClearComputerDraft } from '@/lib/unified-composer';
 import type { UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
@@ -33,6 +36,8 @@ import { ComposerImageChips, ComposerImagePicker, type ComposerImagesProps } fro
 import { ImageUpload } from './ImageUpload';
 import { InputArea } from './InputArea';
 import { MessageList } from './MessageList';
+import type { ChatMediaProps } from './ChatMediaStrip';
+import type { SentImagesProps } from './MessageImages';
 import { type AuqSelection, QuestionCard } from './QuestionCard';
 import type { ImageUploadState } from './ImageUpload';
 
@@ -65,6 +70,7 @@ export function chatReconnectAvailable(
 }
 
 interface ChatViewProps {
+  readonly sessionActions?: SessionActionsView | undefined;
   readonly session: UISession;
   readonly messages: readonly UIMessage[];
   /** Pending prompts for this session, oldest first. Multiple can be in flight
@@ -74,12 +80,16 @@ interface ChatViewProps {
   /** Send a regular user input message. Reply context (when set) is wrapped
    *  into a markdown blockquote inside this callback's caller (#401). Returning
    *  `false` indicates a pre-invocation refusal and keeps the draft. */
+  readonly modelChip?: React.ReactNode;
+  readonly modelNotice?: string | undefined;
+  readonly onDismissModelNotice?: () => void;
   readonly onSend: (message: string) => boolean | void;
   readonly composerReadiness?: ComposerReadiness | null | undefined;
   readonly codexReadiness?: CodexComposerReadiness | null | undefined;
   readonly codexNotice?: CodexVisibleNotice | null | undefined;
   readonly onDismissCodexNotice?: (() => void) | undefined;
   readonly sendRefusal?: string | null | undefined;
+  readonly clearComputerDraft?: ClearComputerDraft | undefined;
   /** The refused message can go again as soon as the agent is idle. A person taps it. */
   readonly offerSendAgain?: boolean | undefined;
   readonly onDismissSendRefusal?: (() => void) | undefined;
@@ -128,6 +138,10 @@ interface ChatViewProps {
   readonly showTimestamps?: boolean;
   readonly browserLinks?: BrowserLinksProps;
   readonly fileDownload?: FileDownloadProps;
+  /** The images that this page sent, and how the chat shows them. */
+  readonly sentImages?: SentImagesProps | undefined;
+  /** The images of this session's chat history (ADR 0054). */
+  readonly chatMedia?: ChatMediaProps | undefined;
   /** The images of the draft. On the older path only those that it has already. */
   readonly composerImages?: ComposerImagesProps | undefined;
   /** The older insertion flow, for a daemon without the composer. */
@@ -149,11 +163,15 @@ export function ChatView({
   questions,
   error,
   onSend,
+  modelChip,
+  modelNotice,
+  onDismissModelNotice,
   composerReadiness,
   codexReadiness,
   codexNotice,
   onDismissCodexNotice,
   sendRefusal,
+  clearComputerDraft,
   offerSendAgain = false,
   onDismissSendRefusal,
   onDraftChange,
@@ -182,9 +200,12 @@ export function ChatView({
   onDetach,
   onEndSession,
   delegation,
+  sessionActions,
   showTimestamps = true,
   imageUpload,
   composerImages,
+  sentImages,
+  chatMedia,
   browserLinks,
   fileDownload,
   className,
@@ -297,7 +318,12 @@ export function ChatView({
         onDetach={onDetach}
         onEndSession={onEndSession}
         delegation={delegation}
+        sessionActions={sessionActions}
       />
+      {sessionActions && <SessionActionSheet actions={sessionActions} />}
+      {sessionActions?.notice && (
+        <div role="status" className="px-4 py-2 text-sm">{sessionActions.notice}</div>
+      )}
 
       {/* Read-only banner (#662/#663): another client holds the write lock.
           Rendered above the question stack so it's the first thing noticed. */}
@@ -338,6 +364,8 @@ export function ChatView({
         viewMode={viewMode}
         keyboardVisible={keyboardVisible}
         showTimestamps={showTimestamps}
+        sentImages={sentImages}
+        chatMedia={chatMedia}
       />
 
       {/* Subagent views are read-only monitoring (their id is an agentId, not a
@@ -380,7 +408,7 @@ export function ChatView({
             onRefreshSession={onRefreshSession}
             onReconnectChat={onReconnectChat}
           />
-          {sendRefusal && (
+          {sendRefusal && !clearComputerDraft && (
             <div
               role="alert"
               className="flex items-center gap-2 border-t border-[var(--color-error)]/30 bg-[var(--color-error)]/10 px-4 py-2 text-xs text-[var(--color-error)]"
@@ -414,8 +442,18 @@ export function ChatView({
               sendable={routed}
             />
           )}
+          {modelNotice && (
+            <div className="flex items-center justify-between gap-2 px-3 text-xs text-[var(--color-text-secondary)]">
+              <p role="status">{modelNotice}</p>
+              <button type="button" className="min-h-11 shrink-0" onClick={onDismissModelNotice} aria-label="Dismiss model notice">Dismiss</button>
+            </div>
+          )}
           <InputArea
+            key={JSON.stringify([session.connectionId, session.id])}
             onSend={onSend}
+            modelChip={modelChip}
+            clearComputerDraft={clearComputerDraft}
+            onCloseClearNotice={onDismissSendRefusal}
             onDraftChange={onDraftChange}
             onEmptyChange={setBoxEmpty}
             hasImageDraft={

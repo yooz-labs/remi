@@ -1,3 +1,4 @@
+import { readClaudeBrief } from './claude-brief.ts';
 /**
  * Claude Code's launch, behind the harness seam (epic #1161, phase 3 #1164).
  *
@@ -78,7 +79,11 @@ import type {
 } from '../session/index.ts';
 import type { TranscriptDiscovery, TranscriptWatcher } from '../transcript/index.ts';
 import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
-import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
+import {
+  ClaudeLaunchRefusal,
+  claudeArgsWithSelection,
+  validateClaudeLocalArgs,
+} from './claude-args.ts';
 import { type ClaudeInput, createClaudeInput } from './claude-input.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import { isPromptUp } from './managed-pty-driver.ts';
@@ -100,6 +105,8 @@ import type {
  * terminal-notice closures of the hook bridge.
  */
 export interface ClaudeLaunchDeps {
+  selection?: import('@remi/shared').SessionChoiceSelection;
+  onControlsChanged?: HookBridgeDeps['onControlsChanged'];
   usageFor?: (sessionId: UUID) =>
     | {
         readonly destination: string;
@@ -134,6 +141,8 @@ export interface ClaudeLaunchDeps {
   dismissTurnFailed: (sessionId: UUID) => void;
   /** Confirms a sent chat message when Claude reports the prompt it typed (#1818). */
   chatAcceptance?: HookBridgeDeps['chatAcceptance'];
+  /** The images that the live transcript brings (ADR 0054). */
+  onMedia?: HookBridgeDeps['onMedia'];
   /** `[prompts]` config, which picks the permission hold policy; read at each launch. */
   prompts: () => Pick<PromptsConfig, 'hold_seconds' | 'daemon_hold_seconds'>;
   /** The daemon's hook server, or null: read at launch and again at every PTY event. */
@@ -296,7 +305,10 @@ export async function createClaudeSession(
   let usage: ReturnType<NonNullable<ClaudeLaunchDeps['usageFor']>>;
   const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
   const MAX_COMPACT_SUMMARY_CHARS = 32 * 1024;
+  let unconfirmedCompaction: string | null = null;
   let activeCompaction: {
+    readonly binding: string | null;
+    armed: boolean;
     settle: (outcome: CompactionOutcome) => void;
     cancel: () => void;
   } | null = null;
@@ -319,6 +331,7 @@ export async function createClaudeSession(
   // dep that re-queried `sessionRegistry.getQuestion` after the fact -- the
   // deleted dep used to live here.
   const tracker = new QuestionPresenceTracker((q, opts) => messageApi.handleQuestion(q, opts), {
+    onPromptObservation: () => input?.notePromptObserved(),
     // #1126: a held subagent card does not count, its dialog is not on
     // screen (see live-questions.ts). The gate handle is registered after
     // the hook bridge is set up; read lazily, absent means nothing is held.
@@ -412,7 +425,11 @@ export async function createClaudeSession(
     const promptArgs = separator === -1 ? [] : extraArgs.slice(separator);
     // Host arguments go after the caller's and before the binding's `--session-id` and `-n`,
     // so a variadic host flag (`--mcp-config <file>`) is always followed by a flag or nothing.
-    const binding = resolveClaudeBinding([...optionArgs, ...(ctx.hostArgs ?? [])], {
+    const options = claudeArgsWithSelection(
+      [...optionArgs, ...(ctx.hostArgs ?? [])],
+      deps.selection,
+    );
+    const binding = resolveClaudeBinding(options, {
       displayName: `remi:${deps.wsPort()}`,
     });
     log(
@@ -479,9 +496,15 @@ export async function createClaudeSession(
           // reason until a later main Stop clears it (`turn-failed.ts`, #1226).
           pushTurnFailed,
           dismissTurnFailed,
+          onPermissionRequestObserved: () => input?.notePromptObserved(),
           onPostCompact: (event) => {
+            if (event.trigger !== 'manual') return;
+            if (event.binding === unconfirmedCompaction) {
+              unconfirmedCompaction = null;
+              return;
+            }
             const waiter = activeCompaction;
-            if (!waiter) return;
+            if (!waiter?.armed || event.binding !== waiter.binding) return;
             const summary =
               typeof event.compactSummary === 'string' && event.compactSummary.length > 0
                 ? boundedEscape(event.compactSummary, MAX_COMPACT_SUMMARY_CHARS)
@@ -491,6 +514,8 @@ export async function createClaudeSession(
               ...(summary !== undefined && { summary }),
             });
           },
+          ...(deps.onMedia && { onMedia: deps.onMedia }),
+          ...(deps.onControlsChanged && { onControlsChanged: deps.onControlsChanged }),
           chatAcceptance: {
             promptSubmitted: (sid, prompt) => chatAcceptance?.promptSubmitted(sid, prompt) ?? false,
             queuedCommand: (...command) => {
@@ -625,7 +650,11 @@ export async function createClaudeSession(
               reason: 'Session is not running.',
             };
           }
-          if (activeCompaction !== null) {
+          const bindingId = bindingStore.get(sessionId)?.claudeSessionId ?? null;
+          if (
+            activeCompaction !== null ||
+            (bindingId !== null && bindingId === unconfirmedCompaction)
+          ) {
             return {
               outcome: 'refused',
               code: 'already_running',
@@ -676,6 +705,8 @@ export async function createClaudeSession(
             if (activeCompaction === waiter) activeCompaction = null;
           };
           const waiter = {
+            binding: bindingId,
+            armed: false,
             settle: (outcome: CompactionOutcome) => {
               if (settled) return;
               settled = true;
@@ -693,34 +724,53 @@ export async function createClaudeSession(
           let guardRefusal: { code: CompactionOutcome['code']; reason: string } | null = null;
           let enteredTextPhase = false;
           try {
-            await ptySession.submitInput(command, (phase) => {
-              if (settled) return false;
-              if (disposed || !ptySession.isRunning) {
-                guardRefusal = {
-                  code: 'unavailable',
-                  reason: 'Session is no longer running.',
-                };
-                return false;
-              }
-              const check = guard(phase);
-              if (!check.ok) {
-                guardRefusal = { code: check.code, reason: check.reason };
-                return false;
-              }
-              if (phase === 'text') {
-                // The command would be sent as a message, behind what is in the box.
-                if (!ptySession.input.mayWrite('message')) {
+            let phaseNow: 'text' | 'enter' = 'text';
+            await ptySession.submitInput(
+              command,
+              (phase) => {
+                phaseNow = phase;
+                if (settled) return false;
+                if (disposed || !ptySession.isRunning) {
                   guardRefusal = {
-                    code: 'rejected',
-                    reason:
-                      'There is unsent text or an image in the terminal. Send it, or clear it with Ctrl-C, first.',
+                    code: 'unavailable',
+                    reason: 'Session is no longer running.',
                   };
                   return false;
                 }
-                enteredTextPhase = true;
-              }
-              return true;
-            });
+                const check = guard(phase);
+                if (!check.ok) {
+                  guardRefusal = { code: check.code, reason: check.reason };
+                  return false;
+                }
+                if (phase === 'text') {
+                  // The command would be sent as a message, behind what is in the box.
+                  if (!ptySession.input.mayWrite('message')) {
+                    guardRefusal = {
+                      code: 'rejected',
+                      reason:
+                        'There is unsent text or an image in the terminal. Send it, or clear it with Ctrl-C, first.',
+                    };
+                    return false;
+                  }
+                }
+                return true;
+              },
+              'message',
+              (effect) => {
+                const perform = () => {
+                  if (phaseNow === 'text') enteredTextPhase = true;
+                  effect();
+                  if (phaseNow === 'enter') waiter.armed = true;
+                };
+                if (!request.commit) {
+                  perform();
+                  return true;
+                }
+                if (request.commit(perform)) return true;
+                guardRefusal = { code: 'not_attached', reason: 'Session authorization changed.' };
+                return false;
+              },
+            );
           } catch {
             if (settled) return waiterPromise;
             waiter.cancel();
@@ -748,6 +798,7 @@ export async function createClaudeSession(
             const timeoutMs =
               request.timeoutMs ?? deps.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
             timer = setTimeout(() => {
+              unconfirmedCompaction = waiter.binding;
               waiter.settle({
                 outcome: 'not_confirmed',
                 reason:
@@ -761,8 +812,17 @@ export async function createClaudeSession(
       : undefined;
     return {
       pty: ptySession,
+      readBrief: (binding, signal) => {
+        const file = transcriptWatchers.get(sessionId)?.filePath;
+        return file
+          ? readClaudeBrief(file, binding, signal)
+          : Promise.resolve({ users: [], truncated: true });
+      },
       decisions,
-      ...(compact !== undefined && { compact }),
+      ...(compact !== undefined && {
+        compact,
+        compactAvailable: () => launchHookServer?.isRunning === true,
+      }),
       ...(input !== null && { input: input.driver }),
       ...(usage && {
         usage: {

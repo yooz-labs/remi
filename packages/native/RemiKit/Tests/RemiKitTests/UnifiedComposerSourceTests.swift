@@ -32,9 +32,10 @@ struct UnifiedComposerSourceTests {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-composer-store-\(UUID())")
             let profiles = directory.appendingPathComponent("profiles")
             let parent = directory.appendingPathComponent("parent"), root = parent.appendingPathComponent("images")
-            for each in [profiles, root] {
+            for each in [profiles, parent, root] {
                 try FileManager.default.createDirectory(at: each, withIntermediateDirectories: true,
                                                         attributes: [.posixPermissions: 0o700])
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: each.path)
             }
             store = MachineStore(profiles: [], identity: identity, clientVersion: "owned-composer",
                                  clientId: UUID().uuidString.lowercased())
@@ -258,7 +259,13 @@ struct UnifiedComposerSourceTests {
         let before = fixture.rows(harness).count
         #expect(await !fixture.send(text, to: harness), "\(harness) \(code)")
         #expect(fixture.box(harness)?.notice == .refused(code), "\(harness)")
-        #expect(fixture.box(harness)?.sentence == ComposerCopy.sentence(code))
+        if code == .tuiBusy, let clear = fixture.box(harness)?.clear {
+            #expect(clear.phase == .offer)
+            #expect(clear.sentence == ComposerCopy.computerDraft)
+            #expect(fixture.box(harness)?.sentence == nil)
+        } else {
+            #expect(fixture.box(harness)?.sentence == ComposerCopy.sentence(code))
+        }
         #expect(fixture.rows(harness).count == before, "The draft holds the text, so no row repeats it")
     }
 
@@ -620,12 +627,10 @@ struct UnifiedComposerSourceTests {
     func theRelayCarriesImagesAndExpiresTheirChips() async throws {
         try await exercise("relay", ["native-images"]) { fixture in
             try await sendsImages(fixture)
-            for capability in [HubCapability.terminalView, .fileDownload] {
-                #expect(fixture.store.paneTransportPolicy.reason(viaRelay: true, needs: capability) == PaneTransportPolicy.relayBlockedReason)
-            }
+            #expect(fixture.store.paneTransportPolicy.reason(viaRelay: true, needs: .fileDownload) == PaneTransportPolicy.relayBlockedReason)
             try await showsPicker(fixture, "claude", on: true)
             let blocked = MachineStore.PaneStart.blocked(PaneTransportPolicy.relayBlockedReason)
-            #expect(fixture.store.openTerminal(machineID: fixture.machineID, sessionID: fixture.id("claude")) == blocked)
+            #expect(fixture.store.openTerminal(machineID: fixture.machineID, sessionID: fixture.id("claude")) == .blocked(.machineOutdated))
             #expect(fixture.store.beginFileDownload(machineID: fixture.machineID, sessionID: fixture.id("claude"), path: "README.md") == blocked)
             #expect(fixture.store.fileDownload(machineID: fixture.machineID, sessionID: fixture.id("claude")) == nil)
             try await Task.sleep(for: .milliseconds(300))
@@ -666,6 +671,477 @@ struct UnifiedComposerSourceTests {
                 try await Task.sleep(for: .milliseconds(500))
                 #expect(try await fixture.frames("codex") == lost, "Nothing is uploaded or sent again")
             }
+        }
+    }
+    // MARK: - Clear the computer draft (#2008)
+
+    private func exerciseClearFlow(_ fixture: Fixture, withImage: Bool) async throws {
+        let harness = "claude", store = fixture.store, draft = fixture.draft(harness)
+        try await ready(fixture, harness)
+        if withImage {
+            await fixture.stage(try Self.image("fixture.png"), .png, on: harness)
+            try #require(fixture.box(harness)?.image == .ready, "Image not ready: \(fixture.image(harness))")
+        }
+        try await fixture.run(harness, "rest")
+        try await fixture.run(harness, "draft")
+        draft.text = "Message from the app"
+        let view = LiveSurface.render(fixture, harness, .session)
+        defer { view.close() }
+        try await view.settle()
+
+        // Send is refused with tui_busy -> inline clear offer appears above the box; draft and image stay.
+        try await view.press("Send message")
+        try await until("the clear offer") { fixture.box(harness)?.clear?.phase == .offer }
+        try await view.settle()
+        let offerID = try #require(fixture.box(harness)?.clear?.id)
+        #expect(view.shows(ComposerCopy.computerDraft))
+        #expect(view.element(ComposerCopy.clearAction) != nil)
+        #expect(view.element(ComposerCopy.closeAction) != nil)
+        #expect(draft.text == "Message from the app")
+        if withImage { #expect(fixture.box(harness)?.image == .ready) }
+
+        // Keep cancels the view-local question without changing store phase or sending any clear request.
+        try await view.press(ComposerCopy.clearAction)
+        #expect(fixture.box(harness)?.clear?.phase == .offer)
+        #expect(view.shows(ComposerCopy.clearConfirm))
+        try await view.press(ComposerCopy.keepAction)
+        #expect(view.shows(ComposerCopy.computerDraft))
+        #expect(try await fixture.arrived(harness).messages.filter { $0.type == "composer_clear_request" }.isEmpty)
+
+        // Hold the clear result so two quick taps and a blocked Send are tested against a live in-flight request.
+        try await fixture.run(harness, "hold-clear")
+        try await view.press(ComposerCopy.clearAction)
+        try view.pressNow(ComposerCopy.clearConfirmAction)
+        // A second immediate confirm with the same or stale notice id sends nothing more.
+        store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: offerID)
+        try await until("the waiting state") { fixture.box(harness)?.clear?.phase == .waiting }
+        try await view.settle()
+        #expect(view.shows(ComposerCopy.clearingComputerDraft))
+        #expect(view.element(ComposerCopy.clearConfirmAction) == nil)
+        #expect(view.element(ComposerCopy.keepAction) == nil)
+        #expect(view.element("Send message")?.isEnabled == false)
+
+        // Releasing the clear result clears the line, keeps draft & image, and sends nothing by itself.
+        try await fixture.run(harness, "release-clear")
+        try await until("cleared") { fixture.box(harness)?.clear == nil }
+        try await view.settle()
+        #expect(!view.shows(ComposerCopy.computerDraft))
+        #expect(!view.shows(ComposerCopy.clearingComputerDraft))
+        #expect(draft.text == "Message from the app")
+        if withImage { #expect(fixture.box(harness)?.image == .ready) }
+        try await Task.sleep(for: .milliseconds(300))
+        let afterClear = try await fixture.arrived(harness).messages
+        #expect(afterClear.filter { $0.type == "composer_clear_request" }.count == 1)
+        #expect(afterClear.filter { $0.type == "composer_submit_request" }.count == 1, "Nothing is sent by itself")
+        let bytesAfterClear = try await fixture.run(harness, "stats")["bytes"] as? String ?? ""
+        #expect(bytesAfterClear.contains("\u{0003}"), "Ctrl-C cleared the terminal draft")
+
+        // The person taps Send again -> accepted once, with the same text (and image).
+        try await view.press("Send message")
+        try await until("accepted after clear") {
+            fixture.rows(harness).last?.delivery.isAccepted == true && draft.isEmpty
+        }
+        let finalMessages = try await fixture.arrived(harness).messages
+        let submits = finalMessages.filter { $0.type == "composer_submit_request" }
+        #expect(submits.map(\.content) == ["Message from the app", "Message from the app"])
+        if withImage {
+            #expect(submits.allSatisfy { $0.attachments.count == 1 } && submits[0].attachments == submits[1].attachments)
+            #expect(try await imagesTaken(fixture, harness) == 1)
+        }
+    }
+
+    @Test func composerClearDirectWithImageAndSingleSend() async throws {
+        try await exercise("direct-tls", ["native-images"]) { fixture in
+            try await exerciseClearFlow(fixture, withImage: true)
+        }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func composerClearRelayWithImageAndSingleSend() async throws {
+        try await exercise("relay", ["native-images"]) { fixture in
+            try await exerciseClearFlow(fixture, withImage: true)
+        }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func composerClearHubWithoutCapabilityGetsNoClearRequest() async throws {
+        try await exercise("relay", ["no-clear-hub"]) { fixture in
+            let harness = "claude", store = fixture.store
+            try await ready(fixture, harness)
+            try await fixture.run(harness, "idle")
+            try await fixture.run(harness, "draft")
+            #expect(await !fixture.send("blocked without hub clear", to: harness))
+            #expect(fixture.box(harness)?.clear == nil)
+            #expect(fixture.box(harness)?.sentence == ComposerCopy.sentence(.tuiBusy))
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: UUID())
+            try await Task.sleep(for: .milliseconds(250))
+            for place in ["hub", "session"] {
+                let clears = try await fixture.arrived(at: place, harness).messages.filter {
+                    $0.type == "composer_clear_request"
+                }
+                #expect(clears.isEmpty, "No clear request at \(place)")
+            }
+        }
+    }
+
+    @Test func composerClearSessionWithoutCapabilityKeepsExistingSentence() async throws {
+        try await exercise("direct", ["no-clear-session"]) { fixture in
+            let harness = "claude"
+            try await ready(fixture, harness)
+            try await fixture.run(harness, "idle")
+            try await fixture.run(harness, "draft")
+            #expect(await !fixture.send("blocked without session clear", to: harness))
+            #expect(fixture.box(harness)?.clear == nil)
+            #expect(fixture.box(harness)?.sentence == ComposerCopy.sentence(.tuiBusy))
+        }
+    }
+
+    @Test func composerClearAttachmentChangeRejectsQueuedWrite() async throws {
+        try await exercise("direct") { fixture in
+            let harness = "claude", store = fixture.store
+            try await ready(fixture, harness)
+            let machine = try #require(store.machines.first)
+            let endpoint = try #require(store.composerEndpoint(for: fixture.key(harness), machine: machine))
+            let connection = try #require(store.connections[endpoint])
+            let route = try #require(store.currentComposerRoute(endpoint, machine: machine))
+            let oldAttachment = try #require(route.attachments[fixture.id(harness)])
+            let binding = try #require(oldAttachment.sendBinding)
+            let socket = route.controller.socket
+
+            // Reattaching the same session and binding gives it a new attachment ID.
+            try await fixture.run(harness, "reattach")
+            try await until("fresh attachment id") {
+                store.currentComposerRoute(endpoint, machine: machine)?.attachments[fixture.id(harness)]?.id != oldAttachment.id
+            }
+            let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                                    sessionId: fixture.id(harness))
+            let request = ComposerClearRequest(header: header, sequence: 1, binding: binding)
+            let frame = try ComposerClearFrame.request(request).encode()
+            let staleSubmission = UnifiedComposerController.ClearSubmission(
+                request: request, frame: frame, attachmentID: oldAttachment.id, permit: StructuredChatSendPermit())
+            let staleResult = await connection.sendComposerClear(staleSubmission, socket: socket)
+            #expect(staleResult == .notInvoked)
+            try await Task.sleep(for: .milliseconds(200))
+            let clears = try await fixture.arrived(harness).messages.filter { $0.type == "composer_clear_request" }
+            #expect(clears.isEmpty, "Replacement attachment must not receive a clear bound to the old attachment")
+        }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func composerClearRelayAttachmentChangeWhileQueuedWritesNothing() async throws {
+        actor RelayPause {
+            private(set) var entered = false
+            private var released = false
+            private var waiter: CheckedContinuation<Void, Never>?
+
+            func hold() async {
+                guard !entered, !released else { return }
+                entered = true
+                await withCheckedContinuation { waiter = $0 }
+            }
+
+            func release() {
+                released = true
+                waiter?.resume()
+                waiter = nil
+            }
+        }
+
+        try await exercise("relay") { fixture in
+            let harness = "claude", store = fixture.store
+            try await ready(fixture, harness)
+            let machine = try #require(store.machines.first)
+            let endpoint = try #require(store.composerEndpoint(for: fixture.key(harness), machine: machine))
+            let connection = try #require(store.connections[endpoint])
+            let route = try #require(store.currentComposerRoute(endpoint, machine: machine))
+            let oldAttachment = try #require(route.attachments[fixture.id(harness)])
+            let binding = try #require(oldAttachment.sendBinding)
+            let socket = route.controller.socket
+
+            let pause = RelayPause()
+            await connection.ownedSetBeforeRelayWrite { data in
+                guard let frame = try? ComposerClearFrame.decode(data), case .request = frame else { return }
+                await pause.hold()
+            }
+            let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                                    sessionId: fixture.id(harness))
+            let request = ComposerClearRequest(header: header, sequence: 1, binding: binding)
+            let frame = try ComposerClearFrame.request(request).encode()
+            let submission = UnifiedComposerController.ClearSubmission(
+                request: request, frame: frame, attachmentID: oldAttachment.id, permit: StructuredChatSendPermit())
+            let sendTask = Task { await connection.sendComposerClear(submission, socket: socket) }
+            do {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while await !pause.entered, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try #require(await pause.entered, "Clear never reached the Relay write queue")
+                // Replace the attachment on the live Relay channel while the clear is held in the queue.
+                try await fixture.run(harness, "reattach")
+                try await until("fresh attachment id on relay") {
+                    store.currentComposerRoute(endpoint, machine: machine)?.attachments[fixture.id(harness)]?.id != oldAttachment.id
+                }
+                await pause.release()
+                await connection.ownedSetBeforeRelayWrite(nil)
+                let result = await sendTask.value
+                #expect(result == .notInvoked)
+                try await Task.sleep(for: .milliseconds(200))
+                for place in ["hub", "session"] {
+                    let clears = try await fixture.arrived(at: place, harness).messages.filter {
+                        $0.type == "composer_clear_request"
+                    }
+                    #expect(clears.isEmpty, "Queued Relay clear must not reach \(place) after attachment replacement")
+                }
+            } catch {
+                await pause.release()
+                await connection.ownedSetBeforeRelayWrite(nil)
+                _ = await sendTask.value
+                throw error
+            }
+        }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func composerClearDisconnectShowsCloseOnlyAndClearsOnReattachSendOrForget() async throws {
+        try await exercise("relay") { fixture in
+            let harness = "claude", store = fixture.store
+            let machineEndpoint = try #require(store.machines.first?.endpoint)
+            try await ready(fixture, harness)
+            try await fixture.run(harness, "draft")
+
+            @MainActor func enterDisconnectedUncertain() async throws -> ComposerClearPresentation {
+                #expect(await !fixture.send("blocked", to: harness))
+                let offer = try #require(fixture.box(harness)?.clear)
+                #expect(offer.phase == .offer)
+                try await fixture.run(harness, "hold-clear")
+                store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: offer.id)
+                try await until("clear waiting") { fixture.box(harness)?.clear?.phase == .waiting }
+                try await fixture.run(harness, "close-child")
+                try await until("disconnected uncertain") {
+                    fixture.box(harness)?.clear?.phase == .finished(.uncertain)
+                }
+                let clear = try #require(fixture.box(harness)?.clear)
+                #expect(clear.sentence == ComposerCopy.sentence(.uncertain))
+                #expect(!clear.canRetry, "Disconnected uncertain offers only Close")
+                // Confirming it sends nothing.
+                store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: clear.id)
+                return clear
+            }
+
+            // 1. Disappears when closed.
+            let first = try await enterDisconnectedUncertain()
+            store.closeClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: first.id)
+            #expect(fixture.box(harness)?.clear == nil)
+
+            // Reattach session for next check.
+            try await until("reattached after close") {
+                store.prepareComposer(machineID: fixture.machineID, sessionID: fixture.id(harness))
+                return fixture.box(harness)?.state == .ready
+            }
+
+            // 2. Disappears when the session is attached again.
+            _ = try await enterDisconnectedUncertain()
+            try await until("cleared on reattach") {
+                store.prepareComposer(machineID: fixture.machineID, sessionID: fixture.id(harness))
+                return fixture.box(harness)?.state == .ready && fixture.box(harness)?.clear == nil
+            }
+
+            // 3. Disappears on Send (even while disconnected).
+            _ = try await enterDisconnectedUncertain()
+            #expect(await !fixture.send("send clears disconnected notice", to: harness))
+            #expect(fixture.box(harness)?.clear == nil)
+            try await until("reattached after send") {
+                store.prepareComposer(machineID: fixture.machineID, sessionID: fixture.id(harness))
+                return fixture.box(harness)?.state == .ready
+            }
+
+            // 4. Purged on Forget while the line is still present, before any reattachment.
+            _ = try await enterDisconnectedUncertain()
+            #expect(fixture.box(harness)?.clear?.phase == .finished(.uncertain))
+            #expect(store.removeMachine(machineEndpoint))
+            #expect(store.composerClearStates.isEmpty, "Forget purges the disconnected line immediately")
+            store.addMachine(machineEndpoint)
+            try await until("sessions back after re-add") { fixture.row(harness) != nil }
+            #expect(fixture.box(harness)?.clear == nil, "Disconnected line stays gone before reattachment")
+        }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func composerClearExcludesOnlyOwnSessionWhileSiblingsSendAcrossPaths() async throws {
+        try await exercise("relay", ["old-codex"]) { fixture in
+            let store = fixture.store
+            try await ready(fixture, "claude")
+            try await ready(fixture, "opencode")
+            try await until("older codex ready") {
+                fixture.row("codex").map { store.nativeChatAvailable(machineID: fixture.machineID, session: $0) } == true
+            }
+            #expect(fixture.box("codex") == nil, "codex runs on the older path on the same Relay socket")
+
+            try await fixture.run("claude", "rest")
+            try await fixture.run("claude", "draft")
+            #expect(await !fixture.send("blocked on claude", to: "claude"))
+            let offer = try #require(fixture.box("claude")?.clear)
+            try await fixture.run("claude", "hold-clear")
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id("claude"), noticeID: offer.id)
+            try await until("claude clear waiting") { fixture.box("claude")?.clear?.phase == .waiting }
+
+            // 1. Clearing session itself keeps its waiting line with Send off, and a refused send leaves no stale notice.
+            let claudeRow = try #require(fixture.row("claude"))
+            #expect(!store.nativeChatAvailable(machineID: fixture.machineID, session: claudeRow))
+            #expect(fixture.box("claude")?.allowsSend("retry") == false)
+            #expect(await !fixture.send("attempted during wait", to: "claude"))
+            #expect(fixture.box("claude")?.clear?.phase == .waiting)
+
+            // 2. Another unified session on the same Relay socket stays ready and sends as always.
+            let opencodeRow = try #require(fixture.row("opencode"))
+            #expect(store.nativeChatAvailable(machineID: fixture.machineID, session: opencodeRow))
+            #expect(fixture.box("opencode")?.state == .ready)
+            #expect(fixture.box("opencode")?.allowsSend("hi") == true)
+            fixture.draft("opencode").text = "hi"
+            let board = LiveSurface.render(fixture, "opencode", .board)
+            defer { board.close() }
+            try await board.settle()
+            #expect(board.element("Send")?.isEnabled == true)
+            #expect(await fixture.send("sibling unified while clearing", to: "opencode"))
+            #expect(fixture.rows("opencode").last?.delivery.isAccepted == true)
+
+            // 3. An older-path session on the same Relay socket also sends as always.
+            let codexRow = try #require(fixture.row("codex"))
+            #expect(store.nativeChatAvailable(machineID: fixture.machineID, session: codexRow))
+            #expect(await fixture.send("sibling legacy while clearing", to: "codex"))
+            try await until("codex legacy accepted") { fixture.rows("codex").last?.delivery.isAccepted == true }
+            #expect(try await fixture.frames("codex")["structured"] == 1)
+            #expect(store.latestOperationError == nil)
+
+            // 4. After cleared, claude has neither clear line nor stale notice.
+            try await fixture.run("claude", "release-clear")
+            try await until("claude cleared cleanly") { fixture.box("claude")?.clear == nil }
+            #expect(fixture.box("claude")?.notice == nil)
+            #expect(fixture.box("claude")?.sentence == nil)
+
+            // 5. While a message of claude is on its way, claude offers and confirms no clear.
+            try await fixture.run("claude", "hold-results")
+            let inFlight = Task { await fixture.send("in-flight message", to: "claude") }
+            try await until("claude sending") { fixture.box("claude")?.state == .sending }
+            #expect(fixture.box("claude")?.clear == nil)
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id("claude"), noticeID: offer.id)
+            try await fixture.run("claude", "release-results")
+            #expect(await inFlight.value)
+            let clearRequests = try await fixture.arrived("claude").messages.filter { $0.type == "composer_clear_request" }
+            #expect(clearRequests.count == 1)
+        }
+    }
+
+    @Test func composerClearRealDaemonRefusalsShowRetryableSentences() async throws {
+        try await exercise("direct") { fixture in
+            let harness = "claude", store = fixture.store
+            try await ready(fixture, harness)
+            try await fixture.run(harness, "draft")
+            #expect(await !fixture.send("first", to: harness))
+            let offer1 = try #require(fixture.box(harness)?.clear)
+            #expect(offer1.phase == .offer)
+
+            // Before the agent has reported rest, daemon returns busy (retryable).
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: offer1.id)
+            try await until("busy refusal") {
+                fixture.box(harness)?.clear?.phase == .finished(.refused(.busy))
+            }
+            let busyNotice = try #require(fixture.box(harness)?.clear)
+            #expect(busyNotice.sentence == ComposerCopy.sentence(.refused(.busy)))
+            #expect(busyNotice.canRetry == true)
+            #expect(busyNotice.id != offer1.id)
+
+            // Once resting, a prompt comes up before the user confirms -> daemon returns prompt_up (retryable).
+            try await fixture.run(harness, "rest")
+            try await fixture.run(harness, "hold")
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: busyNotice.id)
+            try await until("prompt_up refusal") {
+                fixture.box(harness)?.clear?.phase == .finished(.refused(.promptUp))
+            }
+            let promptNotice = try #require(fixture.box(harness)?.clear)
+            #expect(promptNotice.sentence == ComposerCopy.sentence(.refused(.promptUp)))
+            #expect(promptNotice.canRetry == true)
+
+            // Releasing the prompt lets Clear succeed, then an immediate second draft hits too_soon (retryable).
+            try await fixture.run(harness, "release")
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: promptNotice.id)
+            try await until("cleared after prompt released") { fixture.box(harness)?.clear == nil }
+
+            try await fixture.run(harness, "draft")
+            #expect(await !fixture.send("second", to: harness))
+            let offer2 = try #require(fixture.box(harness)?.clear)
+            store.confirmClearComputerDraft(machineID: fixture.machineID, sessionID: fixture.id(harness), noticeID: offer2.id)
+            try await until("too_soon refusal") {
+                fixture.box(harness)?.clear?.phase == .finished(.refused(.tooSoon))
+            }
+            #expect(fixture.box(harness)?.clear?.sentence == ComposerCopy.sentence(.refused(.tooSoon)))
+            #expect(fixture.box(harness)?.clear?.canRetry == true)
+        }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"))
+    func composerClearTerminalOnlyConnectionNeverSendsOrReceives() async throws {
+        try await exercise("relay") { fixture in
+            let harness = "claude"
+            try await ready(fixture, harness)
+            let relay = try #require(fixture.store.machines.first?.endpoint)
+            let pin = try #require(relay.relayPin)
+            let url = try #require(pin.clientURL)
+            let sessionID = fixture.id(harness)
+            let binding = ComposerBinding(harness: harness, harnessSessionID: fixture.row(harness)?.harnessSessionId)
+            let machineID = fixture.store.machines.first?.durableMachineID
+            // Release the store's relay slot so the terminal-only connection owns the channel.
+            await fixture.store.suspendForegroundConnectionsAndDrain()
+
+            let events = TerminalOnlyClearEvents()
+            let config = RemiConnectionConfiguration.terminalPictures(
+                over: pin, url: url, clientVersion: "test", clientId: UUID().uuidString.lowercased(),
+                expectedMachineID: machineID)
+            let connection = RemiConnection(
+                configuration: config, identity: fixture.identity,
+                stateHandler: { _ in },
+                eventHandler: { event in Task { @MainActor in events.record(event) } })
+            await connection.start()
+            do {
+                try await until("terminal-only admission") { events.admittedSocket != nil }
+                let socket = try #require(events.admittedSocket)
+                let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+                                        sessionId: sessionID)
+                let request = ComposerClearRequest(header: header, sequence: 1, binding: binding)
+                let frame = try ComposerClearFrame.request(request).encode()
+                let submission = UnifiedComposerController.ClearSubmission(
+                    request: request, frame: frame, attachmentID: UUID(), permit: StructuredChatSendPermit())
+                let sendResult = await connection.sendComposerClear(submission, socket: socket)
+                #expect(sendResult == .notInvoked)
+                // Also deliver a real valid composer_clear_result over the relay to verify inbound drop.
+                let pushed = try await fixture.run(harness, "push-clear-result")
+                #expect((pushed["sent"] as? Int ?? 0) >= 1, "Hub must queue composer_clear_result to the peer")
+                try await Task.sleep(for: .milliseconds(300))
+                for place in ["hub", "session"] {
+                    let clears = try await fixture.arrived(at: place, harness).messages.filter {
+                        $0.type == "composer_clear_request"
+                    }
+                    #expect(clears.isEmpty, "Terminal-only connection must not send clear to \(place)")
+                }
+                #expect(!events.sawClearResult, "Terminal-only connection must drop inbound composer_clear_result")
+            } catch {
+                await connection.stop(retire: true)
+                throw error
+            }
+            await connection.stop(retire: true)
+        }
+    }
+}
+
+@MainActor private final class TerminalOnlyClearEvents {
+    var admittedSocket: UUID?
+    var sawClearResult = false
+
+    func record(_ event: RemiInboundEvent) {
+        switch event {
+        case .composerAdmission(let socket, _, _): admittedSocket = socket
+        case .composerClearResult: sawClearResult = true
+        default: break
         }
     }
 }

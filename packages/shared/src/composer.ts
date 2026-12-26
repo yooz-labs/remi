@@ -17,9 +17,11 @@ import {
 import { type HubSupportAck, hubSupport } from './protocol-version.ts';
 import { fromUtf8, utf8 } from './relay/bytes.ts';
 import { parseStrictJson } from './relay/strict-json.ts';
+import { choiceRecord, isSessionChoiceEffort, isSessionChoiceText } from './session-controls.ts';
 import { STRUCTURED_CHAT_LIMITS } from './structured-chat.ts';
 
 export const UNIFIED_COMPOSER_CAPABILITY = 'unified_composer';
+export const COMPOSER_CLEAR_CAPABILITY = 'composer_clear';
 export const COMPOSER_LIMITS = { ...STRUCTURED_CHAT_LIMITS, attachments: 4 } as const;
 
 export const COMPOSER_DELIVERIES = ['started', 'steered', 'queued', 'pty_submitted'] as const;
@@ -71,12 +73,31 @@ interface Envelope<T extends string> {
   /** Starts at one per connection and Remi session. */
   readonly seq: number;
 }
+export type ComposerModelSelectionMode = 'relay' | 'thread' | 'message';
+
+export interface ComposerModelSelection {
+  readonly model: string;
+  readonly effort?: string;
+}
+
+const modelSelection: Guard = (value) => {
+  const fields = choiceRecord(value);
+  return (
+    fields !== undefined &&
+    exact(fields, {
+      model: isSessionChoiceText,
+      ...(Object.hasOwn(fields, 'effort') && { effort: isSessionChoiceEffort }),
+    })
+  );
+};
+
 export interface ComposerSubmitRequest extends Envelope<'composer_submit_request'> {
   readonly binding: ComposerBinding;
   /** May be blank only with attachments. */
   readonly content: string;
   /** Artifact ids from `image_upload_result`, 1 to 4, all different. */
   readonly attachments?: readonly string[];
+  readonly modelSelection?: ComposerModelSelection;
 }
 export type ComposerSubmitOutcome =
   | {
@@ -84,6 +105,7 @@ export type ComposerSubmitOutcome =
       /** `queued` is provisional: one later result with the same `requestId` and `seq` settles it. */
       readonly delivery: ComposerDelivery;
       readonly turnId?: string;
+      readonly observedModelSelection?: ComposerModelSelection;
     }
   | { readonly outcome: 'refused'; readonly code: ComposerRefusalCode }
   | { readonly outcome: 'uncertain'; readonly code: ComposerUncertainCode };
@@ -91,6 +113,28 @@ export type ComposerSubmitResult = Envelope<'composer_submit_result'> & {
   readonly requestId: string;
 } & ComposerSubmitOutcome;
 export type ComposerMessage = ComposerSubmitRequest | ComposerSubmitResult;
+
+export interface ComposerClearRequest extends Envelope<'composer_clear_request'> {
+  readonly binding: ComposerBinding;
+}
+
+const CLEAR_REFUSAL_CODES = [
+  'busy',
+  'prompt_up',
+  'too_soon',
+  'not_needed',
+  'unsupported',
+  'unavailable',
+] as const;
+export type ComposerClearRefusal = (typeof CLEAR_REFUSAL_CODES)[number];
+export type ComposerClearOutcome =
+  | { readonly outcome: 'cleared' }
+  | { readonly outcome: 'refused'; readonly code: ComposerClearRefusal }
+  | { readonly outcome: 'uncertain' };
+export type ComposerClearResult = Envelope<'composer_clear_result'> & {
+  readonly requestId: string;
+} & ComposerClearOutcome;
+export type ComposerClearMessage = ComposerClearRequest | ComposerClearResult;
 
 /**
  * What a session takes through the composer. On a session row it is a fact about the session. On a
@@ -147,6 +191,7 @@ function validated(value: unknown): ComposerMessage | null {
       ...envelope,
       binding,
       ...(withAttachments && { attachments }),
+      ...(has('modelSelection') && { modelSelection }),
       content: (v) => validComposerText(v, withAttachments),
     })
       ? (object as unknown as ComposerSubmitRequest)
@@ -159,10 +204,42 @@ function validated(value: unknown): ComposerMessage | null {
     requestId: uuid4,
     outcome: oneOf(['accepted', 'refused', 'uncertain']),
     ...(outcome === 'accepted'
-      ? { delivery: oneOf(COMPOSER_DELIVERIES), ...(has('turnId') && { turnId: opaqueId }) }
+      ? {
+          delivery: oneOf(COMPOSER_DELIVERIES),
+          ...(has('turnId') && { turnId: opaqueId }),
+          ...(object['delivery'] === 'started' &&
+            has('observedModelSelection') && {
+              observedModelSelection: modelSelection,
+            }),
+        }
       : { code: oneOf(outcome === 'refused' ? COMPOSER_REFUSAL_CODES : COMPOSER_UNCERTAIN_CODES) }),
   };
   return exact(object, fields) ? (object as unknown as ComposerSubmitResult) : null;
+}
+
+function validatedClear(value: unknown): ComposerClearMessage | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const object = value as Record<string, unknown>;
+  const type = object['type'];
+  const envelope = {
+    type: (v: unknown) => v === type,
+    id: uuid4,
+    timestamp: date,
+    sessionId: uuid,
+    seq: integer(1, COMPOSER_LIMITS.maxSequence),
+  };
+  if (type === 'composer_clear_request')
+    return exact(object, { ...envelope, binding }) ? (value as ComposerClearRequest) : null;
+  if (type !== 'composer_clear_result') return null;
+  const outcome = object['outcome'];
+  return exact(object, {
+    ...envelope,
+    requestId: uuid4,
+    outcome: oneOf(['cleared', 'refused', 'uncertain']),
+    ...(outcome === 'refused' && { code: oneOf(CLEAR_REFUSAL_CODES) }),
+  })
+    ? (value as ComposerClearResult)
+    : null;
 }
 
 /** Strict bounded decoding of the original text: no duplicate, missing or unknown member. */
@@ -188,6 +265,26 @@ export function encodeComposerFrame(message: ComposerMessage): string {
   } catch {
     throw new Error('Invalid composer frame');
   }
+}
+
+/** Clear uses its own strict pair and never carries text or terminal bytes. */
+export function decodeComposerClearFrame(input: string | Uint8Array): ComposerClearMessage | null {
+  try {
+    if (typeof input !== 'string' && !(input instanceof Uint8Array)) return null;
+    if (input.length > COMPOSER_LIMITS.frameBytes) return null;
+    const text = typeof input === 'string' ? input : fromUtf8(input);
+    if (!scalar(text) || utf8(text).length > COMPOSER_LIMITS.frameBytes) return null;
+    return validatedClear(parseStrictJson(text, COMPOSER_LIMITS.frameBytes));
+  } catch {
+    return null;
+  }
+}
+
+export function encodeComposerClearFrame(message: ComposerClearMessage): string {
+  if (!validatedClear(message)) throw new Error('Invalid composer clear frame');
+  const text = JSON.stringify(message);
+  if (!decodeComposerClearFrame(text)) throw new Error('Invalid composer clear frame');
+  return text;
 }
 
 /** Which way a client sends to a session: the new contract, the older one, or not known yet. */

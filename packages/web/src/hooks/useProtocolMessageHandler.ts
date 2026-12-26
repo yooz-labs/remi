@@ -31,6 +31,7 @@ import {
 import { acknowledgeSend, rejectSend } from '@/lib/message-ack-tracker';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
 import { dismissDeliveredNotification } from '@/lib/notifications';
+import { sessionControlsHubSupport } from '@/lib/session-choices';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
   deriveProfileDisplay,
@@ -295,6 +296,8 @@ export function useProtocolMessageHandler({
     | 'setHistoryLoading'
     | 'setRecentDirectories'
     | 'dispatchProfileSheet'
+    | 'choicesRequestsRef'
+    | 'composerChoicesRef'
   >;
   push: Pick<ReturnType<typeof usePushState>, 'deviceTokenRef' | 'pushPrefsRef' | 'ackWaitersRef'>;
   chat: Pick<ReturnType<typeof useChatState>, 'pendingSendsRef' | 'lastAnsweredIdRef'>;
@@ -348,7 +351,12 @@ export function useProtocolMessageHandler({
     setHistoryLoading,
     setRecentDirectories,
     dispatchProfileSheet,
+    choicesRequestsRef,
+    composerChoicesRef,
   } = profile;
+  const sessionControlsCapabilitiesRef = useRef(new Map<ConnectionId, boolean>());
+  // Relay children share the hub's connection id. Direct children get their own socket.
+  const directControlsHubRef = useRef(new Map<ConnectionId, ConnectionId>());
   const { deviceTokenRef, pushPrefsRef, ackWaitersRef } = push;
   const { pendingSendsRef, lastAnsweredIdRef } = chat;
   const { subagentBoardRef, subagentTimersRef, settleSubagentControlRef, subagentBoardChanged } =
@@ -360,6 +368,12 @@ export function useProtocolMessageHandler({
   // external caller (the connection manager's onMessage) always passes a LIVE
   // message and relies on the default.
   const handleMessage = useCallback((connectionId: ConnectionId, message: ProtocolMessage, inReplay = false) => {
+    const reportsModelForConnection = () => {
+      const hub = directControlsHubRef.current.get(connectionId);
+      return sessionControlsCapabilitiesRef.current.get(connectionId) ??
+        (hub !== undefined && Boolean(directConnectionUrlRef.current?.(hub)) &&
+          sessionControlsCapabilitiesRef.current.get(hub) === true);
+    };
     // Cancel and forget both resync timers for `sid`, if any -- shared by
     // flushResyncSurvivors (a trigger just fired) and discardResyncStash (the
     // session is gone, no trigger will ever fire).
@@ -495,12 +509,20 @@ export function useProtocolMessageHandler({
 
     switch (message.type) {
       case 'hello_ack': {
+        const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
+        const hubSupportsControls = sessionControlsHubSupport(message);
+        if (hubSupportsControls !== undefined) {
+          sessionControlsCapabilitiesRef.current.set(connectionId, hubSupportsControls);
+        } else if (!relayConnection) {
+          sessionControlsCapabilitiesRef.current.delete(connectionId);
+        }
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (shouldTrackProfileStatusHello(connectionModeRef.current?.(connectionId), message)) {
           connectionProtocolVersionsRef.current.set(connectionId, message.protocolVersion);
           const nextHarnesses = Array.isArray(message.harnesses)
             ? message.harnesses.filter((h): h is HarnessId => isHarnessId(h))
             : [];
+          dispatchProfileSheet({ type: 'connection-admitted', connectionId, harnesses: nextHarnesses });
           setConnectionHarnesses((prev) => {
             const existing = prev[connectionId];
             if (
@@ -519,7 +541,6 @@ export function useProtocolMessageHandler({
           usageRef.current?.hello(connectionId, message, connectionLabel);
           profileStatusRef.current?.hello(connectionId, message, connectionLabel);
         }
-        const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
         const sessionProfilesEnabled = hubSupport(message, ['session_profiles']).supported;
         profileCapabilitiesRef.current.set(connectionId, sessionProfilesEnabled);
         profileAckCarriesRef.current.set(connectionId, message.profile !== undefined);
@@ -574,6 +595,7 @@ export function useProtocolMessageHandler({
         if (bindingRotated(prevClaudeSessionId, ackClaudeSessionId)) {
           clearSessionForRebind(sessionId);
         }
+        const reportsModel = reportsModelForConnection();
         setSessions((prev) =>
           applyHelloAckSession(prev, {
             connectionId,
@@ -582,6 +604,7 @@ export function useProtocolMessageHandler({
             claudeSessionId: ackClaudeSessionId,
             transcriptPath: ackTranscriptPath,
             profileDisplay,
+            reportsModel,
             message,
           }),
         );
@@ -641,7 +664,11 @@ export function useProtocolMessageHandler({
         const { sessionId } = message;
         // The message list and the tile preview share one attribution (M2, lib/transcript-messages).
         if (!transcriptHasContent(message)) break;
-        setMessages((prev) => applyTranscriptContent(prev, message, connectionId));
+        const owner = sessionsRef.current.find(
+          (s) => s.id === sessionId && s.connectionId === connectionId,
+        );
+        const conversationId = owner?.harnessSessionId ?? owner?.claudeSessionId ?? undefined;
+        setMessages((prev) => applyTranscriptContent(prev, message, connectionId, conversationId));
         setSessions((prev) =>
           updateSessionActivity(
             prev,
@@ -936,12 +963,14 @@ export function useProtocolMessageHandler({
         profileSharingRef.current.set(connectionId, profileSources);
         const sessionProfilesEnabled = profileCapabilitiesRef.current.get(connectionId) ?? false;
         const profileDisplay = deriveProfileDisplay(sessionProfilesEnabled, profileSources);
+        const reportsModel = reportsModelForConnection();
         // Map, filter, and sort DiscoverableSession[] to UISession[]
         const discovered = discoveredSessions(message.sessions, {
           connectionId,
           activeSessionId: activeSessionIdRef.current,
           helloAckSessionId,
           profileDisplay,
+          reportsModel,
         });
 
         // Phantom eviction (#577 Fix A): drop long-dead sessions this daemon no
@@ -1011,7 +1040,7 @@ export function useProtocolMessageHandler({
 
         // Multi-daemon merge (lib/session-list-state).
         setSessions((prev) =>
-          mergeSessionList(prev, { connectionId, discovered, evicted: evictedSet, helloAckSessionId }),
+          mergeSessionList(prev, { connectionId, discovered, evicted: evictedSet, helloAckSessionId, reportsModel }),
         );
 
         // Auto-connect to other daemon ports on the same machine.
@@ -1023,7 +1052,11 @@ export function useProtocolMessageHandler({
             if (directConnectionUrlRef.current?.(connectionId) !== parentUrl) return;
             for (const port of ports) {
               const url = childDaemonUrl(parentUrl, port);
-              if (url) connectDirectRef.current?.(url);
+              if (!url) continue;
+              const child = connectDirectRef.current?.(url);
+              if (child !== undefined && sessionControlsCapabilitiesRef.current.has(connectionId)) {
+                directControlsHubRef.current.set(child, connectionId);
+              }
             }
           }, 100);
         }
@@ -1123,12 +1156,15 @@ export function useProtocolMessageHandler({
           connectionId,
         );
         pendingCreateRequestsRef.current = pendingCreate.store;
-        dispatchProfileSheet({
-          type: 'create-response',
-          requestId: message.requestId,
-          success: message.success,
-          error: message.error,
-        });
+        if (pendingCreate.matched) {
+          dispatchProfileSheet({
+            type: 'create-response',
+            requestId: message.requestId,
+            success: message.success,
+            error: message.error,
+            code: message.code,
+          });
+        }
         if (message.success && message.sessionId) {
           if (
             pendingCreate.matched &&
@@ -1154,7 +1190,7 @@ export function useProtocolMessageHandler({
               reqList(conn.connectionId, conns.length === 1);
             }
           }
-        } else {
+        } else if (!(pendingCreate.matched && message.code === 'CHOICE_UNAVAILABLE')) {
           console.error(`Session creation failed: ${message.error}`);
           const errorMsg: UIMessage = {
             id: generateId(),
@@ -1301,14 +1337,30 @@ export function useProtocolMessageHandler({
       }
 
       case 'error': {
-        if (typeof message.details?.['requestId'] === 'string') {
+        const requestId = message.details?.['requestId'];
+        if (typeof requestId === 'string') {
+          const pendingCreate = consumePendingCreateRequest(
+            pendingCreateRequestsRef.current,
+            requestId,
+            connectionId,
+          );
+          pendingCreateRequestsRef.current = pendingCreate.store;
+          const formError = dispatchProfileSheet({
+            type: 'request-error',
+            connectionId,
+            requestId,
+            message: message.message,
+          });
+          const choiceError = choicesRequestsRef.current.get(requestId) === connectionId;
+          if (choiceError) choicesRequestsRef.current.delete(requestId);
+          if (formError || pendingCreate.matched || choiceError) break;
           if (message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') {
-            usageRef.current?.refuse(connectionId, message.details['requestId'], message.code);
+            usageRef.current?.refuse(connectionId, requestId, message.code);
           }
           if (
             profileStatusRef.current?.refuse(
               connectionId,
-              message.details['requestId'],
+              requestId,
               message.message,
             )
           ) {
@@ -1747,6 +1799,8 @@ export function useProtocolMessageHandler({
       case 'chat_submit_result':
       case 'composer_submit_request':
       case 'composer_submit_result':
+      case 'composer_clear_request':
+      case 'composer_clear_result':
       case 'image_insert_result':
         break;
 
@@ -1805,6 +1859,8 @@ export function useProtocolMessageHandler({
         break;
 
       // #1751: session compaction wire messages (UI sheet ships separately in A4).
+      case 'handoff_brief_request':
+      case 'handoff_brief_result':
       case 'compact_request':
       case 'compact_result':
         break;
@@ -1900,6 +1956,28 @@ export function useProtocolMessageHandler({
       case 'config_write_request':
       case 'config_write_response':
         break;
+      case 'session_choices_request':
+        break;
+
+      case 'session_choices_response': {
+        const composer = composerChoicesRef.current.get(message.requestId);
+        if (composer?.connectionId === connectionId) {
+          composerChoicesRef.current.delete(message.requestId);
+          composer.receive(message);
+          break;
+        }
+        if (choicesRequestsRef.current.get(message.requestId) === connectionId) {
+          choicesRequestsRef.current.delete(message.requestId);
+        }
+        dispatchProfileSheet({
+          type: 'choices-response',
+          connectionId,
+          response: message,
+          receivedAt: performance.now(),
+        });
+        break;
+      }
+
       case 'session_profiles_request':
       case 'profile_status_request':
       case 'profile_check_request':
@@ -1935,7 +2013,7 @@ export function useProtocolMessageHandler({
               : session,
           ),
         );
-        dispatchProfileSheet({ type: 'lookup-response', response: message });
+        dispatchProfileSheet({ type: 'lookup-response', connectionId, response: message });
         break;
       }
 

@@ -269,3 +269,16 @@ no previous head's green check or the B1-only Mac exception substitutes for them
 shared accounting to 4 MiB per complete stack, eight models and the same 32 MiB
 home cap. The primitive and historical capture measurements above retain their
 independent 1 MiB oracle. New complete-stack service qualification is separate.
+
+## Session readiness and retained rows
+
+With viewing off at launch, the capture host makes no reservation. The session
+reports when the home is full, the reservation policy is unavailable, or the
+parser refused the screen. A lock that is merely busy establishes only that
+the session started without capture. An attached session hello carries these
+facts without screen content.
+
+The optional styled view reads the pinned emulator's colors and cell positions.
+The capture keeps only normal rows that scroll off screen, in memory and under
+the 120-row and 128 KiB limits. An erase of scrollback, terminal reset, resize,
+or retirement invalidates the retained rows. See [ADR 0046](../.context/decisions/0046-bounded-read-only-terminal-screen.md).

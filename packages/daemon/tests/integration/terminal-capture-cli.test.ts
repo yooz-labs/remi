@@ -35,6 +35,7 @@ function readReservedViews(home: string): unknown[] {
 
 function createCapturePreload(directory: string, marker: string) {
   const preload = join(directory, 'observe.ts');
+  const prepared = join(directory, 'prepared');
   const receipt = join(directory, 'frame');
   const retired = join(directory, 'retired');
   fs.writeFileSync(
@@ -46,7 +47,10 @@ const original=TerminalCaptureHost.prototype.prepare;
 const retire=TerminalCaptureHost.prototype.retireSession;
 TerminalCaptureHost.prototype.prepare=async function(...args){
  const result=await Reflect.apply(original,this,args);
- if(result){const id=args[0];const timer=setInterval(()=>{
+ const id=args[0];
+ fs.writeFileSync(${JSON.stringify(`${prepared}.next`)},JSON.stringify({id,disabled:args[2]?.disabled===true,prepared:result,unavailable:this.contextFor(id)===null}),{mode:0o600});
+ fs.renameSync(${JSON.stringify(`${prepared}.next`)},${JSON.stringify(prepared)});
+ if(result){const timer=setInterval(()=>{
   const frame=this.contextFor(id)?.borrow();if(!frame)return;
   try{if(frame.snapshot.lines[0]!==${JSON.stringify(marker)})return;
    const wire=encodeTerminalViewFrame({type:'session_terminal_snapshot',id:crypto.randomUUID(),timestamp:new Date().toISOString(),sessionId:id,requestId:crypto.randomUUID(),viewId:'AAAAAAAAAAAAAAAAAAAAAA',revision:frame.revision,...frame.snapshot});
@@ -59,7 +63,7 @@ TerminalCaptureHost.prototype.retireSession=function(id){Reflect.apply(retire,th
 `,
     { mode: 0o600 },
   );
-  return { preload, receipt, retired };
+  return { preload, prepared, receipt, retired };
 }
 
 test.each(['claude', 'codex'] as const)(
@@ -67,7 +71,7 @@ test.each(['claude', 'codex'] as const)(
   async (harness) => {
     const directory = fs.mkdtempSync(join(tmpdir(), 'remi-capture-cli-off-'));
     const marker = `capture-off-${randomBytes(8).toString('hex')}`;
-    const { preload, receipt, retired } = createCapturePreload(directory, marker);
+    const { preload, prepared, receipt, retired } = createCapturePreload(directory, marker);
     let f: Awaited<ReturnType<typeof fileDownloadCliFixture>> | undefined;
     const failures: unknown[] = [];
     try {
@@ -82,15 +86,24 @@ test.each(['claude', 'codex'] as const)(
           resolve(import.meta.dir, '../../src/entry.ts'),
         ],
       });
-      await until(() => fs.existsSync(receipt), 'actual CLI launch capture receipt');
-      const frame = decodeTerminalViewFrame(fs.readFileSync(receipt, 'utf8'));
-      expect(frame?.type).toBe('session_terminal_snapshot');
-      if (frame?.type !== 'session_terminal_snapshot')
-        throw new Error('Owned strict capture frame absent');
-      expect(frame.lines[0]).toBe(marker);
+      await until(() => fs.existsSync(prepared), 'actual CLI launch capture preparation');
+      const prep = JSON.parse(fs.readFileSync(prepared, 'utf8')) as {
+        id: string;
+        disabled: boolean;
+        prepared: boolean;
+        unavailable: boolean;
+      };
+      expect(prep.disabled).toBe(true);
+      expect(prep.prepared).toBe(false);
+      expect(prep.unavailable).toBe(true);
+      expect(fs.existsSync(receipt)).toBe(false);
+      expect(fs.existsSync(join(f.files.home, 'terminal-view'))).toBe(false);
       const peer = await f.peer();
-      expect(peer.hello().sessionId).toBe(frame.sessionId);
+      expect(peer.hello().sessionId).toBe(prep.id);
       expect(peer.hello().capabilities).not.toContain('terminal_view');
+      expect(peer.hello().capabilities).not.toContain('terminal_view_styled');
+      expect(peer.hello().capabilities).not.toContain('terminal_view_history');
+      expect(peer.hello().terminalUnavailable).toBe('off');
       const requestIds: string[] = [];
       const submit = (request: TerminalViewRequest) => {
         requestIds.push(request.id);
@@ -100,7 +113,7 @@ test.each(['claude', 'codex'] as const)(
         type: 'session_terminal_open',
         id: randomUUID(),
         timestamp: new Date().toISOString(),
-        sessionId: frame.sessionId,
+        sessionId: prep.id,
         binding: {
           harness,
           harnessSessionId: peer.hello().harnessSessionId ?? 'owned-unavailable-binding',
@@ -110,7 +123,7 @@ test.each(['claude', 'codex'] as const)(
         type: 'session_terminal_read',
         id: randomUUID(),
         timestamp: new Date().toISOString(),
-        sessionId: frame.sessionId,
+        sessionId: prep.id,
         viewId: 'AAAAAAAAAAAAAAAAAAAAAA',
         afterRevision: null,
       });
@@ -132,6 +145,8 @@ test.each(['claude', 'codex'] as const)(
           (message) => message.type === 'ack' && requestIds.includes(message.ack.messageId),
         ),
       ).toBe(false);
+      expect(fs.existsSync(receipt)).toBe(false);
+      expect(fs.existsSync(join(f.files.home, 'terminal-view'))).toBe(false);
       expect(readReservedViews(f.files.home)).toHaveLength(0);
     } catch (error) {
       failures.push(error);

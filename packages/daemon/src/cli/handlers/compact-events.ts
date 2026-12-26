@@ -28,6 +28,7 @@ export interface CompactEventDeps {
   isLimitWait?: (sessionId: UUID) => boolean;
   send: (connectionId: UUID, message: ProtocolMessage) => void;
   timeoutMs?: number;
+  capture?: import('./composer-events.ts').SessionComposerService['captureSessionAction'];
 }
 
 export interface CompactEventHandlers {
@@ -62,17 +63,20 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
       requestId: UUID,
       instructions?: string,
     ): Promise<void> => {
+      let authority: ReturnType<NonNullable<CompactEventDeps['capture']>>;
+      const send = (message: ProtocolMessage): void => {
+        if (authority) authority.commit(() => deps.send(connectionId, message));
+        else deps.send(connectionId, message);
+      };
       const replyRefused = (
         code: NonNullable<Parameters<typeof createCompactResult>[3]>['code'],
         reason: string,
       ): void => {
-        deps.send(
-          connectionId,
-          createCompactResult(requestId, sessionId, 'refused', { code, reason }),
-        );
+        send(createCompactResult(requestId, sessionId, 'refused', { code, reason }));
       };
 
       try {
+        authority = deps.capture?.(connectionId, sessionId) ?? null;
         if (instructions !== undefined) {
           if (instructions.length > MAX_COMPACT_INSTRUCTIONS_LENGTH) {
             replyRefused('rejected', 'Compaction instructions exceed the 2000-character limit.');
@@ -98,6 +102,10 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
           return;
         }
 
+        if (deps.capture && !authority) {
+          replyRefused('not_attached', 'The current attachment is unavailable.');
+          return;
+        }
         const harnessSession = deps.harnessSessionFor(sessionId);
         // One launch with a live terminal (A3a): the registry's runtime and terminal are the
         // harness session's, compared by reference.
@@ -107,6 +115,7 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
           !harnessSession.runtime.isRunning ||
           session.runtime !== harnessSession.runtime ||
           session.terminal !== harnessSession.terminal ||
+          harnessSession.compactAvailable?.() === false ||
           !harnessSession.compact
         ) {
           replyRefused('unavailable', 'Compaction is not available for this session.');
@@ -126,6 +135,8 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
         const capturedBinding = initialBinding.value;
 
         const checkPreconditions = (): CompactionGuardResult => {
+          if (authority && !authority.current())
+            return { ok: false, code: 'not_attached', reason: 'Session authorization changed.' };
           if (
             session.sessionId !== sessionId ||
             deps.sessionRegistry.getSessionForConnection(connectionId) !== session ||
@@ -139,7 +150,7 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
               reason: 'This connection is no longer attached to the session.',
             };
           }
-          if (!harnessSession.runtime.isRunning) {
+          if (!harnessSession.runtime.isRunning || harnessSession.compactAvailable?.() === false) {
             return {
               ok: false,
               code: 'unavailable',
@@ -197,13 +208,13 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
         try {
           const result = await harnessSession.compact(
             {
+              ...(authority && { commit: authority.commit }),
               ...(instructions !== undefined && { instructions }),
               ...(deps.timeoutMs !== undefined && { timeoutMs: deps.timeoutMs }),
             },
             () => checkPreconditions(),
           );
-          deps.send(
-            connectionId,
+          send(
             createCompactResult(requestId, sessionId, result.outcome, {
               code: result.code,
               reason: result.reason,
@@ -214,8 +225,7 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
           inFlight.delete(sessionId);
         }
       } catch {
-        deps.send(
-          connectionId,
+        send(
           createCompactResult(requestId, sessionId, 'failed', {
             code: 'unavailable',
             reason: 'Compaction failed unexpectedly.',

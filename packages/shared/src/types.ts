@@ -565,6 +565,8 @@ export interface ProfileLimitWait {
  * Combines daemon-managed sessions and externally-discovered transcript files.
  */
 export interface DiscoverableSession {
+  readonly contextUsage?: import('./session-actions.ts').ContextUsage | undefined;
+  readonly controls?: import('./session-controls.ts').SessionControls | undefined;
   readonly limitWait?: ProfileLimitWait;
   /** The session's visible configured profile, when it has one. */
   readonly profile?: SessionProfileRef;

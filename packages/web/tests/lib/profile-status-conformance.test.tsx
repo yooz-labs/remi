@@ -88,6 +88,7 @@ expects = "subscription"
     // Real createCheckScheduler with a deterministic probe callback (no real CLI spawned).
     const scheduler = createCheckScheduler({
       now: () => currentTime,
+      monotonicNow: () => currentTime,
       runCheckLogin: async () => {
         checkCount += 1;
         return checkCount === 1 ? { login: 'signed_out' } : { login: 'signed_in' };

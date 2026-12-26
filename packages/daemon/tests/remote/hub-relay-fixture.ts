@@ -29,6 +29,7 @@ export async function resumedHub(
   config: Partial<HubRelayConfig> = {},
   options: {
     notificationOnly?: boolean;
+    clientCapabilities?: readonly string[];
     prepareDirectory?: (directory: string) => void;
     events?: Partial<AdapterEvents>;
     /** Puts something between the hub and the Worker: gets the Worker's URL, gives the hub's. */
@@ -101,28 +102,63 @@ export async function resumedHub(
   } finally {
     clearTimeout(admissionTimer);
   }
-  const socket = await Socket.open(clientUrl(worker, Buffer.from(rid).toString('hex')));
-  await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
-  await socket.json();
-  await socket.json();
-  const start = await relayV2.clientStart(
-    { machinePublicKey: machine, device: signer, mode: 'resume', random: relayV2.systemRandom },
-    Date.now(),
-  );
-  socket.sendText(start.hello);
-  const auth = await start.onHelloAck(await socket.text(), Date.now());
-  socket.sendText(auth.auth);
-  const channel = await auth.onReady(await socket.text(), Date.now(), {
-    emit: (bytes) => socket.sendBinary(bytes),
-    close: (code) => socket.close(code),
-  });
-  if (!notificationOnly) {
-    await channel.send(new TextEncoder().encode(serialize(createHello('owned-device', '2.0.0'))));
-    const receipt = await channel.receive(await socket.binary());
-    if (!receipt || deserialize(new TextDecoder().decode(receipt))?.type !== 'ack')
-      throw new Error('MACHINE_HELLO_RECEIPT_MISSING');
-  }
+  const connections: Array<{ socket: Socket; channel: relayV2.Channel }> = [];
+  const connect = async () => {
+    const socket = await Socket.open(clientUrl(worker, Buffer.from(rid).toString('hex')));
+    await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
+    await socket.json();
+    await socket.json();
+    const start = await relayV2.clientStart(
+      { machinePublicKey: machine, device: signer, mode: 'resume', random: relayV2.systemRandom },
+      Date.now(),
+    );
+    socket.sendText(start.hello);
+    const auth = await start.onHelloAck(await socket.text(), Date.now());
+    socket.sendText(auth.auth);
+    const channel = await auth.onReady(await socket.text(), Date.now(), {
+      emit: (bytes) => socket.sendBinary(bytes),
+      close: (code) => socket.close(code),
+    });
+    if (!notificationOnly) {
+      await channel.send(
+        new TextEncoder().encode(
+          serialize(
+            createHello('owned-device', '2.0.0', {
+              clientCapabilities: options.clientCapabilities,
+            }),
+          ),
+        ),
+      );
+      const receipt = await channel.receive(await socket.binary());
+      if (!receipt || deserialize(new TextDecoder().decode(receipt))?.type !== 'ack')
+        throw new Error('MACHINE_HELLO_RECEIPT_MISSING');
+    }
+    const receive = async () => {
+      const bytes = await channel.receive(await socket.binary(10_000));
+      return bytes ? deserialize(new TextDecoder().decode(bytes)) : null;
+    };
+    const send = (request: ProtocolMessage) =>
+      channel.send(new TextEncoder().encode(serialize(request)));
+    connections.push({ socket, channel });
+    return {
+      socket,
+      channel,
+      sendApplication: (bytes: Uint8Array) => channel.send(bytes),
+      closed: socket.closed,
+      quiet: (milliseconds = 100) => socket.quiet(milliseconds),
+      disconnect: () => socket.close(),
+      send,
+      receive,
+      exchange: async (request: ProtocolMessage) => {
+        await send(request);
+        return receive();
+      },
+    };
+  };
+  const initial = await connect();
   return {
+    ...initial,
+    connect,
     dir,
     trust,
     device,
@@ -130,19 +166,10 @@ export async function resumedHub(
     relay,
     signer,
     pin: { relayUrl: worker.wsUrl, machinePublicKey: relayV2.b64u(machine) },
-    sendApplication: (bytes: Uint8Array) => channel.send(bytes),
-    closed: socket.closed,
-    quiet: (milliseconds = 100) => socket.quiet(milliseconds),
-    disconnect: () => socket.close(),
-    exchange: async (request: ProtocolMessage) => {
-      await channel.send(new TextEncoder().encode(serialize(request)));
-      const bytes = await channel.receive(await socket.binary());
-      return bytes ? deserialize(new TextDecoder().decode(bytes)) : null;
-    },
     cleanup: async () => {
-      socket.close();
+      for (const { socket } of connections) socket.close();
       await relay.stop();
-      await channel.transportClosed();
+      for (const { channel } of connections) await channel.transportClosed();
       await worker.stop();
       rmSync(dir, { recursive: true, force: true });
     },

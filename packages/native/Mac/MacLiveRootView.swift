@@ -13,6 +13,7 @@ struct MacLiveRootView: View {
     @SceneStorage("remi.mac.column-layout") private var columnLayoutStorage = ""
     @SceneStorage("remi.mac.drafts") private var draftsStorage = ""
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openSettings) private var openSettings
     @State private var draftBox = MacDraftBox()
     @State private var draftFlush: Task<Void, Never>?
     @State private var showingInbox = false
@@ -40,6 +41,8 @@ struct MacLiveRootView: View {
     @State private var dismissedNotificationPermission = false
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
+    /// The usage that a warning or an Inbox notice opened.
+    @State private var openedUsage: OpenedUsage?
     @State private var notificationDestination: RemiNavigationDestination?
     @State private var pendingResume: ResumeSessionKey?
     @State private var relayNotifications = NativeRelayNotifications.shared
@@ -70,6 +73,10 @@ struct MacLiveRootView: View {
                 )
                     .tag(RemiMacSidebarSelection.machine(machine.id))
                     .contextMenu {
+                        Button("Profiles and Usage…", systemImage: "person.crop.rectangle.stack") {
+                            openProfiles(for: machine.id)
+                        }
+                        Divider()
                         PairedNotificationControls(state: store.pairedNotificationState(for: machine.endpoint),
                             busy: relayNotifications.enabling, connected: machine.status == .connected,
                             enable: { relayNotifications.enable(on: machine.endpoint) },
@@ -129,13 +136,17 @@ struct MacLiveRootView: View {
                                 questions: allQuestions,
                                 sessions: allSessions,
                                 machines: machineSummaries,
+                                usageNotices: store.profileUsageNotices,
                                 canCreateSession: !sessionCreationMachines.isEmpty,
                                 onAnswer: answerFromInbox,
                                 onSubmit: submitFromInbox,
                                 onCancel: cancelFromInbox,
                                 onOpen: openFromInbox,
+                                onOpenUsage: { openedUsage = .init(machineID: $0.machineID, profileID: $0.profileID) },
+                                onDismissUsage: store.dismissUsageNotice,
                                 onNewSession: { presentNewSession() }
                             )
+                            .remiAsksForUsage(of: store, isShown: columnVisibility != .detailOnly)
                         } else if let responder = localDiscovery.responder,
                                   case .saved(let id, .waitingForApproval, _) = store.localHubMatch(responder),
                                   id == selectedMachineID {
@@ -153,8 +164,10 @@ struct MacLiveRootView: View {
                                 onRetryConnection: store.retryConnection,
                                 onNewSession: { presentNewSession() },
                                 onNewSessionHere: { presentNewSession(repository: $0) },
-                                onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) }
+                                onTerminate: { store.terminateSession(machineID: $0.machineID, sessionId: $0.id) },
+                                usageAction: usageAction
                             )
+                            .remiAsksForUsage(of: store, isShown: columnVisibility != .detailOnly)
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 380, ideal: 480, max: 620)
@@ -193,6 +206,7 @@ struct MacLiveRootView: View {
                         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
                         MacSessionDetail(
                             session: session,
+                            chatMediaStore: store,
                             transcript: transcript(machineID: session.machineID, sessionID: session.id),
                             questions: questions(for: session.id),
                             views: store.sessionViewsBySession[viewsKey] ?? [],
@@ -258,11 +272,18 @@ struct MacLiveRootView: View {
                             onTerminate: { store.terminateSession(machineID: session.machineID, sessionId: session.id) },
                             draft: draft(of: session),
                             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
-                            panes: sessionPanes(for: session),
+                            route: sessionRoute(for: session),
+                            terminal: sessionTerminal(for: session),
                             imageAttachment: session.structuredChat == nil || session.imageHoldsText ? sessionImageAttachment(for: session) : nil,
                             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
-                            onSubagentControl: { requestSubagentControl(session, $0) }
+                            clearComputerDraft: RemiComposerClearActions(store: store, machineID: session.machineID, sessionID: session.id),
+                            onSubagentControl: { requestSubagentControl(session, $0) },
+                            profileUsage: RemiSessionProfileUsage(store: store, session: session),
+                            modelActions: RemiComposerModelActions(store: store, machineID: session.machineID, sessionID: session.id) {
+                                presentNewSession(repository: session.projectPath, machineID: session.machineID)
+                            }
                         )
+                        .remiAsksForUsage(of: store)
                         .task(id: session.key) {
                             store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id)
                         }
@@ -316,6 +337,8 @@ struct MacLiveRootView: View {
             // Secure (WSS) profiles live in their own file, read before any of them is dialed
             // and never written through the legacy store (#1641).
             store.reconcileSecureProfiles(from: .shared)
+            store.restoreProfileStatus(from: .shared)
+            store.restoreDismissedUsageNotices(from: .standard)
             restoreColumnLayout()
             reconcileNavigation()
             await notificationPermission.refresh()
@@ -449,6 +472,11 @@ struct MacLiveRootView: View {
             sidebarSelection.wrappedValue = .machine(id)
             localDiscovery.openMachineID = nil
         }
+        .onChange(of: MacProfilesNavigation.shared.requestedSession, initial: true) { _, session in
+            guard let session else { return }
+            MacProfilesNavigation.shared.requestedSession = nil
+            openFromBoard(session)
+        }
         .sheet(isPresented: $showingAddMachine) {
             MacAddMachineSheet(
                 pairingAttempts: store.pairingAttempts,
@@ -479,6 +507,16 @@ struct MacLiveRootView: View {
             navigateToNotification(.init(machineID: destination.machineID, sessionID: destination.sessionID))
             relayNotifications.consumeNotificationSessionNavigation(destination)
             relayNotifications.closeNotification()
+        }
+        .onChange(of: relayNotifications.notificationUsageNavigation, initial: true) { _, machineID in
+            guard let machineID else { return }
+            openedUsage = .init(machineID: machineID, profileID: nil)
+            relayNotifications.consumeNotificationUsageNavigation()
+        }
+        .remiKeepsUsageSignalsCurrent(in: store)
+        .sheet(item: $openedUsage) { usage in
+            RemiMachineUsageView(store: store, machineID: usage.machineID, profileID: usage.profileID)
+                .frame(minWidth: 480, minHeight: 400)
         }
         .sheet(isPresented: $relayNotifications.presentsRelayNotification, onDismiss: relayNotifications.closeNotification) {
             RelayNotificationPanel(store: store, onClose: relayNotifications.closeNotification) { destination in
@@ -588,48 +626,22 @@ struct MacLiveRootView: View {
         displayedSessionGuard.isDisplayed(machineID: machineID, sessionID: sessionID)
     }
 
-    /// Machine- and route-qualified terminal pane bridge for the displayed session (#1641).
-    private func sessionPanes(for session: RemiSessionSummary) -> MacSessionPanes {
-        let machineID = session.machineID
-        let sessionID = session.id
-        let routeGeneration = store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
-        let route = RemiSessionPaneRoute(
-            machineID: machineID,
-            sessionID: sessionID,
-            routeGeneration: routeGeneration
-        )
-        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
-        return MacSessionPanes(
-            route: route,
-            availability: RemiPaneAvailability(
-                ack: inputs.ack,
-                isConnected: inputs.isConnected,
-                terminalBlock: inputs.terminalBlock,
-                filesBlock: inputs.filesBlock
-            ),
-            terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
-            openTerminal: {
-                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
-                    return .blocked("This session is no longer active.")
-                }
-                return store.openTerminal(machineID: machineID, sessionID: sessionID)
-            },
-            leaveTerminalForRoute: { leavingRoute in
-                store.leaveTerminal(machineID: leavingRoute.machineID, sessionID: leavingRoute.sessionID)
-            },
-            tick: { store.tickPanes() }
-        )
+    private func sessionRoute(for session: RemiSessionSummary) -> RemiSessionPaneRoute {
+        RemiSessionPaneRoute(
+            machineID: session.machineID, sessionID: session.id,
+            routeGeneration: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: session.id))
+    }
+
+    private func sessionTerminal(for session: RemiSessionSummary) -> RemiSessionTerminal {
+        RemiSessionTerminal(store: store, machineID: session.machineID, sessionID: session.id,
+                            onPairRelay: { showingAddMachine = true })
     }
 
     /// Machine- and session-qualified image attachment bridge (#1313, #1641).
     private func sessionImageAttachment(for session: RemiSessionSummary) -> MacSessionImageAttachment {
         let machineID = session.machineID
         let sessionID = session.id
-        let route = RemiSessionPaneRoute(
-            machineID: machineID,
-            sessionID: sessionID,
-            routeGeneration: store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
-        )
+        let route = sessionRoute(for: session)
         return MacSessionImageAttachment(
             route: route,
             state: store.imageAttachment(machineID: machineID, sessionID: sessionID),
@@ -724,8 +736,8 @@ struct MacLiveRootView: View {
         store.machine(withIdentifier: selectedMachineID) ?? store.machines.first
     }
 
-    private func presentNewSession(repository: String? = nil) {
-        newSessionMachineID = selectedMachine?.id
+    private func presentNewSession(repository: String? = nil, machineID: String? = nil) {
+        newSessionMachineID = machineID ?? selectedMachine?.id
         newSessionRepository = repository
         showingNewSession = true
     }
@@ -738,6 +750,12 @@ struct MacLiveRootView: View {
             $0.status == .connected && $0.hasLoadedSessions
                 && RemiLastThreads.isSettled(connectedAt: connectedAt[$0.id], now: now)
         }.map(\.id))
+    }
+
+    private func usageAction(_ session: RemiSessionSummary) -> (() -> Void)? {
+        RemiSessionProfileUsage(store: store, session: session)?.action { machineID, profileID in
+            openedUsage = .init(machineID: machineID, profileID: profileID)
+        }
     }
 
     private var boardDetail: some View {
@@ -754,13 +772,16 @@ struct MacLiveRootView: View {
             onSend: { await send($1, to: $0) },
             onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
+            clearComputerDraft: { RemiComposerClearActions(store: store, machineID: $0.machineID, sessionID: $0.id) },
             draft: draft(of:),
             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
             onRemoveImage: { session in
                 Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
             },
+            usageAction: usageAction,
             onSubagentControl: requestSubagentControl
         )
+        .remiAsksForUsage(of: store)
         .navigationTitle("Board")
         .toolbar {
             ToolbarItem {
@@ -798,7 +819,7 @@ struct MacLiveRootView: View {
     }
 
     private var inboxRow: some View {
-        let count = RemiInboxPresentation.waitingCount(questions: allQuestions)
+        let count = RemiInboxPresentation.waitingCount(in: store)
         return Label("Inbox", systemImage: "tray")
             .badge(count)
             .tag(RemiMacSidebarSelection.inbox)
@@ -1022,7 +1043,8 @@ struct MacLiveRootView: View {
                 : machine.endpoint.relayPin != nil ? .relay
                 : isLoopback(machine.endpoint.host) ? .local : .direct,
             sessionCount: machine.activeSessions.count,
-            openQuestionCount: machine.questions.count
+            openQuestionCount: machine.questions.count,
+            hasCurrentSessionList: machine.hasCurrentSessionList
         )
     }
 
@@ -1060,7 +1082,8 @@ struct MacLiveRootView: View {
             needsYouSessionCount: allSessions.count { $0.status == .needsYou },
             sessionListCount: showingInbox ? 0 : visibleSessions.count,
             reconnect: RemiMacCommandAvailability.Reconnect.resolve(recovery: selectedRecovery),
-            showsInbox: showingInbox || showingBoard
+            showsInbox: showingInbox || showingBoard,
+            hasSelectedMachine: selectedMachine != nil && !showingInbox
         )
     }
 
@@ -1081,6 +1104,9 @@ struct MacLiveRootView: View {
             previousNeedsYou: { jumpToNeedsYou(offset: -1) },
             moveMachine: { moveMachineSelection(offset: $0) },
             reconnect: reconnectSelectedMachine,
+            showProfiles: {
+                if let machine = selectedMachine { openProfiles(for: machine.id) }
+            },
             canCreateSession: !sessionCreationMachines.isEmpty,
             newSession: { presentNewSession() },
             addMachine: { showingAddMachine = true },
@@ -1119,6 +1145,11 @@ struct MacLiveRootView: View {
         case .connection: store.retryConnection(for: machine.endpoint)
         case .approval: store.retryApproval(for: machine.endpoint)
         }
+    }
+
+    private func openProfiles(for machineID: String) {
+        MacProfilesNavigation.shared.openProfiles(machineID: machineID)
+        openSettings()
     }
 
     private func moveMachineSelection(offset: Int) {
@@ -1258,6 +1289,8 @@ struct MacLiveRootView: View {
                 )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
+                    controls: store.sessionControls(machineID: machine.id, sessionID: session.sessionId),
+                    usage: store.sessionUsageSignal(machineID: machine.id, session: session),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     composer: box,
                     chatMode: session.chatMode,
@@ -1449,6 +1482,8 @@ private struct MacSessionsColumn: View {
     let onNewSession: () -> Void
     let onNewSessionHere: (String) -> Void
     let onTerminate: (RemiSessionSummary) -> Void
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
 
     var body: some View {
         Group {
@@ -1458,11 +1493,13 @@ private struct MacSessionsColumn: View {
                 } else {
                     MacSessionList(
                         machineID: machine.id,
+                        hasCurrentSessionList: machine.hasCurrentSessionList && machine.status == .connected,
                         sessions: sessions,
                         selection: $selection,
                         onResume: onResume,
                         onNewSessionHere: onNewSessionHere,
-                        onTerminate: onTerminate
+                        onTerminate: onTerminate,
+                        usageAction: usageAction
                     )
                 }
             } else if let machine {
@@ -1485,13 +1522,16 @@ private struct MacSessionsColumn: View {
 
 private struct MacSessionList: View {
     let machineID: String
+    var hasCurrentSessionList: Bool = true
     let sessions: [RemiSessionSummary]
     @Binding var selection: String?
     let onResume: (RemiSessionSummary) -> Void
     let onNewSessionHere: (String) -> Void
     let onTerminate: (RemiSessionSummary) -> Void
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     @State private var searchText = ""
     @State private var scope = RemiSessionScope.all
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var expandedWorkspaces: Set<String> = []
     @State private var workspacesSeenNeedingYou: Set<String> = []
     @State private var pendingTermination: RemiSessionSummary?
@@ -1523,14 +1563,27 @@ private struct MacSessionList: View {
                 } description: {
                     Text(emptyDescription)
                 } actions: {
-                    if scope != .all || !searchText.isEmpty {
+                    if scope != .all || !searchText.isEmpty || profileFilter.selection != nil {
                         Button("Show all sessions", action: resetFilters)
                     }
                 }
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            MacSessionTriageBar(scope: $scope, sessions: sessions)
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                MacSessionTriageBar(scope: $scope, sessions: sessions)
+                let options = profileOptions
+                if !options.isEmpty || profileFilter.goneNotice != nil {
+                    RemiProfileFilterChip(
+                        options: options,
+                        selection: profileFilter.binding(options: options),
+                        goneNotice: profileFilter.goneNotice,
+                        onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
+                    )
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.bottom, RemiTheme.Spacing.xs)
+                }
+            }
         }
         .searchable(text: $searchText, prompt: "Search sessions")
         .focusedSceneValue(
@@ -1544,16 +1597,24 @@ private struct MacSessionList: View {
         .onChange(of: machineID) { _, _ in
             searchText = ""
             scope = .all
+            profileFilter.reset()
             expandedWorkspaces.removeAll()
             workspacesSeenNeedingYou.removeAll()
             expandSelectedWorkspace()
             expandWorkspacesNewlyNeedingYou()
+        }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            if hasCurrentSessionList { profileFilter.reconcile(options: profileOptions) }
+        }
+        .onChange(of: hasCurrentSessionList) { _, current in
+            if current { profileFilter.reconcile(options: profileOptions) }
         }
         .onChange(of: selection) { _, _ in expandSelectedWorkspace() }
         // Against every session, not the filtered ones: typing in the search field or choosing a
         // filter must not swap the conversation that is open. It changes only when the open
         // session is gone.
         .onChange(of: sessions.map(\.id)) { _, ids in
+            if hasCurrentSessionList { profileFilter.reconcile(options: profileOptions) }
             selection = RemiSessionTriage.reconciledSelection(
                 selection: selection,
                 visibleSessionIDs: ids
@@ -1581,8 +1642,17 @@ private struct MacSessionList: View {
         }
     }
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machineKey: machineID)
+    }
+
     private var filteredSessions: [RemiSessionSummary] {
-        RemiSessionTriage.filtered(sessions: sessions, scope: scope, query: searchText)
+        RemiSessionTriage.filtered(
+            sessions: sessions,
+            scope: scope,
+            query: searchText,
+            profileKey: profileFilter.selection
+        )
     }
 
     private var workspaces: [MacSessionWorkspace] {
@@ -1688,6 +1758,7 @@ private struct MacSessionList: View {
                     }
                     .disabled(session.isResuming)
                 }
+                if let showUsage = usageAction(session) { RemiShowUsageButton(action: showUsage) }
                 Button("Copy directory", systemImage: "folder") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(session.projectPath, forType: .string)
@@ -1766,7 +1837,11 @@ private struct MacSessionList: View {
     }
 
     private var emptyTitle: String {
-        searchText.isEmpty ? "No sessions in this view" : "No matching sessions"
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }),
+           searchText.isEmpty {
+            return RemiProfileFilter.emptyMessage(for: option)
+        }
+        return searchText.isEmpty ? "No sessions in this view" : "No matching sessions"
     }
 
     private var emptyDescription: String {
@@ -1777,6 +1852,7 @@ private struct MacSessionList: View {
     private func resetFilters() {
         searchText = ""
         scope = .all
+        profileFilter.select(nil, options: profileOptions)
     }
 }
 
@@ -1799,6 +1875,7 @@ private struct MacInboxDetailState: View {
             if needsYouSessionCount > 0 {
                 Button("Open the next conversation that needs you", action: onOpenNext)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }
@@ -1858,12 +1935,7 @@ private struct MacWorkspaceGroupLabel: View {
             Spacer(minLength: RemiTheme.Spacing.xs)
 
             if let questionCount = summary.questionCount {
-                Label("\(questionCount)", systemImage: "questionmark.bubble.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(RemiTheme.Color.attentionInk)
-                    .padding(.horizontal, RemiTheme.Spacing.xs)
-                    .padding(.vertical, RemiTheme.Spacing.xxxs)
-                    .background(RemiTheme.Color.attention, in: Capsule())
+                RemiQuestionCountBadge(count: questionCount)
             } else {
                 // A single session needs no count; the folder path is in the tooltip and the
                 // conversation header.
@@ -1975,26 +2047,19 @@ private struct MacCompactSessionRow: View {
                     Spacer(minLength: RemiTheme.Spacing.xs)
 
                     if session.openQuestionCount > 0 {
-                        Label("\(session.openQuestionCount)", systemImage: "questionmark.bubble.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(RemiTheme.Color.attentionInk)
+                        RemiQuestionCountBadge(count: session.openQuestionCount)
                     }
                 }
                 .foregroundStyle(.secondary)
 
                 // Its own line: a short label shows whole, a long one is cut at its end.
-                if let profile = session.profileBadge?.rowText {
-                    Text(verbatim: profile)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .truncationMode(.tail)
-                }
+                RemiSessionProfileLine(profile: session.profileBadge?.rowText, usage: session.usage)
+                    .font(.caption2.weight(.semibold))
 
                 if let resumeError = session.resumeError {
                     Text(resumeError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(RemiTheme.Color.failure)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -2023,6 +2088,7 @@ private struct MacCompactSessionRow: View {
     private var accessibilityLabel: String {
         var parts = [session.name, RemiHarnessDisplay.name(session.harness), statusLabel]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
+        if let usage = session.usage { parts.append(usage.accessibilityLabel) }
         if let lastMessage = session.lastMessage, !lastMessage.isEmpty {
             parts.append(lastMessage)
         }
@@ -2058,6 +2124,7 @@ private struct MacNoSessionsState: View {
         } actions: {
             Button("New session", systemImage: "plus", action: onNewSession)
                 .buttonStyle(.borderedProminent)
+                .tint(RemiTheme.Color.accentFill)
         }
     }
 }
@@ -2075,6 +2142,7 @@ private struct MacSelectSessionState: View {
             if canCreateSession {
                 Button("New session", systemImage: "plus", action: onNewSession)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }
@@ -2254,6 +2322,7 @@ private struct MacAuthorizationState: View {
                 if let onRetry {
                     Button("3. Retry connection", systemImage: "arrow.clockwise", action: onRetry)
                         .buttonStyle(.borderedProminent)
+                        .tint(RemiTheme.Color.accentFill)
                         .frame(minHeight: RemiTheme.Size.minimumTapTarget)
                 }
             }
@@ -2319,6 +2388,7 @@ private struct MacConnectionUnavailableState: View {
             if let onRetry {
                 Button("Retry connection", systemImage: "arrow.clockwise", action: onRetry)
                     .buttonStyle(.borderedProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }
@@ -2391,7 +2461,7 @@ struct MacAddMachineSheet: View {
                             .foregroundStyle(.secondary)
                         if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         }
                     } else if draft.mode == .pairingCode {
                         TextField("remi://pair#…", text: $draft.pairingCode)
@@ -2406,7 +2476,7 @@ struct MacAddMachineSheet: View {
                         }
                         if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         }
                     } else {
                         TextField(
@@ -2429,16 +2499,16 @@ struct MacAddMachineSheet: View {
                         }
                         if draft.secureHostRejected {
                             Label("Enter an IP address or DNS name that matches the machine's certificate.", systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         } else if draft.secureLoopbackRejected {
                             Label(AddMachineDraft.secureLoopbackMessage, systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         } else if let refusal = draft.secureRefusal {
                             Label(refusal, systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         } else if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         }
                     }
                 } header: {
@@ -2498,6 +2568,7 @@ struct MacAddMachineSheet: View {
         Button("Cancel", role: .cancel) { dismiss() }
         Button("Add", action: addMachine)
         .buttonStyle(.glassProminent)
+        .tint(RemiTheme.Color.accentFill)
         .disabled(!draft.canSubmit)
         .keyboardShortcut(.defaultAction)
         .accessibilityHint("Adds the machine using the connection summary")
@@ -2560,7 +2631,7 @@ private struct MacMachineAccessNotice: View {
                         .foregroundStyle(.secondary)
                 } icon: {
                     Image(systemName: "exclamationmark.shield")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(RemiTheme.Color.caution)
                 }
                 .font(.footnote.weight(.medium))
             } else if secureDirect {
@@ -2591,13 +2662,9 @@ private struct MacMachineAccessNotice: View {
 
 private struct MacLiveNewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    let machines: [MachineState]
-    let recentRepositories: [String: [RecentRepository]]
     let onCreate: (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
 
     @State private var draft: NewSessionDraft
-    @FocusState private var repositoryFocused: Bool
 
     init(
         machines: [MachineState],
@@ -2607,244 +2674,22 @@ private struct MacLiveNewSessionSheet: View {
         store: MachineStore? = nil,
         onCreate: @escaping (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
     ) {
-        self.machines = machines
-        self.recentRepositories = recentRepositories
         self.onCreate = onCreate
-        let initialDraft = NewSessionDraft(
+        _draft = State(initialValue: NewSessionDraft(
             machines: machines,
             recentRepositoriesByMachine: recentRepositories,
             preferredMachineID: preferredMachineID,
             preferredRepository: preferredRepository,
             store: store
-        )
-        _draft = State(initialValue: initialDraft)
+        ))
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            MacNewSessionHeader()
-                .padding(.horizontal, RemiTheme.Spacing.l)
-                .padding(.top, RemiTheme.Spacing.l)
-                .padding(.bottom, RemiTheme.Spacing.m)
-
-            Form {
-                Section {
-                    if machines.count == 1 {
-                        LabeledContent(
-                            "Machine",
-                            value: draft.selectedMachine?.displayName ?? "Unavailable"
-                        )
-                    } else {
-                        Picker("Machine", selection: $draft.machineID) {
-                            ForEach(machines) { machine in
-                                Text(machine.displayName).tag(machine.id)
-                            }
-                        }
-                    }
-
-                    if !draft.recentRepositories.isEmpty {
-                        Picker("Recent repository", selection: recentRepositorySelection) {
-                            Text("Choose a repository").tag("")
-                            ForEach(draft.recentRepositories) { item in
-                                Text("\(item.name) — \(item.repository)").tag(item.repository)
-                            }
-                        }
-                    }
-
-                    TextField(draft.workspaceCapable ? "Repository" : "Existing directory", text: $draft.repository)
-                        .focused($repositoryFocused)
-                        .onSubmit { draft.commitDestination() }
-                } header: {
-                    Label("Location", systemImage: "desktopcomputer")
-                }
-
-                Section {
-                    if draft.workspaceCapable {
-                        Toggle("Create a new branch and worktree", isOn: $draft.createsWorktree)
-                        if draft.createsWorktree {
-                            TextField("Branch", text: $draft.branch)
-                            TextField("Base branch (optional)", text: $draft.base)
-                        }
-                    } else {
-                        Label("Existing directory", systemImage: "folder")
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Label("Workspace", systemImage: "arrow.triangle.branch")
-                } footer: {
-                    Text(helperText)
-                }
-
-                Section {
-                    Picker("Harness", selection: $draft.harness) {
-                        ForEach(draft.availableHarnesses, id: \.self) { value in
-                            Text(NewSessionDraft.harnessName(value)).tag(value)
-                        }
-                    }
-                    if draft.usesProfiles {
-                        RemiNewSessionProfileRows(draft: draft)
-                    }
-                    TextField("Model (optional)", text: $draft.model)
-                } header: {
-                    Label("Agent", systemImage: "sparkles")
-                }
-            }
-            .formStyle(.grouped)
-            .disabled(draft.isCreatingInProfile)
-            .onChange(of: repositoryFocused) { _, focused in
-                if !focused { draft.commitDestination() }
-            }
-            .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
-            .onChange(of: draft.profileCreated) { _, created in
-                if created { dismiss() }
-            }
-            .onDisappear { draft.closeProfileFlow() }
-            .onChange(of: draft.profileCreateResultRevision) { _, _ in RemiProfileCreateResult.announce(draft) }
-
-            Divider()
-
-            // Beside Create, so a refusal is in view where the person acted.
-            if draft.profileCreateMessage != nil {
-                RemiProfileCreateResult(draft: draft)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, RemiTheme.Spacing.m)
-                    .padding(.top, RemiTheme.Spacing.s)
-            }
-
-            // Cancel and Create stay side by side; the summary gives way (it truncates) before
-            // they do. At accessibility sizes the summary takes its own line above them.
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
-                        launchSummary
-                        actionButtons
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                } else {
-                    HStack(spacing: RemiTheme.Spacing.m) {
-                        launchSummary
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        actionButtons
-                    }
-                }
-            }
-            .padding(RemiTheme.Spacing.m)
-        }
-        .frame(
-            minWidth: 520,
-            idealWidth: dynamicTypeSize.isAccessibilitySize ? 720 : 620,
-            maxWidth: 760,
-            minHeight: dynamicTypeSize.isAccessibilitySize ? 620 : 500,
-            idealHeight: dynamicTypeSize.isAccessibilitySize ? 700 : 560,
-            maxHeight: 760
+        RemiNewSessionSheet(
+            draft: draft,
+            onCreate: onCreate,
+            onDismiss: { dismiss() }
         )
-    }
-
-    private var launchSummary: some View {
-        HStack(spacing: RemiTheme.Spacing.xs) {
-            Image(systemName: draft.canCreate ? "checkmark.circle.fill" : "circle.dashed")
-                .foregroundStyle(draft.canCreate ? Color.green : Color.secondary)
-
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                if draft.canCreate {
-                    Text("Ready to create")
-                        .font(.subheadline.weight(.semibold))
-                } else {
-                    Text("Complete the required fields")
-                        .font(.subheadline.weight(.semibold))
-                }
-                Text(verbatim: summaryText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .truncationMode(.middle)
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var summaryText: String {
-        var parts = [
-            draft.selectedMachine?.displayName ?? String(localized: "Unavailable"),
-            draft.destinationSummary,
-            NewSessionDraft.harnessName(draft.harness),
-        ]
-        if draft.usesProfiles {
-            parts.append(draft.selectedProfile.map { "Profile " + RemiSessionProfileBadge.oneLine($0.label) }
-                ?? "Profile not chosen")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    /// A recent repository is a committed destination: it is looked up at once.
-    private var recentRepositorySelection: Binding<String> {
-        Binding(get: { draft.repository }, set: {
-            draft.repository = $0
-            draft.commitDestination()
-        })
-    }
-
-    private var actionButtons: some View {
-        HStack(spacing: RemiTheme.Spacing.s) {
-            Button("Cancel", role: .cancel) { dismiss() }
-            createButton
-        }
-        .fixedSize()
-    }
-
-    private var createButton: some View {
-        Button(draft.isCreatingInProfile ? "Creating…" : "Create") {
-            // A capable machine's sheet stays open until the matching result; a refusal keeps the draft.
-            if draft.usesProfiles {
-                draft.createInProfile()
-                return
-            }
-            guard let submission = draft.submission else { return }
-            onCreate(
-                submission.endpoint,
-                submission.directory,
-                submission.harness,
-                submission.arguments,
-                submission.workspace
-            )
-            dismiss()
-        }
-        .buttonStyle(.glassProminent)
-        .disabled(!draft.canCreate)
-        .keyboardShortcut(.defaultAction)
-        .accessibilityHint("Starts the session using the launch summary")
-    }
-
-    private var helperText: LocalizedStringResource {
-        if !draft.workspaceCapable {
-            return "This machine does not support workspaces yet. Remi will start in the existing directory."
-        }
-        return draft.createsWorktree
-            ? "The machine creates a worktree next to the repository. Remi does not delete it when the session ends."
-            : "The session starts in the repository’s main worktree."
-    }
-
-}
-
-private struct MacNewSessionHeader: View {
-    var body: some View {
-        HStack(spacing: RemiTheme.Spacing.m) {
-            Image(systemName: "plus.bubble")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: RemiTheme.Size.minimumTapTarget, height: RemiTheme.Size.minimumTapTarget)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
-
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                Text("New session")
-                    .font(.title2.weight(.semibold))
-                Text("Choose where the agent works and how it starts.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-        }
     }
 }
 
@@ -2973,6 +2818,13 @@ private var workspacePreviewSessions: [RemiSessionSummary] {
     return draft
 }
 #endif
+
+private struct OpenedUsage: Identifiable {
+    let machineID: String
+    /// Nil shows every profile of the machine.
+    let profileID: String?
+    var id: String { "\(machineID)|\(profileID ?? "")" }
+}
 
 /// The state a grace-period task is keyed on, so it restarts when a machine connects,
 /// disconnects, or a grace period ends.

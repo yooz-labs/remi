@@ -26,12 +26,16 @@ struct MacCommandCenter: View {
     var onPrepareComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Reconnects structured chat for the tile's session.
     var onReconnectComposer: ((RemiSessionSummary) -> Void)? = nil
+    /// Inline clear-the-computer-draft actions for the tile's session (#2008).
+    var clearComputerDraft: ((RemiSessionSummary) -> RemiComposerClearActions)? = nil
     /// The session's own draft, shared with its conversation screen.
     var draft: ((RemiSessionSummary) -> SessionDraft)? = nil
     /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
     var onPutBackOutgoing: ((String) -> Void)? = nil
     /// Takes the image off the draft.
     var onRemoveImage: ((RemiSessionSummary) -> Void)? = nil
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    var usageAction: (RemiSessionSummary) -> (() -> Void)? = { _ in nil }
     /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -43,6 +47,7 @@ struct MacCommandCenter: View {
     @State private var ownDrafts = SessionDrafts()
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
     @State private var gesturePreview: BoardGesturePreview?
@@ -67,7 +72,19 @@ struct MacCommandCenter: View {
             }
         }
         .onAppear(perform: loadBoard)
-        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) { pruneBoard() }
+        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+            pruneBoard()
+        }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasCurrentSessionList)" }) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
+        .onChange(of: machineFilter) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: machineFilter)
+        }
         .onChange(of: settledMachines) { pruneBoard() }
         .onChange(of: filtered.map(RemiBoardOrder.key(for:))) { _, visible in
             if let preview = gesturePreview, !visible.contains(preview.key) { gesturePreview = nil }
@@ -92,8 +109,18 @@ struct MacCommandCenter: View {
 
     // MARK: filtering
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machines: machines, machineKey: machineFilter)
+    }
+
     private var filtered: [RemiSessionSummary] {
-        RemiBoardOrder.visible(sessions, machineID: machineFilter, onlyNeedsYou: onlyNeedsYou, showFinished: showFinished)
+        RemiBoardOrder.visible(
+            sessions,
+            machineID: machineFilter,
+            onlyNeedsYou: onlyNeedsYou,
+            showFinished: showFinished,
+            profileKey: profileFilter.selection
+        )
     }
 
     private var liveSessions: [RemiSessionSummary] { sessions.filter(\.isLive) }
@@ -134,6 +161,16 @@ struct MacCommandCenter: View {
                 Divider().frame(height: 16)
                 chip("Finished", count: finishedCount, selected: showFinished) { showFinished.toggle() }
             }
+            let options = profileOptions
+            if !options.isEmpty || profileFilter.goneNotice != nil {
+                Divider().frame(height: 16)
+                RemiProfileFilterChip(
+                    options: options,
+                    selection: profileFilter.binding(options: options),
+                    goneNotice: profileFilter.goneNotice,
+                    onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
+                )
+            }
             Button("Reset layout", systemImage: "arrow.uturn.backward") {
                 board.resetLayout()
                 gesturePreview = nil
@@ -150,7 +187,7 @@ struct MacCommandCenter: View {
         Button(action: action) {
             HStack(spacing: RemiTheme.Spacing.xxs) {
                 Text(title).lineLimit(1)
-                Text("\(count)").foregroundStyle(.secondary).monospacedDigit()
+                Text("\(count)").foregroundStyle(selected || highlight ? .primary : .secondary).monospacedDigit()
             }
             .font(.subheadline.weight(selected ? .semibold : .regular))
             .padding(.horizontal, RemiTheme.Spacing.s)
@@ -167,16 +204,27 @@ struct MacCommandCenter: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var emptyState: some View {
-        ContentUnavailableView(
-            onlyNeedsYou ? "Nothing needs you" : "No sessions",
-            systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
-            description: Text(
-                onlyNeedsYou ? "Every session is working or idle."
-                    : "Start a session with New session, and it appears here."
+    @ViewBuilder private var emptyState: some View {
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }) {
+            ContentUnavailableView {
+                Label(RemiProfileFilter.emptyMessage(for: option), systemImage: "person.crop.rectangle.stack")
+            } description: {
+                Text("Show all profiles to see sessions on other profiles.")
+            } actions: {
+                Button("Show all") { profileFilter.select(nil, options: profileOptions) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView(
+                onlyNeedsYou ? "Nothing needs you" : "No sessions",
+                systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
+                description: Text(
+                    onlyNeedsYou ? "Every session is working or idle."
+                        : "Start a session with New session, and it appears here."
+                )
             )
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     // MARK: board
@@ -321,7 +369,7 @@ struct MacCommandCenter: View {
         let size = "\(Int(preview.proposed.width.rounded())) × \(Int(preview.proposed.height.rounded()))"
         let label = preset.map { "\(size) · \($0.densityTitle)" } ?? size
         return RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-            .stroke(RemiTheme.Color.activityDot, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+            .stroke(RemiTheme.Color.accentText, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
             .overlay(alignment: preview.kind == .resizeTopRight ? .topTrailing : .bottomTrailing) {
                 Text(label)
                     .font(.caption.monospacedDigit().weight(.semibold))
@@ -429,8 +477,10 @@ struct MacCommandCenter: View {
                 onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
                 onPrepareComposer: onPrepareComposer.map { prepare in { prepare(session) } },
                 onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } },
+                clearComputerDraft: clearComputerDraft?(session),
                 onPutBackOutgoing: onPutBackOutgoing,
-                onRemoveImage: onRemoveImage.map { remove in { remove(session) } }
+                onRemoveImage: onRemoveImage.map { remove in { remove(session) } },
+                onShowUsage: usageAction(session)
             )
         )
     }

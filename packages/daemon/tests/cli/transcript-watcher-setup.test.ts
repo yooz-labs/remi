@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ProtocolMessage, UUID } from '@remi/shared';
-import type { MessageAPI } from '../../src/api/message-api.ts';
+import { MessageAPI } from '../../src/api/message-api.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { startTranscriptWatcher } from '../../src/cli/transcript-watcher-setup.ts';
 import type { TranscriptWatcher } from '../../src/transcript/transcript-watcher.ts';
@@ -66,6 +66,39 @@ describe('transcript-watcher-setup', () => {
       const watcher = transcriptWatchers.get(SID);
       expect(watcher).toBeDefined();
       watcher?.stop();
+    });
+
+    test('logs the start of a well-formed entry id and no text from a corrupt record', async () => {
+      const marker = 'PRIVATE_MARKER';
+      const goodId = '12345678-2345-4789-abcd-ef0123456789';
+      const filePath = path.join(tmpDir, 'entries.jsonl');
+      const entry = (type: string, uuid: string, content: unknown): string =>
+        `${JSON.stringify({ type, uuid, message: { role: type, content } })}\n`;
+      fs.writeFileSync(
+        filePath,
+        entry('user', marker, 'hi') +
+          entry('assistant', `${marker}-2`, { length: marker }) +
+          entry('user', goodId, 'hi'),
+      );
+      const lines: string[] = [];
+      configureLogger({ writeLog: (line) => lines.push(line) });
+
+      const transcriptWatchers = new Map<UUID, TranscriptWatcher>();
+      startTranscriptWatcher(
+        { transcriptWatchers },
+        SID,
+        filePath,
+        new MessageAPI({ sessionId: SID }),
+        () => {},
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      transcriptWatchers.get(SID)?.stop();
+
+      expect(lines).toContain('[Transcript] User entry: malformed-id');
+      expect(lines).toContain('[Transcript] Assistant entry: malformed-id (0 blocks)');
+      expect(lines).toContain('[Transcript] User entry: 12345678');
+      // Eight characters is what the log line used to take.
+      expect(lines.join('\n')).not.toContain(marker.slice(0, 8));
     });
   });
 });

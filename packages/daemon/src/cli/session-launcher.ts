@@ -6,8 +6,10 @@ import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
 import { WebSocketAdapter } from '../adapters/index.ts';
 import type { IdentityStore } from '../auth/identity-store.ts';
 import {
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../auth/relay-chat-authority.ts';
 import type { RemiConfig } from '../config/config.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
@@ -35,13 +37,13 @@ import type { TerminalViewService } from '../terminal/view-service.ts';
 import type { TranscriptWatcher } from '../transcript/transcript-watcher.ts';
 import type { BrowserLinkService } from '../tunnel/browser-link-service.ts';
 import { BrowserLinkSessionHost } from '../tunnel/browser-link-session-host.ts';
+import type { FileDownloadReadinessTarget } from '../tunnel/file-download-service.ts';
 import { FileDownloadSessionHost, launchDownloadRoots } from '../tunnel/file-download-session-host';
 import type { FileDownloadSessionHost as FileDownloadSessionHostType } from '../tunnel/file-download-session-host.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
 import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
-import type { AuthorizationEpochAcquirer } from './handlers/structured-chat-events.ts';
 import type { DeviceTokenEntry } from './handlers/trivial-events.ts';
 import { logError } from './logger.ts';
 import { createMessageApiForSession } from './session-phases/message-api-setup.ts';
@@ -53,7 +55,10 @@ interface CreateSessionHostsDeps {
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
-  readonly publishDownloadReadiness: (sessionId: string) => void;
+  readonly publishDownloadReadiness: (
+    sessionId: string,
+    target?: FileDownloadReadinessTarget,
+  ) => void;
   readonly publishSessionReadiness: (
     sessionId: string,
     feature: 'terminal_view' | 'file_download' | 'browser_links',
@@ -118,7 +123,7 @@ export function createSessionHosts(deps: CreateSessionHostsDeps) {
         env: process.env,
         configuredProfiles: currentProfiles,
       }),
-      onReady: (id) => deps.publishDownloadReadiness(id),
+      onReady: (id, target) => deps.publishDownloadReadiness(id, target),
     });
   }
 }
@@ -282,7 +287,10 @@ export function createSessionLauncher(deps: CreateSessionLauncherDeps) {
       deps.endpoints.fileDownloadSessionHost?.bindSession(sessionId, session);
       try {
         if (session.terminal !== undefined) {
-          await terminalCaptureHost.prepare(sessionId, session.terminal);
+          await terminalCaptureHost.prepare(sessionId, session.terminal, {
+            disabled: !terminalViewEnabled,
+            onUnavailable: () => deps.scheduleTerminalReadiness(sessionId),
+          });
         }
       } catch {
         terminalViewService.current?.forgetSession(sessionId);
@@ -401,17 +409,15 @@ interface CreateReadinessPublisherDeps {
   readonly bindingStore: SessionBindingStore;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessRegistry: HarnessRegistry;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
-  readonly pendingCodexBindingPush: Map<
+  readonly pendingHarnessBindingPush: Map<
     string,
-    { readonly threadId: string; readonly sent: Set<string> }
+    { readonly conversationId: string; readonly harness: string; readonly sent: Set<string> }
   >;
   readonly registry: AdapterRegistry;
   readonly relayChildAuthority: SecurePushStore;
@@ -441,10 +447,9 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
     bindingStore,
     capabilitiesForConnection,
     currentOwnedSession,
-    daemonTls,
     harnessRegistry,
     machineDescriptor,
-    pendingCodexBindingPush,
+    pendingHarnessBindingPush,
     registry,
     REMI_VERSION,
     sendToConnection,
@@ -472,7 +477,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
 
   const pendingTerminalReadiness = new Set<UUID>();
   function scheduleTerminalReadiness(sessionId: UUID): void {
-    if (!terminalViewEnabled || serveMode || !daemonTls || !authEnabled) return;
+    if (!terminalViewEnabled || serveMode || !authEnabled) return;
     if (pendingTerminalReadiness.has(sessionId)) return;
     pendingTerminalReadiness.add(sessionId);
     queueMicrotask(() => {
@@ -480,47 +485,15 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
       publishSessionReadiness(sessionId, 'terminal_view');
     });
   }
-  function publishDownloadReadiness(sessionId: UUID): void {
-    publishSessionReadiness(sessionId, 'file_download');
-  }
-  const readinessGrantGraceWord = new Int32Array(new SharedArrayBuffer(4));
-  /** Retry only acquisition; a readiness callback may already have sent its scoped hello. */
-  function withReadinessGrant<T>(
-    key: string,
-    operation: (epoch: string | null) => T,
-    migrate = false,
-  ): T {
-    const deadline = performance.now() + 50;
-    for (let attempt = 0; ; attempt++) {
-      let callbackEntered = false;
-      try {
-        return deps.relayTrust.withAuthorizationEpochNonblocking(
-          key,
-          (epoch) => {
-            callbackEntered = true;
-            return operation(epoch);
-          },
-          migrate,
-        );
-      } catch (error) {
-        const remaining = deadline - performance.now();
-        if (
-          callbackEntered ||
-          !(error instanceof InterprocessFileLockError) ||
-          !error.retryable ||
-          attempt === 50 ||
-          remaining <= 0
-        )
-          throw error;
-        Atomics.wait(readinessGrantGraceWord, 0, 0, Math.min(1, remaining));
-        if (performance.now() >= deadline) throw error;
-      }
-    }
+  const pendingDownloadReadiness = new Map<object, { context: object; grant: string }>();
+  function publishDownloadReadiness(sessionId: UUID, target?: FileDownloadReadinessTarget): void {
+    publishSessionReadiness(sessionId, 'file_download', target);
   }
   /** Refresh only an attached original actor with current service-specific readiness. */
   function publishSessionReadiness(
     sessionId: UUID,
     feature: 'file_download' | 'browser_links' | 'terminal_view',
+    target?: FileDownloadReadinessTarget,
   ): void {
     const owner =
       feature === 'browser_links'
@@ -529,65 +502,44 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           ? deps.endpoints.fileDownloadSessionHost
           : terminalCaptureHost;
     const context = owner?.contextFor(sessionId);
+    const terminalFailure =
+      feature === 'terminal_view' && !context
+        ? terminalViewService.current?.whyUnavailable(sessionId)
+        : undefined;
     const session = sessionRegistry.getSession(sessionId);
     const adapter = registry.getAdapter('websocket');
-    if (!owner || !context || !session || !(adapter instanceof WebSocketAdapter)) return;
-    for (const id of session.attachedConnections) {
+    if (
+      !owner ||
+      (!context && !terminalFailure) ||
+      !session ||
+      !(adapter instanceof WebSocketAdapter)
+    )
+      return;
+    const targets = target ? [target.connectionId] : session.attachedConnections;
+    for (const id of targets) {
       try {
         const connection = adapter.getDirectConnection(id);
         const key = connection ? connectionDeviceKey(connection) : null;
         const attachment = sessionRegistry.getAttachmentToken(id);
         const transportAllowed =
-          feature === 'terminal_view'
-            ? connection?.connectionListenerTransport === 'public-tls' &&
-              !connection.structuredChatProxyAuthority
-            : Boolean(
-                connection?.structuredChatProxyAuthority ||
-                  connection?.connectionListenerTransport === 'public-tls',
-              );
+          connection?.structuredChatProxyAuthority ||
+          connection?.connectionListenerTransport === 'public-tls';
         if (!connection?.isConnected || !transportAllowed || !key || !attachment) continue;
-        const original = withReadinessGrant(
-          key,
-          (grant) => {
-            const actor = connectionDeviceIdentityInsideLock(
-              connection,
-              grant,
-              deps.relayChildAuthority,
-            );
-            if (!actor || !grant) return null;
-            if (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, grant))
-              return null;
-            return { ...actor, grant };
-          },
-          true,
+        const grant = readConnectionAuthorizationEpoch(
+          connection,
+          deps.relayTrust,
+          deps.relayChildAuthority,
         );
+        const actor = connectionDeviceIdentity(connection, grant);
+        const original = actor && grant ? { ...actor, grant } : null;
         const current = currentOwnedSession();
-        if (!original || current?.sessionId !== sessionId) continue;
-        const capabilities = capabilitiesForConnection(id, {
-          ...(feature === 'terminal_view' && { terminalView: true }),
-          structuredChatAcquire: withReadinessGrant,
-        });
-        if (!capabilities.includes(feature)) continue;
-        const message = createConnectionHello(
-          {
-            machine: machineDescriptor,
-            capabilities,
-            remiVersion: REMI_VERSION,
-            harnesses: () => harnessRegistry.available(),
-            acceptsTypedChat: sessionAcceptsChat,
-            chatMode: sessionChatModeFor,
-            composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
-            subagentBoard: subagentBoardFor,
-          },
-          id,
-          sessionId,
-          {
-            attachState: 'attached',
-            binding: { identity: current.identity, transcriptPath: current.transcriptPath },
-            ...(current.profile && { profile: current.profile }),
-          },
-        );
-        withReadinessGrant(key, (epoch) => {
+        if (
+          !original ||
+          (target && original.grant !== target.grant) ||
+          current?.sessionId !== sessionId
+        )
+          continue;
+        const sendReadiness = (epoch: string | null) => {
           const identity = bindingStore.getIdentity(sessionId);
           const actor = connectionDeviceIdentityInsideLock(
             connection,
@@ -602,24 +554,90 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             actor.proxy !== original.proxy ||
             adapter.getDirectConnection(id) !== connection ||
             !connection.isConnected ||
+            !session.runtime.isRunning ||
             sessionRegistry.getSessionForConnection(id) !== session ||
             sessionRegistry.getAttachmentToken(id) !== attachment ||
             owner.contextFor(sessionId) !== context ||
             identity?.harness !== current.identity.harness ||
             identity.harnessSessionId !== current.identity.harnessSessionId ||
-            (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, epoch))
+            (feature === 'terminal_view' &&
+              (terminalFailure
+                ? terminalViewService.current?.whyUnavailable(sessionId) !== terminalFailure
+                : !terminalViewService.current?.isAvailable(id, epoch)))
           )
             return;
+          const latest = currentOwnedSession();
+          if (latest?.sessionId !== sessionId) return;
+          const capabilities = capabilitiesForConnection(id, {
+            ...(feature === 'terminal_view' && { terminalView: !terminalFailure }),
+            fileDownload:
+              deps.endpoints.fileDownloadSessionHost?.service?.isAvailable(id, epoch) ?? false,
+          });
+          if (!terminalFailure && !capabilities.includes(feature)) return;
+          const message = createConnectionHello(
+            {
+              machine: machineDescriptor,
+              capabilities,
+              remiVersion: REMI_VERSION,
+              harnesses: () => harnessRegistry.available(),
+              acceptsTypedChat: sessionAcceptsChat,
+              chatMode: sessionChatModeFor,
+              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
+              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
+              composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+              composerModelSelection: (connId, sid) =>
+                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+              terminalUnavailable: (sid) => terminalViewService.current?.whyUnavailable(sid),
+              subagentBoard: subagentBoardFor,
+            },
+            id,
+            sessionId,
+            {
+              attachState: 'attached',
+              binding: { identity: latest.identity, transcriptPath: latest.transcriptPath },
+              ...(latest.profile && { profile: latest.profile }),
+            },
+          );
           sendToConnection(id, message);
-          const pendingPush = pendingCodexBindingPush.get(sessionId);
+          const pendingPush = pendingHarnessBindingPush.get(sessionId);
           if (
             pendingPush &&
-            current.identity.harness === 'codex' &&
-            current.identity.harnessSessionId === pendingPush.threadId
+            latest.identity.harness === pendingPush.harness &&
+            latest.identity.harnessSessionId === pendingPush.conversationId
           ) {
             pendingPush.sent.add(id);
           }
-        });
+        };
+        const acquireAndSend = async () => {
+          let entered = false;
+          try {
+            deps.relayTrust.withAuthorizationEpochNonblocking(key, (epoch) => {
+              entered = true;
+              sendReadiness(epoch);
+            });
+          } catch (error) {
+            if (!entered && error instanceof InterprocessFileLockError && error.retryable)
+              await deps.relayTrust.withAuthorizationEpochAsync(key, sendReadiness);
+          }
+        };
+        if (feature === 'file_download' && context) {
+          const pending = pendingDownloadReadiness.get(attachment);
+          if (pending?.context === context && pending.grant === original.grant) continue;
+          const publication = { context, grant: original.grant };
+          pendingDownloadReadiness.set(attachment, publication);
+          const publish = () => {
+            void acquireAndSend()
+              .catch(() => {})
+              .finally(() => {
+                if (pendingDownloadReadiness.get(attachment) === publication)
+                  pendingDownloadReadiness.delete(attachment);
+              });
+          };
+          // Capture now, while the initial hello is being built. Publish after the attach reply,
+          // even if the writer releases the lock before the next acquisition attempt.
+          if (target) queueMicrotask(publish);
+          else publish();
+        } else void acquireAndSend().catch(() => {});
       } catch {
         // Best-effort metadata only; failure grants no capability and sends no stale snapshot.
       }
@@ -627,7 +645,6 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
   }
   return {
     scheduleTerminalReadiness,
-    withReadinessGrant,
     publishSessionReadiness,
     publishDownloadReadiness,
     waitForBrowserStartup,

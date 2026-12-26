@@ -1,0 +1,9 @@
+{
+  "type": "create_session_response",
+  "code": "CHOICE_UNAVAILABLE",
+  "id": "705ec90e-6421-4ac8-99da-1de0967ad39d",
+  "timestamp": "2026-12-25T06:51:06.537Z",
+  "success": false,
+  "requestId": "fixture-request-id",
+  "error": "Choice unavailable"
+}

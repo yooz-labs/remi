@@ -4,11 +4,33 @@
  * Handles connection, reconnection, and protocol message serialization.
  */
 
-import { type BrowserLinkMessage, type BrowserLinkReceiverRequest, decodeBrowserLinkFrame, encodeBrowserLinkFrame, isBrowserLinkCandidate } from '@remi/shared';
+import {
+  type BrowserLinkMessage,
+  type BrowserLinkReceiverRequest,
+  type ChatMediaMessage,
+  type ChatMediaRequest,
+  type ChatMediaResponse,
+  type ChatSubmitRequest,
+  type ChatSubmitResult,
+  type ComposerClearRequest,
+  type ComposerClearResult,
+  type ComposerSubmitRequest,
+  type ComposerSubmitResult,
+  decodeBrowserLinkFrame,
+  decodeChatMediaFrame,
+  decodeComposerClearFrame,
+  decodeComposerFrame,
+  decodeStructuredChatFrame,
+  encodeBrowserLinkFrame,
+  encodeChatMediaFrame,
+  encodeComposerClearFrame,
+  encodeComposerFrame,
+  encodeStructuredChatFrame,
+  isBrowserLinkCandidate,
+  isChatMediaCandidate,
+} from '@remi/shared';
 import type { ConnectionStatus } from '@/types';
 import { type FileDownloadMessage, type FileDownloadOperation, decodeFileDownloadFrame, encodeFileDownloadFrame } from '../../../shared/src/file-download.ts';
-import { type ChatSubmitRequest, type ChatSubmitResult, decodeStructuredChatFrame, encodeStructuredChatFrame } from '@remi/shared';
-import { type ComposerSubmitRequest, type ComposerSubmitResult, decodeComposerFrame, encodeComposerFrame } from '@remi/shared';
 import type { ProtocolMessage } from '@remi/shared/protocol.ts';
 import { createPing, createPong, deserialize, serialize } from '@remi/shared/protocol.ts';
 import {
@@ -19,6 +41,7 @@ import {
 } from '../../../shared/src/image-insertion.ts';
 import {
   isComposerCandidate,
+  isComposerClearCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
   isStructuredChatCandidate,
@@ -87,6 +110,9 @@ export interface WebSocketClientEvents {
   onStructuredChatResult?: (message: ChatSubmitResult) => void;
   /** Called only for strictly decoded results of the composer (ADR 0053). */
   onComposerResult?: (message: ComposerSubmitResult) => void;
+  /** Called only for strictly decoded chat media responses (ADR 0054). */
+  onChatMedia?: (message: ChatMediaResponse) => void;
+  onComposerClearResult?: (message: ComposerClearResult) => void;
   /** Called when connection status changes */
   onStatusChange?: (status: ConnectionStatus) => void;
   /** Called when a message is received */
@@ -142,6 +168,15 @@ function isImageStagingRequest(message: ImageStagingMessage): boolean {
     message.type === 'image_upload_chunk' ||
     message.type === 'image_upload_complete' ||
     message.type === 'image_upload_cancel'
+  );
+}
+
+function isChatMediaRequest(message: ChatMediaMessage): message is ChatMediaRequest {
+  return (
+    message.type === 'chat_media_list_request' ||
+    message.type === 'chat_media_fetch_begin' ||
+    message.type === 'chat_media_fetch_read' ||
+    message.type === 'chat_media_fetch_cancel'
   );
 }
 
@@ -431,6 +466,26 @@ export class WebSocketClient {
     catch { this.handleError(new Error('Unable to send the message')); return false; }
   }
 
+  /** Strict ADR 0054 request frame on the present socket. */
+  sendChatMedia(request: ChatMediaRequest): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.status !== 'connected') return false;
+    try {
+      ws.send(encodeChatMediaFrame(request));
+      return true;
+    } catch {
+      this.handleError(new Error('Unable to send chat media request'));
+      return false;
+    }
+  }
+
+  sendComposerClear(request: ComposerClearRequest): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.status !== 'connected') return false;
+    try { ws.send(encodeComposerClearFrame(request)); return true; }
+    catch { this.handleError(new Error('Unable to send the clear request')); return false; }
+  }
+
   /** Handle WebSocket open */
   private handleOpen(source: WebSocket): void {
     if (this.ws !== source) return;
@@ -511,6 +566,20 @@ export class WebSocketClient {
             ? new Uint8Array(event.data)
             : null;
       if (this.ws !== source) return;
+      if (raw !== null && isChatMediaCandidate(raw)) {
+        const message = decodeChatMediaFrame(raw);
+        if (!message || isChatMediaRequest(message)) {
+          this.handleError(new Error('Invalid chat media response'));
+          source.close(1002, 'Invalid chat media response');
+          return;
+        }
+        try {
+          this.events.onChatMedia?.(message);
+        } catch {
+          this.handleError(new Error('Chat media response handler failed'));
+        }
+        return;
+      }
       if (raw !== null && isFileDownloadCandidate(raw)) {
         const message = decodeFileDownloadFrame(raw);
         if (!message || !('requestId' in message)) {
@@ -539,6 +608,16 @@ export class WebSocketClient {
         }
         try { this.events.onComposerResult?.(message); }
         catch { this.handleError(new Error('Composer result handler failed')); }
+        return;
+      }
+      if (raw !== null && isComposerClearCandidate(raw)) {
+        const message = decodeComposerClearFrame(raw);
+        if (message?.type !== 'composer_clear_result') {
+          this.handleError(new Error('Invalid composer clear result'));
+          source.close(1002, 'Invalid composer clear result'); return;
+        }
+        try { this.events.onComposerClearResult?.(message); }
+        catch { this.handleError(new Error('Composer clear result handler failed')); }
         return;
       }
       if (raw !== null && isStructuredChatCandidate(raw)) {

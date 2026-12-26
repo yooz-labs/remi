@@ -8,11 +8,16 @@
 
 import { draftKeyOf, touchDraft } from '@/lib/composer-draft';
 import { type ImageUploadContext, ImageUploadController } from '@/lib/image-upload';
+import type { SentImages } from '@/lib/sent-images';
 import { harnessName } from '@/lib/session-display';
 import type { ConnectionId } from '@/types';
 import {
   COMPOSER_LIMITS,
   type ComposerBinding,
+  type ComposerModelSelection,
+  type ComposerClearOutcome,
+  type ComposerClearRequest,
+  type ComposerClearResult,
   type ComposerRefusalCode,
   type ComposerSubmitOutcome,
   type ComposerSubmitRequest,
@@ -33,13 +38,21 @@ export type ComposerOutcome =
 export interface ComposerTarget {
   readonly generation: object;
   readonly binding: ComposerBinding;
+  readonly clearAttachment?: object;
+  readonly modelEpoch?: object;
 }
+
+export type ClearComputerDraft = () => Promise<ComposerClearOutcome>;
+
+const CLEAR_UNAVAILABLE = { outcome: 'refused', code: 'unavailable' } as const;
+const CLEAR_UNKNOWN = { outcome: 'uncertain' } as const;
 
 interface ComposerTransport {
   /** Null while the session takes no message on the present socket. */
   target(sessionId: string): ComposerTarget | null;
   /** True means that the frame was given to the present socket. */
   send(request: ComposerSubmitRequest): boolean;
+  sendClear?(request: ComposerClearRequest): boolean;
 }
 
 export type ComposerHandoff =
@@ -53,6 +66,7 @@ export type ComposerHandoff =
 
 interface Submission {
   readonly request: ComposerSubmitRequest;
+  readonly modelEpoch?: object;
   readonly report: (outcome: ComposerOutcome) => void;
 }
 
@@ -70,6 +84,11 @@ export class UnifiedComposerController {
   private blocked = false;
   private readonly sequences = new Map<string, number>();
   private pending: (Submission & { readonly timer: ReturnType<typeof setTimeout> }) | null = null;
+  private readonly clearSequences = new Map<string, number>();
+  private clearPending: {
+    request: ComposerClearRequest;
+    settle: (outcome: ComposerClearOutcome) => void;
+  } | null = null;
   /** Answered as `queued`, until one later result settles each. */
   private readonly queued = new Map<string, Submission>();
   private disposed = false;
@@ -94,7 +113,53 @@ export class UnifiedComposerController {
     this.disconnect();
     this.generation = generation;
     this.sequences.clear();
+    this.clearSequences.clear();
     this.blocked = false;
+  }
+
+  /** Capture the route before the refused send, so a later confirmation cannot move to a new box. */
+  clearAction(sessionId: string): ClearComputerDraft | undefined {
+    const target = this.transport.target(sessionId);
+    if (this.disposed || !target?.clearAttachment || !this.transport.sendClear) return undefined;
+    return async () => {
+      const now = this.transport.target(sessionId);
+      if (this.disposed || !now || now.generation !== target.generation ||
+        now.clearAttachment !== target.clearAttachment ||
+        !sameComposerBinding(now.binding, target.binding)) return CLEAR_UNAVAILABLE;
+      this.syncGeneration(now.generation);
+      if (this.pending || this.clearPending) return { outcome: 'refused', code: 'busy' };
+      const seq = (this.clearSequences.get(sessionId) ?? 0) + 1;
+      if (seq > COMPOSER_LIMITS.maxSequence) return CLEAR_UNAVAILABLE;
+      const request: ComposerClearRequest = {
+        type: 'composer_clear_request',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId,
+        seq,
+        binding: { ...now.binding },
+      };
+      return new Promise<ComposerClearOutcome>((resolve) => {
+        const settle = (outcome: ComposerClearOutcome) => {
+          this.clearPending = null;
+          clearTimeout(timer);
+          resolve(outcome);
+        };
+        const timer = setTimeout(() => settle(CLEAR_UNKNOWN), this.timeoutMs);
+        this.clearPending = { request, settle };
+        this.clearSequences.set(sessionId, seq);
+        try {
+          if (!this.transport.sendClear?.(request)) settle(CLEAR_UNKNOWN);
+        } catch {
+          settle(CLEAR_UNKNOWN);
+        }
+      });
+    };
+  }
+
+  receiveClear(result: ComposerClearResult): void {
+    const clear = this.clearPending;
+    if (clear && result.requestId === clear.request.id && result.seq === clear.request.seq &&
+      result.sessionId === clear.request.sessionId) clear.settle(result);
   }
 
   /**
@@ -108,6 +173,7 @@ export class UnifiedComposerController {
     attachments: readonly string[],
     report: (outcome: ComposerOutcome) => void,
     id: string = generateId(),
+    model?: { readonly selection: ComposerModelSelection; readonly epoch: object },
   ): ComposerHandoff {
     const images = attachments.length > 0;
     if (!validComposerText(content, images) || attachments.length > COMPOSER_LIMITS.attachments)
@@ -115,7 +181,9 @@ export class UnifiedComposerController {
     const target = this.disposed ? null : this.transport.target(sessionId);
     if (!target) return refusal('unavailable');
     this.syncGeneration(target.generation);
+    if (model && (images || target.modelEpoch !== model.epoch)) return refusal('unsupported');
     if (this.pending) return refusal('busy', 'Another message is being sent. Wait for it.');
+    if (this.clearPending) return refusal('busy', 'The message box is being cleared.');
     if (this.blocked) return refusal('unavailable', RECONNECT);
     const seq = (this.sequences.get(sessionId) ?? 0) + 1;
     if (seq > COMPOSER_LIMITS.maxSequence) return refusal('sequence');
@@ -128,10 +196,12 @@ export class UnifiedComposerController {
       binding: { ...target.binding },
       content,
       ...(images && { attachments: [...attachments] }),
+      ...(model && { modelSelection: { ...model.selection } }),
     };
     this.sequences.set(sessionId, seq);
     this.pending = {
       request,
+      ...(model && { modelEpoch: model.epoch }),
       report: (outcome) => queueMicrotask(() => report(outcome)),
       timer: setTimeout(() => this.settlePending(UNKNOWN), this.timeoutMs),
     };
@@ -165,6 +235,8 @@ export class UnifiedComposerController {
    * one that waited is unknown and every queued one is lost from here.
    */
   disconnect(sessionId?: string): void {
+    if (this.clearPending && (!sessionId || this.clearPending.request.sessionId === sessionId))
+      this.clearPending.settle(CLEAR_UNKNOWN);
     const concerns = ({ request }: Submission) => !sessionId || request.sessionId === sessionId;
     if (this.pending && concerns(this.pending)) this.settlePending(UNKNOWN);
     for (const [id, waiting] of [...this.queued]) {
@@ -194,6 +266,19 @@ export class UnifiedComposerController {
       (outcome.outcome === 'refused' && outcome.code === 'sequence')
     )
       this.blocked = true;
+    if (outcome.outcome === 'accepted' && outcome.observedModelSelection) {
+      const { observedModelSelection, ...delivery } = outcome;
+      const selected = submission.request.modelSelection;
+      const target = this.transport.target(submission.request.sessionId);
+      if (!selected || !target || target.generation !== this.generation ||
+          target.modelEpoch !== submission.modelEpoch ||
+          !sameComposerBinding(target.binding, submission.request.binding) ||
+          observedModelSelection.model !== selected.model ||
+          observedModelSelection.effort !== selected.effort) {
+        submission.report(delivery);
+        return;
+      }
+    }
     submission.report(outcome);
   }
 }
@@ -225,6 +310,8 @@ export interface ComposerImagesHost {
   context(connectionId: ConnectionId, sessionId: string): ImageUploadContext | null;
   send(connectionId: ConnectionId, request: ImageStagingRequest): boolean;
   changed(): void;
+  /** Keeps a preview of what was staged, for the message that takes it. */
+  readonly previews?: SentImages;
 }
 
 interface Chip {
@@ -319,6 +406,7 @@ export class ComposerImages {
             () => this.expire(chip),
             Math.max(0, Date.parse(artifactExpiresAt) - Date.now()),
           );
+          this.host.previews?.stage(id, connectionId, sessionId, file);
           this.show(chip, { phase: 'staged', progress: 1 });
         },
       },
@@ -372,7 +460,7 @@ export class ComposerImages {
   }
 
   /** Every image of the draft, off the draft, for one message. Null while one of them is not staged. */
-  take(connectionId: ConnectionId, sessionId: string): TakenImages | null {
+  take(connectionId: ConnectionId, sessionId: string, requestId: string): TakenImages | null {
     this.route(connectionId, sessionId);
     this.sync();
     const chips = this.chips.get(sessionId) ?? [];
@@ -380,13 +468,17 @@ export class ComposerImages {
     if (chips.some(({ view }) => view.phase !== 'staged') || !artifactIds.every((id) => id !== null))
       return null;
     this.put(sessionId, []);
+    const ids = chips.map(({ id }) => id);
+    this.host.previews?.take(requestId, ids);
     if (chips.length > 0) this.host.changed();
     return {
       artifactIds,
       giveBack: (gone) => {
         if (chips.length === 0) return;
         this.put(sessionId, chips);
-        for (const chip of chips) if (gone || !this.owned(chip)) this.expire(chip);
+        this.host.previews?.giveBack(ids);
+        for (const chip of chips)
+          if (gone || !usable(chip) || !this.owned(chip)) this.expire(chip);
         this.host.changed();
       },
     };
@@ -419,6 +511,8 @@ export class ComposerImages {
     if (chip.expiry) clearTimeout(chip.expiry);
     chip.expiry = null;
     chip.artifactId = null;
+    // One that a message took stays with the message.
+    this.host.previews?.discard(chip.id);
   }
   private show(chip: Chip, more: Partial<ComposerImage>): void {
     chip.view = { ...chip.view, ...more };
@@ -437,6 +531,22 @@ function usable({ view }: Chip): boolean {
 // --- What a person reads ------------------------------------------------------------------------
 
 export const RECONNECT = 'Check the session, then reconnect before you send again.';
+
+export const COMPUTER_DRAFT = 'There is unsent text at the computer.';
+
+export function clearOutcomeText(outcome: ComposerClearOutcome): string | null {
+  if (outcome.outcome === 'cleared') return null;
+  if (outcome.outcome === 'uncertain')
+    return 'Check the computer to see whether its message box cleared.';
+  switch (outcome.code) {
+    case 'busy': return 'Wait until the agent is idle before clearing its message box.';
+    case 'prompt_up': return 'Answer the waiting prompt before clearing the message box.';
+    case 'too_soon': return 'Wait five seconds after Ctrl-C before trying again.';
+    case 'not_needed': return 'The message box at the computer is already empty.';
+    case 'unsupported': return 'This agent does not support clearing its message box remotely.';
+    case 'unavailable': return 'The message box at the computer is unavailable.';
+  }
+}
 
 const NOT_SENT = 'Your message was not sent.';
 const REFUSED: Readonly<Record<ComposerRefusalCode, string>> = {

@@ -16,6 +16,7 @@ import {
   parseHostInput,
   resolveDaemonPort,
 } from '../../src/lib/port-discovery';
+import { NO_AGENT_STATE } from '../../../daemon/tests/helpers/no-agent-state.ts';
 
 /** `Bun.serve()`'s `.port` is typed `number | undefined` (a unix-socket
  *  server has none). Every server bound in this file passes a numeric TCP
@@ -26,13 +27,14 @@ function requirePort<T extends { port: number | undefined }>(server: T): T & { p
   return server as T & { port: number };
 }
 
-function authInfoServer() {
+function authInfoServer(beforeReply?: Promise<void>) {
   return requirePort(
     Bun.serve({
       port: 0,
-      fetch(req) {
+      async fetch(req) {
         const u = new URL(req.url);
         if (u.pathname === '/auth-info') {
+          await beforeReply;
           return new Response(JSON.stringify({ authRequired: false, fingerprint: null }), {
             headers: { 'Content-Type': 'application/json' },
           });
@@ -161,7 +163,8 @@ describe('secure discovery never selects a plaintext responder', () => {
 
   test('real HTTPS discovery retains CA and hostname validation in isolated processes', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'remi-discovery-tls-'));
-    const environment: Record<string, string> = {
+    const environment: Record<string, string> = { ...NO_AGENT_STATE,
+      HOME: directory,
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       TMPDIR: tmpdir(),
       NO_COLOR: '1',
@@ -546,8 +549,10 @@ describe('discoverDaemonPort', () => {
     // controller, the handler hangs forever (no setTimeout success path)
     // and `slowAborted` stays false even though the fast port wins.
     let slowAborted = false;
-    const fast = authInfoServer();
+    const slowStarted = Promise.withResolvers<void>();
+    const fast = authInfoServer(slowStarted.promise);
     const slow = bindNear(fast.port, async (req) => {
+      slowStarted.resolve();
       await new Promise<void>((resolve) => {
         if (req.signal.aborted) {
           slowAborted = true;
@@ -577,6 +582,7 @@ describe('discoverDaemonPort', () => {
       await new Promise((r) => setTimeout(r, 50));
       expect(slowAborted).toBe(true);
     } finally {
+      slowStarted.resolve();
       slow.stop();
       fast.stop();
     }

@@ -67,33 +67,41 @@ struct RemiTerminalScreenPresentationTests {
         #expect(p.plainText == "ab\n\nc")
     }
 
-    @Test func summaryNamesReadOnlySizeCursorAndLastLine() {
+    @Test func voiceOverHasOneElementWithItsLastLineAndReadsTheRestOnDemand() {
         let p = RemiTerminalScreenPresentation(RemiPreviewData.wideTerminalSnapshot)
-        let summary = p.accessibilitySummary
-        #expect(summary.hasPrefix("Terminal screen, read only."))
-        #expect(summary.contains("24 rows, 80 columns"))
-        #expect(summary.contains("cursor on row 12, column 10"))
-        #expect(summary.contains("last line: ~/remi $"))
+        #expect(p.accessibilityLabel == "Terminal, view only")
+        #expect(p.lastLine == "~/remi $")
+        #expect(p.spokenText.hasSuffix("~/remi $") && p.spokenText.contains("\n"))
+        #expect(!p.spokenText.contains("\n\n"), "Blank rows are not read")
+        let blank = RemiTerminalScreenPresentation(Self.snapshot(["", ""]))
+        #expect(blank.lastLine == "blank" && blank.spokenText == "The screen is blank")
     }
 
-    @Test func blankScreenSaysSoAndHiddenCursorIsOmitted() {
-        let p = RemiTerminalScreenPresentation(Self.snapshot(["", ""]))
-        #expect(p.accessibilitySummary == "Terminal screen, read only. 2 rows, 20 columns. the screen is blank.")
-    }
-
-    @Test func longLastLineIsClippedInTheSummary() {
+    @Test func aLongLastLineIsClipped() {
         let long = String(repeating: "x", count: 200)
         let p = RemiTerminalScreenPresentation(Self.snapshot([long], columns: 240))
-        #expect(p.accessibilitySummary.contains(String(repeating: "x", count: 120) + "..."))
-        #expect(!p.accessibilitySummary.contains(String(repeating: "x", count: 121)))
+        #expect(p.lastLine == String(repeating: "x", count: 120) + "...")
     }
 
-    @Test func theCursorRowTellsVoiceOverWhereTheCursorIs() {
-        let p = RemiTerminalScreenPresentation(Self.snapshot(["abc", ""], cursor: TerminalCursor(row: 0, column: 2)))
-        #expect(p.rows[0].accessibilityLabel == "abc, cursor at column 3")
-        #expect(p.rows[1].accessibilityLabel == "blank row")
-        let blank = RemiTerminalScreenPresentation(Self.snapshot(["", "x"], cursor: TerminalCursor(row: 0, column: 0)))
-        #expect(blank.rows[0].accessibilityLabel == "blank row, cursor at column 1")
+    @Test func blankRowsAfterTheLastTextAndTheCursorAreNotDrawn() {
+        let p = RemiTerminalScreenPresentation(Self.snapshot(["a", "", "b", "  ", ""], cursor: TerminalCursor(row: 0, column: 1)))
+        #expect(p.shownRows.map(\.id) == [0, 1, 2])
+        let cursorBelow = RemiTerminalScreenPresentation(Self.snapshot(["a", "", "", ""], cursor: TerminalCursor(row: 2, column: 0)))
+        #expect(cursorBelow.shownRows.count == 3)
+        #expect(RemiTerminalScreenPresentation(Self.snapshot(["", ""])).shownRows.count == 1)
+    }
+
+    @MainActor @Test func theTextShrinksToFitItsColumnsAndNotBelowTheMinimum() {
+        func size(_ width: CGFloat, _ columns: Int = 80) -> CGFloat {
+            RemiTerminalScreenView.fontSize(width: width, columns: columns, preferred: 13, minimum: 11)
+        }
+        #expect(size(1000) == 13)
+        #expect(size(390) == 11, "A phone scrolls sideways")
+        let between = size(620)
+        #expect(between > 11 && between < 13)
+        #expect(between * 80 * RemiTerminalScreenView.columnRatio <= 620 - RemiTerminalScreenView.margin * 2)
+        #expect(size(390, 40) == 13)
+        #expect(size(0) == 13)
     }
 
     @Test func widePreviewIsAValidFullScreen() {

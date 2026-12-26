@@ -12,7 +12,11 @@ import type { SessionBindingStore } from '../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry';
 import type { StoredSession } from '../session/session-store';
 import { DirectoryRoot } from './admission';
-import { type FileDownloadHostContext, FileDownloadService } from './file-download-service';
+import {
+  type FileDownloadHostContext,
+  type FileDownloadReadinessTarget,
+  FileDownloadService,
+} from './file-download-service';
 import { recoveryNative } from './recovery-native';
 
 let loggedInvalidInactiveRoot = false;
@@ -147,7 +151,7 @@ export class FileDownloadSessionHost {
       readonly runtimeFor: (id: UUID) => RegisteredHarnessSession | undefined;
       readonly directAdapter: () => WebSocketAdapter | undefined;
       readonly rootsFor: (workingDirectory: string) => readonly DownloadProtectedRoot[];
-      readonly onReady: (id: UUID) => void;
+      readonly onReady: (id: UUID, target?: FileDownloadReadinessTarget) => void;
     },
   ) {}
 
@@ -169,6 +173,7 @@ export class FileDownloadSessionHost {
           bindings: this.host.bindings,
           directAdapter: this.host.directAdapter,
           contextFor: (id) => this.contextFor(id),
+          onAvailabilityBusy: (id, target) => this.host.onReady(id, target),
         });
         this.activeService = service;
         if (this.stopped) return false;

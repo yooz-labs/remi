@@ -42,13 +42,14 @@ struct PairedNotificationTests {
             #expect(first.store?.notificationPreferences == .init(questions: false, turnComplete: true))
             defaults.set(true, forKey: NativeNotificationPreferences.questionsKey)
             defaults.set(false, forKey: NativeNotificationPreferences.turnCompleteKey)
+            defaults.set(false, forKey: NativeNotificationPreferences.usageWarningKey)
             first.notificationPreferencesDidChange()
-            #expect(first.store?.notificationPreferences == .init())
+            #expect(first.store?.notificationPreferences == .init(usageWarning: false))
             first.background()
             let restored = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
                 defaultsSuite: suite, ownedForegroundEndpoints: [])
             restored.activate()
-            #expect(restored.store?.notificationPreferences == .init())
+            #expect(restored.store?.notificationPreferences == .init(usageWarning: false))
             restored.background()
         }
     }
@@ -947,15 +948,17 @@ struct PairedNotificationTests {
                 Issue.record("Automatic registration did not reach the requested preference snapshot")
                 throw RemiPushError.unavailable
             }
-            try await waitFor(["questions": true, "turnComplete": false, "harnessDenied": false, "turnFailed": false])
+            try await waitFor(["questions": true, "turnComplete": false, "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             defaults.set(false, forKey: NativeNotificationPreferences.questionsKey)
             defaults.set(true, forKey: NativeNotificationPreferences.turnCompleteKey)
+            defaults.set(false, forKey: NativeNotificationPreferences.usageWarningKey)
             current.notificationPreferencesDidChange()
-            try await waitFor(["questions": false, "turnComplete": true, "harnessDenied": false, "turnFailed": false])
+            try await waitFor(["questions": false, "turnComplete": true, "harnessDenied": false, "turnFailed": false, "usageWarning": false])
+            defaults.set(true, forKey: NativeNotificationPreferences.usageWarningKey)
             defaults.set(true, forKey: NativeNotificationPreferences.questionsKey)
             defaults.set(false, forKey: NativeNotificationPreferences.turnCompleteKey)
             current.notificationPreferencesDidChange()
-            try await waitFor(["questions": true, "turnComplete": false, "harnessDenied": false, "turnFailed": false])
+            try await waitFor(["questions": true, "turnComplete": false, "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             #expect(store.connectionGenerations == generations)
             #expect(store.machines[0].endpoint == endpoint && store.machines[0].connectionPreference == .localOnly)
             current.background(); try await fixture.stop()
@@ -1013,17 +1016,17 @@ struct PairedNotificationTests {
             let initial = try await fixture.next()
             #expect((initial["relayHelloCount"] as? Int ?? 0) >= 2)
             #expect(initial["pushPrefs"] as? [String: Bool] == ["questions": true, "turnComplete": false,
-                "harnessDenied": false, "turnFailed": false])
+                "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             current.updateNotificationPreferences(.init(questions: false, turnComplete: true))
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             var actual: [String: Bool]?
             while .now < deadline {
                 try await fixture.send(["kind": "state", "expectedToken": String(repeating: "ab", count: 32)])
                 actual = try await fixture.next()["pushPrefs"] as? [String: Bool]
-                if actual == ["questions": false, "turnComplete": true, "harnessDenied": false, "turnFailed": false] { break }
+                if actual == ["questions": false, "turnComplete": true, "harnessDenied": false, "turnFailed": false, "usageWarning": true] { break }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            #expect(actual == ["questions": false, "turnComplete": true, "harnessDenied": false, "turnFailed": false])
+            #expect(actual == ["questions": false, "turnComplete": true, "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             #expect(current.connectionGenerations == connections)
             #expect(current.machines[0].endpoint == endpoint && current.machines[0].connectionPreference == .relayOnly)
             current.stop(); try await fixture.stop()
@@ -1124,7 +1127,7 @@ struct PairedNotificationTests {
             try await fixture.send(["kind": "state", "expectedToken": String(repeating: "ab", count: 32)])
             let initial = try await fixture.next()
             #expect(initial["pushPrefs"] as? [String: Bool] == ["questions": true, "turnComplete": false,
-                "harnessDenied": false, "turnFailed": false])
+                "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             try await fixture.send(["kind": "issue_question"])
             let issued = try await fixture.next()
             #expect(issued["kind"] as? String == "question")
@@ -1145,7 +1148,7 @@ struct PairedNotificationTests {
             try await fixture.send(["kind": "state", "expectedToken": String(repeating: "ab", count: 32)])
             let changed = try await fixture.next()
             #expect(changed["pushPrefs"] as? [String: Bool] == ["questions": false, "turnComplete": true,
-                "harnessDenied": false, "turnFailed": false])
+                "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             #expect(current.machines[0].routes == [endpoint] && current.machines[0].connectionPreference == .localOnly)
 
             try await fixture.send(["kind": "pause_enable"]); _ = try await fixture.next()
@@ -1158,7 +1161,7 @@ struct PairedNotificationTests {
             try await fixture.send(["kind": "state", "expectedToken": String(repeating: "ab", count: 32)])
             let latest = try await fixture.next()
             #expect(latest["pushPrefs"] as? [String: Bool] == ["questions": true, "turnComplete": false,
-                "harnessDenied": false, "turnFailed": false])
+                "harnessDenied": false, "turnFailed": false, "usageWarning": true])
             current.updateRelayPushToken(Data(repeating: 0xcd, count: 32), environment: "sandbox")
             await current.registerPairedNotifications(on: endpoint)
             try await fixture.send(["kind": "state", "expectedToken": String(repeating: "cd", count: 32)])

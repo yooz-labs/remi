@@ -144,6 +144,8 @@ export interface SessionRegistryEvents {
 
 /** A managed session with all its runtime state */
 export interface ManagedSession {
+  contextUsage?: import('@remi/shared').ContextUsage | undefined;
+  controls?: import('@remi/shared').SessionControls | undefined;
   /** Unique session ID */
   readonly sessionId: UUID;
   /** Human-readable session name (e.g. "hostname:dirname/branch") */
@@ -727,6 +729,8 @@ export class SessionRegistry {
     return [
       {
         sessionId: this.session.sessionId,
+        ...(this.session.contextUsage !== undefined && { contextUsage: this.session.contextUsage }),
+        ...(this.session.controls !== undefined && { controls: this.session.controls }),
         name: this.session.name,
         projectPath: this.session.workingDirectory,
         status,
