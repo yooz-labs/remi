@@ -20,7 +20,7 @@ import {
   validateChanges,
   writeSettings,
 } from '../../src/config/settings-writer.ts';
-import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
+import { LEVEL2_DEFAULTS, LEVEL2_SETTING_KEYS } from '../../src/power/level2-settings.ts';
 import { editConfigFile } from '../../src/profiles/config-edit.ts';
 
 const SENTINEL = 'sentinel-not-a-token';
@@ -223,10 +223,17 @@ describe('read model', () => {
 
 describe('validation before the file', () => {
   test('Level 2 settings are absent from reads and unwritable', () => {
-    const original = '[awake]\nttl_minutes = 25\n';
+    const original = [
+      '[awake]',
+      'ttl_minutes = 25',
+      ...LEVEL2_SETTING_KEYS.map((name) => `${name} = ${JSON.stringify(LEVEL2_DEFAULTS[name])}`),
+      '',
+    ].join('\n');
     put(original);
     const model = read();
-    for (const name of Object.keys(LEVEL2_DEFAULTS)) {
+    expect(model.file).toEqual({ exists: true, valid: true });
+    expect(model.unknownKeys).toEqual([]);
+    for (const name of LEVEL2_SETTING_KEYS) {
       const key = `awake.${name}`;
       expect(model.settings.some((setting) => setting.key === key)).toBe(false);
       expect(codes(write([{ key, reset: true }], { revision: model.revision }))).toEqual([

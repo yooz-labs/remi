@@ -186,6 +186,7 @@ describe('one constant for each root-boundary command', () => {
 
   test('only the switch and watchdog use the sudo constant, and tests inject the switch boundary', () => {
     const sourceUsers: string[] = [];
+    const realSourceSwitches: string[] = [];
     const realTestSwitches: string[] = [];
     const tests = join(SRC, '..', 'tests');
     for (const dir of [SRC, tests]) {
@@ -199,8 +200,9 @@ describe('one constant for each root-boundary command', () => {
           if (dir === SRC && ts.isIdentifier(node) && node.text === 'SUDO_PATH') {
             sourceUsers.push(relative(SRC, file));
           }
-          if (dir === tests && ts.isNewExpression(node) && usesRealSwitch(node)) {
-            realTestSwitches.push(relative(tests, file));
+          if (ts.isNewExpression(node) && usesRealSwitch(node)) {
+            const uses = dir === SRC ? realSourceSwitches : realTestSwitches;
+            uses.push(relative(dir, file));
           }
           ts.forEachChild(node, visit);
         };
@@ -212,6 +214,7 @@ describe('one constant for each root-boundary command', () => {
       'power/level2-switch.ts',
       'power/watchdog-script.ts',
     ]);
+    expect(realSourceSwitches).toEqual(['cli/hub-runtime.ts']);
     expect(realTestSwitches).toEqual([]);
   });
 

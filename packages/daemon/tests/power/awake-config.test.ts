@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_CONFIG, generateDefaultConfig, loadConfig } from '../../src/config/config.ts';
 
+import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
+
 let directory: string;
 let configPath: string;
 
@@ -18,6 +20,7 @@ afterEach(() => {
 
 test('awake defaults are loaded and the generated config documents each option', () => {
   expect(loadConfig(configPath).awake).toEqual({
+    ...LEVEL2_DEFAULTS,
     level1: true,
     question_hold_minutes: 30,
     idle_grace_seconds: 120,
@@ -35,7 +38,7 @@ test('awake defaults are loaded and the generated config documents each option',
 
   const generated = generateDefaultConfig();
   for (const [key, value] of Object.entries(DEFAULT_CONFIG.awake)) {
-    expect(generated).toContain(`# ${key} = ${value}`);
+    expect(generated).toContain(`# ${key} = ${JSON.stringify(value)}`);
   }
   writeFileSync(configPath, generated);
   expect(loadConfig(configPath).awake).toEqual(DEFAULT_CONFIG.awake);
@@ -60,7 +63,7 @@ test('every awake setting accepts a valid override, including durations above ol
     configPath,
     ['[awake]', ...Object.entries(awake).map(([key, value]) => `${key} = ${value}`)].join('\n'),
   );
-  expect(loadConfig(configPath).awake).toEqual(awake);
+  expect(loadConfig(configPath).awake).toEqual({ ...LEVEL2_DEFAULTS, ...awake });
 });
 
 test('awake rejects wrong types and unrepresentable numeric values', () => {

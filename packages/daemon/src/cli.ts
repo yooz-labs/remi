@@ -37,6 +37,7 @@ import {
   createCleanupRunner,
   createHookLifecycle,
   createHubCensus,
+  createHubKeepAwake,
   createNetworkObservers,
   ensureLocalHub,
   initializeNetworkIdentity,
@@ -759,7 +760,17 @@ const wrapperTerminal = createWrapperTerminal();
 const { outerRawOutput, handleLocalWriteDetach, wrapperPtyGate, cancelOrphanTimeout } =
   wrapperTerminal;
 
+const hubKeepAwake = createHubKeepAwake(
+  serveMode,
+  remiConfig.awake,
+  loadedConfig.level2Warnings,
+  REMI_DIR,
+  liveSessionsRegistry,
+);
+
 registerExitCleanup({
+  hubKeepAwake,
+  serveMode,
   awakeWiring,
   harnessId,
   harnessSessions,
@@ -991,6 +1002,7 @@ const {
   terminalCaptureHost,
 });
 const { cleanup, fatalTlsStartup } = createCleanupRunner({
+  hubKeepAwake,
   awakeWiring,
   cancelOrphanTimeout,
   cleanupStatusFile,
@@ -1006,7 +1018,6 @@ const { cleanup, fatalTlsStartup } = createCleanupRunner({
   registry,
   retireSecurePushRuntime,
   securePushRuntimes,
-  serveMode,
   sessionRegistry,
   get subagentHub() {
     return subagentHub;
@@ -1466,6 +1477,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   liveSessionsRegistry,
   localCapabilityToken,
   localRelayControl,
+  hubKeepAwake,
   nativeImagesEnabled,
   promptUpWiring,
   pushLeaseMs,
@@ -1518,6 +1530,8 @@ sweepSessionUsage(REMI_DIR, serveMode, logError);
 const sessionPorts = { probeDaemonSessionPort, probeWrapperSessionPort, startSessionPort };
 if (cliDaemonMode) {
   await startHubOrDaemonRuntime({
+    hubKeepAwake,
+    level2Warnings: loadedConfig.level2Warnings,
     sessionPorts,
     launchArgs,
     launchRefusal,

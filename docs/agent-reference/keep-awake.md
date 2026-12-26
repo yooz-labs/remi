@@ -1,4 +1,4 @@
-# Keep the Mac awake (level 1, #1773)
+# Keep the Mac awake (#1773)
 
 Level 1 implements the idle-sleep assertion and battery floor from ADR 0050.
 The code is under `packages/daemon/src/power/`: the pure policy (`awake-policy.ts`), the per-session driver (`awake-session.ts`), the caffeinate boundary (`awake-holder.ts`) and the daemon glue (`awake-wiring.ts`).
@@ -9,7 +9,7 @@ On macOS, each session daemon (a `remi --daemon` child of the hub) and each plai
 The assertion prevents idle system sleep; the display can still sleep.
 The `-w` binding makes macOS release the assertion when that process dies, and a synchronous `exit` listener stops the holder on a normal exit.
 There are no SIGINT or SIGTERM listeners: wrapper mode forwards SIGINT to the agent and keeps running.
-The hub (`remi serve`) is session-less and holds nothing.
+The session-less hub (`remi serve`) takes no Level 1 assertion.
 Other platforms do nothing.
 
 Real work is an open Claude turn, a busy status (`thinking`, `executing` or `waiting`), or a pending question.
@@ -58,7 +58,7 @@ The reader defaults are `reading_deadline_ms = 2000`, `reading_stdout_max_bytes 
 
 The assertion is system-wide.
 macOS does not scope idle sleep to remi's processes, so other apps keep running while it is held.
-This slice never requests a display assertion, uses `sudo` or changes power settings.
+Level 1 uses the idle-sleep assertion alone.
 `pmset -g assertions` shows the holder as `pid <caffeinate-pid>(caffeinate): ... PreventUserIdleSystemSleep` with `Created for PID: <session-pid>`.
 The daemon log has one line when a hold starts, one when it ends and why, and one per stuck bound, question cap or caffeinate failure, never one per tick.
 
@@ -90,32 +90,33 @@ Both text parsers need the end of the output: the assertions reading is unknown 
 A thermal `nominal` is not proof of health: `notifyutil -g` prints 0 for a notification nobody posted, and `pmset -g therm` cannot cross-check it (a healthy Mac and a dead key both read "No thermal warning level has been recorded"; the text of a recorded warning is UNVERIFIED), so a caller treats `nominal` as "no pressure reported" and only a level above it as a signal.
 Not verified: the lid reading on a laptop (the capture is a Mac mini; the `clamshell` fixtures are edited, not captured), that every Mac prints the `Kernel Assertions:` header, and the assertions text on other macOS builds.
 
-## Level 2 building blocks (not wired)
+## Level 2 lid-closed mode
 
 ### The policy, its settings and the foreign-holder rule
 
-ADR 0050's level 2 (lid-closed mode) has pure building blocks under `packages/daemon/src/power/`, and **nothing calls them yet**: no hub, command or configuration reads them, and they run nothing, read no file and change no power setting.
-Later slices are to wire them (the hub's controller, then the hub and the configuration, then the `remi keep-awake` command); none of those exists yet.
+The macOS hub owns the Level 2 controller.
+Level 2 is off by default. With `level2 = true`, an armed controller can turn it on when a session has work and all guards pass.
+After a pause it can start again automatically when the guards clear, subject to the dwell, interval and resume limits below.
+While the flag is set, a working session can keep the Mac awake with the lid closed.
+The controller requires a verified watchdog before it can turn the flag on.
 
 - `level2-settings.ts`: `Level2Settings` (named after the `[awake]` keys), `LEVEL2_DEFAULTS` and `validateLevel2Settings`.
 - `level2-policy.ts`: the reducer `stepLevel2Policy(settings, state, event, at)`, which returns `{ state, effects, nextDeadline }` like level 1's, plus `initialLevel2State`, `level2Status` and `level2Persisted`.
 - `level2-foreign-holders.ts`: `classifyForeignHolders`, ADR 0050's foreign-holder rule.
 
-**No key below is accepted by `config.toml` yet.**
-An `[awake]` line naming one of them is an unsupported key today, which stops every `remi` command at config load; L2-HUB adds all of them in one commit.
+Set these keys in the `[awake]` table of `config.toml` and restart the hub.
+They are local file settings and are excluded from the app settings registry and its read and write protocol.
 
 Validation is sanity only (the owner's rule of 2026-11-17, Q15 (a)): the type; positive, or 0 where 0 turns the rule off; a percent from 0 to 100; and two required relations (`level2_revert_battery_percent` below `level2_start_battery_percent`; `thermal_revert_level` at or above `thermal_refuse_level`).
 No key has a maximum, and no key has a timer ceiling: a duration (any key with a unit) only needs its value in milliseconds to be a safe integer (at most `Number.MAX_SAFE_INTEGER`), which says the number can be represented, not how large it may be.
-A timer armed from one of these settings is to go through a helper that chains delays longer than a single `setTimeout` can wait (`power/long-timeout.ts`, planned with G2; not in this slice).
+Long timers use `power/long-timeout.ts` to chain native timeouts.
 The hours keys (`level2_default_hours`, `level2_cap_hours`, `level2_window_hours`) must also be representable as a time: the current time plus the value must fit a JavaScript `Date` (epoch second 8640000000000) and an integer of `lease_integer_max_digits` digits; when those digits cannot hold the current time at all, a warning says so and only the `Date` bound applies.
 `nextDeadline` is never more than one `heartbeat_seconds` away while level 2 needs beats (a design note: the rules themselves are checked at each beat).
-Where a value is unwise, `validateLevel2Settings` returns a warning and the value is used; nothing prints the warnings yet (L2-HUB is to print them at config load and keep them for `remi keep-awake status`).
+The hub logs validation warnings at startup and returns them in local control status.
 Errors and warnings name the key and the rule, never an entry of `foreign_holder_ignore`.
 A key that is not a level 2 setting (level 1's, for example) is ignored here; a missing level 2 key is an error.
 
-The "Setting" column says how each key will be set once L2-HUB supports it in `config.toml`; today none of these lines is accepted (see above).
-
-| Key | Setting (once L2-HUB supports it) | Sanity rule | Warning when |
+| Key | Setting | Sanity rule | Warning when |
 | --- | --- | --- | --- |
 | `level2` | default `false`; set `level2 = true` to change | boolean |  |
 | `level2_start_battery_percent` | default `35`; set `level2_start_battery_percent = 40` to change | percent | less than 5 above the revert percent (with the default revert 30: below 35) |
@@ -203,12 +204,16 @@ powerd's `PreventUserIdleSystemSleep` named `Prevent sleep while display is on` 
 The result carries process names only, never an assertion's name.
 
 **How it is tested.**
-`packages/daemon/tests/power/level2-settings.test.ts`, `level2-policy.test.ts` and `level2-foreign-holders.test.ts` drive the real validator, reducer and classifier; the reducer tests acknowledge each `enable` and `disable` effect the way the controller will, and nothing is spawned.
+`packages/daemon/tests/power/level2-settings.test.ts`, `level2-policy.test.ts` and `level2-foreign-holders.test.ts` drive the real validator, reducer and classifier; the reducer tests acknowledge each `enable` and `disable` effect the way the controller does, without spawning a process.
 
 ### The root boundary, the lease and the watchdog
 
 ADR 0050's level 2 (lid-closed mode, option A) has its controller and switch under `packages/daemon/src/power/`.
-L2-HUB connects the controller to the hub lifecycle. L2-CLI adds the `remi keep-awake` command and watchdog installation.
+The hub claims its PID file and waits for startup reconciliation before starting its listeners, even with Level 2 disabled.
+On graceful shutdown it initiates and awaits the power revert before stopping adapters.
+The default `shutdown_budget_ms` is 3000 ms and `remi stop` waits 5 seconds before SIGKILL.
+The synchronous exit hook retries a pending revert. The independent watchdog handles recovery if the process is killed or a revert remains unconfirmed.
+The `remi keep-awake` command and watchdog installation are tracked in L2-CLI.
 
 - `level2-commands.ts`, the root boundary: the absolute paths (`/usr/bin/sudo`, `/usr/bin/pmset`, `/usr/sbin/ioreg`, `/usr/bin/plutil`, `/bin/ps`, `/bin/date`, `/bin/launchctl`), the `pmset` arguments that set and clear the flag, the `sudo -n` and `sudo -n -l` argument builders, the sudoers line, the boot LaunchDaemon and watchdog LaunchAgent property lists, and the owner's setup and removal texts.
   It is the only file under `packages/daemon/src` with a string literal that names `/usr/bin/sudo` or the `pmset` keyword for the flag (a test that reads the literals with the TypeScript compiler; comments do not count, and `readings/root-domain.ts` mentions the keyword in one), and the printed texts are built from the same constants as the commands remi will run.
@@ -224,9 +229,20 @@ L2-HUB connects the controller to the hub lifecycle. L2-CLI adds the `remi keep-
   Startup reconciles any earlier lease even when Level 2 is disabled. A clear flag lets it remove the old lease without a privileged write.
   Startup with an earlier lease never resumes Level 2 by itself.
 
+### Local control
+
+The hub accepts `POST /local-keep-awake` from a TCP loopback peer presenting the daemon capability header, with no `Origin` header.
+A plain hub serves it on its existing listener. A TLS hub serves it on the private loopback listener advertised in its local endpoint record.
+Send versioned JSON with `v: 1` and an `action` of `status`, `start`, `stop`, `arm` or `extend`.
+A positive integer `hours` is optional for `start` and required for `extend`.
+The hub caps the body at `endpoint_body_max_bytes` and reads it within `endpoint_read_deadline_ms`.
+The response includes `v`, `ok` and, for a decoded command, `status` with `warnings` and `lastRefusal`.
+Any same-user process, including an agent, can read the local capability file. The controller's power guards still apply.
+
 ### Every number is an option
 
-Each module takes every number as an option whose default is an exported constant; nothing reads the configuration yet, and the `[awake]` keys that set these values arrive with the hub and command slices (L2-HUB, L2-CLI).
+The modules below take numeric options with exported defaults.
+The hub uses the settings above for its controller, and L2-CLI will use the setup and watchdog options.
 Each must be a positive integer and none has a maximum.
 
 | Option | Default constant | Default | Where |
