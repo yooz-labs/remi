@@ -69,6 +69,8 @@ The web client and the Mac, iPhone and iPad apps offer it.
 
 `session_profiles_request` accepts an optional `directory`. The response has `requestId`, `profiles` (id, label and harnesses), optional `default` (id and source), and optional `refused` (`directory_invalid` or `profiles_invalid`). `create_session_request.profile` chooses a profile. A visible configured session can carry `{id, label, state?}` as `profile` on `hello_ack`, `create_session_response`, and session list entries; those additive fields are sent without a capability check. An absent profile denotes the built-in default or an older daemon; clients check the capability to distinguish them. The `removed` state remains reserved but this build does not emit it.
 
+### Session controls (ADR 0056)
+
 The hub advertises `session_controls` in its session-less `hello_ack`. Session-bearing acknowledgments and session rows can carry the current report.
 The web advertises `session_controls` in its hello, requests choices for the selected profile and agent in the new-session form, and shows the latest report in the session header. It uses the hub acknowledgment to show "Model unreported" when the current session has no report.
 The iPhone, iPad and Mac apps advertise `session_controls` in their hello and offer per-pair model and effort choices with a supporting hub. An older hub or a `not_offered` result uses the optional legacy model text field.

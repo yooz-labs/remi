@@ -90,6 +90,7 @@ Legacy plaintext `/push` is a separate path; the semantic channel does not prote
 
 **The owner deployed the v2 Worker (R2, #1197) on 2026-10-20.**
 The [deployment receipt](../relay-production-2026-10-20.md) identifies the deployed revision.
+Later source changes to it are not deployed until the owner does so again.
 It is one Durable Object per machine, named by the room id (the hash of the machine's public key), with no time-to-live: a socket is admitted by a signature over a Worker-issued nonce (the host by the machine key, a client by an enrolled device key or a single-use pairing ticket) before anything else happens, the enrolled set changes only on the host's `enroll` and `revoke`, and a client and the host's pipe are then paired and every message is forwarded unparsed.
 Its rate limits go through one global Durable Object (`GlobalLimiter`), and its numbers are unmeasured defaults.
 What it sees and what it does not, its routes and messages, its limits and the known gaps are in `docs/relay-worker-v2.md`; the deploy steps for the owner are in `docs/relay-worker-deploy-runbook.md`.

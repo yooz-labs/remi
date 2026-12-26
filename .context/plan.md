@@ -31,7 +31,7 @@ in source or is tracked as open work (see [ADR 0011](decisions/0011-verify-befor
   Web, Mac, iPhone and iPad use `composer_submit_request` for text on supporting
   Direct and Relay connections. Claude Code and Codex also accept staged images.
   Older clients, daemons and hubs keep the older paths.
-- **Session controls S1–S6 (v0.9.9, [ADR 0056](decisions/0056-session-controls.md)):**
+- **Session controls S1–S6 (v0.9.9, [ADR 0049](decisions/0049-account-switching.md), [ADR 0051](decisions/0051-account-profiles-in-the-apps.md), [ADR 0056](decisions/0056-session-controls.md)):**
   Supporting hubs offer model and effort choices by profile and harness at
   session creation. An eligible composer can offer a next-message model choice.
   The release also includes profile usage, Compact now and Handoff brief for

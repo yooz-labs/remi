@@ -8,7 +8,7 @@ All notable changes to Remi are documented here.
 
 ## [0.9.9] - 2026-12-25
 
-- **Session controls on web, Mac, iPhone and iPad (ADR 0056):** Choose a profile, model and effort at session creation on hubs that advertise `session_controls`. Choices depend on the profile and harness. Claude Code and Antigravity also offer model choices at launch.
+- **Session controls on web, Mac, iPhone and iPad (ADR 0056):** On hubs that advertise `session_controls`, choose a profile at session creation and select a model and effort for Codex or Claude Code, or an atomic model ID for Antigravity, from that profile's available choices.
   The native sheet groups fields under "Where" and "Agent" and shows one line of profile usage under Profile.
   Choosing Default sends neither model nor effort. Switching profile or agent resets the model choice.
   If the connection drops, the native sheet keeps your fields, disables Start and rechecks on reconnect without switching accounts.

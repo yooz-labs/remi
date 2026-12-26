@@ -989,6 +989,7 @@ allowed_origins = []
 [network]
 mdns = ${DEFAULT_CONFIG.network.mdns}
 # Opt-in authenticated hub relay (#1198). The v2 Worker was deployed on 2026-10-20.
+# Later Worker source changes require the owner to redeploy.
 # remi serve --relay opts in; --no-relay wins. Pair locally with remi pair --relay.
 relay = ${DEFAULT_CONFIG.network.relay}
 signaling_url = "${DEFAULT_CONFIG.network.signaling_url}"

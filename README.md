@@ -173,7 +173,7 @@ A plain window and a remi-spawned one are indistinguishable in `thread/started`,
   Claude Code and Codex take image attachments, and Claude Code history can show images in context.
   Native uploads require `[daemon.panes].native_images` and signed WSS or Relay.
 - **Session controls** offer profile-specific model and effort choices when starting a session on a supporting hub.
-  [Session controls protocol](docs/agent-reference/protocol-and-workspaces.md#the-composer-contract-adr-0053)
+  [Session controls protocol](docs/agent-reference/protocol-and-workspaces.md#session-controls-adr-0056)
 - **Read-only terminal view** in the native apps supports colors and recent scrollback over signed WSS or Relay.
   Enable `[daemon.panes].terminal_view` on the host and restart the hub and sessions.
 - **Live updates** - Agent messages stream in real-time as work progresses
@@ -192,7 +192,11 @@ App / browser ──► Direct WebSocket (same network, Tailscale, VPN — needs
 
 Use an SSH tunnel, or a direct connection over LAN or Tailscale with `daemon.bind` widened and authentication enabled. To pair over the opt-in Relay, follow the [v2 daemon guide](docs/relay-daemon-v2.md). Permanent connection codes are retired.
 
-Optional [direct HTTPS/WSS setup](docs/DIRECT-TLS.md) is available for WSS-capable clients. Local CLI commands use the host's private control connection automatically. The native apps support a separate secure machine entry with OS certificate trust. Legacy mDNS/direct QR and remote CLI WSS remain separate work; read those limits before enabling TLS.
+Optional [direct HTTPS/WSS setup](docs/DIRECT-TLS.md) is available for WSS-capable clients.
+Local CLI commands use the host's private control connection automatically.
+Native secure machine entries are source-only and use OS certificate trust with no certificate or key pinning.
+Positive system-trust verification (`OG-TRUST`) remains pending.
+Read the guide's limits on legacy mDNS, direct QR, and remote CLI WSS before enabling TLS.
 
 ## Architecture
 
@@ -248,7 +252,7 @@ Remi is open core, and the license is set per directory.
 
 - **Daemon, CLI and shared protocol** (`packages/daemon`, `packages/shared`): [**Apache License 2.0**](packages/daemon/LICENSE).
   Use, modify and redistribute them, commercially or not, under the terms of that license.
-- **Web and Capacitor clients, hosted relay, and native Mac, iPhone and iPad apps** (`packages/web`, `packages/signaling`, `packages/native`): [**PolyForm Shield 1.0.0**](packages/web/LICENSE.md).
+- **Web client, hosted relay, and native Mac, iPhone and iPad apps** (`packages/web`, `packages/signaling`, `packages/native`): [**PolyForm Shield 1.0.0**](packages/web/LICENSE.md).
   You can read, fork, modify and use them for any purpose **except** building a competing product, so you cannot offer a re-skinned commercial fork of the app or the relay.
   For the strategic rationale, see [`yooz-engine/LICENSING.md`](https://github.com/yooz-labs/yooz-engine/blob/main/LICENSING.md).
 - **Everything else** (scripts, docs, CI configuration): Apache-2.0 unless a file says otherwise.
