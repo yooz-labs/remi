@@ -9,8 +9,22 @@ import { resolveProfile } from '../../src/profiles/resolve-profile.ts';
 import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import capturedDevelopBaseline from './develop-config-baseline.json';
 
-// Captured on origin/develop fbd2841d, with updates for hub autostart, `[agy]` (#1881), and S4's empty Claude model list.
-const developBaseline = { ...capturedDevelopBaseline, claudeModels: [] };
+// Captured on origin/develop fbd2841d, with updates for hub autostart, `[agy]` (#1881),
+// S4's empty Claude model list, and the battery floor settings (#1773).
+const developBaseline = {
+  ...capturedDevelopBaseline,
+  claudeModels: [],
+  awake: {
+    ...capturedDevelopBaseline.awake,
+    level1_battery_floor_percent: 20,
+    battery_check_seconds: 60,
+    level1_battery_unknown_reads: 3,
+    reading_deadline_ms: 2000,
+    reading_stdout_max_bytes: 262144,
+    reading_stderr_max_bytes: 65536,
+    reading_kill_grace_ms: 500,
+  },
+};
 
 function config(raw: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-model-'));
