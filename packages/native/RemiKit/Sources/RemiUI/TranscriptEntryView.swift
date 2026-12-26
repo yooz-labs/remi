@@ -386,10 +386,18 @@ public struct RemiTranscriptRowsView<EntryContent: View>: View {
         expandedEntryIDs: Binding<Set<String>>,
         @ViewBuilder entry: @escaping (RemiTranscriptEntry) -> EntryContent
     ) {
-        self.rows = rows
+        self.rows = displayRows == nil ? rows : []
         self.displayRows = displayRows
         _expandedEntryIDs = expandedEntryIDs
         self.entry = entry
+    }
+
+    public init(
+        displayRows: [RemiTranscriptDisplayRow],
+        expandedEntryIDs: Binding<Set<String>>,
+        @ViewBuilder entry: @escaping (RemiTranscriptEntry) -> EntryContent
+    ) {
+        self.init(rows: [], displayRows: displayRows, expandedEntryIDs: expandedEntryIDs, entry: entry)
     }
 
     public var body: some View {

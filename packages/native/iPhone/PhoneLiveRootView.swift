@@ -975,12 +975,6 @@ struct PhoneLiveRootView: View {
         }
     }
 
-    private func confirmedTranscript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
-        let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
-        // The shared display model (M2 sender attribution included), the same one the Mac uses.
-        return (store.transcriptsBySession[key]?.entries ?? []).compactMap(RemiTranscriptEntry.init(transcript:))
-    }
-
     /// The latest 24 confirmed entries, followed by any pending messages.
     private func boardEntries(_ session: RemiSessionSummary) -> [RemiTranscriptEntry] {
         let key = store.sessionKey(machineID: session.machineID, sessionID: session.id)

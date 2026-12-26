@@ -51,7 +51,15 @@ struct RemiTranscriptPresentationTests {
         var source: RemiOrderedTranscript? = RemiOrderedTranscript()
         source?.apply(try message("entry", 0, 1))
         cache.synchronize(source: source)
+        weak var old = source
         source = nil
+        #expect(old == nil)
+
+        let replacement = RemiOrderedTranscript()
+        replacement.apply(try message("replacement", 0, 2))
+        cache.synchronize(source: replacement)
+        check(cache, replacement, [], [])
+
         cache.synchronize(source: nil)
         #expect(cache.entries.isEmpty)
         #expect(cache.rows.isEmpty)

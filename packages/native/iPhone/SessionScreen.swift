@@ -198,8 +198,14 @@ struct SessionScreen: View {
                             query: searchQueryBinding,
                             resultPosition: reviewState.resultPosition,
                             resultCount: reviewState.matchingEntryIDs.count,
-                            onPrevious: { reviewState.selectPrevious() },
-                            onNext: { reviewState.selectNext() },
+                            onPrevious: {
+                                pendingRestoreEntryID = nil
+                                reviewState.selectPrevious()
+                            },
+                            onNext: {
+                                pendingRestoreEntryID = nil
+                                reviewState.selectNext()
+                            },
                             onClose: closeSearch
                         )
                         .id(searchFocusRequest)
@@ -255,7 +261,6 @@ struct SessionScreen: View {
 
                             let matchingEntryIDs = Set(reviewState.matchingEntryIDs)
                             RemiTranscriptRowsView(
-                                rows: presentation.rows,
                                 displayRows: presentation.displayRows(expanded: expandedEntryIDs),
                                 expandedEntryIDs: $expandedEntryIDs
                             ) { entry in
@@ -441,16 +446,12 @@ struct SessionScreen: View {
         .onChange(of: selectedTranscriptIsLoading) { _, loading in
             if !loading, needsInitialRestore { synchronizePresentation(selectedTranscriptInput) }
         }
-        .onChange(of: reviewState.matchingEntryIDs) { _, _ in
-            synchronizePins()
-        }
         .onChange(of: session.id) { _, _ in
             reviewMemory.reset()
             resetReview()
             visibleEntryID = nil
             lastVisibleEntryID = nil
             followsLatest = true
-            latestScrollRequest += 1
             if selectedViewID.isEmpty {
                 reviewSessionID = session.id
                 synchronizePresentation(selectedTranscriptInput)
@@ -500,6 +501,7 @@ struct SessionScreen: View {
     private var searchButton: some View {
         Button("Search conversation", systemImage: "magnifyingglass") {
             if shown == .terminal { chosenView = .chat }
+            pendingRestoreEntryID = nil
             stopFollowing()
             isSearchPresented = true
             searchFocusRequest += 1
@@ -542,6 +544,7 @@ struct SessionScreen: View {
         focusState.clear()
         accessibilityQuestionID = nil
         resetReview()
+        synchronizePins()
         followsLatest = true
         latestScrollRequest += 1
     }
@@ -581,7 +584,6 @@ struct SessionScreen: View {
         let input = selectedTranscriptInput
         presentation.synchronize(source: input.source, pending: input.pending,
             pinnedEntryIDs: Set(reviewState.matchingEntryIDs))
-        latestScrollRequest += 1
     }
 
     private var interactionState: RemiSessionInteractionState {
@@ -634,7 +636,11 @@ struct SessionScreen: View {
     private var searchQueryBinding: Binding<String> {
         Binding(
             get: { reviewState.query },
-            set: { reviewState.update(query: $0, entries: visibleTranscript) }
+            set: { query in
+                pendingRestoreEntryID = nil
+                reviewState.update(query: query, entries: visibleTranscript)
+                synchronizePins()
+            }
         )
     }
 
@@ -693,6 +699,7 @@ struct SessionScreen: View {
         stopFollowing()
         isSearchPresented = false
         reviewState.reset()
+        synchronizePins()
     }
 
     private func resetReview() {
