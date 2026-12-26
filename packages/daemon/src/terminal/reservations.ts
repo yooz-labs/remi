@@ -194,6 +194,7 @@ export class TerminalReservations {
   private readonly identity: fs.BigIntStats;
   private readonly file: string;
   private readonly markerIdentity: fs.BigIntStats;
+  private readonly namespace: string;
   private readonly actor: Owner = {
     pid: process.pid,
     host: hostname(),
@@ -206,11 +207,27 @@ export class TerminalReservations {
     initialize: boolean,
   ) {
     this.identity = fs.lstatSync(directory, { bigint: true });
-    this.markerIdentity = fs.lstatSync(marker, { bigint: true });
+    const { stat, bytes } = readPrivate(marker, 128);
+    this.markerIdentity = stat;
+    const markerText = bytes.toString('utf8');
+    const savedDevice = /^(0|[1-9][0-9]*):/.exec(markerText)?.[1];
+    if (savedDevice === undefined) unavailable();
+    this.namespace = `${savedDevice}:${this.identity.ino}`;
+    if (markerText !== `${this.namespace}\n`) unavailable();
+
+    // APFS can renumber a device across reboot. Keep the persisted token so
+    // the marker and v2 ledger never require a two-file migration.
+    const deviceChanged = savedDevice !== this.identity.dev.toString();
+    if (
+      deviceChanged &&
+      (initialize || process.platform !== 'darwin' || stat.dev !== this.identity.dev)
+    )
+      unavailable();
+
     this.file = path.join(directory, 'reservations.json');
     this.locked(() => {
       if (initialize) this.write([]);
-      else this.ensurePolicy();
+      else this.ensurePolicy(deviceChanged);
     });
   }
 
@@ -247,9 +264,6 @@ export class TerminalReservations {
     }
   }
 
-  private get namespace(): string {
-    return `${this.identity.dev}:${this.identity.ino}`;
-  }
   private current(): void {
     const stat = fs.lstatSync(this.directory, { bigint: true });
     const marker = readPrivate(this.marker, 128);
@@ -287,14 +301,19 @@ export class TerminalReservations {
   }
 
   /** The same lock fences the old writer. Never rewrite live or uncertain old charges. */
-  private ensurePolicy(): void {
+  private ensurePolicy(deviceChanged: boolean): void {
     const { bytes } = readPrivate(this.file, LIMIT.ledgerBytes);
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     try {
       parse(text, this.namespace);
       return;
     } catch (error) {
-      if (!(error instanceof TerminalReservationError) || error.code !== 'unavailable') throw error;
+      if (
+        deviceChanged ||
+        !(error instanceof TerminalReservationError) ||
+        error.code !== 'unavailable'
+      )
+        throw error;
     }
     const legacy = parse(text, this.namespace, true);
     const dead = new Map<number, boolean>();
