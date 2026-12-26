@@ -935,7 +935,7 @@ public final class MachineStore {
             case .profileUsageUnreadable(let requestID):
                 if let route = usageRoute() { receiveUnreadableProfileUsage(requestID, on: route) }
                 return
-            case .error(let error, _):
+            case .error(let error, _, _):
                 if let route = usageRoute() { _ = receiveProfileUsageError(error, on: route) }
                 return
             default:
@@ -1541,8 +1541,6 @@ public final class MachineStore {
                                             machineIndex: index)
         case .sessionActionResult(let result, let socket):
             receiveSessionAction(result, endpoint: endpoint, socket: socket)
-        case .sessionActionError(let error, let socket):
-            receiveSessionActionError(error, endpoint: endpoint, socket: socket)
         case .sessionContextUsage(let sessionID, let usage):
             sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = usage
         case .sessionControls(let sessionID, let controls):
@@ -1623,7 +1621,9 @@ public final class MachineStore {
                     reconcileAcceptedOutgoing(for: key)
                 }
             }
-        case .error(let error, let socket):
+        case .error(let error, let socket, let boardOrigin):
+            if let boardOrigin, receiveSessionActionError(error, endpoint: endpoint, socket: boardOrigin),
+               error.code != "SESSION_ENDED", error.code != "AUTH_REQUIRED" { return }
             noteChatMediaError(error, on: endpoint)
             if let route = usageRoute(), receiveProfileUsageError(error, on: route) { return }
             if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }

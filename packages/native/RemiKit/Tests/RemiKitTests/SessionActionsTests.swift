@@ -216,7 +216,7 @@ import Testing
         }
     }
 
-    @Test(arguments: ["session_killed", "SESSION_ENDED", "AUTH_REQUIRED", "failClosed"])
+    @Test(arguments: ["session_killed", "session_update", "retired_child", "SESSION_ENDED", "AUTH_REQUIRED", "failClosed"])
     func teardownClearsSessionActionState(_ event: String) throws {
         let fixture = try admittedActionStore()
         let (store, endpoint, generation, socket, key) = fixture
@@ -241,12 +241,25 @@ import Testing
             let response = try JSONDecoder().decode(KillSessionResponseMessage.self,
                 from: FixtureConformanceTests.edited("kill_session_response", ["requestId": "kill", "success": true]))
             store.receive(.killSessionResponse(response), from: endpoint, generation: generation)
+        case "session_update":
+            let update = try JSONDecoder().decode(SessionUpdateMessage.self,
+                from: FixtureConformanceTests.edited("session_update", ["session": [
+                    "id": key.sessionID, "name": "Fixture", "startedAt": "2026-07-29T11:27:08Z",
+                    "status": "idle", "isActive": false, "endedAt": "2026-07-29T11:27:09Z",
+                ]]))
+            store.receive(.sessionUpdate(update), from: endpoint, generation: generation)
+        case "retired_child":
+            store.routeBySession[key] = endpoint.sessionChild(port: 28441)
+            let response = try JSONDecoder().decode(SessionListResponse.self,
+                from: FixtureConformanceTests.edited("session_list_response", ["daemonPorts": [], "sessions": []]))
+            store.receive(.sessions(response), from: endpoint, generation: generation)
+            #expect(store.routeBySession[key] == nil)
         case "failClosed":
             store.failClosed(endpoint, machineIndex: 0, reason: "Fixture rejection")
         default:
             let error = try JSONDecoder().decode(ErrorMessage.self,
-                from: FixtureConformanceTests.edited("error", ["code": event]))
-            store.receive(.error(error), from: endpoint, generation: generation)
+                from: FixtureConformanceTests.edited("error", ["code": event, "details": ["requestId": request.id]]))
+            store.receive(.error(error, boardOrigin: socket), from: endpoint, generation: generation)
         }
         #expect(store.sessionActionPending.isEmpty)
         #expect(request.timeout.isCancelled)
@@ -273,16 +286,19 @@ import Testing
         func receive(_ details: [String: String], _ origin: UUID, _ connection: UUID) throws {
             let error = try JSONDecoder().decode(ErrorMessage.self,
                 from: FixtureConformanceTests.edited("error", ["code": "REQUEST_REFUSED", "details": details]))
-            store.receive(.sessionActionError(error, socket: origin), from: endpoint, generation: connection)
+            store.receive(.error(error, boardOrigin: origin), from: endpoint, generation: connection)
         }
         try receive(["requestId": pending.id], UUID(), generation)
         try receive(["requestId": pending.id], socket, UUID())
         try receive(["requestId": "unrelated"], socket, generation)
         try receive(["requestId": pending.id, "sessionId": "unrelated"], socket, generation)
         #expect(store.sessionActionPending[pending.id] != nil)
+        #expect(store.latestError?.code == "REQUEST_REFUSED")
+        store.latestError = nil
         try receive(["requestId": pending.id], socket, generation)
         #expect(store.sessionActionPending.isEmpty)
         #expect(pending.timeout.isCancelled)
+        #expect(store.latestError == nil)
         let actions = store.sessionActions(machineID: key.machineID, sessionID: key.sessionID)
         if kind == .compact {
             #expect(!actions.compacting)

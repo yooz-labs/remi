@@ -5,6 +5,7 @@ import Testing
 
 #if os(macOS) && DEBUG
 import AppKit
+import Darwin
 import SwiftUI
 @testable import RemiUI
 
@@ -197,11 +198,16 @@ struct ChatMediaSourceTests {
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
         defer { try? errors.close() }
+        let temporaryDirectory = ProcessInfo.processInfo.environment["TMPDIR"]
+            ?? FileManager.default.temporaryDirectory.path
+        // Staging opens every ancestor without following symlinks. Foundation can retain /var.
+        let resolvedDirectory = try #require(realpath(temporaryDirectory, nil))
+        let fixtureTemporaryDirectory = String(cString: resolvedDirectory)
+        free(resolvedDirectory)
         let process = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: [mode, identity.publicKeyBase64] + flags,
-            // The staging service opens each ancestor without following symlinks.
-            environment: ["TMPDIR": "/private/tmp"],
+            environment: ["TMPDIR": fixtureTemporaryDirectory],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
             directory: own,
             standardError: errors,

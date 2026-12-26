@@ -17,7 +17,7 @@ private final class DeliveryRelayProbe {
         case .sessions: lists += 1
         case .structuredChatAdmission(let generation, _): generations.append(generation)
         case .composerAttachment(let session, let attachment, _): if attachment != nil { attached.insert(session) }
-        case .error(let error, _):
+        case .error(let error, _, _):
             if case .string(let session)? = error.details?["sessionId"] { errorSessions.insert(session) }
         default: break
         }

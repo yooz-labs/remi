@@ -110,16 +110,17 @@ extension MachineStore {
         finishSessionAction(result.requestID, result: result)
     }
 
-    func receiveSessionActionError(_ error: ErrorMessage, endpoint: MachineEndpoint, socket: UUID) {
+    func receiveSessionActionError(_ error: ErrorMessage, endpoint: MachineEndpoint, socket: UUID) -> Bool {
         guard case .string(let id)? = error.details?["requestId"],
               let pending = sessionActionPending[id],
               pending.target.endpoint == endpoint, pending.target.socket == socket,
-              actionTarget(pending.key, pending.kind) == pending.target else { return }
+              actionTarget(pending.key, pending.kind) == pending.target else { return false }
         if let session = error.details?["sessionId"] {
             guard case .string(let sessionID) = session,
-                  WireGuards.same(pending.key.sessionID, sessionID) else { return }
+                  WireGuards.same(pending.key.sessionID, sessionID) else { return false }
         }
         finishSessionAction(id, result: nil, refused: true)
+        return true
     }
 
     func forgetSessionActionState(_ key: MachineSessionKey) {

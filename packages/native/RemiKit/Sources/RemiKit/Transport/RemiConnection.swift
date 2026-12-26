@@ -269,7 +269,6 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case sessionChoicesUnreadable(requestID: String)
     /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
     case sessionActionResult(SessionActionResult, socket: UUID)
-    case sessionActionError(ErrorMessage, socket: UUID)
     case sessionContextUsage(sessionID: String, usage: SessionContextUsage?)
     case sessionControls(sessionID: String, controls: SessionControls?)
     /// The answer to a profile status, check, settings or guide request (#1789).
@@ -282,7 +281,7 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case sessionUpdate(SessionUpdateMessage)
     case sessionRotated(SessionRotatedMessage)
     case remiStatus(RemiStatusMessage)
-    case error(ErrorMessage, chatOrigin: UUID? = nil)
+    case error(ErrorMessage, chatOrigin: UUID? = nil, boardOrigin: UUID? = nil)
     case relayReady
     case answerResult(AnswerResultMessage)
     /// `chatOrigin` is the authenticated socket that received it, the same rule as `error` (#1818).
@@ -2478,10 +2477,8 @@ public actor RemiConnection {
             if message.code == "SESSION_ENDED", let sessionID = admittedHello?.sessionId {
                 retireAttachments(sessionID)
             }
-            if let socket = boardSocketID, case .string? = message.details?["requestId"] {
-                eventHandler(.sessionActionError(message, socket: socket))
-            }
-            eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
+            eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil,
+                                boardOrigin: boardSocketID))
         case "user_input_result":
             let result = try decoder.decode(UserInputResultMessage.self, from: data)
             guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
