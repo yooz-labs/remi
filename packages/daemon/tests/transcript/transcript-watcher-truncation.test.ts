@@ -126,6 +126,37 @@ describe('TranscriptWatcher on a file cut in place', () => {
 });
 
 describe('TranscriptWatcher stopped by its own callback', () => {
+  test('a synchronous restart during replay reads the remaining lines', async () => {
+    fs.writeFileSync(file, userLine('u-1') + userLine('u-2') + userLine('u-3'));
+    let restarted: Promise<void> | undefined;
+    await watch({
+      onUserMessage: (e) => {
+        seen.push(e.uuid);
+        if (e.uuid === 'u-1') {
+          watcher.stop();
+          restarted = watcher.start();
+        }
+      },
+    }).start();
+    await restarted;
+    expect(seen).toEqual(['u-1', 'u-2', 'u-3']);
+    expect(watcher.isTailing).toBe(true);
+  });
+
+  test('a handler that stops and throws does not report an error', async () => {
+    fs.writeFileSync(file, userLine('u-1') + userLine('u-2'));
+    await watch({
+      onUserMessage: (e) => {
+        seen.push(e.uuid);
+        watcher.stop();
+        throw new Error('handler failed');
+      },
+    }).start();
+    expect(seen).toEqual(['u-1']);
+    expect(errors).toEqual([]);
+    expect(handles(watcher)).toEqual(NO_HANDLES);
+  });
+
   const stopAt = (uuid: string): TranscriptWatcherEvents => ({
     onUserMessage: (e) => {
       seen.push(e.uuid);

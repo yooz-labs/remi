@@ -65,12 +65,15 @@ function attachWatcherErrorHandler(
   watcher: fs.FSWatcher,
   what: string,
   events: { onError?: ((err: Error) => void) | undefined },
+  isCurrent: () => boolean,
   onDead?: () => void,
 ): void {
   (watcher as unknown as import('node:events').EventEmitter).on('error', (err: unknown) => {
+    if (!isCurrent()) return;
     events.onError?.(
       new Error(`fs.watch on ${what} failed, falling back to polling: ${errorToString(err)}`),
     );
+    if (!isCurrent()) return;
     try {
       watcher.close();
     } catch {
@@ -257,7 +260,7 @@ export class TranscriptWatcher {
     // Transition from "waiting for file" to "actively watching".
     // Must reset this.running so start() doesn't bail out early.
     const onFileAppeared = (): void => {
-      if (!this.running) return;
+      if (stops !== this.stops || !this.running) return;
       this.running = false;
       this.start();
     };
@@ -265,6 +268,7 @@ export class TranscriptWatcher {
     // Watch the directory for the file to appear
     try {
       const dirWatcher = fs.watch(dir, (_eventType, filename) => {
+        if (stops !== this.stops) return;
         if (filename && this.config.filePath.endsWith(filename)) {
           dirWatcher.close();
           if (this.watcher === dirWatcher) this.watcher = null;
@@ -278,12 +282,19 @@ export class TranscriptWatcher {
       this.watcher = dirWatcher;
       // The poll fallback below is already armed, so losing this watcher costs
       // latency, not correctness — the file still gets picked up.
-      attachWatcherErrorHandler(dirWatcher, `directory ${dir}`, this.events, () => {
-        if (this.watcher === dirWatcher) this.watcher = null;
-      });
+      attachWatcherErrorHandler(
+        dirWatcher,
+        `directory ${dir}`,
+        this.events,
+        () => stops === this.stops,
+        () => {
+          if (this.watcher === dirWatcher) this.watcher = null;
+        },
+      );
 
       // Also poll in case fs.watch misses it
       this.pollTimer = setInterval(() => {
+        if (stops !== this.stops) return;
         if (fs.existsSync(this.config.filePath)) {
           if (this.pollTimer) {
             clearInterval(this.pollTimer);
@@ -301,6 +312,7 @@ export class TranscriptWatcher {
       );
       if (stops !== this.stops) return;
       this.pollTimer = setInterval(() => {
+        if (stops !== this.stops) return;
         if (fs.existsSync(this.config.filePath)) {
           if (this.pollTimer) {
             clearInterval(this.pollTimer);
@@ -324,14 +336,24 @@ export class TranscriptWatcher {
     // since macOS FSEvents may emit either depending on how the file is written.
     try {
       const watcher = fs.watch(this.config.filePath, (eventType) => {
-        if ((eventType === 'change' || eventType === 'rename') && this.running) {
+        if (
+          stops === this.stops &&
+          (eventType === 'change' || eventType === 'rename') &&
+          this.running
+        ) {
           this.readNewEntries();
         }
       });
       this.watcher = watcher;
-      attachWatcherErrorHandler(watcher, `file ${this.config.filePath}`, this.events, () => {
-        if (this.watcher === watcher) this.watcher = null;
-      });
+      attachWatcherErrorHandler(
+        watcher,
+        `file ${this.config.filePath}`,
+        this.events,
+        () => stops === this.stops,
+        () => {
+          if (this.watcher === watcher) this.watcher = null;
+        },
+      );
     } catch (error) {
       // fs.watch not available on this platform; fall back to polling only
       this.events.onError?.(
@@ -342,7 +364,7 @@ export class TranscriptWatcher {
 
     // Also poll as a reliability fallback
     this.pollTimer = setInterval(() => {
-      if (this.running) {
+      if (stops === this.stops && this.running) {
         this.readNewEntries();
       }
     }, this.config.pollIntervalMs);
@@ -399,15 +421,12 @@ export class TranscriptWatcher {
       // An incomplete final line is not consumed; the next read starts with it.
       const readStart = this.fileOffset;
       const consumed = buffer.lastIndexOf(0x0a) + 1;
-      this.fileOffset += consumed;
 
       for (let start = 0, end = 0; start < consumed; start = end + 1) {
         // A callback stopped the watcher. A later start goes on with this line.
-        if (stops !== this.stops) {
-          if (!this.running) this.fileOffset = readStart + start;
-          return;
-        }
+        if (stops !== this.stops) return;
         end = buffer.indexOf(0x0a, start);
+        this.fileOffset = readStart + end + 1;
         const lineStart = readStart + start;
         const lineBytes = end - start;
         const liveAppend = lineStart >= this.replayThrough;
@@ -440,7 +459,7 @@ export class TranscriptWatcher {
         }
       }
     } catch (error) {
-      if (stops !== this.stops) return;
+      if (stops !== this.stops) throw error;
       this.events.onError?.(error instanceof Error ? error : new Error(String(error)));
     }
   }
