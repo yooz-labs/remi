@@ -163,7 +163,7 @@ function errorName(error: unknown): string {
 }
 
 /** Session state */
-type SessionState = 'created' | 'running' | 'exited';
+type SessionState = 'created' | 'running' | 'closing' | 'exited';
 
 /**
  * Manages a PTY session for Claude Code.
@@ -854,6 +854,7 @@ export class PTYSession {
       return; // Already closed or never started
     }
 
+    this.state = 'closing';
     // Try graceful shutdown first
     this.process.kill('SIGTERM');
 
@@ -866,7 +867,7 @@ export class PTYSession {
     const result = await Promise.race([exitPromise, timeoutPromise]);
 
     // If not exited, force kill
-    if (result === null && this.state === 'running') {
+    if (result === null && this.state === 'closing') {
       this.process.kill('SIGKILL');
       await this.process.exited;
     }

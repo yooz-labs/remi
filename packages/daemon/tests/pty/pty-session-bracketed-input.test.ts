@@ -103,6 +103,23 @@ async function settled(session: PTYSession): Promise<string> {
 }
 
 describe('submitBracketedInput', () => {
+  test('close refuses a queued write while the child ignores SIGTERM', async () => {
+    const session = await open({
+      config: {
+        command: '/bin/sh',
+        args: ['-c', 'trap "" TERM; stty raw -echo; printf READY; exec cat > "$FILE"'],
+      },
+    });
+    const queued = session.write('must not arrive');
+    const closing = session.close(100);
+    expect(session.isRunning).toBe(false);
+    expect(session.sessionState).toBe('closing');
+    await expect(queued).rejects.toThrow('Cannot write');
+    expect(() => session.write('new input')).toThrow('Cannot write');
+    await closing;
+    expect(received()).toBe('');
+  });
+
   test('a three-line message arrives as one paste and then one carriage return', async () => {
     let atEnter = '';
     const session = await open({
