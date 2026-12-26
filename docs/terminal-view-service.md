@@ -1,29 +1,29 @@
 # Signed direct terminal view service (#1643)
 
-This branch implements the existing strict terminal open/read/close contract on
-signed public WSS. The CLI composes the handler and conditionally advertises
-`terminal_view` per connection only on signed public WSS attached session
-daemons (Claude and Codex) when startup `[daemon.panes].terminal_view = true`
-(default `false`; amended in ADR 0047, #1641).
-Encrypted relay adoption remains disabled; the native iPhone/iPad pane source
-connects over direct signed WSS through N1 `SecureDirectAdmission` while file
-download UI/sends, image sends and Mac pane wiring remain disabled.
-Input stays in chat and approval controls. This service has no terminal input,
-resize, attachment, provider or account operation.
+The daemon implements strict terminal open/read/close on signed public WSS and
+verified Relay child connections. Attached session daemons advertise `terminal_view`
+when startup `[daemon.panes].terminal_view = true` (default `false`) and a live capture
+is available. Fully enrolled Relay devices also need the machine hub's
+`terminal_view_relay` capability. The Mac, iPhone and iPad apps call both ways; over the
+relay they do so also while their chat runs on a plain direct connection.
+A session that shows its terminal to nobody says why in `hello_ack.terminalUnavailable`:
+`off`, `not_captured`, `no_terminal` or `no_place` (`TerminalViewService.whyUnavailable`).
+Input stays in chat and approval controls. The terminal service exposes normalized
+snapshots without input or resize.
 
-Admission captures the current original device key/grant epoch, exact Connection,
-attachment token, ManagedSession, PTY, harness runtime, capture context and
-Claude/Codex binding. Plain WS, local capability and proxy identity do not qualify.
-The nonblocking original-grant lock encloses the final checks, borrow, strict
-encoding and both ordered native writes: terminal frame, then receipt ping.
-No await, retry or alternate authority occurs after effect entry.
-
-Every response, including opened/unchanged/closed/refused, borrows the same real
-model/view capacity. There is one record per reserved connection view; the shared
-1/2/4/8 quotas remain. No phantom model, uncounted control-response pool or
-parallel reply queue exists. If eligible capture/view/native capacity or current
-authority is unavailable, optional silence leaves the caller's bounded timeout
-to report it. The shared chat/approval connection stays available.
+Admission captures the original device grant, connection, attachment, runtime,
+PTY, capture, and binding. Signed Direct WSS and the verified local Relay child
+qualify. Plain Direct WS, a pairing ticket and a local capability alone are excluded.
+The nonblocking grant lock encloses the final snapshot check and native writes.
+The native pong and empty local queue settle the charge.
+On Direct WSS, an optional response can still be silent under capacity pressure.
+On Relay, the hub owns one snapshot lane, validates both directions, and queues
+up to eight control replies or reservations. Busy grant locks are retried before
+counter assignment. A missing device pong blocks new reads on that channel while
+chat and approvals continue. A matching late pong restores the lane.
+A read that finds the lane taken for 1.5 seconds has the hub ask once more with a new
+challenge behind the same snapshot, so a lost pong costs no channel; any matching pong is
+the same proof. Without a read nothing is sent.
 
 The home ledger reserves 4 MiB per complete stack, at most eight models and
 32 MiB per home under [ADR0048](../.context/decisions/0048-terminal-stack-budget-and-policy.md).
@@ -298,12 +298,13 @@ required before merge. This does not change the backend qualification.
 
 Following owner decision J2 and ADR 0047's 2026-12-10 amendment, `terminal_view`
 is registered in `PROTOCOL_CAPABILITIES` and conditionally included on an
-attached session's `hello_ack` (`cli.ts`) only on `public-tls` direct signed
+attached session's `hello_ack` on `public-tls` direct signed
 WSS connections when startup `[daemon.panes].terminal_view` is `true` (default
 `false`, validated strictly at startup, never hot-reloaded on `SIGUSR1` or
 placed in `DAEMON_CAPABILITIES`). Hub roots, query mode, plain `ws://`,
-unauthenticated peers, uncommitted Codex bindings and relay connections keep
-`terminal_view` unadvertised and unavailable.
+unauthenticated peers and uncommitted Codex bindings keep
+`terminal_view` unadvertised and unavailable on Direct. The Relay boundary is
+described above and in ADR 0047.
 
 Local source/fixture verification against shipping `entry.ts serve` hubs,
 attached `--daemon` children (`claude` and `codex`), real `WebSocketServer` TLS

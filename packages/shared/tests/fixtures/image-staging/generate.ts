@@ -172,7 +172,7 @@ for (const text of [
     edit(begin, 'binding', { ...binding, harnessSessionId: text }),
   );
 bad('binding-extra', edit(begin, 'binding', { ...binding, extra: true }));
-bad('binding-harness', edit(begin, 'binding', { ...binding, harness: 'codex' }));
+bad('binding-harness', edit(begin, 'binding', { ...binding, harness: 'Codex' }));
 bad('same-artifact', edit(result, 'artifactId', transferId));
 bad('media', edit(begin, 'mediaType', 'image/gif'));
 bad('result-outcome', edit(result, 'outcome', 'delivered'));

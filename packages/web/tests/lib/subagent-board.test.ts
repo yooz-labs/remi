@@ -99,12 +99,12 @@ const ackUpdate = (message: HelloAckMessage) => ({
 });
 
 describe('the web hello opts into the Board wire', () => {
-  test('WEB_CLIENT_CAPABILITIES carries chat_acceptance and subagent_board into a valid hello', () => {
+  test('WEB_CLIENT_CAPABILITIES carries the opted-in capabilities into a valid hello', () => {
     const hello = createHello('client' as never, '0.0.1', {
       clientCapabilities: WEB_CLIENT_CAPABILITIES,
     });
     expect(isValidMessage(hello)).toBe(true);
-    expect(hello.clientCapabilities).toEqual(['chat_acceptance', 'subagent_board']);
+    expect(hello.clientCapabilities).toEqual(['session_context_usage', 'chat_acceptance', 'subagent_board', 'chat_media', 'session_controls']);
   });
 });
 

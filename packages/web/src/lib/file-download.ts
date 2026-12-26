@@ -10,6 +10,17 @@ import {
 const TOTAL_MS = 300_000;
 const REPLY_MS = 15_000;
 
+/** The binding of a session that offers files, or undefined for any other. */
+export function fileDownloadBinding(session: {
+  readonly harness: string;
+  readonly harnessSessionId: string | null;
+}): FileDownloadBinding | undefined {
+  const { harness, harnessSessionId } = session;
+  return harnessSessionId && (harness === 'claude' || harness === 'codex')
+    ? { harness, harnessSessionId }
+    : undefined;
+}
+
 export type FileDownloadRequest = Extract<
   FileDownloadMessage,
   { type: 'file_fetch_begin' | 'file_fetch_read' | 'file_fetch_complete' | 'file_fetch_cancel' }

@@ -14,15 +14,41 @@
  */
 
 import * as fs from 'node:fs';
-import type { ProtocolMessage, UUID } from '@remi/shared';
+import type { ChatMediaItem, ProtocolMessage, SessionControls, UUID } from '@remi/shared';
 
 import type { MessageAPI } from '../api/message-api.ts';
-import { TranscriptMessageBridge, TranscriptWatcher } from '../transcript/index.ts';
+import { claudeAnswerControls } from '../transcript/claude-session-controls.ts';
+import {
+  TranscriptMedia,
+  TranscriptMessageBridge,
+  TranscriptWatcher,
+} from '../transcript/index.ts';
 import type { AssistantEntry } from '../transcript/index.ts';
 import { log, logError } from './logger.ts';
 
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The start of an entry's id for a log line; a corrupt record can hold any text in that field. */
+function entryLabel(uuid: unknown): string {
+  return typeof uuid === 'string' && UUID_SHAPE.test(uuid) ? uuid.slice(0, 8) : 'malformed-id';
+}
+
+/** Told of new images after the text of the entries that brought them went out (ADR 0054). */
+export type TranscriptMediaSink = (
+  sessionId: UUID,
+  media: TranscriptMedia,
+  items: readonly ChatMediaItem[],
+) => void;
+
+export type WatcherControls = {
+  readonly binding: () => string | null;
+  readonly publish: (id: UUID, controls: SessionControls) => void;
+};
+
 export interface StartTranscriptWatcherDeps {
+  controls?: WatcherControls;
   transcriptWatchers: Map<UUID, TranscriptWatcher>;
+  onMedia?: TranscriptMediaSink;
   onQueuedCommand?: (sessionId: UUID, prompt: string, timestamp: unknown, uuid: string) => void;
 }
 
@@ -40,13 +66,31 @@ export function startTranscriptWatcher(
   log(`[Transcript] Watching: ${transcriptPath}`);
   log(`[Transcript] File exists: ${fs.existsSync(transcriptPath)}`);
 
+  const media = new TranscriptMedia(transcriptPath);
+  let fresh: ChatMediaItem[] = [];
+  const noteMedia = (items: readonly ChatMediaItem[]) => {
+    if (items.length === 0 || !deps.onMedia) return;
+    // One read hands over all its entries in one step. What they brought is announced together.
+    if (fresh.length === 0)
+      queueMicrotask(() => {
+        const items = fresh;
+        fresh = [];
+        deps.onMedia?.(sessionId, media, items);
+      });
+    fresh.push(...items);
+  };
+
   const bridge = new TranscriptMessageBridge({ sessionId }, messageApi, {
     onTranscriptContent: (message) => {
+      media.shown(message.entryUuid);
       log(`[Transcript] Delivering content (${message.type}) to clients`);
       sendAndRecord(message);
     },
   });
 
+  const controls = deps.controls;
+  let pendingReport: SessionControls | undefined;
+  let reportBinding: string | null = null;
   const watcher = new TranscriptWatcher(
     {
       filePath: transcriptPath,
@@ -54,14 +98,36 @@ export function startTranscriptWatcher(
       pollIntervalMs: 1000,
     },
     {
-      onAssistantMessage: (entry: AssistantEntry) => {
-        log(
-          `[Transcript] Assistant entry: ${entry.uuid?.slice(0, 8)} (${entry.message?.content?.length ?? 0} blocks)`,
-        );
+      onAssistantMessage: (entry: AssistantEntry, line) => {
+        const binding = controls?.binding();
+        if (controls && binding) {
+          const report = claudeAnswerControls(entry, binding);
+          if (report) {
+            // A replay can contain many answers. Publish the latest in this read.
+            if (!pendingReport)
+              queueMicrotask(() => {
+                const latest = pendingReport;
+                pendingReport = undefined;
+                if (
+                  latest &&
+                  deps.transcriptWatchers.get(sessionId) === watcher &&
+                  controls.binding() === reportBinding
+                )
+                  controls.publish(sessionId, latest);
+              });
+            pendingReport = report;
+            reportBinding = binding;
+          }
+        }
+        noteMedia(media.add(entry, line));
+        const content: unknown = entry.message?.content;
+        const blocks = Array.isArray(content) ? content.length : 0;
+        log(`[Transcript] Assistant entry: ${entryLabel(entry.uuid)} (${blocks} blocks)`);
         bridge.handleAssistantEntry(entry);
       },
-      onUserMessage: (entry, liveAppend) => {
-        log(`[Transcript] User entry: ${entry.uuid?.slice(0, 8)}`);
+      onUserMessage: (entry, liveAppend, line) => {
+        noteMedia(media.add(entry, line));
+        log(`[Transcript] User entry: ${entryLabel(entry.uuid)}`);
         if (
           liveAppend &&
           entry.queuedCommandTimestamp !== undefined &&

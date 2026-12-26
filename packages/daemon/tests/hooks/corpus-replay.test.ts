@@ -41,9 +41,8 @@
  *   `UserPromptSubmit` (registered by #937, after this corpus). This replay
  *   cannot exercise any #808 sub-scenario that depends on those event types
  *   -- there is no captured data for them anywhere, not just here.
- * - **`SessionStart` is absent by design** (#930: Claude Code hard-discards
- *   `http`-type hook registrations for it before dispatch). Its absence is
- *   not a corpus gap.
+ * - **`SessionStart` is absent** because this corpus predates its `command`
+ *   hook (U1a), and Claude Code never ran the `http` one before it (#930).
  * - **No PTY render exists anywhere in this corpus.** Hooks and PTY output
  *   are two separate capture surfaces; `REMI_HOOK_DEBUG` records only the
  *   former. Consequence, load-bearing for what this replay CAN prove:

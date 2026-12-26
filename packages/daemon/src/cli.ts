@@ -8,9 +8,15 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { type HarnessId, type ProtocolMessage, type UUID, createRemiStatus } from '@remi/shared';
-import { AdapterRegistry } from './adapters/index.ts';
-import { parseArgs } from './cli/arg-parser.ts';
+import {
+  DEFAULT_HARNESS,
+  type HarnessId,
+  type ProtocolMessage,
+  type UUID,
+  createRemiStatus,
+} from '@remi/shared';
+import { AdapterRegistry, WebSocketAdapter } from './adapters/index.ts';
+import { type ParsedArgs, parseArgs } from './cli/arg-parser.ts';
 import { HUB_ROUTE_CAPABILITIES } from './cli/capabilities.ts';
 import { createDelegationRuntime, createSubagentHub } from './cli/delegation-runtime.ts';
 import {
@@ -21,7 +27,9 @@ import {
 } from './cli/handlers/input-events.ts';
 import { createPtyMessageFanout } from './cli/handlers/pty-message-fanout.ts';
 import {
+  type HistoryLocatorDeps,
   type TranscriptHandlers,
+  createHistoryReader,
   createTranscriptHandlers,
 } from './cli/handlers/transcript-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
@@ -73,14 +81,17 @@ import { loadDotenvFile } from './cli/startup-env.ts';
 import { createStartupStatus } from './cli/startup-status.ts';
 import type { RemiStatus } from './cli/status-writer.ts';
 import {
-  createHarnessDescriptors,
+  type LocalHarnessValidation,
+  type ResumeCommand,
   dispatchSubcommands,
   handleHelpAndVersion,
-  preflightLocalHarness,
+  prepareAdapterLaunch,
   readLaunchConfig,
+  requirePreflight,
 } from './cli/subcommand-dispatch.ts';
 import { createWrapperTerminal, startWrapperRuntime } from './cli/wrapper-runtime.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
+import { listAgyModelChoices } from './harness/agy/agy-model-choices.ts';
 import {
   agyLaunchRefusal,
   agyOlderRemiNotice,
@@ -92,6 +103,7 @@ import {
   validateClaudeLocalArgs,
   validateClaudeRemoteArgs,
 } from './harness/claude-args.ts';
+import { claudeModelChoices } from './harness/claude-model-choices.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
 import {
@@ -104,10 +116,22 @@ import {
 import { CodexHarness } from './harness/codex/codex.ts';
 import { shortThreadId } from './harness/codex/thread-id.ts';
 import { ClaudeHarness, type Harness } from './harness/index.ts';
-import { HarnessRegistry } from './harness/registry.ts';
+import {
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+  HarnessRegistry,
+  type HarnessSpec,
+  type LaunchHarnessId,
+  exactLaunchRow,
+  isLaunchHarnessId,
+  launchRow,
+  noAdapterRefusal,
+} from './harness/registry.ts';
 import { ForeignSessionEscalator } from './hooks/index.ts';
+import { ChatMediaService } from './media/service.ts';
 import { makeIsHiddenSessionOwner } from './profiles/session-owner.ts';
 import { sweepSessionUsage } from './profiles/session-usage-sweep.ts';
+import { AmbiguousSessionIdentityError, isClaudeRecord } from './session/index.ts';
 import { findLegacyWriters, readStatusFiles } from './session/legacy-writers.ts';
 
 // Version constant - read once at startup with fallback for compiled binaries
@@ -117,7 +141,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.8'; // REMI_COMPILED_VERSION
+      return '0.9.9-dev.4'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -127,7 +151,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.8'; // REMI_COMPILED_VERSION
+    return '0.9.9-dev.4'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -173,6 +197,208 @@ handleHelpAndVersion({
 const { remiConfig, loadedConfig } = readLaunchConfig({
   parsedArgs,
 });
+type LocalLaunch = {
+  readonly harness: Harness;
+  readonly prepare: () => Promise<string[]> | undefined;
+};
+type HarnessEntry = LocalHarnessValidation & {
+  readonly create: (row: HarnessLaunchRow) => LocalLaunch;
+  readonly remote: Omit<HarnessSpec, 'command'>;
+  readonly resumeCommand?: ResumeCommand;
+  readonly launchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
+};
+
+const claudeLocalArgs = (args: ParsedArgs, wrapperArgs: string[], daemon: boolean) =>
+  daemon ? args.explicitArgs : wrapperArgs;
+const codexLocalArgs = (args: ParsedArgs, _wrapperArgs: string[], daemon: boolean) =>
+  daemon ? args.explicitArgs : args.passthroughArgs;
+
+// Imported validators are available before dispatch. Factories and remote gates read the
+// daemon services only after boot reaches the selected harness or a create request.
+const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
+  claude: {
+    create: () => {
+      const harness = createClaudeHarness();
+      claudeAdapter = harness;
+      return {
+        harness,
+        prepare: () => {
+          if (serveMode || !isSessionLaunch(parsedArgs)) return undefined;
+          const prepared = requirePreflight(
+            harness.preflight(claudeLocalArgs(parsedArgs, claudeArgs, cliDaemonMode)),
+          );
+          // The daemon prepends profile arguments separately from the parsed explicit tail.
+          if (cliDaemonMode && selectedProfile) {
+            requirePreflight(harness.preflight([...selectedProfile.args, ...prepared]));
+          }
+          return undefined;
+        },
+      };
+    },
+    localArgs: claudeLocalArgs,
+    validateLocalArgs: validateClaudeLocalArgs,
+    deferRecentValidationForProfile: true,
+    launchRefusal: claudeLaunchRefusal,
+    remote: {
+      validateRemoteArgs: validateClaudeRemoteArgs,
+      listSessionChoices: claudeModelChoices(remiConfig.claudeModels, log),
+      // A resume of a Claude session a live remi session already holds would make two active records
+      // of it (a wrapper and a child both claiming the id), so it is refused here, before a child is
+      // spawned, whether or not the request names the harness. The requester is told that the session
+      // is open and nothing about the holder; the holder goes to the log (#1204 round 2, P10).
+      launchRefusal: ({ resumeThreadId }) => {
+        if (resumeThreadId === null) return null;
+        const holder = sessionStore
+          .list()
+          .find(
+            (s) => isClaudeRecord(s) && s.claudeSessionId === resumeThreadId && s.exitedAt === null,
+          );
+        if (holder === undefined) return null;
+        return {
+          client: exactLaunchRow('claude').remoteRefusal.held,
+          detail: `a resume of the Claude session ${resumeThreadId.slice(0, 8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
+        };
+      },
+    },
+  },
+  codex: {
+    create: (row) => {
+      const harness = createCodexHarness();
+      return {
+        harness,
+        prepare: () =>
+          prepareAdapterLaunch(
+            row,
+            (args) => harness.preflight([...(selectedProfile?.args ?? []), ...args], process.cwd()),
+            codexLocalArgs(parsedArgs, claudeArgs, cliDaemonMode),
+            olderRemiNotice,
+            launchContext,
+          ),
+      };
+    },
+    localArgs: codexLocalArgs,
+    recentArgs: (args) => args.passthroughArgs,
+    validateLocalArgs: validateCodexArgs,
+    launchRefusal: codexLaunchRefusal,
+    resumeCommand: codexResumeCommand,
+    remote: {
+      validateRemoteArgs: validateCodexRemoteArgs,
+      listSessionChoices: new CodexHarness().listSessionChoices,
+      // A session the hub starts has no terminal, and Codex may stop at an Update or Trust prompt
+      // that remi never answers (it types nothing into Codex); the hub cannot see that it did, or that
+      // it has already exited (the hub answers once the child has registered, before it launches
+      // Codex). Line one is the condition, line two the way out, naming this session: a bare
+      // `remi attach` takes the newest one. Nothing host-local (no path, no pid).
+      headlessNotice: ({ sessionId, port }) =>
+        [
+          'Codex was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at an Update or Trust prompt, or may already have exited.',
+          `If it does not respond, \`${attachCommand(port, sessionId)}\` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at); that this lets you answer such a prompt has not been checked against a real Codex.`,
+        ].join('\n'),
+      // The requester gets a short text; the host's log gets the whole reason (pids, files). Then a
+      // resume of a thread a live session holds is refused here, before a child is spawned: the
+      // requester is told the thread is open and nothing about the session that holds it, and the
+      // log names the holder and its port (#1204 round 2, P4). The person at the machine, running
+      // `remi codex resume` locally, still reads the full text (`heldThreadRefusal`).
+      launchRefusal: ({ resumeThreadId }) => {
+        const writers = legacyWriters();
+        if (writers.length > 0) {
+          return {
+            client: exactLaunchRow('codex').remoteRefusal.legacyWriter,
+            detail: legacyWriterRefusal(writers),
+          };
+        }
+        if (resumeThreadId === null) return null;
+        const held = findHeldThread(sessionStore, resumeThreadId);
+        if (held === null) return null;
+        const ending = shortThreadId(resumeThreadId);
+        if (held.kind === 'ambiguous') {
+          return {
+            client: exactLaunchRow('codex').remoteRefusal.ambiguous,
+            detail: `a resume of the Codex thread ending ${ending} was refused: the session store holds more than one active record of it`,
+          };
+        }
+        return {
+          client: exactLaunchRow('codex').remoteRefusal.held,
+          detail: `a resume of the Codex thread ending ${ending} was refused: it is open in remi session ${held.remiSessionId.slice(0, 8)} (port ${held.port})`,
+        };
+      },
+    },
+  },
+  agy: {
+    create: (row) => {
+      const harness = createAgyHarness();
+      return {
+        harness,
+        prepare: () =>
+          prepareAdapterLaunch(
+            row,
+            (args) => harness.preflight(args, process.cwd()),
+            claudeLocalArgs(parsedArgs, claudeArgs, cliDaemonMode),
+            agyOlderRemiNotice,
+            launchContext,
+          ),
+      };
+    },
+    localArgs: (args, _wrapperArgs, daemon) => (daemon ? args.explicitArgs : args.claudeArgs),
+    validateLocalArgs: (args) => {
+      const checked = validateAgyArgs(args);
+      return checked.ok ? { ok: true, resumeThreadId: checked.resumeConversationId } : checked;
+    },
+    launchRefusal: agyLaunchRefusal,
+    resumeCommand: agyResumeCommand,
+    remote: {
+      validateRemoteArgs: validateAgyRemoteArgs,
+      listSessionChoices: listAgyModelChoices,
+      headlessNotice: ({ sessionId, port }) =>
+        [
+          'Antigravity was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at a startup or trust prompt, or may already have exited.',
+          `If it does not respond, \`${attachCommand(port, sessionId)}\` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at).`,
+        ].join('\n'),
+      launchRefusal: ({ resumeThreadId }) => {
+        const writers = legacyWriters();
+        if (writers.length > 0) {
+          const detail = writers
+            .map(
+              (w) =>
+                `pid ${w.pid} (${w.source}, ${w.version ?? 'no version recorded'}), recorded in ${w.file ?? 'an entry remi cannot name'}`,
+            )
+            .join('; ');
+          return {
+            client: exactLaunchRow('agy').remoteRefusal.legacyWriter,
+            detail: `older remi running: ${detail}`,
+          };
+        }
+        if (resumeThreadId === null) return null;
+        try {
+          const holder = sessionStore
+            .list()
+            .find(
+              (s) =>
+                s.harness === 'agy' &&
+                s.harnessSessionId?.toLowerCase() === resumeThreadId &&
+                s.exitedAt === null,
+            );
+          if (holder === undefined) return null;
+          return {
+            client: exactLaunchRow('agy').remoteRefusal.held,
+            detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
+          };
+        } catch (error) {
+          if (!(error instanceof AmbiguousSessionIdentityError)) throw error;
+          return {
+            client: exactLaunchRow('agy').remoteRefusal.ambiguous,
+            detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: the session store holds more than one active record of it`,
+          };
+        }
+      },
+    },
+  },
+};
+
+function harnessEntry(id: string): HarnessEntry | undefined {
+  return isLaunchHarnessId(id) ? harnessEntries[id] : undefined;
+}
+
 const {
   serveMode,
   cliDaemonMode,
@@ -183,8 +409,6 @@ const {
   remiProfileEnv,
   cliResume,
   explicitHarness,
-  CLAUDE_RESUME_ONLY,
-  AGY_RESUME_ONLY,
   cliAuth,
   cliPort,
   liveSessionsRegistry,
@@ -198,16 +422,13 @@ const {
   cliNoRelay,
   cliHost,
 } = await dispatchSubcommands({
-  agyResumeCommand,
-  codexResumeCommand,
+  resumeCommandFor: (id) => harnessEntry(id)?.resumeCommand,
   loadedConfig,
   parsedArgs,
   REMI_VERSION,
   remiConfig,
   shortThreadId,
-  validateAgyArgs,
-  validateClaudeLocalArgs,
-  validateCodexArgs,
+  localValidation: harnessEntry,
 });
 
 const cliNoMdns = headless || requestedNoMdns;
@@ -217,8 +438,6 @@ const cliNoMdns = headless || requestedNoMdns;
 
 const { selectedProfile, profileMetadata, launchEnvironment, harnessId } =
   await selectLaunchProfile({
-    AGY_RESUME_ONLY,
-    CLAUDE_RESUME_ONLY,
     claudeArgs,
     cliDaemonMode,
     cliResume,
@@ -232,8 +451,7 @@ const { selectedProfile, profileMetadata, launchEnvironment, harnessId } =
     resumeRecord: initialResumeRecord,
     serveMode,
     updateRemiStatus,
-    validateAgyArgs,
-    validateCodexArgs,
+    localValidation: harnessEntry,
   });
 
 const network = await readNetworkConfig({
@@ -306,6 +524,10 @@ const {
   turnFailedRoutes,
 } = securePush;
 const endpoints = createSessionEndpoints({
+  get sessionRegistry() {
+    return sessionRegistry;
+  },
+  harnessFor: (id) => harnessSessions.get(id),
   authEnabled,
   harnessId,
   nativeImagesEnabled,
@@ -326,6 +548,7 @@ const {
   terminalCaptureHost,
   isNativeImageCaller,
   canServeNativeImageIngress,
+  mayUploadImages,
 } = endpoints;
 // Omit desktop routes from both the event wiring and every connection's hello.
 const configEventHandlers = headless ? null : endpoints.configEventHandlers;
@@ -419,9 +642,6 @@ const registries = createSessionRegistries({
   get visibleLivePorts() {
     return visibleLivePorts;
   },
-  get withReadinessGrant() {
-    return withReadinessGrant;
-  },
   endpoints,
   get delegation() {
     return delegation;
@@ -434,7 +654,10 @@ const {
   sessionStore,
   subagentViews,
   transcriptIndex,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
+  publishSessionControls,
+  publishContextUsage,
+  publishSessionList,
 } = registries;
 const delegation = createDelegationRuntime({
   bindingStore,
@@ -579,6 +802,7 @@ const networkObservers = createNetworkObservers({
   subagentBoardFor,
   transcriptDiscovery,
   network,
+  endpoints,
 });
 const { visibleLivePorts, startMdnsIfNeeded, startBinaryUpdateWatcher, collectLiveSessionsUpdate } =
   networkObservers;
@@ -756,6 +980,7 @@ const {
   harnessSessions,
   liveSessionsRegistry,
   profileMetadata,
+  publishSessionList,
   REMI_DIR,
   remoteProfileSidecar,
   securePushRuntimes,
@@ -797,51 +1022,13 @@ const { cleanup, fatalTlsStartup } = createCleanupRunner({
   networkObservers,
 });
 
-const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
-  usageFor: prepareClaudeUsage,
-  ...(profileMetadata && { profileMetadata }),
-  ...(launchEnvironment && { profileEnv: launchEnvironment }),
-  sessionRegistry,
-  sessionStore,
-  bindingStore,
-  liveSessionsRegistry,
-  transcriptDiscovery,
-  transcriptWatchers,
-  transcriptFallbackTimers,
-  subagentViews,
-  foreignSessionEscalator,
-  subagentAlerts: { alerter: subagentAlerter, deliver: deliverSubagentAlert },
-  onQuestionResolved,
-  onHarnessDenied,
-  pushTurnFailed: turnFailedRoutes.push,
-  dismissTurnFailed: turnFailedRoutes.dismiss,
-  chatAcceptance,
-  prompts: () => remiConfig.prompts,
-  hookServer: () => hooks.hookServer,
-  currentPort: () => network.PORT,
-  wsPort: () => remiStatus.wsPort,
-  cleanup,
-  // #932: the wrapper's quiescence gate and status bar (see the PTY wiring in
-  // harness/claude-session.ts for what each forwarded chunk does).
-  observeLocalPtyOutput: (data) => {
-    if (wrapperPtyGate.observe(data)) wrapperTerminal.statusBar?.notifyScrollRegionReset();
-  },
-  sessionNotifiers,
-  ...(endpoints.browserSessionHost && {
-    prepareBrowser: (id: UUID, binding: string) => {
-      const host = endpoints.browserSessionHost;
-      if (!host) return Promise.reject(new Error('Browser link session unavailable'));
-      return host.prepare(id, binding);
-    },
-  }),
-});
-
+let claudeAdapter: ClaudeHarness | undefined;
 /**
  * The `harness` of this daemon's live-sessions entry (#1179): absent for Claude, so a Claude
  * entry stays byte-identical to what an older remi wrote and reads (ADR 0032), named for any other.
  */
 function liveEntryHarness(): { harness?: HarnessId } {
-  return harnessId === 'claude' ? {} : { harness: harnessId };
+  return harnessId === DEFAULT_HARNESS ? {} : { harness: harnessId };
 }
 
 // The older-daemon gate (#1165 D): the live remi processes that would erase a Codex identity.
@@ -861,97 +1048,139 @@ const legacyWriters = () =>
 // session starts, and the older-daemon gate reads the live-sessions entries and status files of
 // other remi processes then. `onQuestionResolved` is how an approval card that Codex resolved
 // (the TUI answered first) is cleared on every client (#1178).
-const codexUsage =
-  harnessId === 'codex' && isSessionLaunch(parsedArgs) ? codexUsageSink() : undefined;
-const codexHarness =
-  harnessId === 'codex'
-    ? new CodexHarness({
-        sessionRegistry,
-        sessionStore,
-        bindingStore,
-        liveSessionsRegistry,
-        currentPort: () => network.PORT,
-        wsPort: () => remiStatus.wsPort,
-        cleanup,
-        // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
-        // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
-        turnEvents,
-        ...(codexUsage && { usage: codexUsage }),
-        env: () => launchEnvironment ?? process.env,
-        ...(launchEnvironment && { completeEnv: true }),
-        ...(profileMetadata && { profileMetadata }),
-        onQuestionResolved,
-        legacyWriters,
-        remiVersion: REMI_VERSION,
-        log,
-      })
-    : undefined;
-const agyHarness =
-  harnessId === 'agy'
-    ? new AgyHarness({
-        hooksDir: path.join(REMI_DIR, 'hooks'),
-        sessionRegistry,
-        sessionStore,
-        bindingStore,
-        liveSessionsRegistry,
-        currentPort: () => network.PORT,
-        wsPort: () => remiStatus.wsPort,
-        cleanup,
-        turnEvents,
-        env: () => launchEnvironment ?? process.env,
-        ...(launchEnvironment && { completeEnv: true }),
-        ...(profileMetadata && { profileMetadata }),
-        permissionCards: () => remiConfig.agy.permission_cards,
-        permissionTimeoutSec: (hasLocalTerminal) =>
-          Math.max(
-            permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).permissionRequestTimeoutSec,
-            60,
-          ),
-        holdMsForTool: (hasLocalTerminal, toolName) =>
-          permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
-        terminalPromptTtlMs: () => remiConfig.prompts.hold_seconds * 1000,
-        maxBulletLength: () => MAX_BULLET_LENGTH,
-        onQuestionResolved,
-        legacyWriters,
-        // #932: the wrapper's quiescence gate and status bar (see the PTY wiring in
-        // cli/session-phases/pty-session-setup.ts for what each forwarded chunk does).
-        observeLocalPtyOutput: (data) => {
-          if (wrapperPtyGate.observe(data)) wrapperTerminal.statusBar?.notifyScrollRegionReset();
-        },
-        log,
-      })
-    : undefined;
-const harness: Harness = codexHarness ?? agyHarness ?? claudeHarness;
-
-const harnessRegistry = new HarnessRegistry(
-  createHarnessDescriptors({
-    attachCommand,
-    findHeldThread,
-    legacyWriterRefusal,
-    legacyWriters,
+function createCodexHarness(): CodexHarness {
+  const codexUsage = isSessionLaunch(parsedArgs) ? codexUsageSink() : undefined;
+  return new CodexHarness({
+    sessionRegistry,
     sessionStore,
-    shortThreadId,
-    validateAgyRemoteArgs,
-    validateClaudeRemoteArgs,
-    validateCodexRemoteArgs,
-  }),
-);
+    bindingStore,
+    liveSessionsRegistry,
+    currentPort: () => network.PORT,
+    wsPort: () => remiStatus.wsPort,
+    cleanup,
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
+    onContextUsage: publishContextUsage,
+    // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
+    // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
+    turnEvents,
+    ...(codexUsage && { usage: codexUsage }),
+    env: () => launchEnvironment ?? process.env,
+    ...(launchEnvironment && { completeEnv: true }),
+    ...(profileMetadata && { profileMetadata }),
+    onQuestionResolved,
+    legacyWriters,
+    remiVersion: REMI_VERSION,
+    log,
+  });
+}
+function createAgyHarness(): AgyHarness {
+  return new AgyHarness({
+    hooksDir: path.join(REMI_DIR, 'hooks'),
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
+    sessionRegistry,
+    sessionStore,
+    bindingStore,
+    liveSessionsRegistry,
+    currentPort: () => network.PORT,
+    wsPort: () => remiStatus.wsPort,
+    cleanup,
+    turnEvents,
+    env: () => launchEnvironment ?? process.env,
+    ...(launchEnvironment && { completeEnv: true }),
+    ...(profileMetadata && { profileMetadata }),
+    permissionCards: () => remiConfig.agy.permission_cards,
+    permissionTimeoutSec: (hasLocalTerminal) =>
+      Math.max(
+        permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).permissionRequestTimeoutSec,
+        60,
+      ),
+    holdMsForTool: (hasLocalTerminal, toolName) =>
+      permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
+    terminalPromptTtlMs: () => remiConfig.prompts.hold_seconds * 1000,
+    maxBulletLength: () => MAX_BULLET_LENGTH,
+    onQuestionResolved,
+    legacyWriters,
+    // #932: the wrapper's quiescence gate and status bar (see the PTY wiring in
+    // cli/session-phases/pty-session-setup.ts for what each forwarded chunk does).
+    observeLocalPtyOutput: (data) => {
+      if (wrapperPtyGate.observe(data)) wrapperTerminal.statusBar?.notifyScrollRegionReset();
+    },
+    log,
+  });
+}
+function createClaudeHarness(): ClaudeHarness {
+  const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
+    usageFor: prepareClaudeUsage,
+    selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
+    onControlsChanged: publishSessionControls,
+    ...(profileMetadata && { profileMetadata }),
+    ...(launchEnvironment && { profileEnv: launchEnvironment }),
+    sessionRegistry,
+    sessionStore,
+    bindingStore,
+    liveSessionsRegistry,
+    transcriptDiscovery,
+    transcriptWatchers,
+    transcriptFallbackTimers,
+    subagentViews,
+    foreignSessionEscalator,
+    subagentAlerts: { alerter: subagentAlerter, deliver: deliverSubagentAlert },
+    onQuestionResolved,
+    onHarnessDenied,
+    pushTurnFailed: turnFailedRoutes.push,
+    dismissTurnFailed: turnFailedRoutes.dismiss,
+    chatAcceptance,
+    onMedia: (...news) => endpoints.chatMediaService?.live(...news),
+    prompts: () => remiConfig.prompts,
+    hookServer: () => hooks.hookServer,
+    currentPort: () => network.PORT,
+    wsPort: () => remiStatus.wsPort,
+    cleanup,
+    // #932: the wrapper's quiescence gate and status bar (see the PTY wiring in
+    // harness/claude-session.ts for what each forwarded chunk does).
+    observeLocalPtyOutput: (data) => {
+      if (wrapperPtyGate.observe(data)) wrapperTerminal.statusBar?.notifyScrollRegionReset();
+    },
+    sessionNotifiers,
+    ...(endpoints.browserSessionHost && {
+      prepareBrowser: (id: UUID, binding: string) => {
+        const host = endpoints.browserSessionHost;
+        if (!host) return Promise.reject(new Error('Browser link session unavailable'));
+        return host.prepare(id, binding);
+      },
+    }),
+  });
+  return claudeHarness;
+}
 
-const { codexLaunchArgs, agyLaunchArgs } = await preflightLocalHarness({
-  agyHarness,
-  agyOlderRemiNotice,
-  claudeArgs,
-  claudeHarness,
-  cliDaemonMode,
-  codexHarness,
-  harnessId,
-  olderRemiNotice,
-  parsedArgs,
-  REMI_DIR,
-  REMI_VERSION,
-  selectedProfile,
-  serveMode,
-});
+const row = launchRow(harnessId);
+if (!row || !isLaunchHarnessId(harnessId)) {
+  console.error(noAdapterRefusal(harnessId));
+  process.exit(2);
+}
+const entry = harnessEntries[harnessId];
+
+const { harness, prepare } = entry.create(row);
+// Foreign Claude history and the Claude hook filter use the read-only adapter in other modes.
+const claudeHarness = claudeAdapter ?? new ClaudeHarness(transcriptDiscovery);
+const harnessRegistry = new HarnessRegistry(
+  Object.fromEntries(
+    HARNESS_LAUNCH.map(({ id, command }) => [id, { command, ...harnessEntries[id].remote }]),
+  ),
+);
+const launchContext = { parsedArgs, cliDaemonMode, REMI_DIR, REMI_VERSION };
+const launchArgs = await prepare();
+
+function launchRefusal(error: unknown) {
+  const refusal = entry.launchRefusal(error);
+  if (refusal) return refusal;
+  // Historically both launch modes retained the store's exit code for ambiguous identities.
+  return error instanceof AmbiguousSessionIdentityError
+    ? { message: error.message, exitCode: 1 as const }
+    : null;
+}
 
 function machineDescriptor(): import('@remi/shared').MachineDescriptor | undefined {
   return networkIdentity.machineDescriptor();
@@ -991,9 +1220,10 @@ const { currentOwnedSession, createSessionHandlers_, recentRepositoryStore, sess
     visibleLivePorts,
     network,
     registries,
+    endpoints,
   });
 
-const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
+const historySources: HistoryLocatorDeps = {
   isHiddenOwner: makeIsHiddenSessionOwner({ sessionStore, discovery: transcriptDiscovery }, () => ({
     profiles: remotePolicy.profiles(),
     sidecar: remotePolicy.sidecar(),
@@ -1003,8 +1233,11 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
   transcriptWatchers,
   bindingStore,
   transcriptIndex,
-  currentOwnedSession,
   subagentViews,
+};
+const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
+  ...historySources,
+  currentOwnedSession,
   // A harness that reads its own history (Codex's app-server, #1180) answers a transcript load
   // itself; Claude's sessions have no chat and take the transcript-file path.
   chatFor: (sessionId) => harnessSessions.get(sessionId)?.chat,
@@ -1012,6 +1245,7 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
     claudeHarness.openTranscriptChat(sessionId, filePath),
   // M2: a delegated worker's kept agent rows, for an opted-in requester of its history.
   extraRows: (id, sessionId) => subagentBoard.agentRowsFor(id, sessionId),
+  onHistoryLoaded: (...history) => endpoints.chatMediaService?.loaded(...history),
   send: sendToConnection,
 });
 
@@ -1046,7 +1280,9 @@ const { resumeSessionHandlers } = createResumeHandlers({
   sessionChatModeFor,
   sessionRegistry,
   sessionStore,
+  terminalViewService,
   transcriptDiscovery,
+  endpoints,
 });
 
 const { hubClientTracker } = createHubCensus({
@@ -1062,7 +1298,6 @@ const { hubClientTracker } = createHubCensus({
 
 const {
   scheduleTerminalReadiness,
-  withReadinessGrant,
   publishSessionReadiness,
   publishDownloadReadiness,
   waitForBrowserStartup,
@@ -1074,7 +1309,7 @@ const {
   daemonTls,
   harnessRegistry,
   machineDescriptor,
-  pendingCodexBindingPush,
+  pendingHarnessBindingPush,
   registry,
   get relayChildAuthority() {
     return relayChildAuthority;
@@ -1124,7 +1359,10 @@ const { connectionHandlers } = createConnectionWiring({
   delegation,
 });
 
+// A hub has no session, and so no images of its own (ADR 0054).
+const servesChatMedia = !serveMode && harness.chatMedia === true;
 const eventRouting = createSharedEvents({
+  servesChatMedia,
   bindingStore,
   canServeNativeImageIngress,
   configEventHandlers,
@@ -1159,6 +1397,7 @@ const eventRouting = createSharedEvents({
   usageCandidateGroups,
   endpoints,
   delegation,
+  mayUploadImages,
 });
 const { profileUsageHandlers } = eventRouting;
 
@@ -1183,6 +1422,23 @@ const {
   relayIdentity,
 } = networkIdentity;
 
+if (servesChatMedia) {
+  const readsHistory = createHistoryReader(historySources);
+  endpoints.chatMediaService = new ChatMediaService({
+    authEnabled,
+    identityStore: relayTrust,
+    relayAuthority: relayChildAuthority,
+    sessions: sessionRegistry,
+    bindings: bindingStore,
+    directAdapter: () => {
+      const adapter = registry.getAdapter('websocket');
+      return adapter instanceof WebSocketAdapter ? adapter : undefined;
+    },
+    reads: (sessionId, { filePath }) => readsHistory(sessionId, filePath),
+    log,
+  });
+}
+
 await ensureLocalHub({
   cliDaemonMode,
   cliHost,
@@ -1201,6 +1457,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   cliSignalingUrl,
   daemonTls,
   harnessId,
+  harnessRegistry,
   harnessSessions,
   get hubRelay() {
     return networkIdentity.hubRelay;
@@ -1219,6 +1476,8 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   relayWanted,
   REMI_DIR,
   remiConfig,
+  remotePolicy,
+  sessionStore,
   securePushContexts,
   securePushRuntimes,
   serveMode,
@@ -1236,6 +1495,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   network,
   securePush,
   eventRouting,
+  mayUploadImages,
 });
 
 // Guard against unhandled rejections / uncaught exceptions killing the whole
@@ -1251,10 +1511,7 @@ installProcessGuards({ logError, onFatal: cleanup });
 // In wrapper mode the terminal provides the PATH, but resolveShellPath
 // merges (never drops existing entries) so it's safe to call, and ensures
 // remote session creation works even after the terminal is detached (SIGHUP).
-resolveShellPath(
-  { log, error: logError },
-  harnessId === 'codex' ? 'codex' : harnessId === 'agy' ? 'agy' : 'claude',
-);
+resolveShellPath({ log, error: logError }, row.command);
 sweepSessionUsage(REMI_DIR, serveMode, logError);
 
 // Both modes use the same port allocation helpers with the configured hub reservation.
@@ -1262,18 +1519,15 @@ const sessionPorts = { probeDaemonSessionPort, probeWrapperSessionPort, startSes
 if (cliDaemonMode) {
   await startHubOrDaemonRuntime({
     sessionPorts,
-    agyLaunchArgs,
-    agyLaunchRefusal,
+    launchArgs,
+    launchRefusal,
     authenticator,
     awakeHoldEntry,
     bindDelegation,
     bindHost,
-    claudeLaunchRefusal,
     cleanup,
     cleanupStatusFile,
     cliSignalingUrl,
-    codexLaunchArgs,
-    codexLaunchRefusal,
     collectLiveSessionsUpdate,
     createNewSession,
     daemonTls,
@@ -1331,15 +1585,12 @@ if (cliDaemonMode) {
 } else {
   await startWrapperRuntime({
     sessionPorts,
-    agyLaunchArgs,
-    agyLaunchRefusal,
+    launchArgs,
+    launchRefusal,
     awakeHoldEntry,
     bindHost,
     claudeArgs,
-    claudeLaunchRefusal,
     cleanup,
-    codexLaunchArgs,
-    codexLaunchRefusal,
     collectLiveSessionsUpdate,
     createNewSession,
     daemonTls,

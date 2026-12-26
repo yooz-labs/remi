@@ -231,11 +231,11 @@ async function runCase(kind: Group): Promise<unknown> {
         () => pair.receivedFrame(encoded) && pair.pingReceived(),
         'full frame precedes actual native ping',
       );
-      await until(
-        () => pair.ws.getBufferedAmount() === 0 && pair.nativeDrains() > 0,
-        'actual native drain at plaintext zero',
-      );
-      assert.equal(released, 0, 'plaintext zero plus actual drain is insufficient without receipt');
+      await until(() => pair.ws.getBufferedAmount() === 0, 'plaintext zero');
+      // Bun 1.4.2 also reported a drain over TLS when send() had left nothing buffered; 1.5.0 does
+      // not. A drain at plaintext zero must not release the frame, whether the runtime sends one.
+      pair.slot.nativeDrained();
+      assert.equal(released, 0, 'plaintext zero plus a drain is insufficient without receipt');
       pair.shortPong();
       await until(() => pair.nativePongs() === 1, 'actual short native pong arrived');
       assert.equal(released, 0, 'short native receipt preserves ownership');

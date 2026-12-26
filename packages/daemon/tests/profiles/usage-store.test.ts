@@ -9,6 +9,7 @@ import {
   writeUsageFile,
 } from '../../src/profiles/usage-key.ts';
 import { UsageStore } from '../../src/profiles/usage-store.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const directories: string[] = [];
 function scratch(): string {
@@ -89,6 +90,36 @@ describe('profile usage transactions', () => {
     expect(first.read('work').codex).toBeUndefined();
   });
 
+  test('a later reset alone drops the percentage of the period before', () => {
+    const store = new UsageStore(scratch());
+    const read = () => store.read('work').codex?.primary;
+    store.mergeCodexRead('work', 0, 10, 'a'.repeat(64), {
+      primary: {
+        usedPercent: { value: 96, observedAt: 10 },
+        resetsAt: { value: 100, observedAt: 10 },
+      },
+    });
+    store.mergeCodexUpdate('work', 0, { primary: { resetsAt: { value: 100, observedAt: 11 } } });
+    expect(read()?.usedPercent?.value).toBe(96);
+    store.mergeCodexUpdate('work', 0, { primary: { resetsAt: { value: 200, observedAt: 12 } } });
+    expect(read()).toEqual({ resetsAt: { value: 200, observedAt: 12 } });
+    // A read that began before the reset ends after it.
+    store.mergeCodexRead('work', 0, 11, 'a'.repeat(64), {
+      primary: {
+        usedPercent: { value: 96, observedAt: 11 },
+        resetsAt: { value: 100, observedAt: 11 },
+      },
+    });
+    expect(read()).toEqual({ resetsAt: { value: 200, observedAt: 12 } });
+    store.mergeCodexUpdate('work', 0, {
+      primary: {
+        usedPercent: { value: 3, observedAt: 13 },
+        resetsAt: { value: 300, observedAt: 13 },
+      },
+    });
+    expect(read()?.usedPercent?.value).toBe(3);
+  });
+
   test('two processes merge independent fields without lost writes', async () => {
     const home = scratch();
     const store = new UsageStore(home);
@@ -97,7 +128,12 @@ describe('profile usage transactions', () => {
     const code = `import {UsageStore} from ${JSON.stringify(modulePath)}; const s=new UsageStore(process.argv[1]); const k=process.argv[2]; for(let i=2;i<32;i++) s.mergeCodexUpdate('work',0,{primary:{[k]:{value:i,observedAt:i}}});`;
     const children = ['usedPercent', 'resetsAt'].map((field) =>
       Bun.spawn([process.execPath, '-e', code, home, field], {
-        env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin:/bin', TMPDIR: os.tmpdir() },
+        env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          TMPDIR: os.tmpdir(),
+        },
         stdout: 'pipe',
         stderr: 'pipe',
       }),
@@ -115,7 +151,12 @@ describe('profile usage transactions', () => {
         home,
       ],
       {
-        env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin:/bin', TMPDIR: os.tmpdir() },
+        env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          TMPDIR: os.tmpdir(),
+        },
         stdout: 'pipe',
         stderr: 'pipe',
       },

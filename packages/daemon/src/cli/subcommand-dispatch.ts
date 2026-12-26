@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { errorToString } from '@remi/shared';
+import { DEFAULT_HARNESS, type HarnessId, errorToString } from '@remi/shared';
 import type { LoadedConfig as LoadedConfigType } from '../config/config.ts';
 import type { RemiConfig as RemiConfigType } from '../config/config.ts';
 import {
@@ -11,12 +11,8 @@ import {
   loadConfigWithNotices,
 } from '../config/index.ts';
 import { serviceCommandRefusal } from '../config/remi-home.ts';
-import type { validateClaudeLocalArgs } from '../harness/claude-args.ts';
-import type { validateClaudeRemoteArgs } from '../harness/claude-args.ts';
-import type { ClaudeHarness } from '../harness/claude.ts';
-import type { HarnessRegistry, HarnessSpec } from '../harness/registry.ts';
+import { HARNESS_LAUNCH, type HarnessLaunchRow } from '../harness/registry.ts';
 import { runProfileCommand } from '../profiles/cmd-profile.ts';
-import type { Profile } from '../profiles/profile-config.ts';
 import { legacyRelayUrlNotice } from '../remote/relay-url.ts';
 import {
   AmbiguousSessionIdentityError,
@@ -30,16 +26,19 @@ import {
   storedHarness,
 } from '../session/index.ts';
 import type { OlderRemiFinding } from '../session/legacy-writers.ts';
-import type { LegacyWriter } from '../session/legacy-writers.ts';
 import { findOlderRemi } from '../session/older-remi-probe.ts';
-import type { SessionStore as SessionStoreType } from '../session/session-store.ts';
 import { looseArgs, parseHostPath } from './arg-parser.ts';
 import type { ParsedArgs } from './arg-parser.ts';
 import { runConfigCommand } from './cmd-config.ts';
 import { runReloadCommand } from './cmd-reload.ts';
 import { runUnstickCommand } from './cmd-unstick.ts';
 import { formatCommandHelp, formatHelp } from './help.ts';
-import { isSessionLaunch, resolveLaunchHarness } from './launch-harness.ts';
+import {
+  explicitLaunchHarness,
+  isSessionLaunch,
+  launchSelectionRefusal,
+  resolveLaunchHarness,
+} from './launch-harness.ts';
 import { log, logError, setWrapperMode } from './logger.ts';
 import { resolveDirectory } from './path-resolver.ts';
 import { getRecentDirectories } from './recent-client.ts';
@@ -115,43 +114,27 @@ export function readLaunchConfig(deps: ReadLaunchConfigDeps) {
   return { remiConfig, loadedConfig };
 }
 
+export type ResumeCommand = (projectPath: string, sessionId: string, profile?: string) => string;
+
 interface DispatchSubcommandsDeps {
-  readonly agyResumeCommand: (
-    projectPath: string,
-    conversationId: string,
-    profile?: string,
-  ) => string;
-  readonly codexResumeCommand: (projectPath: string, threadId: string, profile?: string) => string;
+  readonly resumeCommandFor: (id: string) => ResumeCommand | undefined;
   readonly loadedConfig: LoadedConfigType;
   readonly parsedArgs: ParsedArgs;
   readonly REMI_VERSION: string;
   readonly remiConfig: RemiConfigType;
   readonly shortThreadId: (threadId: string) => string;
-  readonly validateAgyArgs: (
-    args: readonly string[],
-  ) =>
-    | { readonly ok: true; readonly resumeConversationId: string | null }
-    | { readonly ok: false; readonly error: string };
-  readonly validateClaudeLocalArgs: typeof validateClaudeLocalArgs;
-  readonly validateCodexArgs: (
-    args: readonly string[],
-  ) =>
-    | { readonly ok: true; readonly resumeThreadId: string | null }
-    | { readonly ok: false; readonly error: string };
+  readonly localValidation: (id: HarnessId) => LocalHarnessValidation | undefined;
 }
 
 export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   const {
-    agyResumeCommand,
-    codexResumeCommand,
+    resumeCommandFor,
     loadedConfig,
     parsedArgs,
     REMI_VERSION,
     remiConfig,
     shortThreadId,
-    validateAgyArgs,
-    validateClaudeLocalArgs,
-    validateCodexArgs,
+    localValidation,
   } = deps;
 
   if (parsedArgs.subcommand === 'profile') {
@@ -193,11 +176,7 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   const cliUninstall = parsedArgs.uninstall;
   const cliSubcommand = parsedArgs.subcommand;
   const cliSubcommandArg = parsedArgs.subcommandArg;
-  const explicitHarness =
-    parsedArgs.harness ??
-    (cliSubcommand === 'claude' || cliSubcommand === 'codex' || cliSubcommand === 'agy'
-      ? cliSubcommand
-      : undefined);
+  const explicitHarness = explicitLaunchHarness(parsedArgs, HARNESS_LAUNCH);
   // `remi serve` (#542) boots the session-less hub: same boot sequence as
   // `--daemon`, minus the single-session tail (see the `serveMode` branches
   // further down). It is deliberately NOT among the start/stop/status/logs
@@ -265,19 +244,6 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   const remiProfileEnv = process.env['REMI_PROFILE'] || undefined;
   const hasConfiguredProfiles =
     !('error' in remiConfig.profiles) && Object.keys(remiConfig.profiles.entries).length > 0;
-  const CLAUDE_RESUME_ONLY =
-    "--resume is remi's flag for Claude sessions; resume a Codex thread with `remi codex resume <thread id>` (`remi --sessions` lists the ids).";
-  const AGY_RESUME_ONLY =
-    "--resume is remi's flag for Claude sessions; resume an Antigravity session with `remi agy -r <conversation id>` (`remi --sessions` lists the ids).";
-  function daemonResumeRefusal(harness: 'claude' | 'codex' | 'agy'): string {
-    const form =
-      harness === 'codex'
-        ? 'remi codex --daemon -- resume <thread id>'
-        : harness === 'agy'
-          ? 'remi agy --daemon -- -r <conversation id>'
-          : 'remi --daemon -- --resume <Claude-session-UUID>';
-    return `remi: --daemon launches its harness with only the arguments after --, so a --resume before -- would be dropped; put the harness resume after --: ${form}`;
-  }
   let resumeRecord: StoredSession | null = null;
   {
     // `--host` sends only what follows `--`. `--resume` is remi's own flag, so `parseArgs` consumes it
@@ -292,32 +258,13 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
     // resume path already puts the harness resume after `--` (`resumeThroughHub`).
     const resumeWithDaemon =
       parsedArgs.daemonMode && !serveMode && cliResume !== undefined && isSessionLaunch(parsedArgs);
-    const refusal =
-      resumeWithHost && harnessId === 'codex'
-        ? 'remi: --resume is not sent to a remote host; for Codex put the resume after --: remi codex --host <host> -- resume <thread id>'
-        : resumeWithHost && harnessId === 'agy'
-          ? 'remi: --resume is not sent to a remote host; for Antigravity put -r after --: remi agy --host <host> -- -r <conversation id>'
-          : resumeWithHost
-            ? 'remi: --resume is not sent to a remote host; put it after --: -- --resume <uuid>'
-            : harnessId !== 'claude' && harnessId !== 'codex' && harnessId !== 'agy'
-              ? `This build has no ${harnessId} adapter.`
-              : harnessId !== 'claude' && serveMode
-                ? 'The hub hosts no session of its own, so it takes no --harness.'
-                : resumeWithDaemon
-                  ? daemonResumeRefusal(harnessId)
-                  : harnessId === 'codex' &&
-                      cliResume !== undefined &&
-                      (parsedArgs.harness === 'codex' ||
-                        cliSubcommand === 'codex' ||
-                        !hasConfiguredProfiles)
-                    ? CLAUDE_RESUME_ONLY
-                    : harnessId === 'agy' &&
-                        cliResume !== undefined &&
-                        (parsedArgs.harness === 'agy' ||
-                          cliSubcommand === 'agy' ||
-                          !hasConfiguredProfiles)
-                      ? AGY_RESUME_ONLY
-                      : null;
+    const refusal = launchSelectionRefusal(parsedArgs, harnessId, {
+      resumeWithHost,
+      resumeWithDaemon,
+      serve: serveMode,
+      resume: cliResume !== undefined,
+      configuredProfiles: hasConfiguredProfiles,
+    });
     if (refusal !== null) {
       console.error(refusal);
       process.exit(2);
@@ -676,12 +623,10 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
         console.log(
           `  ${s.remiSessionId.slice(0, 8)}  ${status}  ${s.projectPath}${idLabel}  ${s.startedAt}`,
         );
-        // `remi codex resume` takes the whole thread id, which the label above cuts, and runs in
-        // the current directory, so the line changes into the session's own.
-        if (s.harness === 'codex' && s.exitedAt !== null && recordedId) {
-          console.log(`      resume: ${codexResumeCommand(s.projectPath, recordedId, s.profile)}`);
-        } else if (s.harness === 'agy' && s.exitedAt !== null && recordedId) {
-          console.log(`      resume: ${agyResumeCommand(s.projectPath, recordedId, s.profile)}`);
+        // The resume command uses the whole id and changes into the session's own directory.
+        const resumeCommand = resumeCommandFor(storedHarness(s));
+        if (resumeCommand && s.exitedAt !== null && recordedId) {
+          console.log(`      resume: ${resumeCommand(s.projectPath, recordedId, s.profile)}`);
         }
       }
       if (filter === 'running') {
@@ -827,20 +772,16 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   // remi new --recent (local): pick directory from recent, chdir, then fall through to wrapper
   if (isSessionLaunch(parsedArgs) && cliRecent && !cliHost) {
     // A folder profile can replace tentative Claude. Defer its check until we know the harness.
-    if (harnessId === 'codex') {
-      const args = validateCodexArgs(parsedArgs.passthroughArgs);
-      if (!args.ok) {
-        console.error(args.error);
-        process.exit(2);
-      }
-    } else if (harnessId === 'agy') {
-      const args = validateAgyArgs(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.claudeArgs);
-      if (!args.ok) {
-        console.error(args.error);
-        process.exit(2);
-      }
-    } else if (explicitHarness === 'claude' || cliResume !== undefined || !hasConfiguredProfiles) {
-      const args = validateClaudeLocalArgs(cliDaemonMode ? parsedArgs.explicitArgs : claudeArgs);
+    const validation = localValidation(harnessId);
+    if (
+      validation &&
+      (!validation.deferRecentValidationForProfile ||
+        explicitHarness === DEFAULT_HARNESS ||
+        cliResume !== undefined ||
+        !hasConfiguredProfiles)
+    ) {
+      const localArgs = validation.recentArgs ?? validation.localArgs;
+      const args = validation.validateLocalArgs(localArgs(parsedArgs, claudeArgs, cliDaemonMode));
       if (!args.ok) {
         console.error(args.error);
         process.exit(2);
@@ -884,8 +825,6 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
     remiProfileEnv,
     cliResume,
     explicitHarness,
-    CLAUDE_RESUME_ONLY,
-    AGY_RESUME_ONLY,
     cliAuth,
     cliPort,
     liveSessionsRegistry,
@@ -901,296 +840,66 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   };
 }
 
-interface CreateHarnessDescriptorsDeps {
-  readonly attachCommand: (port: number, sessionId: string) => string;
-  readonly findHeldThread: (
-    store: SessionStore,
-    threadId: string,
-  ) =>
-    | { readonly kind: 'ambiguous' }
-    | { readonly kind: 'held'; readonly remiSessionId: string; readonly port: number }
-    | null;
-  readonly legacyWriterRefusal: (writers: readonly LegacyWriter[]) => string;
-  readonly legacyWriters: () => LegacyWriter[];
-  readonly sessionStore: SessionStoreType;
-  readonly shortThreadId: (threadId: string) => string;
-  readonly validateAgyRemoteArgs: HarnessSpec['validateRemoteArgs'];
-  readonly validateClaudeRemoteArgs: typeof validateClaudeRemoteArgs;
-  readonly validateCodexRemoteArgs: HarnessSpec['validateRemoteArgs'];
-}
+type LocalArgs = (parsed: ParsedArgs, wrapperArgs: string[], daemon: boolean) => readonly string[];
 
-export function createHarnessDescriptors(deps: CreateHarnessDescriptorsDeps) {
-  const {
-    attachCommand,
-    findHeldThread,
-    legacyWriterRefusal,
-    legacyWriters,
-    sessionStore,
-    shortThreadId,
-    validateAgyRemoteArgs,
-    validateClaudeRemoteArgs,
-    validateCodexRemoteArgs,
-  } = deps;
-
-  /** What a remote requester is told when the older-daemon gate refuses a Codex session (G8): no pid, no file. */
-  const LEGACY_WRITER_CLIENT_TEXT =
-    "An older remi is running on the host and would erase the Codex session id from its sessions file, so a Codex session was not started. Update or stop that remi on the host, then try again; the host's remi log names it.";
-
-  /** What a remote requester is told when a resume names a session or thread a live session holds (P4, P10): no id, no port. */
-  const HELD_THREAD_CLIENT_TEXT =
-    'That Codex thread is already open in a live remi session on the host.';
-  const HELD_CLAUDE_CLIENT_TEXT =
-    'That Claude session is already open in a live remi session on the host.';
-  const AMBIGUOUS_THREAD_CLIENT_TEXT =
-    "That Codex thread cannot be resumed from here: the host's records of it are ambiguous.";
-  const AGY_LEGACY_WRITER_CLIENT_TEXT =
-    "An older remi is running on the host and would erase the Antigravity session id from its sessions file, so an Antigravity session was not started. Update or stop that remi on the host, then try again; the host's remi log names it.";
-  const HELD_AGY_CONVERSATION_CLIENT_TEXT =
-    'That Antigravity conversation is already open in a live remi session on the host.';
-  const AMBIGUOUS_AGY_CONVERSATION_CLIENT_TEXT =
-    "That Antigravity conversation cannot be resumed from here: the host's records of it are ambiguous.";
-
-  // The harnesses a `create_session_request` may name (#1179), and what each allows: advertised on
-  // every hello_ack (`harnesses`) and checked before anything is spawned. Built here because the
-  // validators sit behind the import boundary that keeps Claude and Codex apart.
-  return {
-    claude: {
-      command: 'claude',
-      validateRemoteArgs: validateClaudeRemoteArgs,
-      // A resume of a Claude session a live remi session already holds would make two active records
-      // of it (a wrapper and a child both claiming the id), so it is refused here, before a child is
-      // spawned, whether or not the request names the harness. The requester is told that the session
-      // is open and nothing about the holder; the holder goes to the log (#1204 round 2, P10).
-      launchRefusal: ({ resumeThreadId }) => {
-        if (resumeThreadId === null) return null;
-        const holder = sessionStore
-          .list()
-          .find(
-            (s) => isClaudeRecord(s) && s.claudeSessionId === resumeThreadId && s.exitedAt === null,
-          );
-        if (holder === undefined) return null;
-        return {
-          client: HELD_CLAUDE_CLIENT_TEXT,
-          detail: `a resume of the Claude session ${resumeThreadId.slice(0, 8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
-        };
-      },
-    },
-    codex: {
-      command: 'codex',
-      validateRemoteArgs: validateCodexRemoteArgs,
-      // A session the hub starts has no terminal, and Codex may stop at an Update or Trust prompt
-      // that remi never answers (it types nothing into Codex); the hub cannot see that it did, or that
-      // it has already exited (the hub answers once the child has registered, before it launches
-      // Codex). Line one is the condition, line two the way out, naming this session: a bare
-      // `remi attach` takes the newest one. Nothing host-local (no path, no pid).
-      headlessNotice: ({ sessionId, port }) =>
-        [
-          'Codex was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at an Update or Trust prompt, or may already have exited.',
-          `If it does not respond, \`${attachCommand(port, sessionId)}\` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at); that this lets you answer such a prompt has not been checked against a real Codex.`,
-        ].join('\n'),
-      // The requester gets a short text; the host's log gets the whole reason (pids, files). Then a
-      // resume of a thread a live session holds is refused here, before a child is spawned: the
-      // requester is told the thread is open and nothing about the session that holds it, and the
-      // log names the holder and its port (#1204 round 2, P4). The person at the machine, running
-      // `remi codex resume` locally, still reads the full text (`heldThreadRefusal`).
-      launchRefusal: ({ resumeThreadId }) => {
-        const writers = legacyWriters();
-        if (writers.length > 0) {
-          return { client: LEGACY_WRITER_CLIENT_TEXT, detail: legacyWriterRefusal(writers) };
-        }
-        if (resumeThreadId === null) return null;
-        const held = findHeldThread(sessionStore, resumeThreadId);
-        if (held === null) return null;
-        const ending = shortThreadId(resumeThreadId);
-        if (held.kind === 'ambiguous') {
-          return {
-            client: AMBIGUOUS_THREAD_CLIENT_TEXT,
-            detail: `a resume of the Codex thread ending ${ending} was refused: the session store holds more than one active record of it`,
-          };
-        }
-        return {
-          client: HELD_THREAD_CLIENT_TEXT,
-          detail: `a resume of the Codex thread ending ${ending} was refused: it is open in remi session ${held.remiSessionId.slice(0, 8)} (port ${held.port})`,
-        };
-      },
-    },
-    agy: {
-      command: 'agy',
-      validateRemoteArgs: validateAgyRemoteArgs,
-      headlessNotice: ({ sessionId, port }) =>
-        [
-          'Antigravity was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at a startup or trust prompt, or may already have exited.',
-          `If it does not respond, \`${attachCommand(port, sessionId)}\` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at).`,
-        ].join('\n'),
-      launchRefusal: ({ resumeThreadId }) => {
-        const writers = legacyWriters();
-        if (writers.length > 0) {
-          const detail = writers
-            .map(
-              (w) =>
-                `pid ${w.pid} (${w.source}, ${w.version ?? 'no version recorded'}), recorded in ${w.file ?? 'an entry remi cannot name'}`,
-            )
-            .join('; ');
-          return {
-            client: AGY_LEGACY_WRITER_CLIENT_TEXT,
-            detail: `older remi running: ${detail}`,
-          };
-        }
-        if (resumeThreadId === null) return null;
-        try {
-          const holder = sessionStore
-            .list()
-            .find(
-              (s) =>
-                s.harness === 'agy' &&
-                s.harnessSessionId?.toLowerCase() === resumeThreadId &&
-                s.exitedAt === null,
-            );
-          if (holder === undefined) return null;
-          return {
-            client: HELD_AGY_CONVERSATION_CLIENT_TEXT,
-            detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
-          };
-        } catch (error) {
-          if (!(error instanceof AmbiguousSessionIdentityError)) throw error;
-          return {
-            client: AMBIGUOUS_AGY_CONVERSATION_CLIENT_TEXT,
-            detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: the session store holds more than one active record of it`,
-          };
-        }
-      },
-    },
-  } satisfies ConstructorParameters<typeof HarnessRegistry>[0];
-}
-
-interface LocalHarnessPreflight {
-  preflight(
+export interface LocalHarnessValidation {
+  readonly localArgs: LocalArgs;
+  /**
+   * What the check before the `--recent` picker reads, when it is not `localArgs`. Codex reads the
+   * wrapper's words there even with `--daemon`, so the words after `--` pass as a prompt and are
+   * checked as arguments only at launch.
+   */
+  readonly recentArgs?: LocalArgs;
+  readonly validateLocalArgs: (
     args: readonly string[],
-    workingDirectory: string,
-  ):
-    | { readonly ok: true; readonly args: string[] }
-    | { readonly ok: false; readonly exitCode: 1 | 2; readonly message: string };
+  ) =>
+    | { readonly ok: true; readonly resumeThreadId?: string | null }
+    | { readonly ok: false; readonly error: string };
+  readonly deferRecentValidationForProfile?: boolean;
 }
 
-interface PreflightLocalHarnessDeps {
-  readonly agyHarness: LocalHarnessPreflight | undefined;
-  readonly agyOlderRemiNotice: (findings: readonly OlderRemiFinding[]) => string;
-  readonly claudeArgs: string[];
-  readonly claudeHarness: ClaudeHarness;
-  readonly cliDaemonMode: boolean;
-  readonly codexHarness: LocalHarnessPreflight | undefined;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
-  readonly olderRemiNotice: (findings: readonly OlderRemiFinding[]) => string;
-  readonly parsedArgs: ParsedArgs;
-  readonly REMI_DIR: string;
-  readonly REMI_VERSION: string;
-  readonly selectedProfile: Profile | undefined;
-  readonly serveMode: boolean;
+type PreflightResult =
+  | { readonly ok: true; readonly args: string[] }
+  | { readonly ok: false; readonly exitCode: 1 | 2; readonly message: string };
+
+export function requirePreflight(result: PreflightResult): string[] {
+  if (!result.ok) {
+    console.error(result.message);
+    process.exit(result.exitCode);
+  }
+  return result.args;
 }
 
-export async function preflightLocalHarness(deps: PreflightLocalHarnessDeps) {
-  const {
-    agyHarness,
-    agyOlderRemiNotice,
-    claudeArgs,
-    claudeHarness,
-    cliDaemonMode,
-    codexHarness,
-    harnessId,
-    olderRemiNotice,
-    parsedArgs,
-    REMI_DIR,
-    REMI_VERSION,
-    selectedProfile,
-    serveMode,
-  } = deps;
-
-  // A Codex launch that will be refused is refused HERE, before a daemon boots or a wrapper takes
-  // over the terminal (where console output goes to the log): a refused argument exits 2, an older
-  // live remi exits 1, and nothing has been written yet. A daemon's arguments are what follows
-  // `--` (`explicitArgs`: a hub puts the ones it validated there, last). When a remi binary or
-  // recorded non-live writer with an older or unknown/unparsable version (such as a different
-  // PR-stamped build) is found on the machine, the launch warns once with what was found.
-  async function warnIfOlderRemiFound(
-    formatNotice: (findings: readonly OlderRemiFinding[]) => string,
-  ): Promise<void> {
-    const olderRemi = await findOlderRemi({
-      home: os.homedir(),
-      remiDir: REMI_DIR,
-      pathEnv: process.env['PATH'],
-      ownVersion: REMI_VERSION,
-      selfPid: process.pid,
-    });
-    if (olderRemi.length > 0) {
-      console.error(formatNotice(olderRemi));
-    }
-  }
-
-  let codexLaunchArgs: string[] = [];
-  if (harnessId === 'claude' && !serveMode && isSessionLaunch(parsedArgs)) {
-    const preflight = claudeHarness.preflight(cliDaemonMode ? parsedArgs.explicitArgs : claudeArgs);
-    if (!preflight.ok) {
-      console.error(preflight.message);
-      process.exit(preflight.exitCode);
-    }
-    // The daemon prepends profile arguments separately from the parsed explicit tail.
-    if (cliDaemonMode && selectedProfile) {
-      const profilePreflight = claudeHarness.preflight([
-        ...selectedProfile.args,
-        ...preflight.args,
-      ]);
-      if (!profilePreflight.ok) {
-        console.error(profilePreflight.message);
-        process.exit(profilePreflight.exitCode);
-      }
-    }
-  }
-  if (codexHarness) {
-    // A daemon reads its arguments from what follows `--` and nothing else (a hub appends them
-    // there, last); a wrapper hands everything the user typed to the validator. A loose word on a
-    // Codex daemon is an error, as every argument was before Phase 5: ignoring it would start Codex
-    // without what was asked (#1179 review, G3). A Claude daemon still ignores loose words, so an
-    // existing LaunchAgent plist starts as before.
-    const loose = cliDaemonMode ? looseArgs(parsedArgs) : [];
-    if (loose.length > 0) {
-      console.error(
-        `remi codex --daemon takes its Codex arguments after \`--\`; not recognized: ${loose.join(' ')}`,
-      );
-      process.exit(2);
-    }
-    const preflight = codexHarness.preflight(
-      [
-        ...(selectedProfile?.args ?? []),
-        ...(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.passthroughArgs),
-      ],
-      process.cwd(),
+export async function prepareAdapterLaunch(
+  row: HarnessLaunchRow,
+  preflight: (args: readonly string[]) => PreflightResult,
+  args: readonly string[],
+  formatNotice: (findings: readonly OlderRemiFinding[]) => string,
+  context: {
+    readonly cliDaemonMode: boolean;
+    readonly parsedArgs: ParsedArgs;
+    readonly REMI_DIR: string;
+    readonly REMI_VERSION: string;
+  },
+): Promise<string[]> {
+  // These adapters refuse loose daemon arguments instead of silently dropping them.
+  const loose = context.cliDaemonMode ? looseArgs(context.parsedArgs) : [];
+  if (loose.length > 0) {
+    console.error(
+      `remi ${row.subcommand} --daemon takes its ${row.label} arguments after \`--\`; not recognized: ${loose.join(' ')}`,
     );
-    if (!preflight.ok) {
-      console.error(preflight.message);
-      process.exit(preflight.exitCode);
-    }
-    codexLaunchArgs = preflight.args;
-    await warnIfOlderRemiFound(olderRemiNotice);
+    process.exit(2);
   }
-  let agyLaunchArgs: string[] = [];
-  if (agyHarness) {
-    const loose = cliDaemonMode ? looseArgs(parsedArgs) : [];
-    if (loose.length > 0) {
-      console.error(
-        `remi agy --daemon takes its Antigravity arguments after \`--\`; not recognized: ${loose.join(' ')}`,
-      );
-      process.exit(2);
-    }
-    const preflight = agyHarness.preflight(
-      cliDaemonMode ? parsedArgs.explicitArgs : claudeArgs,
-      process.cwd(),
-    );
-    if (!preflight.ok) {
-      console.error(preflight.message);
-      process.exit(preflight.exitCode);
-    }
-    agyLaunchArgs = preflight.args;
-    await warnIfOlderRemiFound(agyOlderRemiNotice);
-  }
-  return { codexLaunchArgs, agyLaunchArgs };
+  const prepared = requirePreflight(preflight(args));
+  // An older live process was already refused by preflight. Warn about older binaries and
+  // recorded non-live writers before booting the daemon or taking over the terminal.
+  const olderRemi = await findOlderRemi({
+    home: os.homedir(),
+    remiDir: context.REMI_DIR,
+    pathEnv: process.env['PATH'],
+    ownVersion: context.REMI_VERSION,
+    selfPid: process.pid,
+  });
+  if (olderRemi.length > 0) console.error(formatNotice(olderRemi));
+  return prepared;
 }

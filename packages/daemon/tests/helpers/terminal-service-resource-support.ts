@@ -20,6 +20,7 @@ import {
   unlockIdentity,
 } from '@remi/shared';
 import type { directTlsFixture } from './direct-tls-fixture.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 import { publishReadyFile } from './publish-ready-file.ts';
 import { terminalPacketPeer } from './terminal-packet-peer.ts';
 
@@ -58,6 +59,7 @@ export function ownedTerminalResourceFiles(
       key: fs.readFileSync(join(certs, 'server.key'), 'utf8'),
     },
     env: {
+      ...NO_AGENT_STATE,
       HOME: userHome,
       REMI_HOME: home,
       TMPDIR: tmpdir(),

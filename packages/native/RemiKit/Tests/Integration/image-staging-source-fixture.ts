@@ -78,15 +78,29 @@ const rootPort = hubMode ? await reservePort() : null;
 const registry = new SessionRegistry();
 const bindings = new SessionBindingStore(new SessionStore(join(home, 'sessions.json')));
 let output = '';
+let ready = false;
 const pty = new PTYSession(
-  { command: '/bin/cat', cwd: home, size: { cols: 500, rows: 40 } },
+  {
+    command: '/bin/sh',
+    args: ['-c', 'stty raw -echo; printf "READY\\n"; exec /bin/cat'],
+    cwd: home,
+    size: { cols: 500, rows: 40 },
+    atRest: () => true,
+  },
   {
     onData(data) {
       output = (output + data).slice(0, 4096);
+      if (!ready && output === 'READY\n') {
+        ready = true;
+        output = '';
+      }
     },
   },
 );
 await pty.start();
+const readyBy = Date.now() + 5_000;
+while (!ready && Date.now() < readyBy) await Bun.sleep(5);
+if (!ready) throw new Error('Image fixture PTY did not become ready');
 registry.registerSession(sessionId, home, pty, new MessageAPI({ sessionId }), true);
 bindings.preAssign({
   remiSessionId: sessionId,
@@ -427,7 +441,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     process.stdout.write(`${JSON.stringify({ disconnected: Boolean(conn) })}\n`);
   }
   if (line === 'short-expiry') {
-    shortExpiryMs = 1500;
+    // Long enough to add the image on a loaded Mac, and well inside the test's wait for the expiry.
+    shortExpiryMs = 12_000;
     process.stdout.write(`${JSON.stringify({ shortExpiryMs })}\n`);
   }
   if (line === 'stats')
@@ -445,7 +460,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         droppedInsertionResults,
         outputBytes: Buffer.byteLength(output),
         containsNewline: /[\r\n]/u.test(output),
-        referenceOnly: /^ @"[^"\r\n]+" $/u.test(output),
+        referenceOnly: /^\x7f? @"[^"\r\n]+" $/u.test(output),
+        referenceSubmitted: /^\x7f? @"[^"\r\n]+" \r$/u.test(output),
       })}\n`,
     );
   if (line === 'stop') break;

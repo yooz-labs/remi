@@ -16,6 +16,7 @@ import {
   unlockIdentity,
 } from '@remi/shared';
 import { buildHeadlessSystemdUnit } from '../../src/cli/service-templates.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 
 const cli = join(import.meta.dir, '../../src/cli.ts');
@@ -47,7 +48,13 @@ afterEach(async () => {
 function spawnCli(...args: string[]) {
   return Bun.spawn([process.execPath, cli, ...args], {
     cwd: home,
-    env: { HOME: home, REMI_HOME: remiHome, PATH: '/usr/bin:/bin', SHELL: '/bin/sh' },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: home,
+      REMI_HOME: remiHome,
+      PATH: '/usr/bin:/bin',
+      SHELL: '/bin/sh',
+    },
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -210,7 +217,7 @@ test('checked-in systemd unit matches the hardened generator', async () => {
 
 test('container recipe uses only the daemon and shared code and starts an authenticated non-root hub', async () => {
   const dockerfile = await Bun.file(join(assets, 'Dockerfile')).text();
-  expect(dockerfile).toContain('FROM oven/bun:1.4.2 AS builder');
+  expect(dockerfile).toContain('FROM oven/bun:1.5.0 AS builder');
   expect(dockerfile).toContain('bun install --frozen-lockfile --ignore-scripts');
   expect(dockerfile).toContain('packages/daemon/src/entry.ts');
   expect(dockerfile).toContain('FROM debian:bookworm-slim');

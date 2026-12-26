@@ -231,7 +231,7 @@ struct FileDownloadFlowTests {
 }
 
 struct PaneTransportPolicyTests {
-    @Test func currentPolicyEnablesOnlyDirectWSSTerminalView() throws {
+    @Test func currentPolicyEnablesOnlyTheTerminalOnEncryptedRoutes() throws {
         #expect(PaneTransportPolicy.current.directTerminalView)
         #expect(!PaneTransportPolicy.current.directFileDownload)
         #expect(!PaneTransportPolicy.current.directSecureTransport)
@@ -249,7 +249,7 @@ struct PaneTransportPolicyTests {
         let pin = try RelayMachinePin(
             relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Data(repeating: 7, count: 32)))
         let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
-        #expect(try #require(PaneTransportPolicy.blockReason(for: relay, needs: .terminalView)).contains("relay"))
+        #expect(PaneTransportPolicy.blockReason(for: relay, needs: .terminalView) == nil)
         #expect(try #require(PaneTransportPolicy.blockReason(for: relay, needs: .fileDownload)).contains("relay"))
     }
 

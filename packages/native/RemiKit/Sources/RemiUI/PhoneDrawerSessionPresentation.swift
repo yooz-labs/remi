@@ -44,6 +44,7 @@ public struct PhoneDrawerSessionPresentation: Equatable, Sendable {
         if session.profileBadge?.rowText != nil, let profile = session.profileBadge {
             label += ", " + profile.accessibilityLabel
         }
+        if let usage = session.usage { label += ", " + usage.accessibilityLabel }
         if session.openQuestionCount > 0 {
             let count = session.openQuestionCount
             label += count == 1 ? ", 1 question waiting" : ", \(count) questions waiting"

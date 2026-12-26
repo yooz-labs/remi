@@ -17,10 +17,26 @@ public final class MachineStore {
         let authorityKey: Data?
         let socketEpoch: UUID?
         let isSessionlessHub: Bool
+        let terminalUnavailable: TerminalUnavailable?
         var localHubStatus: LocalHubStatus?
         /// The session this socket is attached to (M2): the ack's session when its `attachState` is
         /// `attached`, nil for a query, queued or failed attach, and cleared when the session ends.
         var attachedSessionID: String?
+        var socket = SocketFacts()
+    }
+
+    /// What came over one socket. A hello that repeats keeps it, and it goes with the socket.
+    struct SocketFacts: Equatable, Sendable {
+        enum Usage { case notAsked, asked, subscribed }
+        struct ListedSession: Equatable, Sendable {
+            let profile: SessionProfileRef?
+            let harness: String?
+            let limitWait: ProfileLimitWait?
+        }
+        var id = UUID()
+        /// The sessions in its latest list that run on the machine, with the fields read from that list.
+        var listedSessions: [String: ListedSession] = [:]
+        var usage = Usage.notAsked
     }
 
     public internal(set) var machines: [MachineState]
@@ -32,17 +48,18 @@ public final class MachineStore {
     @ObservationIgnored var localConfigTimeout: Task<Void, Never>?
 
     var helloAcksByEndpoint: [MachineEndpoint: EndpointHelloRecord] = [:]
-    /// One read-only terminal view per session while its pane is open (#1639).
-    public internal(set) var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
-    /// Original N1 admission captured when a direct terminal view was opened; revalidated before every read/close.
-    @ObservationIgnored var terminalAdmissions: [MachineSessionKey: SecureDirectAdmission] = [:]
-    /// Live controller lifetime token so an old failed send cannot interrupt a reopened view (#1641).
-    @ObservationIgnored var terminalViewEpochs: [MachineSessionKey: UUID] = [:]
-    /// Outstanding `session_terminal_open` request id while the controller is `.opening` (#1641).
-    @ObservationIgnored var activeTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
-    /// An abandoned `open` request id after leaving while `.opening`, awaiting `.opened`/`.refused` (#1641).
-    @ObservationIgnored var abandonedTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
-    /// Per-session serialized pane write tasks so open/read/close never reorder across actor hops.
+    /// What Terminal shows for each session that someone looks at (T1b).
+    var terminalHistories: [MachineSessionKey: TerminalHistoryDisplay] = [:]
+    var terminalPanes: [MachineSessionKey: TerminalPane] = [:]
+    @ObservationIgnored var terminalWatches: [MachineSessionKey: TerminalWatch] = [:]
+    @ObservationIgnored var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
+    /// The relay channel for pictures beside a plain direct connection, by machine.
+    @ObservationIgnored var terminalLinks: [String: TerminalRelayLink] = [:]
+    @ObservationIgnored var terminalCloseTask: Task<Void, Never>?
+    @ObservationIgnored var terminalLinkMayStartAt: [String: TimeInterval] = [:]
+    /// Monotonic seconds, for how long a terminal waits.
+    @ObservationIgnored var terminalClock: () -> TimeInterval = { MachineStore.monotonicNow }
+    /// Serialized outgoing frames of each session's view, so that its order holds.
     @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
     public internal(set) var fileDownloads: [MachineSessionKey: FileDownloadFlow] = [:]
@@ -51,6 +68,8 @@ public final class MachineStore {
     @ObservationIgnored var imageAttachmentRuntimes: [MachineSessionKey: SessionImageAttachmentRuntime] = [:]
     @ObservationIgnored var retiredImageCleanupRecordIDs: [MachineSessionKey: Set<UUID>] = [:]
     @ObservationIgnored var retiredImageSlotTasks: [MachineSessionKey: Task<Void, Never>] = [:]
+    /// Lets go of the image of a dismissed row. The next selection waits for it.
+    @ObservationIgnored var dismissedImageRelease: Task<Void, Never>?
     @ObservationIgnored var rehydratedBlockingImageRecordIDs: Set<UUID> = []
     @ObservationIgnored var activeImageAdmissions: [UUID: ActiveImageAttachmentAdmission] = [:]
     @ObservationIgnored var imageStorageHandle: ImageAttachmentStorageHandle?
@@ -138,6 +157,55 @@ public final class MachineStore {
     var structuredChatReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
     @ObservationIgnored var structuredChatTimeout: Duration = .seconds(15)
 
+    /// The composer contract (ADR 0053) on each admitted socket, by endpoint.
+    var sessionActionPending: [String: SessionActionPending] = [:]
+    var sessionActionPresentations: [MachineSessionKey: (id: String, kind: SessionActionKind, target: SessionActionTarget)] = [:]
+    var sessionActionSheets: [MachineSessionKey: SessionActionSheet] = [:]
+    var sessionActionNotices: [MachineSessionKey: String] = [:]
+    var sessionContextReports: [MachineSessionKey: SessionContextUsage] = [:]
+    var composerRoutes: [MachineEndpoint: ComposerRoute] = [:]
+    /// Why sending waits for an explicit reconnect, after an outcome that is not known.
+    var composerBlocks: [MachineEndpoint: (lifetime: UUID, reason: ComposerBlock)] = [:]
+    var composerReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
+    /// What each session's message box holds, for every view of the session.
+    public let drafts = SessionDrafts()
+    /// What the message box of a session says after a send that did not go out.
+    var composerNotices: [MachineSessionKey: ComposerNotice] = [:]
+    /// Inline clear-the-computer-draft state per session (#2008).
+    var composerClearStates: [MachineSessionKey: ComposerClearState] = [:]
+    @ObservationIgnored var composerTimeout: Duration = .seconds(15)
+
+    /// Observable snapshots of announced chat media per session (ADR 0054).
+    public internal(set) var chatMediaSnapshots: [MachineSessionKey: SessionChatMediaSnapshot] = [:]
+    /// Bumps when a preview image is stored in `NSCache` for a session so views re-read it.
+    public internal(set) var chatMediaPreviewRevisions: [MachineSessionKey: UInt64] = [:]
+    /// Bumps when local sent-image state, previews, or viewer display change so views re-read.
+    public internal(set) var ownImageRevision: UInt64 = 0
+    /// Bumps whenever an open own-image viewer must close (background, lock, clear, sign-out).
+    public internal(set) var ownImageViewerEpoch: UInt64 = 0
+    @ObservationIgnored lazy var ownImages: OwnSentImageStore = {
+        let store = OwnSentImageStore()
+        store.onChange = { [weak self] in self?.ownImageRevision &+= 1 }
+        store.onViewerReleased = { [weak self] in self?.ownImageViewerEpoch &+= 1 }
+        return store
+    }()
+    @ObservationIgnored var chatMediaRoutes: [MachineEndpoint: ChatMediaRoute] = [:]
+    @ObservationIgnored var chatMediaSessions: [MachineSessionKey: ChatMediaSession] = [:]
+    @ObservationIgnored var chatMediaClearedBindings: [MachineSessionKey: ChatMediaBinding] = [:]
+    @ObservationIgnored var chatMediaCache: ChatMediaDiskCache?
+    @ObservationIgnored var chatMediaPreviewCache: ChatMediaPreviewCache?
+    @ObservationIgnored var chatMediaLog: ChatMediaLogSink?
+    @ObservationIgnored var chatMediaEager = true
+    @ObservationIgnored var chatMediaLeaveGrace: Duration = .milliseconds(300)
+    @ObservationIgnored var chatMediaRetryTimeout: Duration = .seconds(15)
+    @ObservationIgnored var chatMediaStartupPruned = false
+    @ObservationIgnored var chatMediaDiskWork: Task<Void, Never>?
+    @ObservationIgnored var chatMediaPendingLoads: [MachineSessionKey: PendingChatMediaLoad] = [:]
+    #if DEBUG
+    @ObservationIgnored var ownedChatMediaEnabled: Bool?
+    @ObservationIgnored var ownedChatMediaSend: (@MainActor (MachineEndpoint, ChatMediaMessage, @escaping @Sendable () -> Bool) async -> ChatMediaSendOutcome)?
+    #endif
+
     /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
     var outgoingByGroup: [OutgoingGroupID: OutgoingMessages] = [:]
     @ObservationIgnored var outgoingLabels: [OutgoingGroupID: (key: MachineSessionKey, machine: String, session: String)] = [:]
@@ -201,12 +269,27 @@ public final class MachineStore {
     /// The profile each session is known to run in (#1788), from the machine's current census,
     /// or from its create result or attach until a census lists it. Never from a guess.
     public internal(set) var sessionProfileRecords: [MachineSessionKey: SessionProfileRecord] = [:]
+    /// The latest model and effort reported for each session (ADR 0056), from its `hello_ack`
+    /// or live daemon row. Absent means "Model unreported".
+    public internal(set) var sessionControlsBySession: [MachineSessionKey: SessionControls] = [:]
+    /// The `controls` carried by the first admitted session-bearing `hello_ack` per session
+    /// (distinct from `session_list_response` rows).
+    @ObservationIgnored var firstSessionHelloControlsBySession: [MachineSessionKey: SessionControls?] = [:]
+    @ObservationIgnored var pendingSessionChoices: [String: PendingSessionChoices] = [:]
+    @ObservationIgnored var sessionChoicesTimeout: Duration = .seconds(15)
     /// Per machine (`MachineState.id`): whether a profile other than the default is shared.
     public internal(set) var accountProfileSharing: [String: AccountProfileSharing] = [:]
     /// The socket generation and admission whose `hello_ack` set each route's `helloAck` (#1788).
-    /// A new admission on the same connection (a reconnect) gets a new id, so a lookup or create
-    /// bound to the old one can never match.
-    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:]
+    /// A new admission on the same connection (a reconnect) gets a new id, and replacing or
+    /// clearing an entry synchronously revokes its `ProfileRouteAdmissionToken` so a queued
+    /// relay or direct write can never enter the socket after the route changed.
+    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:] {
+        didSet {
+            for (endpoint, oldAdmission) in oldValue where profileAdmissions[endpoint]?.id != oldAdmission.id {
+                oldAdmission.token.revoke()
+            }
+        }
+    }
     @ObservationIgnored var pendingProfileLookups: [String: PendingAccountProfileLookup] = [:]
     @ObservationIgnored var pendingProfileCreates: [String: PendingAccountProfileCreate] = [:]
     /// Bounded waits for a lookup and a profile create. Tests shorten them.
@@ -224,8 +307,30 @@ public final class MachineStore {
     /// person has not checked yet. Kept here, not in a sheet, so a reopened sheet starts blocked;
     /// cleared by the acknowledgment, a new admission, or removing the machine.
     public internal(set) var uncertainProfileCreateMachines: Set<String> = []
+    /// Results of profile requests that wait until the store has finished its own change (#1789).
+    @ObservationIgnored var profileReports = ProfileReports()
+    /// Sign-in status, settings and the requests under way (#1789).
+    var profileStatus = ProfileStatusState()
+    var profileUsage = ProfileUsageState()
+    /// Every usage signal reads it, so a tick of the clock draws them again (`tickUsageSignals`).
+    var usageSignalTick = 0
+    /// The Inbox notices of usage that this device dismissed, each with the reset it was about.
+    var dismissedUsageNotices: [String: Double] = [:]
+    /// Where they are kept between runs; nil keeps them in memory only.
+    @ObservationIgnored var usageNoticeDefaults: UserDefaults?
+    @ObservationIgnored var profileUsageTimeout: Duration = .seconds(15)
+    @ObservationIgnored var profileUsageNow: () -> Date = { Date() }
+    @ObservationIgnored var profileUsageUptime: () -> ContinuousClock.Instant = { .now }
+    /// Where the last-known lists are kept between runs; nil keeps them in memory only.
+    @ObservationIgnored var profileStatusCache: ProfileStatusCache?
+    /// How long a screen waits. The machine may run each harness's own check first, for up to
+    /// `check_timeout_seconds` (at most 120), and again when the profile changes meanwhile, so an answer
+    /// can still come later and then updates the known rows.
+    @ObservationIgnored var profileStatusTimeout: Duration = .seconds(130)
+    /// Settings and guides are answered without a check.
+    @ObservationIgnored var profileSettingsTimeout: Duration = .seconds(15)
     #if DEBUG
-    /// Receives each profile lookup and create frame instead of the connection, and answers what
+    /// Receives each profile lookup, create and status frame instead of the connection, and answers what
     /// the socket did with it, so tests drive the real state path without a socket.
     @ObservationIgnored var profileFrameSender: (@MainActor (Data) -> RemiConnection.ChatSendResult)?
     #endif
@@ -351,7 +456,11 @@ public final class MachineStore {
             // Retire signers synchronously, before the asynchronous socket stop.
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
                 loseStructuredChatTransport(route)
+                loseComposerTransport(route)
+                loseChatMediaTransport(route)
+                endProfileRequests(on: route, generation: oldGeneration)
                 if structuredChatReconnects[route]?.connection == oldGeneration { structuredChatReconnects[route] = nil }
+                if composerReconnects[route]?.connection == oldGeneration { composerReconnects[route] = nil }
                 // A take-over request on the replaced connection lost its route (M2).
                 for (requestID, pending) in pendingSubagentControls
                 where pending.endpoint == route && pending.generation == oldGeneration {
@@ -509,6 +618,7 @@ public final class MachineStore {
                 pushTrustIntents.insert(endpoint.publicConfiguration)
             }
         }
+        followAttachedImages()
     }
 
     public init(
@@ -575,6 +685,7 @@ public final class MachineStore {
                 pushTrustIntents.insert(endpoint.publicConfiguration)
             }
         }
+        followAttachedImages()
     }
 
     /// Resolves either the stable authenticated ID or the legacy endpoint ID. This keeps
@@ -646,6 +757,8 @@ public final class MachineStore {
 
 
     func receive(_ state: RemiConnectionState, from endpoint: MachineEndpoint, generation: UUID) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let index = machineIndex(containing: parent)
         else { return }
@@ -663,6 +776,8 @@ public final class MachineStore {
         }
         if case .connected = state {} else {
             loseStructuredChatTransport(endpoint)
+            loseComposerTransport(endpoint)
+            loseChatMediaTransport(endpoint)
             if helloAcksByEndpoint[endpoint]?.generation == generation {
                 helloAcksByEndpoint[endpoint] = nil
             }
@@ -676,7 +791,14 @@ public final class MachineStore {
             switch state {
             case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
                 let machineID = machines[index].id
-                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+                // Without the computer's own admission no connection to it may show anything.
+                if endpoint.id == machines[index].endpoint.id {
+                    endTerminals(of: machineID)
+                    clearOwnImages(machineIDs: [machineID])
+                } else {
+                    clearOwnImages(onEndpoint: endpoint, machineID: machineID)
+                }
+                retireTerminalViews(on: [endpoint])
                 retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
             default:
                 panesConnectionLost(endpoint)
@@ -785,18 +907,37 @@ public final class MachineStore {
     }
 
     func receive(_ event: RemiInboundEvent, from endpoint: MachineEndpoint, generation: UUID, callbackEpoch: UUID? = nil) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let initialIndex = machineIndex(containing: parent)
         else { return }
 
         var index = initialIndex
         let currentParentSocket = callbackEpoch.map { directParentHelloFences[parent]?.isCurrent($0) == true } ?? true
+        func usageRoute() -> AccountProfileRoute? {
+            guard currentParentSocket, endpoint == parent,
+                  helloAcksByEndpoint[endpoint]?.socketEpoch == callbackEpoch else { return nil }
+            return profileUsageRoute(for: endpoint, generation: generation, machineIndex: index)
+        }
 
         if machines[index].machineDescriptor != nil,
            machines[index].endpoint.id != parent.id {
             switch event {
             case .hello, .sessions:
                 break
+            case .profileUsageResponse(let response):
+                if let route = usageRoute() { receiveProfileUsage(response, on: route) }
+                return
+            case .profileUsageUpdate(let update):
+                if let route = usageRoute() { receiveProfileUsage(update, on: route) }
+                return
+            case .profileUsageUnreadable(let requestID):
+                if let route = usageRoute() { receiveUnreadableProfileUsage(requestID, on: route) }
+                return
+            case .error(let error, _, _):
+                if let route = usageRoute() { _ = receiveProfileUsageError(error, on: route) }
+                return
             default:
                 return
             }
@@ -853,6 +994,51 @@ public final class MachineStore {
             let key = MachineSessionKey(machineID: machines[index].id, sessionID: result.header.sessionId)
             structuredChatRoutes[endpoint]?.controller.receive(result, generation: socket,
                 current: structuredChatContext(for: key, on: endpoint))
+        case .composerAdmission(let socket, let hub, let reconnectID):
+            admitComposer(on: endpoint, socket: socket, hub: hub, reconnectID: reconnectID, machine: machines[index])
+        case .composerAttachment(let sessionID, let attachment, let socket):
+            updateComposerAttachment(sessionID, attachment, on: endpoint, socket: socket, machineID: machines[index].id)
+        case .composerResult(let result, let socket):
+            composerRoutes[endpoint]?.controller.receive(result, socket: socket)
+        case .composerClearResult(let result, let socket):
+            composerRoutes[endpoint]?.controller.receiveClear(result, socket: socket)
+        case .chatMediaAdmission(let socket, let isRelay, let hub, let authorityKey):
+            admitChatMedia(
+                on: endpoint,
+                socket: socket,
+                isRelay: isRelay,
+                hub: hub,
+                authorityKey: authorityKey,
+                machine: machines[index]
+            )
+        case .chatMediaSession(let sessionID, let ack, let binding, let attachState, let socket):
+            updateChatMediaSession(
+                sessionID,
+                ack: ack,
+                binding: binding,
+                attachState: attachState,
+                on: endpoint,
+                socket: socket,
+                machineID: machines[index].id
+            )
+        case .chatMedia(let message, let socket):
+            receiveChatMedia(message, on: endpoint, socket: socket, machineID: machines[index].id)
+        case .sessionRotated(let message):
+            let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)
+            sessionContextReports[key] = nil
+            retireSessionActions { target, candidate in candidate == key && target.endpoint == endpoint }
+            let previousBinding = currentOwnImageBinding(
+                sessionID: message.sessionId,
+                on: endpoint,
+                machineID: machines[index].id
+            )
+            handleChatMediaSessionRotated(message, on: endpoint, machineID: machines[index].id)
+            handleOwnImageSessionRotated(
+                message,
+                on: endpoint,
+                machineID: machines[index].id,
+                previousBinding: previousBinding
+            )
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
@@ -903,23 +1089,32 @@ public final class MachineStore {
             }
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
+            noteComposerActivity(message.session.status, sessionID: message.session.id, machineID: machines[index].id)
             // An ended session is no longer this socket's attachment (M2).
             if message.session.endedAt != nil {
                 endBoardAttachment(message.session.id, on: endpoint)
-                dropAcceptedOutgoing(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
+                let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id)
+                forgetSessionActionState(endedKey)
+                drafts.end(endedKey)
+                dropAcceptedOutgoing(for: endedKey)
+                clearOwnImages(session: endedKey)
+                composerClearStates[endedKey] = nil
             }
         case .detachSessionAck(let message):
             // A detach, possibly by another client, leaves this socket open but unattached (M2).
             if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
         case .remiStatus(let message):
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
+            noteComposerActivity(message.status.sessionStatus, sessionID: message.sessionId, machineID: machines[index].id)
         case .terminalView(let message):
-            receiveTerminalView(message, from: endpoint, machineIndex: index)
+            receiveTerminalView(message, on: endpoint, connection: generation, machineID: machines[index].id)
         case .fileFetch(let message):
             receiveFileFetch(message, from: endpoint, machineIndex: index)
         case .relayStreamEnded(let clean):
             // Child-owner loss closes the machine channel with an authenticated BYE.
             loseStructuredChatTransport(endpoint, blockIfUsed: true)
+            loseComposerTransport(endpoint)
+            loseChatMediaTransport(endpoint)
             if !clean { latestOperationError = "The relay closed without an authenticated ending. Check the session for uncertain delivery." }
         case .relayReady:
             pendingRelayIDs.remove(parent.id)
@@ -1001,13 +1196,32 @@ public final class MachineStore {
                     || prev.harness != acknowledgment.harness
                     || prev.harnessSessionId != acknowledgment.harnessSessionId
             } ?? false
-            if !supportsTerminal || identityChanged {
-                let machineID = machines[index].id
-                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            // Over the relay the session's own ack offers it, not the hub's.
+            if (endpoint.relayPin == nil && !supportsTerminal) || identityChanged {
+                retireTerminalViews(on: [endpoint])
             }
             if !supportsNativeImages || identityChanged {
                 let machineID = machines[index].id
-                retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
+                if identityChanged {
+                    clearOwnImages(onEndpoint: endpoint, machineID: machineID)
+                }
+                // On the composer's path the session's own attachment decides, in the event after this one.
+                retireImageAttachments(where: {
+                    $0.machineID == machineID && routeBySession[$0] == endpoint && !isReachedThroughComposer($0)
+                })
+            }
+            if let sessionID = acknowledgment.sessionId,
+               let harnessName = acknowledgment.harness,
+               let harness = AttachedHarness(rawValue: harnessName),
+               let conversationID = acknowledgment.harnessSessionId, !conversationID.isEmpty {
+                clearOwnImages(
+                    session: MachineSessionKey(machineID: machines[index].id, sessionID: sessionID),
+                    keepingBinding: AttachedBinding(harness: harness, harnessSessionId: conversationID)
+                )
+            }
+            let sameSocket = previousHello.flatMap { before in
+                before.generation == generation && before.socketEpoch == callbackEpoch && before.authorityKey == authority
+                    ? before.socket : nil
             }
             helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
                 generation: generation,
@@ -1020,10 +1234,17 @@ public final class MachineStore {
                 authorityKey: authority,
                 socketEpoch: callbackEpoch,
                 isSessionlessHub: acknowledgment.isSessionlessHub,
+                terminalUnavailable: acknowledgment.terminalUnavailable,
                 localHubStatus: previousHello?.socketEpoch == callbackEpoch && !identityChanged && acknowledgment.isSessionlessHub
                     ? previousHello?.localHubStatus : nil,
-                attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
+                attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil,
+                socket: sameSocket ?? .init()
             )
+            // The session itself can name another conversation before the list does.
+            if let sessionID = acknowledgment.sessionId {
+                noteSessionControls(acknowledgment.controls, machineIndex: index, sessionID: sessionID)
+                terminalFactsChanged(MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
+            }
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
             // A Hello does not settle a takeover in flight (M2): the daemon sends another
             // `hello_ack` on the same socket when its readiness changes, while the request may
@@ -1034,16 +1255,31 @@ public final class MachineStore {
                 routeDidConnect(endpoint, machineIndex: index)
                 machines[index].status = .connected
                 }
+            if endpoint == parent, sameSocket == nil {
+                failProfileUsageRequests { $0.endpoint == endpoint }
+            }
             if endpoint == parent && machines[index].endpoint.id == endpoint.id {
                 machines[index].capabilities = acknowledgment.capabilities ?? []
                 machines[index].helloAck = supportAck
+                machines[index].hasCurrentSessionList = false
                 profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: UUID())
                 // A new admission starts from no evidence; its census and lookups supply it again.
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
+                failProfileStatusRequests { $0.machineID == admittedMachine }
+                failSessionChoicesRequests { $0.machineID == admittedMachine }
+                dropProfileStatusOfAnotherKey(machineIndex: index)
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
+                sessionControlsBySession = sessionControlsBySession.filter { $0.key.machineID != admittedMachine }
+                firstSessionHelloControlsBySession = firstSessionHelloControlsBySession.filter { $0.key.machineID != admittedMachine }
+                if let sessionID = acknowledgment.sessionId {
+                    firstSessionHelloControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = acknowledgment.controls
+                    if let controls = acknowledgment.controls {
+                        sessionControlsBySession[MachineSessionKey(machineID: admittedMachine, sessionID: sessionID)] = controls
+                    }
+                }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
-                machines[index].harnesses = acknowledgment.harnesses ?? ["claude"]
+                machines[index].harnesses = acknowledgment.harnesses ?? NewSessionDraft.defaultHarnesses
                 if machines[index].capabilities.contains("workspaces") {
                     requestRecentRepositories(from: endpoint)
                 }
@@ -1059,8 +1295,14 @@ public final class MachineStore {
                 noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, origin: endpoint)
             }
             if endpoint == parent { resumeDeferredChildren(parent: parent, machineIndex: index) }
+            if let sessionID = acknowledgment.sessionId {
+                sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = acknowledgment.contextUsage
+            }
             requestSessions(from: endpoint)
         case .sessions(let response):
+            guard currentParentSocket else { return }
+            if endpoint != parent, parent.relayPin == nil,
+               !childOwnedByCurrentParent(endpoint, parent: parent, index: index) { return }
             #if DEBUG
             if ownedSessionListReceipts.count < 128 { ownedSessionListReceipts.insert(response.requestId) }
             #endif
@@ -1075,10 +1317,10 @@ public final class MachineStore {
             let activeOrigin = machines[index].endpoint.id == parent.id
             let machineID = machines[index].id
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
-            for key in Set(terminalViews.keys)
-                .union(abandonedTerminalOpenRequestIDs.keys)
+            for key in Set(terminalWatches.keys)
                 .union(imageAttachmentRuntimes.keys)
-                .union(activeImageAdmissions.values.map(\.key)) where key.machineID == machineID {
+                .union(activeImageAdmissions.values.map(\.key))
+                .union(ownImages.sessionsWithEntries(machineID: machineID)) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
             }
             if activeOrigin {
@@ -1091,6 +1333,7 @@ public final class MachineStore {
                         continue
                     }
                     assignSessionRoute(endpoint, for: key)
+                    if session.source == "daemon" { sessionContextReports[key] = session.contextUsage }
                     transcriptRouteGenerations[key] = generation
                 }
             }
@@ -1099,6 +1342,7 @@ public final class MachineStore {
                 machines[index].sessions,
                 with: response.sessions
             )
+            noteChatMediaSessionList(response.sessions, endpoint: endpoint, machineID: machineID)
             clearUnlistedSubagentState(from: endpoint, listed: response.sessions, machineIndex: index)
             noteSubagentChanges(from: sessionsBeforeMerge, machineIndex: index)
             for (key, previousBinding) in oldBindings {
@@ -1106,6 +1350,7 @@ public final class MachineStore {
                 if currentBinding == nil || currentBinding != previousBinding {
                     retireTerminalViews { $0 == key }
                     retireImageAttachments(where: { $0 == key }, sessionEnded: currentBinding == nil)
+                    clearOwnImages(session: key, keepingBinding: currentBinding)
                 }
             }
             if activeOrigin {
@@ -1121,14 +1366,32 @@ public final class MachineStore {
                 retireImageAttachments(where: { key in
                     key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
                 }, sessionEnded: true)
+                for key in ownImages.sessionsWithEntries(machineID: machineID)
+                where routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID) {
+                    clearOwnImages(session: key)
+                }
             }
             // Every route's own list is census for what it lists: in hub mode the hub lists no
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
             if activeOrigin && currentParentSocket {
                 applyProfileCensus(response.sessions, from: endpoint, machineIndex: index)
+                applyControlsCensus(response.sessions, machineIndex: index)
+                if helloAcksByEndpoint[endpoint]?.socketEpoch == callbackEpoch {
+                    helloAcksByEndpoint[endpoint]?.socket.listedSessions = Dictionary(
+                        response.sessions.filter { $0.source == "daemon" }.map {
+                            ($0.sessionId, SocketFacts.ListedSession(
+                                profile: $0.profile,
+                                harness: $0.harness,
+                                limitWait: $0.limitWait
+                            ))
+                        },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
+                }
             }
             if endpoint == parent && activeOrigin {
                 machines[index].hasLoadedSessions = true
+                machines[index].hasCurrentSessionList = true
             }
             if endpoint == parent && activeOrigin && currentParentSocket, parent.relayPin == nil,
                let ports = response.daemonPorts {
@@ -1155,6 +1418,9 @@ public final class MachineStore {
                     }
                     noteSubagentChanges(from: rowsBeforeRetire, machineIndex: index)
                     for key in retiredChildren {
+                        forgetSessionActionState(key)
+                        forgetChatMediaForSession(key)
+                        clearOwnImages(session: key)
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
                         }
@@ -1195,6 +1461,7 @@ public final class MachineStore {
             recentlyResolvedQuestions.removeAll { $0.id == resolvedID }
             resolvedQuestionRemovalTasks.removeValue(forKey: resolvedID)?.cancel()
         case .questionResolved(let message):
+            clearComposerNotice(.refused(.promptUp), sessionID: message.sessionId, machineID: machines[index].id)
             resolveQuestion(message, machineIndex: index, machineID: machines[index].id)
         case .questionSnapshot(let snapshot):
             let previousSnapshot = machines[index].questionConnectionSnapshots[snapshot.sessionId]
@@ -1266,6 +1533,27 @@ public final class MachineStore {
         case .sessionProfiles(let response):
             receiveProfileLookupResponse(response, from: endpoint, generation: generation,
                                          machineIndex: index, currentParentSocket: currentParentSocket)
+        case .sessionChoices(let response):
+            receiveSessionChoicesResponse(response, from: endpoint, generation: generation,
+                                          machineIndex: index, currentParentSocket: currentParentSocket)
+        case .sessionChoicesUnreadable(let requestID):
+            receiveSessionChoicesUnreadable(requestID: requestID, from: endpoint, generation: generation,
+                                            machineIndex: index)
+        case .sessionActionResult(let result, let socket):
+            receiveSessionAction(result, endpoint: endpoint, socket: socket)
+        case .sessionContextUsage(let sessionID, let usage):
+            sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = usage
+        case .sessionControls(let sessionID, let controls):
+            noteSessionControls(controls, machineIndex: index, sessionID: sessionID)
+        case .profileStatus(let reply):
+            receiveProfileStatus(reply, from: endpoint, generation: generation,
+                                 machineIndex: index, currentParentSocket: currentParentSocket)
+        case .profileUsageResponse(let response):
+            if let route = usageRoute() { receiveProfileUsage(response, on: route) }
+        case .profileUsageUpdate(let update):
+            if let route = usageRoute() { receiveProfileUsage(update, on: route) }
+        case .profileUsageUnreadable(let requestID):
+            if let route = usageRoute() { receiveUnreadableProfileUsage(requestID, on: route) }
         case .resumeSessionResponse(let response):
             guard currentParentSocket else {
                 finishResume(requestID: response.requestId,
@@ -1291,17 +1579,23 @@ public final class MachineStore {
                     ?? routeBySession[killedKey]?.id
                 machines[index].sessions.removeAll { $0.sessionId == sessionId }
                 sessionProfileRecords[killedKey] = nil
+                forgetSessionActionState(killedKey)
                 machines[index].sessionActivity[sessionId] = nil
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
                 transcriptsBySession[killedKey] = nil
+                drafts.end(killedKey)
                 dropAcceptedOutgoing(for: killedKey)
                 userArrivals[killedKey] = nil
                 transcriptRouteGenerations[killedKey] = nil
                 sessionViewsBySession[killedKey] = nil
                 subagentAttention[killedKey] = nil
                 subagentControlNotices[killedKey] = nil
+                composerNotices[killedKey] = nil
+                composerClearStates[killedKey] = nil
                 if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
+                forgetChatMediaForSession(killedKey)
+                clearOwnImages(session: killedKey)
                 routeBySession[killedKey] = nil
                 if let questionEndpointID,
                    !machines[index].questionConnectionSnapshots.values.contains(where: { $0.endpointID == questionEndpointID }),
@@ -1327,10 +1621,21 @@ public final class MachineStore {
                     reconcileAcceptedOutgoing(for: key)
                 }
             }
-        case .error(let error, let socket):
+        case .error(let error, let socket, let boardOrigin):
+            if let boardOrigin, receiveSessionActionError(error, endpoint: endpoint, socket: boardOrigin),
+               error.code != "SESSION_ENDED", error.code != "AUTH_REQUIRED" { return }
+            noteChatMediaError(error, on: endpoint)
+            if let route = usageRoute(), receiveProfileUsageError(error, on: route) { return }
+            if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }
+            if receiveSessionChoicesError(error, from: endpoint, generation: generation, machineIndex: index) { return }
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)
+                let endedKey = MachineSessionKey(machineID: machines[index].id, sessionID: attached)
+                forgetSessionActionState(endedKey)
+                drafts.end(endedKey)
+                clearOwnImages(session: endedKey)
+                composerClearStates[endedKey] = nil
             }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
                 let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
@@ -1347,6 +1652,8 @@ public final class MachineStore {
             }
             finishTranscriptLoadFailed(by: error, machineID: machines[index].id)
             if error.code == "AUTH_REQUIRED" {
+                forgetSessionActionState(machineIDs: [machines[index].id])
+                clearOwnImages(machineIDs: [machines[index].id])
                 let requestIDs = resumeAttemptsByRequest.compactMap { requestID, attempt in
                     attempt.parent == endpoint ? requestID : nil
                 }
@@ -1355,10 +1662,9 @@ public final class MachineStore {
                 }
             }
         case .transcriptComplete(let complete):
-            finishTranscriptLoad(
-                MachineSessionKey(machineID: machines[index].id, sessionID: complete.sessionId),
-                completed: true
-            )
+            let key = MachineSessionKey(machineID: machines[index].id, sessionID: complete.sessionId)
+            guard routeBySession[key] == endpoint, transcriptLoadStartedOn[key] == generation else { return }
+            finishTranscriptLoad(key, requestID: complete.requestId, completed: true)
         case .subagentSessionState(let message):
             receiveSubagentState(message, from: endpoint, machineIndex: index)
         case .subagentControlResult(let result, let socket):

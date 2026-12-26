@@ -18,7 +18,7 @@ auto-bump-dev counts `-dev.N` on develop pushes, auto-release strips the
 suffix and tags `vX.Y.Z` on main, release.yml builds per-platform binaries,
 publishes npm + GitHub release + Homebrew, and sync-develop merges back and
 opens the next dev line. Toolchain versions in release.yml are PINNED (bun
-1.4.2, npm@11) and only bumped deliberately after validating a real
+1.5.0, npm@11) and only bumped deliberately after validating a real
 artifact.
 
 ## Consequences
@@ -47,6 +47,36 @@ connection before the final merge. Headless hub checks do not replace that phone
 acceptance. The preparation's Mac full suite passed; local Linux qualification
 remains open after three mDNS discovery failures in an internal-network fixture.
 Fresh hosted results and owner hardware evidence belong to the migration PR.
+
+## Amendment: Bun 1.5.0 (2026-12-24)
+
+The hosted checks, the release, the relay soak identity, both Dockerfiles and the Bun types moved to 1.5.0 together.
+`native-app.yml` no longer sets up Bun at all (37500c3d), so it has no pin.
+The native fixtures `pairing-source-fixture.ts`, `local-discovery-fixture.ts` and `recovery-probe-peer.ts` read the pin from `ci.yml` (`pinned-bun.ts`), so the next move takes them along.
+The tests of the last two are opt-in and advertise Bonjour services on the real network; nobody has run them on 1.5.0 yet.
+`secure-push-fixture.ts` keeps 1.4.2 on purpose: it runs a historical source checkout (`1e96c688`) with the runtime of that time, 1.3.11 or 1.4.2 for its command line.
+
+What changed for remi, found by the hosted checks and the relay tests:
+
+- **A WebSocket client's `close` event waits for the peer's Close frame, since 1.4.4.**
+  The relay Worker answers none, so the event came 20 s late with code 1006, and a hub that had given up its Worker control reconnected that much later.
+  A child that never answered stayed listed for 34 s more.
+  The hub now ends such connections itself (`packages/daemon/src/remote/unanswered-close.ts`).
+  1.4.5 behaves the same, so it was no way around this.
+- **A Worker close from its alarm ends the TCP connection 10 s later, and the event waits for that too.**
+  It reaches only sockets that were never admitted, where the hub has its own deadline; only test clients needed a change.
+- **A TLS send that leaves nothing buffered no longer reports a `drain`.**
+  Sends that report backpressure still do, on macOS and Linux. The terminal view releases a TLS frame on its receipt, not on the drain.
+- **The program is about twice as large**: 143 MB instead of 65 MB on macOS arm64, 164 MB instead of 85 MB on Linux x64.
+  The experimental `--trim` option gives 75 MB and 92 MB. It is not used, because the trimmed program cannot run Remi's Antigravity hooks:
+  a compiled Remi starts its hook script through itself with `BUN_BE_BUN=1` (`agy-hook-bridge.ts`), and `--trim` removes the `bun` command line, so each hook ends with exit code 70.
+  Everything else that was checked works trimmed on macOS arm64 and Linux arm64 and x64: the program check, also mixed with 1.4.2, the image worker, `bun:ffi` with its C compiler, and TLS; on macOS also the relay over TLS and signed push with a terminal session.
+
+The decoder worker runs with its JIT on since the message box work (#1993); it was off because of a startup trap on macOS 27.0.1 (#1417).
+On macOS 27.3 the compiled worker started 250 of 250 times with the JIT on, with 1.5.0 and with 1.4.2.
+
+A mixed state is normal during an update, because session daemons outlive the hub: a 1.4.2 hub with 1.5.0 sessions and the reverse passed the same program check on macOS arm64 and in Linux arm64 and x64 containers.
+The deployed Worker and a physical phone were not part of this qualification.
 
 ## Alternatives considered
 

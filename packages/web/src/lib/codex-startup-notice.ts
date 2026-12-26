@@ -15,6 +15,7 @@
  */
 
 import { childDaemonUrl, parseConnectionId } from '@/lib/connection-id';
+import { showsStartupNotices } from '@/lib/session-display';
 import type { ConnectionId, ConnectionState, UISession } from '@/types';
 
 /** Hard bound on stored per-session notice entries across all connections. */
@@ -385,15 +386,15 @@ export function isKnownCodexSession(
   sessionId: string,
 ): boolean {
   const session = sessions.find((s) => s.id === sessionId && s.connectionId === connectionId);
-  if (session) return session.harness === 'codex';
+  if (session) return showsStartupNotices(session);
   const conn = connections.find((c) => c.connectionId === connectionId);
   if (!conn) return false;
   if (conn.mode === 'direct') {
-    return conn.sessionId === sessionId && conn.harness === 'codex';
+    return conn.sessionId === sessionId && showsStartupNotices(conn);
   }
   return (
     conn.structuredChatRelayChildren?.some(
-      (child) => child.sessionId === sessionId && child.harness === 'codex',
+      (child) => child.sessionId === sessionId && showsStartupNotices(child),
     ) ?? false
   );
 }
@@ -413,7 +414,7 @@ export function isKnownCodexSessionBound(
   const session = sessions.find((s) => s.id === sessionId && s.connectionId === connectionId);
   if (session) {
     return (
-      session.harness === 'codex' &&
+      showsStartupNotices(session) &&
       typeof session.harnessSessionId === 'string' &&
       session.harnessSessionId.length > 0
     );
@@ -423,13 +424,13 @@ export function isKnownCodexSessionBound(
   if (conn.mode === 'direct') {
     return (
       conn.sessionId === sessionId &&
-      conn.harness === 'codex' &&
+      showsStartupNotices(conn) &&
       typeof conn.harnessSessionId === 'string' &&
       conn.harnessSessionId.length > 0
     );
   }
   const child = conn.structuredChatRelayChildren?.find(
-    (entry) => entry.sessionId === sessionId && entry.harness === 'codex',
+    (entry) => entry.sessionId === sessionId && showsStartupNotices(entry),
   );
   return typeof child?.threadId === 'string' && child.threadId.length > 0;
 }
@@ -484,7 +485,7 @@ export function selectVisibleCodexNotice(
   session: Pick<UISession, 'id' | 'connectionId' | 'harness' | 'harnessSessionId'> | null | undefined,
   mode: 'direct' | 'relay',
 ): CodexVisibleNotice | null {
-  if (!session || session.harness !== 'codex') return null;
+  if (!session || !showsStartupNotices(session)) return null;
   const record = store.get(codexNoticeKey(session.connectionId, session.id));
   if (!record) return null;
   const isBound = typeof session.harnessSessionId === 'string' && session.harnessSessionId.length > 0;

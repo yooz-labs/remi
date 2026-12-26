@@ -1,5 +1,6 @@
-// #1170 authenticated direct image staging and internal insertion lease preparation.
-// Staging writes no harness input; insertion reuses its original owner and retained artifact.
+// Image staging (#1170, ADR 0041) for a signed direct connection and a proved relay child (ADR 0053).
+// Staging writes no harness input. This service holds the only state of an artifact, which insertion
+// (ADR 0042) and the composer both take through `reserve`.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -21,13 +22,28 @@ import {
 } from '@remi/shared';
 import { WebSocketAdapter } from '../adapters/websocket-adapter';
 import type { IdentityStore } from '../auth/identity-store';
+import {
+  type ConnectionDeviceIdentity,
+  connectionDeviceIdentity,
+  connectionDeviceIdentityInsideLock,
+  connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
+} from '../auth/relay-chat-authority';
+import { logError } from '../cli/logger';
 import type { SessionRuntime, TerminalHandle } from '../harness/types';
+import type { SecurePushStore } from '../notifications/secure-push-store';
 import type { Connection } from '../server/connection';
 import type { SessionBindingStore } from '../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry';
+import { InterprocessFileLockError } from '../storage/interprocess-file-lock';
 import type { DirectoryRoot } from './admission';
 import { admitImage } from './image-admission';
-import { ImageInsertionError, type ImageInsertionLease } from './image-insertion-lease';
+import {
+  ImageInsertionError,
+  type ImageInsertionLease,
+  type ImageReservation,
+} from './image-insertion-lease';
+import { DecoderProcessError, MAX_DECODE_MS } from './image-process';
 import { type ImageDecoder, createImageDecoder } from './image-worker-command';
 import type { JournalLease } from './journal-schema';
 import {
@@ -53,6 +69,10 @@ export interface ImageStagingServiceHost {
   readonly sessionRegistry: SessionRegistry;
   readonly bindingStore: SessionBindingStore;
   readonly directAdapter: () => WebSocketAdapter | undefined;
+  /** Whether a message to the session can carry images. Absent: every bound session's can. */
+  readonly takesImages?: (sessionId: UUID) => boolean;
+  /** Proves a relay child's enrollment. Without it only a signed direct connection may stage. */
+  readonly relayAuthority?: SecurePushStore;
   readonly idleLifetimeMs?: number;
   readonly maintainIntervalMs?: number;
 }
@@ -60,6 +80,11 @@ export interface ImageStagingServiceHost {
 class StagingFault extends Error {
   constructor(readonly code: ImageStagingRefusalCode) {
     super('Image staging refused');
+  }
+}
+class GrantLockBusy extends StagingFault {
+  constructor() {
+    super('busy');
   }
 }
 type Authority = {
@@ -71,6 +96,7 @@ type Authority = {
   terminal: TerminalHandle;
   publicKey: string;
   fingerprint: string;
+  proxy: ConnectionDeviceIdentity['proxy'];
   storageOwner: string;
   epoch: string;
   binding: ImageStagingBinding;
@@ -85,7 +111,6 @@ type Transfer = {
   reader: JournalRead | undefined;
   writerClosed: boolean;
   retired: boolean;
-  insertionRetired?: boolean;
   state: 'receiving' | 'checking' | 'staged' | 'cancelled' | 'expired' | 'cleanup_failed';
   received: number;
   sequence: number;
@@ -93,7 +118,15 @@ type Transfer = {
   totalUntil: number;
   idleUntil: number;
   idleWallUntil: number;
-  artifact: { id: string; expiresAt: string; until: number } | undefined;
+  artifact:
+    | {
+        id: string;
+        expiresAt: string;
+        until: number;
+        /** Who holds it: nobody, one request, or one that has used it up for good. */
+        use: 'available' | 'retired' | { readonly request: object };
+      }
+    | undefined;
   abort: AbortController;
   work: Promise<void> | undefined;
 };
@@ -117,6 +150,32 @@ const boundedPositiveInt = (
 const fault = (code: ImageStagingRefusalCode): never => {
   throw new StagingFault(code);
 };
+/**
+ * What a client hears when the check of its image ended without a result (#1993). Only `refused` is
+ * about the image. After the others the same image may be sent again, and both codes say so.
+ */
+const decoderRefusals: Record<DecoderProcessError['code'], ImageStagingRefusalCode> = {
+  refused: 'decode_failed',
+  expired: 'expired',
+  busy: 'expired',
+  failed: 'integrity',
+  protocol: 'integrity',
+  // Only the end of the transfer itself cancels its check.
+  cancelled: 'unavailable',
+};
+const sameBinding = (
+  a: ImageStagingBinding,
+  b: { readonly harness: string; readonly harnessSessionId: string | null },
+): boolean => a.harness === b.harness && a.harnessSessionId === b.harnessSessionId;
+const insertionError = (error: unknown): ImageInsertionError => {
+  if (error instanceof ImageInsertionError) return error;
+  if (error instanceof InterprocessFileLockError && error.retryable)
+    return new ImageInsertionError('busy');
+  const code = error instanceof Error && 'code' in error ? error.code : null;
+  return new ImageInsertionError(
+    code === 'binding_changed' || code === 'busy' ? code : 'unavailable',
+  );
+};
 const envelope = (request: ImageStagingRequest) => ({
   id: randomUUID(),
   requestId: request.id,
@@ -132,6 +191,8 @@ export class ImageStagingService {
   private readonly hub: string;
   private readonly decoder: ImageDecoder;
   private decodeTail: Promise<void> = Promise.resolve();
+  /** From the arrival of a completion to its answer. */
+  private readonly checkLimitMs = MAX_DECODE_MS;
   private timer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
   private closing: Promise<boolean> | undefined;
@@ -198,69 +259,68 @@ export class ImageStagingService {
     const adapter = this.host.directAdapter();
     const connection =
       adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : undefined;
-    if (
-      !connection?.isConnected ||
-      !connection.connectionClientPublicKey ||
-      !connection.connectionClientFingerprint
-    )
-      return fault('unavailable');
+    if (!connection?.isConnected || !connectionDeviceKey(connection)) return fault('unavailable');
     return connection;
   }
 
-  private currentAuthority(id: UUID, sessionId: string): Authority {
+  private currentAuthority(id: UUID, sessionId: string, migrate = true): Authority {
     const connection = this.direct(id);
-    const publicKey = connection.connectionClientPublicKey;
-    const fingerprint = connection.connectionClientFingerprint;
-    if (!publicKey || !fingerprint) return fault('unavailable');
-    return this.host.identityStore.withAuthorizationEpochNonblocking(
-      publicKey,
-      (epoch) => {
-        if (!epoch) return fault('unavailable');
-        const session = this.host.sessionRegistry.getSessionForConnection(id);
-        const binding = this.host.bindingStore.getIdentity(sessionId as UUID);
-        const attachment = this.host.sessionRegistry.getAttachmentToken(id);
-        if (
-          !session ||
-          !attachment ||
-          session.sessionId !== sessionId ||
-          session.terminal === undefined ||
-          !session.runtime.isRunning ||
-          binding?.harness !== 'claude' ||
-          !binding.harnessSessionId
-        )
-          return fault('unavailable');
-        return {
-          connection,
-          session,
-          sessionRuntime: session.runtime,
-          terminal: session.terminal,
-          publicKey,
-          fingerprint,
-          storageOwner: createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex'),
-          epoch,
-          binding: { harness: 'claude', harnessSessionId: binding.harnessSessionId },
-          attachment,
-        };
-      },
-      true,
+    const publicKey = connectionDeviceKey(connection);
+    if (!publicKey) return fault('unavailable');
+    const authority = (epoch: string | null) => {
+      const actor = connectionDeviceIdentity(connection, epoch);
+      if (!epoch || !actor) return fault('unavailable');
+      const session = this.host.sessionRegistry.getSessionForConnection(id);
+      const binding = this.host.bindingStore.getIdentity(sessionId as UUID);
+      const attachment = this.host.sessionRegistry.getAttachmentToken(id);
+      if (
+        !session ||
+        !attachment ||
+        session.sessionId !== sessionId ||
+        session.terminal === undefined ||
+        !session.runtime.isRunning ||
+        this.host.takesImages?.(session.sessionId) === false ||
+        !binding?.harnessSessionId
+      )
+        return fault('unavailable');
+      return {
+        connection,
+        session,
+        sessionRuntime: session.runtime,
+        terminal: session.terminal,
+        ...actor,
+        storageOwner: createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex'),
+        epoch,
+        binding: { harness: binding.harness, harnessSessionId: binding.harnessSessionId },
+        attachment,
+      };
+    };
+    const epoch = readConnectionAuthorizationEpoch(
+      connection,
+      this.host.identityStore,
+      this.host.relayAuthority,
     );
+    if (epoch || !migrate || connection.structuredChatProxyAuthority) return authority(epoch);
+    return this.host.identityStore.withAuthorizationEpochNonblocking(publicKey, authority, true);
   }
 
   private capture(id: UUID, request: ImageUploadBegin): Authority {
     const authority = this.currentAuthority(id, request.sessionId);
-    if (authority.binding.harnessSessionId !== request.binding.harnessSessionId)
-      return fault('unavailable');
+    if (!sameBinding(authority.binding, request.binding)) return fault('unavailable');
     return authority;
   }
 
-  /** Per-connection readiness; capability-only, relay and unbound peers never qualify. */
+  /**
+   * Whether `image_staging` holds for this connection, as v0.9.x clients read it: a signed direct one
+   * on a bound session. A relay child stages too, and learns that from the ack's `composer`.
+   */
   isAvailable(id: UUID): boolean {
     try {
-      if (this.closed) return false;
+      if (this.closed || !this.direct(id).connectionClientPublicKey) return false;
       const session = this.host.sessionRegistry.getSessionForConnection(id);
       if (!session) return false;
-      const authority = this.currentAuthority(id, session.sessionId);
-      return this.owner({ authority }, () => true);
+      this.currentAuthority(id, session.sessionId, false);
+      return true;
     } catch {
       return false;
     }
@@ -268,96 +328,97 @@ export class ImageStagingService {
 
   /** Bounded correlation hints may locate authority, but never create transfer authority. */
   refuseMalformed(id: UUID, correlation: ImageStagingCorrelation, deliver: Delivery): void {
-    let code: ImageStagingRefusalCode = 'unavailable';
-    const response = () =>
-      deliver({
+    const known =
+      correlation.operation === 'image_upload_begin'
+        ? this.begins.get(correlation.requestId)
+        : correlation.transferId
+          ? this.transfers.get(correlation.transferId)
+          : undefined;
+    let authority: Authority | undefined;
+    try {
+      if (known) {
+        if (
+          known.begin.sessionId === correlation.sessionId &&
+          this.direct(id) === known.authority.connection
+        )
+          authority = known.authority;
+      } else if (correlation.operation === 'image_upload_begin') {
+        authority = this.currentAuthority(id, correlation.sessionId);
+      }
+    } catch {}
+    void this.publishRefusal(
+      authority,
+      {
         type: 'image_upload_refused',
         id: randomUUID(),
         timestamp: new Date().toISOString(),
         requestId: correlation.requestId,
         sessionId: correlation.sessionId,
         operation: correlation.operation,
-        code,
-      });
-    try {
-      if (this.closed) {
-        response();
-        return;
-      }
-      const known =
-        correlation.operation === 'image_upload_begin'
-          ? this.begins.get(correlation.requestId)
-          : correlation.transferId
-            ? this.transfers.get(correlation.transferId)
-            : undefined;
-      if (known) {
-        if (
-          known.retired ||
-          this.expired(known) ||
-          known.begin.sessionId !== correlation.sessionId ||
-          this.direct(id) !== known.authority.connection
-        ) {
-          response();
-          return;
-        }
-        this.owner(
-          known,
-          () => {
-            const binding = this.host.bindingStore.getIdentity(correlation.sessionId);
-            code = !binding?.harnessSessionId
-              ? 'unavailable'
-              : binding.harness !== 'claude' ||
-                  binding.harnessSessionId !== known.authority.binding.harnessSessionId
-                ? 'binding_changed'
-                : 'malformed';
-            response();
-          },
-          false,
-        );
-      } else if (correlation.operation === 'image_upload_begin') {
-        const authority = this.currentAuthority(id, correlation.sessionId);
-        this.owner({ authority }, () => {
-          code = 'malformed';
-          response();
-        });
-      } else response();
-    } catch {
-      code = 'unavailable';
-      response();
-    }
+        code: 'malformed',
+      },
+      deliver,
+      { malformedTransfer: known },
+    ).catch(() => {});
   }
 
   private owner<T>(record: Pick<Transfer, 'authority'>, operation: () => T, binding = true): T {
-    const captured = record.authority;
-    return this.host.identityStore.withAuthorizationEpochNonblocking(
-      captured.publicKey,
-      (epoch) => {
-        const current = this.direct(captured.connection.id);
-        const session = this.host.sessionRegistry.getSessionForConnection(current.id);
-        if (
-          epoch !== captured.epoch ||
-          current !== captured.connection ||
-          current.connectionClientPublicKey !== captured.publicKey ||
-          current.connectionClientFingerprint !== captured.fingerprint ||
-          session !== captured.session ||
-          session.runtime !== captured.sessionRuntime ||
-          session.terminal !== captured.terminal ||
-          this.host.sessionRegistry.getAttachmentToken(current.id) !== captured.attachment ||
-          !captured.sessionRuntime.isRunning
-        )
-          return fault('unavailable');
-        if (binding) {
-          const currentBinding = this.host.bindingStore.getIdentity(session.sessionId);
-          if (!currentBinding?.harnessSessionId) return fault('unavailable');
-          if (
-            currentBinding.harness !== 'claude' ||
-            currentBinding.harnessSessionId !== captured.binding.harnessSessionId
-          )
-            return fault('binding_changed');
-        }
-        return operation();
-      },
+    let entered = false;
+    try {
+      return this.host.identityStore.withAuthorizationEpochNonblocking(
+        record.authority.publicKey,
+        (epoch) => {
+          entered = true;
+          this.assertOwner(record.authority, epoch, binding);
+          return operation();
+        },
+      );
+    } catch (error) {
+      if (!entered && error instanceof InterprocessFileLockError && error.retryable)
+        throw new GrantLockBusy();
+      throw error;
+    }
+  }
+
+  private look(captured: Authority, binding = true): void {
+    const epoch = readConnectionAuthorizationEpoch(
+      captured.connection,
+      this.host.identityStore,
+      this.host.relayAuthority,
     );
+    this.assertOwner(captured, epoch, binding, true);
+  }
+
+  private assertOwner(
+    captured: Authority,
+    epoch: string | null,
+    binding = true,
+    look = false,
+  ): void {
+    // Every effect and every answer but `unavailable` passes here, also one that waited during `close`.
+    if (this.closed) fault('unavailable');
+    const current = this.direct(captured.connection.id);
+    const actor = look
+      ? connectionDeviceIdentity(current, epoch)
+      : connectionDeviceIdentityInsideLock(current, epoch, this.host.relayAuthority);
+    const session = this.host.sessionRegistry.getSessionForConnection(current.id);
+    if (
+      epoch !== captured.epoch ||
+      current !== captured.connection ||
+      actor?.publicKey !== captured.publicKey ||
+      actor.fingerprint !== captured.fingerprint ||
+      actor.proxy !== captured.proxy ||
+      session !== captured.session ||
+      session.runtime !== captured.sessionRuntime ||
+      session.terminal !== captured.terminal ||
+      this.host.sessionRegistry.getAttachmentToken(current.id) !== captured.attachment ||
+      !captured.sessionRuntime.isRunning
+    )
+      fault('unavailable');
+    if (!binding) return;
+    const currentBinding = this.host.bindingStore.getIdentity(captured.session.sessionId);
+    if (!currentBinding?.harnessSessionId) fault('unavailable');
+    else if (!sameBinding(captured.binding, currentBinding)) fault('binding_changed');
   }
 
   /** A malformed envelope can locate its existing owner only; it never acquires an effect lease. */
@@ -384,10 +445,7 @@ export class ImageStagingService {
         () => {
           const current = this.host.bindingStore.getIdentity(correlation.sessionId);
           if (!current?.harnessSessionId) return 'unavailable';
-          return current.harness === 'claude' &&
-            current.harnessSessionId === record.authority.binding.harnessSessionId
-            ? 'malformed'
-            : 'binding_changed';
+          return sameBinding(record.authority.binding, current) ? 'malformed' : 'binding_changed';
         },
         false,
       );
@@ -398,20 +456,25 @@ export class ImageStagingService {
     }
   }
 
-  /** Internal host lease only. Preparing never writes input or changes the original storage lifetime. */
-  prepareInsertion(
+  /**
+   * Take all of the artifacts for one request, or none of them. Each must have come from this
+   * device, connection, session and binding. The caller holds the device's grant lock, and `epoch`
+   * is what it read there; so does the caller of `retire`.
+   */
+  reserveInsideLock(
+    epoch: string | null,
     id: UUID,
     sessionId: UUID,
     binding: ImageStagingBinding,
-    artifactId: string,
-  ): ImageInsertionLease {
-    const record = [...this.transfers.values()].find((item) => item.artifact?.id === artifactId);
+    artifactIds: readonly string[],
+  ): ImageReservation {
+    const holder = { request: {} };
     const requested = { ...binding };
-    let possibleWrite = false;
-    const refuse = (code: ImageInsertionError['code']): never => {
-      throw new ImageInsertionError(code);
-    };
-    const current = <T>(operation: (reader: JournalRead) => T, allowRetired = false): T => {
+    const records = artifactIds.map((artifactId) =>
+      [...this.transfers.values()].find((item) => item.artifact?.id === artifactId),
+    );
+    /** Everything but who holds it: owner, binding, expiry, the held file and its present path. */
+    const locate = (record: Transfer | undefined, now: string | null) => {
       try {
         if (
           this.closed ||
@@ -419,63 +482,116 @@ export class ImageStagingService {
           record.begin.sessionId !== sessionId ||
           this.direct(id) !== record.authority.connection
         )
-          return refuse('unavailable');
-        return this.owner(record, () => {
-          if (record.retired || record.state !== 'staged' || !record.reader || !record.artifact)
-            return refuse('unavailable');
-          if (this.expired(record)) return refuse('expired');
-          if (
-            requested.harness !== 'claude' ||
-            requested.harnessSessionId !== record.authority.binding.harnessSessionId
-          )
-            return refuse('binding_changed');
-          if (record.insertionRetired && !allowRetired) return refuse('conflict');
-          return operation(record.reader);
-        });
+          throw new ImageInsertionError('unavailable');
+        this.assertOwner(record.authority, now);
+        const { artifact, reader } = record;
+        if (record.retired || record.state !== 'staged' || !reader || !artifact)
+          throw new ImageInsertionError('unavailable');
+        if (this.expired(record)) throw new ImageInsertionError('expired');
+        if (!sameBinding(record.authority.binding, requested))
+          throw new ImageInsertionError('binding_changed');
+        const pathname = reader.referencePath();
+        const extension = record.begin.mediaType === 'image/png' ? '.png' : '.jpg';
+        if (!pathname.endsWith(extension) || /["\\\u0000-\u001f\u007f-\u009f]/u.test(pathname))
+          throw new ImageInsertionError('unavailable');
+        return { artifact, pathname, record };
       } catch (error) {
-        if (error instanceof ImageInsertionError) throw error;
-        if (error instanceof StagingFault && error.code === 'binding_changed')
-          return refuse('binding_changed');
-        if (error instanceof Error && 'code' in error && error.code === 'busy')
-          return refuse('busy');
-        return refuse('unavailable');
+        throw insertionError(error);
       }
     };
-    const reference = (reader: JournalRead) => {
-      const filename = reader.referencePath();
-      const extension = record?.begin.mediaType === 'image/png' ? '.png' : '.jpg';
-      if (!filename.endsWith(extension) || /["\\\u0000-\u001f\u007f-\u009f]/u.test(filename))
-        return refuse('unavailable');
-      return filename;
+    const found = records.map((record) => locate(record, epoch));
+    if (new Set(records).size !== records.length) throw new ImageInsertionError('conflict');
+    if (found.some(({ artifact }) => artifact.use === 'retired'))
+      throw new ImageInsertionError('conflict');
+    if (found.some(({ artifact }) => artifact.use !== 'available'))
+      throw new ImageInsertionError('busy');
+    for (const { artifact } of found) artifact.use = holder;
+    return {
+      paths: found.map(({ pathname }) => pathname),
+      assertCurrent: (now) => {
+        for (const record of records) locate(record, now);
+      },
+      retire: (now) => {
+        const current = records.map((record) => locate(record, now));
+        if (current.some(({ pathname }, index) => pathname !== found[index]?.pathname))
+          throw new ImageInsertionError('unavailable');
+        if (current.some(({ artifact }) => artifact.use === 'retired'))
+          throw new ImageInsertionError('conflict');
+        if (current.some(({ artifact }) => artifact.use !== holder))
+          throw new ImageInsertionError('unavailable');
+        // All of them BEFORE the write. A write that fails or is uncertain never gives one back.
+        for (const { artifact } of current) artifact.use = 'retired';
+      },
+      release: () => {
+        for (const { artifact } of found) if (artifact.use === holder) artifact.use = 'available';
+      },
     };
-    // Capture only after current authority and the held/named file pass. No new reader, copy or alias.
-    return current((reader) => {
-      reference(reader);
-      const captured = record;
-      if (!captured?.artifact) return refuse('unavailable');
-      return {
-        pty: captured.authority.terminal,
-        expiresAt: captured.artifact.expiresAt,
-        get possibleWrite() {
-          return possibleWrite;
-        },
-        assertCurrent() {
-          current(reference, true);
-        },
-        referencePath() {
-          return current(reference);
-        },
-        retire(expectedReference, promptUp) {
-          current((reader) => {
-            if (promptUp()) return refuse('prompt_up');
-            if (reference(reader) !== expectedReference) return refuse('unavailable');
-            // Retire BEFORE a sink may write. An uncertain/failed sink never restores authority.
-            captured.insertionRetired = true;
+  }
+
+  /** The reservation of one artifact for `image_insert_request`, which holds no lock of its own. */
+  prepareInsertion(
+    id: UUID,
+    sessionId: UUID,
+    binding: ImageStagingBinding,
+    artifactId: string,
+  ): ImageInsertionLease {
+    const record = [...this.transfers.values()].find((item) => item.artifact?.id === artifactId);
+    const locked = <T>(operation: (epoch: string | null) => T): T => {
+      try {
+        // v0.9.x inserts over a signed direct connection only, never over the relay.
+        if (this.closed || !record || record.authority.proxy !== null)
+          throw new ImageInsertionError('unavailable');
+        return this.host.identityStore.withAuthorizationEpochNonblocking(
+          record.authority.publicKey,
+          operation,
+        );
+      } catch (error) {
+        throw insertionError(error);
+      }
+    };
+    const reservation = locked((epoch) =>
+      this.reserveInsideLock(epoch, id, sessionId, binding, [artifactId]),
+    );
+    const [reference = ''] = reservation.paths;
+    if (!record?.artifact) throw new ImageInsertionError('unavailable');
+    const checkReference = () => {
+      try {
+        reservation.assertCurrent(
+          this.host.identityStore.readAuthorizationEpoch(record.authority.publicKey),
+        );
+      } catch (error) {
+        throw insertionError(error);
+      }
+    };
+    let possibleWrite = false;
+    return {
+      pty: record.authority.terminal,
+      expiresAt: record.artifact.expiresAt,
+      get possibleWrite() {
+        return possibleWrite;
+      },
+      assertCurrent: checkReference,
+      referencePath: () => {
+        checkReference();
+        if (record.artifact?.use === 'retired') throw new ImageInsertionError('conflict');
+        return reference;
+      },
+      retire(expectedReference, promptUp) {
+        try {
+          locked((epoch) => {
+            reservation.assertCurrent(epoch);
+            if (promptUp()) throw new ImageInsertionError('prompt_up');
+            if (reference !== expectedReference) throw new ImageInsertionError('unavailable');
+            reservation.retire(epoch);
             possibleWrite = true;
           });
-        },
-      };
-    });
+        } catch (error) {
+          reservation.release();
+          throw error;
+        }
+      },
+      release: reservation.release,
+    };
   }
 
   private partialLifetimeEnded(record: Transfer): boolean {
@@ -497,6 +613,11 @@ export class ImageStagingService {
       if (this.expired(record)) return fault(record.state === 'staged' ? 'unavailable' : 'expired');
       return operation();
     });
+  }
+  private lookActive(record: Transfer): void {
+    this.look(record.authority);
+    if (record.retired) fault('unavailable');
+    if (this.expired(record)) fault(record.state === 'staged' ? 'unavailable' : 'expired');
   }
   private publish(record: Transfer, response: ImageStagingResponse, deliver: Delivery): void {
     this.act(record, () => deliver(response));
@@ -547,14 +668,18 @@ export class ImageStagingService {
       ].includes(valid.type)
     )
       throw new Error('Invalid image staging request');
+    const arrived = performance.now();
     let record: Transfer | undefined;
+    let captured: Authority | undefined;
+    let checking = false;
     try {
       if (this.closed) return fault('unavailable');
       if (request.type === 'image_upload_begin') {
         const previous = this.begins.get(request.id);
         if (previous) {
           if (this.direct(id) !== previous.authority.connection) return fault('unavailable');
-          this.owner(previous, () => {}, false);
+          captured = previous.authority;
+          this.look(captured, false);
           record = previous;
           this.owner(record, () => {
             if (record?.state !== 'receiving')
@@ -563,7 +688,7 @@ export class ImageStagingService {
             if (
               old.sessionId !== request.sessionId ||
               old.timestamp !== request.timestamp ||
-              old.binding.harnessSessionId !== request.binding.harnessSessionId ||
+              !sameBinding(old.binding, request.binding) ||
               old.mediaType !== request.mediaType ||
               old.byteLength !== request.byteLength ||
               old.digest !== request.digest
@@ -574,6 +699,7 @@ export class ImageStagingService {
           return;
         }
         const authority = this.capture(id, request);
+        captured = authority;
         if (this.transfers.size >= 128) return fault('busy');
         const writer = this.owner({ authority }, () => {
           return beginJournal(
@@ -619,16 +745,21 @@ export class ImageStagingService {
         this.direct(id) !== existing.authority.connection
       )
         return fault('unavailable');
-      this.owner(existing, () => {}, false);
+      captured = existing.authority;
+      this.look(captured, false);
       record = existing;
       const current = existing;
-      this.owner(current, () => {});
+      this.look(current.authority);
       if (request.id === current.begin.id) return fault('conflict');
       if (request.type === 'image_upload_cancel') {
         if (this.partialLifetimeEnded(current) && current.state !== 'staged')
           return fault('unavailable');
         if (current.state === 'staged') return fault('conflict');
-        if (current.state !== 'cancelled') await this.retire(current, 'cancelled');
+        if (current.state !== 'cancelled') {
+          if (!(await this.retireSoon(current, 'cancelled'))) return fault('cleanup_failed');
+          // The completion or `maintain` may have settled it first, under its own name.
+          current.state = 'cancelled';
+        }
         this.owner(current, () =>
           this.store.withRetainedJournalReceipt(current.lease, () =>
             deliver({
@@ -656,18 +787,14 @@ export class ImageStagingService {
           current.sequence++;
           current.idleUntil = performance.now() + this.idleLifetimeMs;
           current.idleWallUntil = Date.now() + this.idleLifetimeMs;
-        });
-        this.publish(
-          current,
-          {
+          deliver({
             ...envelope(request),
             type: 'image_upload_chunk_ack',
-            transferId: current.transferId,
+            transferId: request.transferId,
             seq: request.seq,
             receivedBytes: current.received,
-          },
-          deliver,
-        );
+          });
+        });
         return;
       }
       if (current.state === 'staged') {
@@ -682,7 +809,8 @@ export class ImageStagingService {
       if (current.state !== 'receiving') return fault('unavailable');
       if (current.received !== current.begin.byteLength) return fault('sequence');
       current.state = 'checking';
-      const completion = this.complete(current, request, deliver);
+      checking = true;
+      const completion = this.complete(current, request, arrived, deliver);
       current.work = completion;
       this.completions.add(completion);
       try {
@@ -694,22 +822,25 @@ export class ImageStagingService {
     } catch (error) {
       let code: ImageStagingRefusalCode =
         record?.retired && request.type === 'image_upload_complete'
-          ? 'unavailable'
+          ? // Its time ran out during the check. Whether this client may still know is asked below.
+            checking && record.state !== 'cancelled' && this.expired(record)
+            ? 'expired'
+            : 'unavailable'
           : error instanceof StagingFault
             ? error.code
             : error instanceof Error && 'code' in error && error.code === 'busy'
               ? 'busy'
               : 'unavailable';
+      const lockBusy = error instanceof GrantLockBusy;
       if (
         record &&
+        !lockBusy &&
         (code === 'binding_changed' || !['staged', 'cancelled'].includes(record.state)) &&
-        !['busy', 'conflict'].includes(code)
+        // `cleanup_failed`: a cancellation has tried it already, and `maintain` goes on.
+        (!['busy', 'conflict', 'cleanup_failed'].includes(code) || (checking && code === 'busy'))
       ) {
-        try {
-          await this.retire(record, code === 'expired' ? 'expired' : 'cleanup_failed');
-        } catch {
+        if (!(await this.retireSoon(record, code === 'expired' ? 'expired' : 'cleanup_failed')))
           if (code !== 'unavailable') code = 'cleanup_failed';
-        }
       }
       const response: ImageStagingResponse = {
         ...envelope(request),
@@ -717,43 +848,123 @@ export class ImageStagingService {
         operation: request.type,
         code,
       };
-      if (code === 'unavailable') deliver(response);
-      else if (!record) {
+      await this.publishRefusal(captured, response, deliver, { lockBusy });
+      if (lockBusy && checking && record) await this.retireSoon(record, 'cleanup_failed');
+    }
+  }
+
+  private async publishRefusal(
+    authority: Authority | undefined,
+    response: Extract<ImageStagingResponse, { type: 'image_upload_refused' }>,
+    deliver: Delivery,
+    options: { lockBusy?: boolean; malformedTransfer?: Transfer | undefined } = {},
+  ): Promise<void> {
+    // A caller that waits hears that the service ended.
+    if (!authority || this.closed) {
+      deliver({ ...response, code: 'unavailable' });
+      return;
+    }
+    const id = authority.connection.id;
+    // The connection that asked hears `unavailable` when it is no longer the owner, never a reason.
+    const connected = () => this.direct(id) === authority.connection;
+    const busy = () => {
+      try {
+        if (!connected()) return;
+        let code: ImageStagingRefusalCode = 'busy';
         try {
-          if (request.type !== 'image_upload_begin') return fault('unavailable');
-          const authority = this.capture(id, request);
-          this.owner({ authority }, () => deliver(response));
-        } catch {
-          deliver({ ...response, code: 'unavailable' });
+          this.look(authority, false);
+        } catch (error) {
+          if (!(error instanceof StagingFault)) return;
+          code = 'unavailable';
         }
-      } else {
+        deliver({ ...response, code });
+      } catch {}
+    };
+    if (options.lockBusy) {
+      busy();
+      return;
+    }
+    let entered = false;
+    try {
+      await this.host.identityStore.withAuthorizationEpochAsync(authority.publicKey, (epoch) => {
+        entered = true;
+        if (!connected()) return;
         try {
-          this.owner(
-            record,
-            () => {
-              const binding = this.host.bindingStore.getIdentity(request.sessionId as UUID);
-              const currentCode = !binding?.harnessSessionId
-                ? 'unavailable'
-                : binding.harness !== 'claude' ||
-                    binding.harnessSessionId !== record?.authority.binding.harnessSessionId
-                  ? 'binding_changed'
-                  : code;
-              deliver({ ...response, code: currentCode });
-            },
-            false,
-          );
-        } catch {
+          // A device that lost its grant or enrollment hears `unavailable`, and nothing more.
+          this.assertOwner(authority, epoch, false);
+        } catch (error) {
+          if (!(error instanceof StagingFault)) throw error;
           deliver({ ...response, code: 'unavailable' });
+          return;
         }
-      }
+        const binding = this.host.bindingStore.getIdentity(response.sessionId);
+        const transfer = options.malformedTransfer;
+        const code =
+          !binding?.harnessSessionId || (transfer && (transfer.retired || this.expired(transfer)))
+            ? 'unavailable'
+            : sameBinding(authority.binding, binding)
+              ? response.code
+              : 'binding_changed';
+        deliver({ ...response, code });
+      });
+    } catch (error) {
+      if (entered && !(error instanceof StagingFault)) throw error;
+      if (!entered && error instanceof InterprocessFileLockError && error.retryable) busy();
     }
   }
 
   private async complete(
     record: Transfer,
     request: ImageUploadComplete,
+    arrived: number,
     deliver: Delivery,
   ): Promise<void> {
+    const deadline = arrived + this.checkLimitMs;
+    // The answer waits for neither the time that is up nor a worker that is still being ended.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let abort = () => {};
+    const over = new Promise<never>((_, reject) => {
+      abort = () => reject(new DecoderProcessError('cancelled'));
+      timer = setTimeout(
+        () => reject(new DecoderProcessError('expired')),
+        Math.max(0, deadline - performance.now()),
+      );
+    });
+    record.abort.signal.addEventListener('abort', abort, { once: true });
+    try {
+      await Promise.race([this.check(record, deadline), over]);
+    } catch (error) {
+      if (!(error instanceof DecoderProcessError)) throw error;
+      if (error.code !== 'cancelled')
+        logError(
+          `Image check ended: ${error.code} after ${Math.round(performance.now() - arrived)} ms`,
+        );
+      return fault(this.expired(record) ? 'expired' : decoderRefusals[error.code]);
+    } finally {
+      clearTimeout(timer);
+      record.abort.signal.removeEventListener('abort', abort);
+    }
+    // No look at the deadline here: a good image that is a moment late is kept, since the clients wait
+    // some seconds longer than that.
+    this.act(record, () => {
+      const { reader } = record;
+      if (record.state !== 'checking' || !reader) return fault('unavailable');
+      reader.retainStaged();
+      const now = performance.now();
+      record.artifact = {
+        id: this.token(),
+        expiresAt: new Date(Date.now() + stagedLifetime).toISOString(),
+        until: now + stagedLifetime,
+        use: 'available',
+      };
+      record.state = 'staged';
+      // Keep the read view/intent flock for the artifact lifetime: another live daemon's boot cannot settle it.
+      deliver(this.result(record, request));
+    });
+  }
+
+  /** Read back, digest, admission, the queue and the decode. A retired record goes no further. */
+  private async check(record: Transfer, deadline: number): Promise<void> {
     this.act(record, () => {
       record.writer.close();
       record.writerClosed = true;
@@ -769,7 +980,7 @@ export class ImageStagingService {
       digest.update(block);
       // Let answers, cancellation and attachment/binding changes run between every bounded read/hash.
       await Bun.sleep(0);
-      this.act(record, () => {});
+      this.lookActive(record);
     }
     if (digest.digest('base64url') !== record.begin.digest) return fault('integrity');
     try {
@@ -779,34 +990,43 @@ export class ImageStagingService {
     }
     // Admission bounds the waiting work. One owned decoder runs at a time;
     // every queued operation rechecks authority and the original deadline.
-    const decoded = this.decodeTail.then(async () => {
-      const pending = this.act(record, () =>
-        this.decoder.decode(bytes, record.begin.mediaType, { signal: record.abort.signal }),
-      );
-      try {
-        await pending;
-      } catch {
-        return fault(this.expired(record) ? 'expired' : 'decode_failed');
-      }
-    });
+    // The next one starts when the worker before it is gone, whatever its upload was told.
+    const decoded = this.decodeTail.then(() =>
+      this.act(record, () =>
+        this.decoder.decode(bytes, record.begin.mediaType, {
+          signal: record.abort.signal,
+          milliseconds: deadline - performance.now(),
+        }),
+      ),
+    );
     this.decodeTail = decoded.then(
       () => {},
       () => {},
     );
     await decoded;
-    this.act(record, () => {
-      if (record.state !== 'checking') return fault('unavailable');
-      reader.retainStaged();
-      const now = performance.now();
-      record.artifact = {
-        id: this.token(),
-        expiresAt: new Date(Date.now() + stagedLifetime).toISOString(),
-        until: now + stagedLifetime,
-      };
-      record.state = 'staged';
-      // Keep the read view/intent flock for the artifact lifetime: another live daemon's boot cannot settle it.
-      deliver(this.result(record, request));
-    });
+  }
+
+  /**
+   * A worker that could not be started holds the copied lock of the upload until the system has ended
+   * it, a moment after `decode` failed. So a cleanup that failed is tried again before anybody hears
+   * of it. What still fails stays charged, and `maintain` goes on with it.
+   */
+  private async retireSoon(
+    record: Transfer,
+    state: 'cancelled' | 'expired' | 'cleanup_failed',
+  ): Promise<boolean> {
+    if (record.retired && !this.debt.has(record)) return true;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.retire(record, state);
+        return true;
+      } catch {
+        if (attempt === 10) return false;
+        await Bun.sleep(50);
+        // `maintain` or `close` may have settled it meanwhile.
+        if (!this.debt.has(record)) return true;
+      }
+    }
   }
 
   private async retire(
@@ -838,7 +1058,9 @@ export class ImageStagingService {
 
   async invalidateConnection(id: UUID): Promise<void> {
     for (const record of this.transfers.values()) {
-      if (record.authority.connection.id !== id || record.state === 'staged') continue;
+      if (record.authority.connection.id !== id) continue;
+      if (record.artifact && record.artifact.use !== 'retired') record.artifact.use = 'available';
+      if (record.state === 'staged') continue;
       try {
         await this.retire(record, 'expired');
       } catch {
@@ -890,7 +1112,7 @@ export class ImageStagingService {
         }
       } else if (['receiving', 'checking'].includes(record.state)) {
         try {
-          this.act(record, () => {});
+          this.lookActive(record);
         } catch {
           try {
             await this.retire(record, 'expired');
@@ -934,6 +1156,16 @@ export class ImageStagingService {
       if (record.work) await Promise.allSettled([record.work]);
     }
     await Promise.allSettled(this.completions);
+    // An answered upload can still have a worker, which runs in `workerCwd`.
+    await this.decodeTail;
+    // Its lock is free now, and `maintain` no longer runs.
+    for (const record of this.debt) {
+      try {
+        await this.retire(record, 'cleanup_failed');
+      } catch {
+        /* Charged debt remains. */
+      }
+    }
     if (this.debt.size) return false;
     this.storage.close();
     fs.rmdirSync(this.workerCwd);

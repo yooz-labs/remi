@@ -5,12 +5,20 @@
  * command bridge + loopback HTTP listener (`AgyHooksBridge`), routes permissions and
  * `ask_question` through `AgyDecisions`, reports turn outcomes via `TurnEventSink`, binds
  * `conversationId` in `SessionBindingStore`, and streams `transcript_full.jsonl` via
- * `AgyTranscriptWatcher`. Typed remote chat is refused (`acceptsTypedChat: false`).
+ * `AgyTranscriptWatcher`. Typed remote chat is refused (`acceptsTypedChat: false`). The composer
+ * sends through `createAgyInput`, only while agy waits for a message.
  */
 
 import { randomBytes } from 'node:crypto';
 import { boundedEscape, generateId, now, pushProse } from '@remi/shared';
-import type { AgentStatus, Message, ResolvedBy, UUID } from '@remi/shared';
+import type {
+  AgentStatus,
+  Message,
+  ResolvedBy,
+  SessionChoiceSelection,
+  SessionControls,
+  UUID,
+} from '@remi/shared';
 
 import {
   type PtyOutputSink,
@@ -32,6 +40,8 @@ import {
   type StoredSession,
 } from '../../session/session-store.ts';
 import { shellQuote } from '../../session/shell-quote.ts';
+import { isPromptUp } from '../managed-pty-driver.ts';
+import { applyModelSelection, isModelArg } from '../model-args.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
@@ -46,6 +56,7 @@ import {
   normalizeConversationId,
   resolveAgyHeldMatcher,
 } from './agy-hooks.ts';
+import { AGY_STATE_REPORTS_ENV, createAgyInput } from './agy-input.ts';
 import { AgyTranscriptWatcher } from './agy-transcript.ts';
 
 const AGENT_NAME = 'Antigravity';
@@ -54,6 +65,8 @@ const ERROR_DETAILS_MAX = 140;
 const DEFAULT_TRUST_NOTICE_MS = 5000;
 
 export interface AgyLaunchDeps {
+  readonly selection?: SessionChoiceSelection;
+  readonly onControlsChanged?: (id: UUID, controls: SessionControls | undefined) => void;
   readonly profileMetadata?: Pick<StoredSession, 'profile' | 'profileSnapshot'>;
   readonly completeEnv?: boolean;
   readonly command?: string;
@@ -204,6 +217,9 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   const checked = checkAgyLaunch(deps, ctx.extraArgs, workingDirectory);
   if (!checked.ok) throw new AgyLaunchRefusal(checked.message, checked.exitCode);
+  if (deps.selection?.effort !== undefined)
+    throw new AgyLaunchRefusal('Antigravity model choices include any effort in the model id.', 2);
+  const launchArgs = applyModelSelection(checked.args, deps.selection);
 
   try {
     deps.bindingStore.preAssign({
@@ -236,7 +252,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   const publishStatus = (): void => {
     if (disposed) return;
-    const next = promptStatusOverride ?? (decisions.hasOpenHookPrompt() ? 'waiting' : baseStatus);
+    const next = promptStatusOverride ?? (decisions.hasWaitingPrompt() ? 'waiting' : baseStatus);
     if (next === reportedStatus) return;
     reportedStatus = next;
     try {
@@ -368,12 +384,30 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     decisions,
     onAnyHook: noteHookObserved,
     onSessionStart: () => {
-      if (!decisions.hasOpenHookPrompt()) {
+      if (!decisions.hasWaitingPrompt()) {
         baseStatus = 'idle';
       }
       publishStatus();
     },
-    onPreInvocation: () => {
+    onPreInvocation: (payload) => {
+      const root =
+        !disposed &&
+        boundConversationId !== null &&
+        normalizeConversationId(payload.conversationId) === boundConversationId &&
+        normalizeConversationId(payload.rootConversationId) === boundConversationId;
+      if (root && isModelArg(payload.modelName))
+        deps.onControlsChanged?.(sessionId, { model: { id: payload.modelName } });
+      // agy fires this before every model call. Only the first one of a turn (number 0, seen on
+      // 1.6.3) means that it took a message; a later one says nothing about a new draft.
+      if (payload.invocationNum === 0 || turnStartedAtMs === null) {
+        pty.input.noteHarnessSubmit(payload.lastUserInput);
+        input.turnStarted(
+          payload.lastUserInput,
+          root && payload.invocationNum === 0 ? { id: payload.modelName } : undefined,
+        );
+      } else {
+        input.turnContinued();
+      }
       if (turnStartedAtMs === null) {
         turnStartedAtMs = Date.now();
       }
@@ -405,6 +439,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     transcript.flushNow();
     if (!reentry) {
       decisions.handleStop();
+      input.turnEnded();
     }
 
     const elapsedMs =
@@ -485,6 +520,10 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
+      promptUp: () => isPromptUp(decisions),
+      atRest: () => input.turn() === 'idle',
+      // agy 1.6.4 leaves the text and warns: "press ctrl+c again to exit".
+      interruptClears: false,
       ...(deps.observeLocalPtyOutput !== undefined && {
         observeLocalPtyOutput: deps.observeLocalPtyOutput,
       }),
@@ -495,13 +534,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     {
       sessionId,
       workingDirectory: checked.directory,
-      extraArgs: checked.args,
+      extraArgs: launchArgs,
       passThrough: ctx.passThrough,
       reservedRows: ctx.reservedRows,
       launch: {
         command: deps.command ?? 'agy',
         childEnv: {
           ...(deps.completeEnv ? deps.env() : {}),
+          ...AGY_STATE_REPORTS_ENV,
           [AGY_INSTANCE_ID_ENV]: instanceId,
         },
         completeEnv: deps.completeEnv ?? false,
@@ -509,10 +549,31 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     },
   );
 
+  // It reports a dialog that no hook announced, and hides its cursor while it draws one.
+  decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
+  const separator = launchArgs.indexOf('--');
+  const options = separator === -1 ? launchArgs : launchArgs.slice(0, separator);
+  const input = createAgyInput(
+    { pty, decisions, conversation: () => boundConversationId },
+    !options.some(
+      (arg) => arg === '--disable-slash-commands' || arg.startsWith('--disable-slash-commands='),
+    ),
+  );
+
+  // agy fires no hook when Escape ends a turn; these two are what remains
+  // (`docs/unified-composer-characterization.md`, E7).
+  pty.input.onBareEscape(() => decisions.endObserved());
+  pty.onAgentState((report) => {
+    if (report.state === 'idle') decisions.endObserved();
+  });
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    boundConversationId = null;
+    deps.onControlsChanged?.(sessionId, undefined);
     cancelTrustNotice();
+    input.dispose();
     decisions.dispose();
     hooksBridge.uninstallSync();
     transcript.dispose();
@@ -523,6 +584,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     decisions,
     chat: transcript,
     acceptsTypedChat: false,
+    input,
     start: async () => {
       try {
         await hooksBridge.start();

@@ -112,7 +112,11 @@ struct MachinesSection: View {
                     onRevokeNotifications: onRevokeNotifications
                 )
                 if let profiles, let state = states.first(where: { $0.id == machine.id }) {
-                    PhoneMachineProfilesLink(machineName: machine.name, note: profiles.note(state)) {
+                    PhoneMachineProfilesLink(
+                        machineName: machine.name,
+                        count: profiles.count(state),
+                        note: profiles.note(state)
+                    ) {
                         profiles.content(state)
                     }
                 }
@@ -162,41 +166,60 @@ struct MachinesSection: View {
     }
 }
 
-/// How the Machines sheet reaches a machine's Profiles list without reading the store itself.
+/// How the Machines sheet reaches a machine's Profiles manager without reading the store itself.
 struct PhoneMachineProfilesEntry {
+    let count: (MachineState) -> Int?
     let note: (MachineState) -> String?
     let content: (MachineState) -> AnyView
 }
 
-/// The Profiles entry under a machine: a link to its read-only list.
+/// The Profiles entry under a machine: a calm row with an optional count and disclosure chevron.
 private struct PhoneMachineProfilesLink<Destination: View>: View {
     let machineName: String
+    let count: Int?
     let note: String?
     @ViewBuilder let destination: () -> Destination
 
     var body: some View {
         NavigationLink {
-            ScrollView {
-                destination()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(RemiTheme.Spacing.m)
-            }
-            .navigationTitle("Profiles")
-            .navigationBarTitleDisplayMode(.inline)
+            destination()
+                .navigationTitle("Profiles")
+                .navigationBarTitleDisplayMode(.inline)
         } label: {
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                Label("Profiles", systemImage: "person.crop.rectangle.stack")
-                if let note {
-                    Text(verbatim: note)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .center, spacing: RemiTheme.Spacing.s) {
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
+                    Label("Profiles", systemImage: "person.crop.rectangle.stack")
+                        .foregroundStyle(.primary)
+                    if let note {
+                        Text(verbatim: note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                Spacer(minLength: RemiTheme.Spacing.xs)
+                if let count {
+                    Text(count, format: .number)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
             .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
             .contentShape(.rect)
         }
-        .accessibilityLabel(Text(verbatim: "Profiles on \(machineName)" + (note.map { ", " + $0 } ?? "")))
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: accessibilityLabel))
+    }
+
+    private var accessibilityLabel: String {
+        var parts = ["Profiles on \(machineName)"]
+        if let count { parts.append(count == 1 ? "1 profile" : "\(count) profiles") }
+        if let note { parts.append(note) }
+        return parts.joined(separator: ", ")
     }
 }
 

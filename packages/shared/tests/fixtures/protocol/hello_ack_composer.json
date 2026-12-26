@@ -1,0 +1,18 @@
+{
+  "type": "hello_ack",
+  "id": "efe9b344-f753-4fdc-a89a-d33335867bb5",
+  "timestamp": "2026-12-23T20:21:02.960Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": "fixture-session-id",
+  "harness": "agy",
+  "harnessSessionId": null,
+  "transcriptPath": null,
+  "acceptsTypedChat": false,
+  "chatMode": "read_only",
+  "composer": {
+    "input": true,
+    "attachments": false
+  },
+  "capabilities": ["workspaces", "unified_composer"]
+}

@@ -48,6 +48,7 @@ extension MachineStore {
             }
             for route in affected {
                 helloAcksByEndpoint[route] = nil
+                loseChatMediaTransport(route)
                 if let key = brokerKey(route), let generation = connectionGenerations[route] {
                     RelayChannelBroker.shared.retire(key: key, id: generation)
                 }
@@ -55,11 +56,12 @@ extension MachineStore {
                 connectedRoutes.remove(route); failedDirectRoutes.remove(route); terminalRootStates[route] = nil
                 if let connection = connections.removeValue(forKey: route) { Task { await connection.stop() } }
             }
-            retireTerminalViews { key in
-                key.machineID == existing.id || routeBySession[key].map(affectedSet.contains) == true
-            }
+            endTerminals(of: existing.id)
+            retireImageAttachments(where: { $0.machineID == existing.id })
+            clearOwnImages(machineIDs: [existing.id])
             routeBySession = routeBySession.filter { !affectedSet.contains($0.value) }
             machines[index].replaceRoute(replacement)
+            removeReplacedChatMediaKeys(previous: existing, current: machines[index])
             if let displayName { machines[index].displayName = displayName; machines[index].usesConfiguredDisplayName = true }
             if let secret = endpoint.relayPairingSecret {
                 // Keep an enrolled route durable during a memory-only refresh.
@@ -213,6 +215,8 @@ extension MachineStore {
     func admitPairing(_ connection: RemiConnection, endpoint: MachineEndpoint, hints: [MachineEndpoint],
                               hello: HelloAckMessage, authority: Data, origin: PairingOrigin?,
                               preference: MachineConnectionPreference) -> PairingAdoption {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         let index: Int
         if let origin, let existing = machines.firstIndex(where: { $0.pairingLifetime == origin.lifetime }) {
             index = existing
@@ -223,13 +227,19 @@ extension MachineStore {
             index = machines.count - 1
             machines[index].connectionPreference = preference
         }
-        let navigationID = machines[index].id
+        let previous = machines[index]
+        let navigationID = previous.id
         for hint in hints {
             if machines[index].routes.contains(where: { $0.id == hint.id }) { machines[index].replaceRoute(hint) }
             else { machines[index].appendPairingHint(hint) }
         }
         machines[index].preserveNavigationID(navigationID)
         machines[index].bindAuthenticatedPublicKey(authority)
+        removeReplacedChatMediaKeys(previous: previous, current: machines[index])
+        if origin != nil {
+            retireImageAttachments(where: { $0.machineID == previous.id })
+            clearOwnImages(machineIDs: [previous.id])
+        }
         machines[index].activate(endpoint)
         let generation = UUID()
         running = true
@@ -253,6 +263,8 @@ extension MachineStore {
     }
 
     @discardableResult public func removeMachine(_ endpoint: MachineEndpoint) -> Bool {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         recoveryCoordinator?.invalidate()
         defer {
             invalidateLocalConfigIfStale()
@@ -307,6 +319,10 @@ extension MachineStore {
         let endpoints = parentByConnection.compactMap { connection, parent in
             configuredRoutes.contains(where: { $0.id == parent.id }) ? connection : nil
         }
+        let mediaKeys: Set<Data> = chatMediaEnabled
+            ? Set(endpoints.compactMap { chatMediaRoutes[$0]?.authorityKey }.filter { $0.count == 32 })
+                .union(removedMachine.map(chatMediaKeys(of:)) ?? [])
+            : []
         for child in endpoints {
             if let generation = connectionGenerations[child] {
                 for key in outgoingByGroup.keys {
@@ -348,11 +364,15 @@ extension MachineStore {
         for route in configuredRoutes {
             connectedRoutes.remove(route); failedDirectRoutes.remove(route); terminalRootStates[route] = nil
         }
+        let retiredScopes: Set<OutgoingProfileScope>
         if let removedMachine {
             let retired = currentOutgoingScopes(for: removedMachine)
+            retiredScopes = retired
             if let scope = outgoingProfileScopes.removeValue(forKey: removedMachine.pairingLifetime) { outgoingConsolidatedScopes[scope] = nil }
             outgoingAuthenticatedAuthorities[removedMachine.pairingLifetime] = nil
             for scope in outgoingConsolidatedScopes.keys { outgoingConsolidatedScopes[scope]?.subtract(retired) }
+        } else {
+            retiredScopes = []
         }
         // A secure profile forgotten in this session is never re-added from an older file (#1641).
         if let forgotten = removedMachine?.secureProfile?.id {
@@ -381,17 +401,23 @@ extension MachineStore {
             helloAcksByEndpoint[route] = nil
         }
         for route in endpoints {
+            profileAdmissions[route] = nil
             helloAcksByEndpoint[route] = nil
         }
+        forgetChatMediaForMachine(machineIDs: keyMachineIDs, endpoints: endpoints, machineKeys: mediaKeys)
+        clearOwnImages(machineIDs: keyMachineIDs, profileScopes: retiredScopes)
         for route in endpoints {
             loseStructuredChatTransport(route)
             blockedStructuredChat[route] = nil
             structuredChatReconnects[route] = nil
+            loseComposerTransport(route)
+            composerBlocks[route] = nil
+            composerReconnects[route] = nil
         }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
         // Terminal text and partial file bytes go with the machine.
-        retireTerminalViews { keyMachineIDs.contains($0.machineID) }
+        for machineID in keyMachineIDs { endTerminals(of: machineID) }
         retireImageAttachments(where: { keyMachineIDs.contains($0.machineID) }, sessionEnded: true)
         cancelActiveImageAdmissions { keyMachineIDs.contains($0.machineID) }
         for (key, ids) in retiredImageCleanupRecordIDs where keyMachineIDs.contains(key.machineID) {
@@ -399,6 +425,9 @@ extension MachineStore {
             retiredImageCleanupRecordIDs[key] = nil
         }
         imageAttachments = imageAttachments.filter { !keyMachineIDs.contains($0.key.machineID) }
+        composerNotices = composerNotices.filter { !keyMachineIDs.contains($0.key.machineID) }
+        composerClearStates = composerClearStates.filter { !keyMachineIDs.contains($0.key.machineID) }
+        drafts.forget { keyMachineIDs.contains($0.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
@@ -410,8 +439,12 @@ extension MachineStore {
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
         sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
+        forgetSessionActionState(machineIDs: keyMachineIDs)
         forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
+        forgetProfileStatus(machineIDs: keyMachineIDs)
+        forgetProfileUsage(machineIDs: keyMachineIDs)
+        if let removedMachine { forgetUsageNotices(of: removedMachine.durableMachinePublicKey ?? removedMachine.id) }
         return true
     }
 

@@ -25,12 +25,34 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     case fileDownload = "file_download"
     case notifications
     case sessionProfiles = "session_profiles"
-    /// Advertised when the attached signed public direct WSS session has `[daemon.panes].terminal_view`
-    /// enabled (#1641, ADR 0047).
+    /// Sign-in status, Check, settings and guides of a machine's profiles (#1789). Only a hub lists it.
+    case profileStatus = "profile_status"
+    case profileUsage = "profile_usage"
+    /// Listed by a session with `[daemon.panes].terminal_view` on and a usable capture, to a signed
+    /// public WSS connection (#1641) or an enrolled relay device (ADR 0047).
     case terminalView = "terminal_view"
+    case terminalViewStyled = "terminal_view_styled"
+    case terminalViewHistory = "terminal_view_history"
+    /// The hub routes terminal views over the relay (ADR 0047). The session's own ack still has to list
+    /// `terminal_view`.
+    case terminalViewRelay = "terminal_view_relay"
     /// The Board's delegated-worker wire (M2). Listing it describes wire support only: a takeover
     /// additionally needs a signed direct connection attached to the worker.
     case subagentBoard = "subagent_board"
+    /// The daemon speaks the composer contract (ADR 0053). Listed on every ack of such a daemon, also
+    /// for a session that takes no message; `HelloAckMessage.composer` says that.
+    case unifiedComposer = "unified_composer"
+    /// The daemon clears unsent terminal text on explicit request (#2008). On Relay, both the hub and
+    /// the session ack must list it.
+    case composerClear = "composer_clear"
+    /// ADR 0054: announce and serve the images of the attached session's history.
+    case chatMedia = "chat_media"
+    /// ADR 0056: list model/effort choices for a profile and report configured session controls.
+    case sessionControls = "session_controls"
+    case handoffBrief = "handoff_brief"
+    case sessionActionsRelay = "session_actions_relay"
+    case sessionContextUsage = "session_context_usage"
+    case sessionCompaction = "session_compaction"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -47,8 +69,21 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .fileDownload: "download a file from the attached session"
         case .notifications: "manage paired-device background notifications"
         case .sessionProfiles: "list profiles and start a session in a chosen profile"
+        case .profileStatus: "show or check the sign-in of its profiles"
+        case .profileUsage: "show or refresh profile usage"
         case .terminalView: "show the terminal of the attached session"
+        case .terminalViewStyled: "read terminal colors and cell positions"
+        case .terminalViewHistory: "page terminal history"
+        case .terminalViewRelay: "route terminal views through Relay"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
+        case .unifiedComposer: "take a message through the shared message box"
+        case .composerClear: "clear unsent text at the computer"
+        case .chatMedia: "show the images of the attached session"
+        case .sessionControls: "list launch choices and report session model and effort"
+        case .handoffBrief: "read a handoff brief for the attached session"
+        case .sessionActionsRelay: "forward actions to an attached session"
+        case .sessionContextUsage: "report the context used by a session"
+        case .sessionCompaction: "compact the attached session on its current account"
         }
     }
 
@@ -72,18 +107,21 @@ public struct HubSupportAck: Sendable, Equatable {
     /// Capability names; non-text entries are dropped, and a field that is not a list counts as none.
     public let capabilities: [String]
     public let daemonVersion: String?
+    public let composerModelSelection: ComposerModelSelectionMode?
 
-    public init(protocolVersion: Version = .absent, capabilities: [String] = [], daemonVersion: String? = nil) {
+    public init(protocolVersion: Version = .absent, capabilities: [String] = [], daemonVersion: String? = nil,
+                composerModelSelection: ComposerModelSelectionMode? = nil) {
         self.protocolVersion = protocolVersion
         self.capabilities = capabilities
         self.daemonVersion = daemonVersion
+        self.composerModelSelection = composerModelSelection
     }
 
     public init(_ ack: HelloAckMessage) {
         self.init(
             protocolVersion: ack.protocolVersion.map { .number(Double($0)) } ?? .absent,
             capabilities: ack.capabilities ?? [],
-            daemonVersion: ack.daemonVersion)
+            daemonVersion: ack.daemonVersion, composerModelSelection: ack.composerModelSelection)
     }
 
     /// Reads the three fields from a raw `hello_ack` object, tolerating the shapes a hostile or
@@ -105,7 +143,12 @@ public struct HubSupportAck: Sendable, Equatable {
         }
         var daemonVersion: String?
         if case .string(let text)? = object.value(for: "daemonVersion") { daemonVersion = text }
-        self.init(protocolVersion: version, capabilities: names, daemonVersion: daemonVersion)
+        var composerModelSelection: ComposerModelSelectionMode?
+        if case .string(let mode)? = object.value(for: "composerModelSelection") {
+            composerModelSelection = ComposerModelSelectionMode(rawValue: mode)
+        }
+        self.init(protocolVersion: version, capabilities: names, daemonVersion: daemonVersion,
+                  composerModelSelection: composerModelSelection)
     }
 }
 
@@ -190,23 +233,21 @@ public enum HubSupport: Sendable, Equatable {
     /// "This machine's remi (<version>)", the version escaped and cut, or without it when absent or empty.
     private static func quotedRemi(_ daemonVersion: String?) -> String {
         guard let daemonVersion, !daemonVersion.isEmpty else { return "This machine's remi" }
-        // Cut before escaping, by code point, so the cut never lands inside an escape or a pair.
-        let points = Array(daemonVersion.unicodeScalars)
-        let shown: String
-        if points.count > maxQuotedVersion {
-            var cut = String.UnicodeScalarView()
-            cut.append(contentsOf: points.prefix(maxQuotedVersion))
-            shown = oneLine(String(cut)) + "..."
-        } else {
-            shown = oneLine(daemonVersion)
-        }
-        return "This machine's remi (\(shown))"
+        return "This machine's remi (\(HubText.oneLine(daemonVersion, limit: maxQuotedVersion)))"
     }
+}
 
-    /// `PushDisplayText.escape`, plus the newline and tab it leaves alone, since a message is one line.
-    private static func oneLine(_ text: String) -> String {
-        PushDisplayText.escape(text)
+/// Text a machine sent, made safe to show.
+public enum HubText {
+    /// `text` on one line: at most `limit` code points and then "...", with each control and
+    /// bidirectional character in its visible form (`PushDisplayText.escape`, plus the newline and tab
+    /// that it leaves alone).
+    public static func oneLine(_ text: String, limit: Int = 4096) -> String {
+        // Cut before escaping, by code point, so the cut never lands inside an escape or a pair.
+        let points = text.unicodeScalars
+        let isLong = points.count > limit
+        return PushDisplayText.escape(isLong ? String(points.prefix(limit)) : text)
             .replacingOccurrences(of: "\n", with: "\\u000A")
-            .replacingOccurrences(of: "\t", with: "\\u0009")
+            .replacingOccurrences(of: "\t", with: "\\u0009") + (isLong ? "..." : "")
     }
 }

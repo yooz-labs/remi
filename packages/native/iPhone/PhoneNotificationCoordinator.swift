@@ -150,7 +150,7 @@ enum PhoneNotificationCoordinator {
     }
 
     static func requestAuthorization() async -> NotificationAuthorizationState {
-        guard notificationsEnabled || turnCompleteEnabled else { return await authorizationState() }
+        guard NativeNotificationPreferences.read(from: .standard).wantsAlerts else { return await authorizationState() }
         _ = try? await UNUserNotificationCenter.current()
             .requestAuthorization(options: [.alert, .sound])
         return await authorizationState()
@@ -233,10 +233,6 @@ enum PhoneNotificationCoordinator {
 
     private static var notificationsEnabled: Bool {
         UserDefaults.standard.object(forKey: PhonePreferenceKey.questionNotifications) as? Bool ?? true
-    }
-
-    private static var turnCompleteEnabled: Bool {
-        UserDefaults.standard.object(forKey: NativeNotificationPreferences.turnCompleteKey) as? Bool ?? false
     }
 
     private static var soundsEnabled: Bool {

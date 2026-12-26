@@ -47,9 +47,13 @@ public enum StructuredChatFrame: Sendable {
     static let resultType = "chat_submit_result"
 
     public static func validText(_ text: String) -> Bool {
-        guard text.utf8.count <= textBytes, !text.utf8.contains(0) else { return false }
-        // ECMAScript trim includes a BOM but excludes NEL (U+0085). Keep all original bytes.
-        return text.unicodeScalars.contains { scalar in
+        text.utf8.count <= textBytes && !text.utf8.contains(0) && hasVisibleText(text)
+    }
+
+    /// Whether anything is left after an ECMAScript trim.
+    static func hasVisibleText(_ text: String) -> Bool {
+        // That trim includes a BOM but excludes NEL (U+0085). Keep all original bytes.
+        text.unicodeScalars.contains { scalar in
             switch scalar.value {
             case 0x09...0x0D, 0x20, 0xA0, 0x1680, 0x2000...0x200A,
                  0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
@@ -67,7 +71,7 @@ public enum StructuredChatFrame: Sendable {
             let fields = try WireFields(value, keys: wireKeys(response: false, ["seq", "binding", "content"]))
             let binding = try WireFields(fields.raw("binding"), keys: ["harness", "harnessSessionId"])
             let content = try fields.string("content")
-            guard try binding.string("harness") == "codex", validText(content) else {
+            guard try binding.string("harness") == LegacyComposer.structuredHarness, validText(content) else {
                 throw WireFrameError.invalid("structured_chat")
             }
             return .request(.init(header: try fields.header(), sequence: try sequence(fields),
@@ -111,7 +115,7 @@ public enum StructuredChatFrame: Sendable {
         case .request(let request):
             guard Self.validText(request.content) else { throw WireFrameError.invalid("structured_chat") }
             let binding = WireJSON.object(WireObject(members: [
-                .init(key: "harness", value: .string("codex")),
+                .init(key: "harness", value: .string(LegacyComposer.structuredHarness)),
                 .init(key: "harnessSessionId", value: .string(request.threadID)),
             ]))
             value = wireObject(type: Self.requestType, header: request.header, [
@@ -158,7 +162,7 @@ public struct StructuredChatAttachment: Sendable, Equatable {
     }
 
     var supportsChat: Bool {
-        attached && harness == "codex" && HubSupport.check(hello, needs: [.structuredChat]).isSupported
+        attached && harness == LegacyComposer.structuredHarness && HubSupport.check(hello, needs: [.structuredChat]).isSupported
     }
 
     var boundThread: String? {
@@ -167,7 +171,7 @@ public struct StructuredChatAttachment: Sendable, Equatable {
     }
 
     mutating func update(from session: DiscoverableSession?) {
-        guard let session, session.source == "daemon", session.harness == "codex", session.canAttach != false else {
+        guard let session, session.source == "daemon", session.harness == LegacyComposer.structuredHarness, session.canAttach != false else {
             attached = false
             threadID = nil
             return

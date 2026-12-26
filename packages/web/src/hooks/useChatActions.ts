@@ -1,9 +1,27 @@
+export interface ComposerModelIntent {
+  readonly selection: import('@remi/shared').ComposerModelSelection;
+  readonly epoch: object;
+  readonly report: (outcome: import('@/lib/unified-composer').ComposerOutcome) => void;
+}
+
 import type { UseConnectionManagerReturn } from '@/hooks/useConnectionManager';
 import type { useProtocolRefs } from '@/hooks/useProtocolMessageHandler';
 import type { useSessionState } from '@/hooks/useSessionLifecycleActions';
 import { LOCALSTORAGE_SESSION_KEY } from '@/lib/app-storage';
 import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
+import {
+  type UnsentMessage,
+  draftKeyOf,
+  draftRevision,
+  readDraft,
+  savedDraft,
+  touchDraft,
+  restoreDraft,
+  showSavedDraft,
+} from '@/lib/composer-draft';
 import { projectComposerReadiness } from '@/lib/composer-readiness';
+import { usesStructuredChat } from '@/lib/legacy-composer';
+import { newestEntryTime } from '@/lib/message-dedup';
 import {
   EMPTY_PENDING_SENDS,
   type PendingSendMap,
@@ -20,6 +38,12 @@ import {
 } from '@/lib/question-collection';
 import { type ReplyContext, formatReplyMessage } from '@/lib/reply-format';
 import { chatSubmissionLabel } from '@/lib/structured-chat';
+import {
+  COMPUTER_DRAFT,
+  type ClearComputerDraft,
+  type ComposerOutcome,
+  composerOutcomeText,
+} from '@/lib/unified-composer';
 import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { generateId } from '@remi/shared/protocol.ts';
 import type { UUID } from '@remi/shared/types.ts';
@@ -31,7 +55,9 @@ export function useChatState() {
   // Claude Code receives the quoted context (#401).
   const [replyContexts, setReplyContexts] = useState<Map<UUID, ReplyContext>>(new Map());
 
-  const [sendRefusal, setSendRefusal] = useState<CodexSendRefusal | null>(null);
+  const [sendRefusal, setSendRefusal] = useState<
+    (CodexSendRefusal & { readonly clear?: ClearComputerDraft }) | null
+  >(null);
 
   /** The card this client most recently answered, per session (#1126): a
    *  `STALE_ANSWER` naming no question restores only this one. */
@@ -95,7 +121,7 @@ export function useChatRefMirrors({
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
-    setSendRefusal(null);
+    setSendRefusal((prev) => (prev?.sessionId === activeSessionId ? prev : null));
   }, [activeSessionId]);
 
   useEffect(() => {
@@ -113,6 +139,17 @@ export function useChatRefMirrors({
   useEffect(() => {
     replyContextsRef.current = replyContexts;
   }, [replyContexts]);
+}
+
+/** An entry of the history that no request of this page has a part in any more. */
+function asOwnEntry({
+  chatSubmission: _request,
+  unsent: _unsent,
+  imageCount: _images,
+  entryInDoubt: _doubt,
+  ...entry
+}: UIMessage): UIMessage {
+  return { ...entry, id: entry.entryUuid as UUID, state: 'read' };
 }
 
 export function useChatActions({
@@ -139,6 +176,14 @@ export function useChatActions({
     | 'submitStructuredChat'
     | 'takeImageDraftForSend'
     | 'sendInput'
+    | 'submitComposer'
+    | 'clearComputerDraft'
+    | 'routeComposerImages'
+    | 'composerImages'
+    | 'forgetSentImages'
+    | 'enterChatMediaSession'
+    | 'leaveChatMediaSession'
+    | 'forgetChatMediaSession'
   >;
   session: Pick<
     ReturnType<typeof useSessionState>,
@@ -156,7 +201,7 @@ export function useChatActions({
   >;
   protocol: Pick<
     ReturnType<typeof useProtocolRefs>,
-    'connectionModeRef' | 'loadedTranscriptsRef' | 'connectionsRef'
+    'connectionModeRef' | 'loadedTranscriptsRef' | 'connectionsRef' | 'resyncSurvivorsRef'
   >;
   chat: Pick<
     ReturnType<typeof useChatState>,
@@ -179,6 +224,14 @@ export function useChatActions({
     submitStructuredChat,
     takeImageDraftForSend,
     sendInput,
+    submitComposer,
+    clearComputerDraft,
+    routeComposerImages,
+    composerImages,
+    forgetSentImages,
+    enterChatMediaSession,
+    leaveChatMediaSession,
+    forgetChatMediaSession,
   } = manager;
   const {
     messages,
@@ -193,7 +246,7 @@ export function useChatActions({
     sessionsRef,
     setMessages,
   } = session;
-  const { connectionModeRef, loadedTranscriptsRef, connectionsRef } = protocol;
+  const { connectionModeRef, loadedTranscriptsRef, connectionsRef, resyncSurvivorsRef } = protocol;
   const {
     lastAnsweredIdRef,
     setSendRefusal,
@@ -219,9 +272,80 @@ export function useChatActions({
       (previous.connectionId !== next?.connectionId || previous.sessionId !== next?.sessionId)
     ) {
       void cancelImageUpload(previous.connectionId, previous.sessionId).catch(() => {});
+      leaveChatMediaSession(previous.sessionId);
+    }
+    if (next && previous?.sessionId !== next.sessionId) {
+      enterChatMediaSession(next.sessionId);
     }
     previousImageAttachmentRef.current = next;
-  }, [selectedImageConnectionId, selectedImageSessionId, cancelImageUpload]);
+  }, [
+    selectedImageConnectionId,
+    selectedImageSessionId,
+    cancelImageUpload,
+    enterChatMediaSession,
+    leaveChatMediaSession,
+  ]);
+  useEffect(() => {
+    if (selectedImageConnectionId && selectedImageSessionId)
+      routeComposerImages(selectedImageConnectionId, selectedImageSessionId);
+  }, [selectedImageConnectionId, selectedImageSessionId, routeComposerImages]);
+  // The previews of a message go with its row, and those of a session with the session. Only what was
+  // here before can go: a message takes its images before its row is drawn. A row that is put aside
+  // while a conversation loads comes back in two steps (#687), so a row that is gone is looked for
+  // once more, at a time that later messages do not move.
+  const imageRowsRef = useRef<Map<string, ReturnType<typeof setTimeout> | null>>(new Map());
+  const imageRowIsHere = useCallback(
+    (id: string) =>
+      [messagesRef.current, ...resyncSurvivorsRef.current.values()].some((rows) =>
+        rows.some((row) => row.id === id),
+      ),
+    [messagesRef, resyncSurvivorsRef],
+  );
+  useEffect(() => {
+    const rows = imageRowsRef.current;
+    for (const { id, imageCount, entryInDoubt, entryUuid, chatSubmission } of messages)
+      if (imageCount && !rows.has(id)) rows.set(id, null);
+      // Its entry shows none. Until the outcome is known, a refusal can still bring the message back.
+      else if (
+        entryInDoubt &&
+        entryUuid &&
+        chatSubmission?.outcome !== 'pending' &&
+        chatSubmission?.outcome !== 'queued'
+      )
+        forgetSentImages({ requestId: id });
+    for (const [id, timer] of rows)
+      if (timer === null && !imageRowIsHere(id))
+        rows.set(
+          id,
+          setTimeout(() => {
+            if (imageRowIsHere(id)) {
+              rows.set(id, null);
+              return;
+            }
+            rows.delete(id);
+            forgetSentImages({ requestId: id });
+          }, 900),
+        );
+  }, [messages, forgetSentImages, imageRowIsHere]);
+  useEffect(() => {
+    const rows = imageRowsRef.current;
+    return () => {
+      for (const [id, timer] of rows) {
+        if (timer) clearTimeout(timer);
+        rows.set(id, null);
+      }
+    };
+  }, []);
+  const sessionIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const here = new Set<string>(sessions.map(({ id }) => id));
+    for (const id of sessionIdsRef.current)
+      if (!here.has(id)) {
+        forgetSentImages({ sessionId: id });
+        forgetChatMediaSession(id);
+      }
+    sessionIdsRef.current = here;
+  }, [sessions, forgetSentImages, forgetChatMediaSession]);
   const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
   // All pending prompts for the active session (main + any subagents), oldest
   // first; rendered as a stack of cards (#437).
@@ -445,11 +569,185 @@ export function useChatActions({
     sendEscape(connId, activeSessionId, binding as UUID | undefined);
   }, [activeSessionId, getActiveConnectionId, sendEscape, sessions]);
 
-  // Send a regular user input message, optionally with a reply context.
+  /**
+   * The text, the reply and the images of a refused message, together into the draft. The caller
+   * knows that this overwrites nothing. An image whose connection is gone comes back expired, and
+   * nothing is sent. False, and nothing changed, when the text could not be kept.
+   */
+  const putBack = useCallback(
+    (sessionId: UUID, { text, reply, images, imagesGone }: UnsentMessage): boolean => {
+      const key = draftKeyOf(sessionId);
+      if (!restoreDraft(key, text)) return false;
+      touchDraft(key);
+      images.giveBack(imagesGone);
+      const route = sessionsRef.current.find((each) => each.id === sessionId);
+      if (route) routeComposerImages(route.connectionId, sessionId);
+      if (reply) setReplyContexts((prev) => new Map(prev).set(sessionId, reply));
+      return true;
+    },
+    [routeComposerImages],
+  );
+
+  /**
+   * Whether the draft can take all of the message where the session is reached now. The older path
+   * takes no images from the box, so there a message with images stays whole on its row.
+   */
+  const canPutBack = useCallback((sessionId: UUID, { images }: UnsentMessage): boolean => {
+    if (images.artifactIds.length === 0) return true;
+    const session = sessionsRef.current.find((each) => each.id === sessionId);
+    const connection = connectionsRef.current.find(
+      (each) => each.connectionId === session?.connectionId,
+    );
+    return !!session && projectComposerReadiness(session, connection).path === 'unified';
+  }, []);
+
+  const draftIsEmpty = useCallback(
+    (sessionId: UUID): boolean =>
+      readDraft(draftKeyOf(sessionId)) === '' &&
+      !replyContextsRef.current.has(sessionId) &&
+      !composerImages.get(sessionId)?.length,
+    [composerImages],
+  );
+
+  /**
+   * Send through the composer (ADR 0053), the same way for every harness. The box is cleared once the
+   * message was taken. A refusal means that nothing was written. If nobody touched the draft since,
+   * in this tab or another, the text, the reply and the images come back together and the row goes.
+   * Otherwise the newer draft stays as it is, and all of the message stays on its row until a person
+   * puts it back.
+   */
+  const sendUnified = useCallback(
+    (session: UISession, content: string, model?: ComposerModelIntent): boolean => {
+      const sessionId = session.id;
+      const clearAtComputer = clearComputerDraft(session.connectionId, sessionId);
+      const clear: ClearComputerDraft | undefined = clearAtComputer && (async () => {
+        const result = await clearAtComputer();
+        if (result.outcome === 'cleared')
+          setSendRefusal((current) => current?.clear === clear ? null : current);
+        return result;
+      });
+      const reply = replyContextsRef.current.get(sessionId);
+      const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
+      const id = generateId();
+      /** The row as it was sent. Every outcome comes after that. */
+      let sent: UIMessage;
+      /** Change or drop the row, also while it is put aside for another conversation to load (#687). */
+      const settle = (change: (row: UIMessage) => readonly UIMessage[], refused = false) => {
+        const apply = (rows: readonly UIMessage[]) =>
+          rows.flatMap((m) => {
+            if (m.id !== id) return [m];
+            // An entry of the history took this row by its text, and it was not this message.
+            if (refused && m.entryUuid) return [asOwnEntry(m), ...change(sent)];
+            return change(m);
+          });
+        setMessages(apply);
+        const aside = resyncSurvivorsRef.current.get(sessionId);
+        if (aside) resyncSurvivorsRef.current.set(sessionId, apply(aside));
+      };
+      const patch = (more: Partial<UIMessage>, refused = false) =>
+        settle((row) => [{ ...row, ...more }], refused);
+      const key = draftKeyOf(sessionId);
+      let revision = -1;
+      const report: Parameters<typeof submitComposer>[4] = (outcome: ComposerOutcome, images) => {
+        model?.report(outcome);
+        const label = composerOutcomeText(outcome, session.harness);
+        if (outcome.outcome === 'accepted') {
+          const queued = outcome.delivery === 'queued';
+          patch({
+            state: queued ? 'sending' : 'delivered',
+            chatSubmission: { outcome: queued ? 'queued' : 'accepted', label },
+          });
+          return;
+        }
+        const failed = {
+          state: 'failed',
+          chatSubmission: { outcome: outcome.outcome, label },
+        } as const;
+        if (outcome.outcome === 'uncertain') {
+          patch(failed);
+          return;
+        }
+        const unsent: UnsentMessage = {
+          text: content,
+          reply: reply ?? null,
+          images,
+          imagesGone: outcome.code === 'attachment_unavailable',
+        };
+        if (
+          draftRevision(key) === revision &&
+          canPutBack(sessionId, unsent) &&
+          putBack(sessionId, unsent)
+        ) {
+          settle(() => [], true);
+          setSendRefusal({
+            sessionId,
+            message: outcome.code === 'tui_busy' && clear ? COMPUTER_DRAFT : label,
+            kind: 'local',
+            sendAgain: outcome.code === 'busy',
+            ...(outcome.code === 'tui_busy' && clear && { clear }),
+          });
+          return;
+        }
+        patch({ ...failed, unsent }, true);
+        if (outcome.code === 'tui_busy' && clear)
+          setSendRefusal({ sessionId, message: COMPUTER_DRAFT, kind: 'local', clear });
+      };
+      const handoff = submitComposer(session.connectionId, session, wireContent, id, report, model);
+      if (!handoff.started) {
+        // Why the box could not send, so it goes when the box is ready.
+        setSendRefusal({ sessionId, message: handoff.message, kind: 'route' });
+        return false;
+      }
+      // Taken from the draft. Every outcome comes later, and compares with this.
+      revision = touchDraft(key);
+      setSendRefusal(null);
+      const sentAfter = newestEntryTime(messagesRef.current, sessionId);
+      sent = {
+        id,
+        sessionId,
+        connectionId: session.connectionId,
+        sender: 'user',
+        content: wireContent,
+        timestamp: new Date().toISOString(),
+        state: 'sending',
+        isEditing: false,
+        source: 'optimistic',
+        imageCount: handoff.imageCount,
+        ...(sentAfter && { sentAfter }),
+        chatSubmission: { outcome: 'pending', label: 'Sending…' },
+      };
+      const row = sent;
+      setMessages((prev) => [...prev, row]);
+      if (reply)
+        setReplyContexts((prev) => {
+          const next = new Map(prev);
+          next.delete(sessionId);
+          return next;
+        });
+      return true;
+    },
+    [submitComposer, clearComputerDraft, putBack, canPutBack],
+  );
+
+  /** A person asks for a refused message back. Offered, and done, only while the draft is empty. */
+  const handlePutBackMessage = useCallback(
+    ({ id, sessionId, unsent }: UIMessage) => {
+      if (!unsent || !draftIsEmpty(sessionId) || !canPutBack(sessionId, unsent)) return;
+      const key = draftKeyOf(sessionId);
+      // Another tab saved it, and the box here does not show it yet. Show it, and overwrite nothing.
+      if (savedDraft(key)) showSavedDraft(key);
+      else if (putBack(sessionId, unsent))
+        setMessages((prev) => prev.filter((m) => m.id !== id || m.entryUuid));
+    },
+    [draftIsEmpty, putBack, canPutBack],
+  );
+
+  // Send a regular user input message, optionally with a reply context. The composer comes first;
+  // what follows it is the path of a daemon older than ADR 0053.
   // Codex sends validate formatted wire text and live readiness synchronously before
   // claiming the draft/reply or adding an optimistic row; Claude/agy keep legacy paths (#401).
   const handleSend = useCallback(
-    (content: string): boolean => {
+    (content: string, model?: ComposerModelIntent): boolean => {
       if (!activeSessionId) return false;
       // Subagent views are read-only monitoring: their id is an agentId, not a
       // real daemon session, so input would route nowhere. Block the send
@@ -457,8 +755,17 @@ export function useChatActions({
       const selected = sessionsRef.current.find((s) => s.id === activeSessionId);
       if (selected?.isSubagent) return false;
       const connId = selected?.connectionId ?? getActiveConnectionId();
+      const selectedConnection =
+        connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
+      const readiness = selected ? projectComposerReadiness(selected, selectedConnection) : null;
+      // Also while nothing decided the path yet: the composer refuses it, and no older frame goes out.
+      if (selected && readiness?.path) return sendUnified(selected, content, model);
+      if (model) return false;
+      // The older path cannot send the images of this draft, and the text never goes out without
+      // them unasked. The box says to remove them.
+      if (composerImages.get(activeSessionId)?.length) return false;
       if (!connId) {
-        if (selected?.harness === 'codex') {
+        if (usesStructuredChat(selected)) {
           setSendRefusal({
             sessionId: activeSessionId,
             message: 'Cannot send: not connected to daemon.',
@@ -479,9 +786,7 @@ export function useChatActions({
         return true;
       }
 
-      const selectedConnection =
-        connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
-      if (selected?.harness === 'codex') {
+      if (selected && usesStructuredChat(selected)) {
         const messageId = generateId();
         const send = beginCodexComposerSend(
           {
@@ -525,8 +830,7 @@ export function useChatActions({
         return true;
       }
 
-      if (selected) {
-        const readiness = projectComposerReadiness(selected, selectedConnection);
+      if (readiness && !readiness.path) {
         if (readiness.chatMode !== 'pty_guarded' || readiness.status === 'read_only') {
           return false;
         }
@@ -610,8 +914,10 @@ export function useChatActions({
       getActiveConnectionId,
       sendInput,
       submitStructuredChat,
+      sendUnified,
       sessions,
       takeImageDraftForSend,
+      composerImages,
     ],
   );
 
@@ -626,10 +932,23 @@ export function useChatActions({
       const retrySession = sessionsRef.current.find((s) => s.id === sid);
       const connId = retrySession?.connectionId ?? getActiveConnectionId();
       if (!connId) return;
+      const connection = connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
+      const path = retrySession && projectComposerReadiness(retrySession, connection).path;
+      // Nothing says yet how this daemon takes a message, so the row stays as it is.
+      if (path === 'wait') return;
+      if (path === 'unified') {
+        // Sent over the older path, and the daemon speaks the composer now: back into the box.
+        const key = draftKeyOf(sid);
+        if (draftIsEmpty(sid) && restoreDraft(key, message.content)) {
+          touchDraft(key);
+          setMessages((prev) => prev.filter((m) => m.id !== message.id || m.entryUuid));
+        }
+        return;
+      }
       const binding = retrySession?.claudeSessionId;
 
       setMessages((prev) =>
-        prev.map((m) => (m.id === message.id ? { ...m, state: 'sending' as const } : m)),
+        prev.map((m) => (m.id === message.id && !m.entryUuid ? { ...m, state: 'sending' as const } : m)),
       );
 
       const success = sendInput(
@@ -642,7 +961,7 @@ export function useChatActions({
       );
       if (success) {
         setMessages((prev) =>
-          prev.map((m) => (m.id === message.id ? { ...m, state: 'sent' as const } : m)),
+          prev.map((m) => (m.id === message.id && !m.entryUuid ? { ...m, state: 'sent' as const } : m)),
         );
         pendingSendsRef.current = trackSend(pendingSendsRef.current, {
           messageId: message.id,
@@ -654,11 +973,11 @@ export function useChatActions({
         });
       } else {
         setMessages((prev) =>
-          prev.map((m) => (m.id === message.id ? { ...m, state: 'failed' as const } : m)),
+          prev.map((m) => (m.id === message.id && !m.entryUuid ? { ...m, state: 'failed' as const } : m)),
         );
       }
     },
-    [getActiveConnectionId, sendInput],
+    [getActiveConnectionId, sendInput, draftIsEmpty],
   );
 
   // Ack-timeout sweep (#663): messages sent via handleSend/handleRetryMessage
@@ -677,7 +996,7 @@ export function useChatActions({
         if (outcome.kind === 'failed') {
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === outcome.entry.messageId ? { ...m, state: 'failed' as const } : m,
+              m.id === outcome.entry.messageId && !m.entryUuid ? { ...m, state: 'failed' as const } : m,
             ),
           );
           continue;
@@ -702,7 +1021,7 @@ export function useChatActions({
             entry.messageId,
           ).pending;
           setMessages((prev) =>
-            prev.map((m) => (m.id === entry.messageId ? { ...m, state: 'failed' as const } : m)),
+            prev.map((m) => (m.id === entry.messageId && !m.entryUuid ? { ...m, state: 'failed' as const } : m)),
           );
         }
       }
@@ -716,6 +1035,7 @@ export function useChatActions({
   const handleReply = useCallback(
     (message: UIMessage) => {
       if (!activeSessionId) return;
+      touchDraft(draftKeyOf(activeSessionId));
       setReplyContexts((prev) => {
         const next = new Map(prev);
         next.set(activeSessionId, { messageId: message.id, content: message.content });
@@ -727,6 +1047,7 @@ export function useChatActions({
 
   const handleClearReply = useCallback(() => {
     if (!activeSessionId) return;
+    touchDraft(draftKeyOf(activeSessionId));
     setSendRefusal((prev) => (prev?.sessionId === activeSessionId ? null : prev));
     setReplyContexts((prev) => {
       if (!prev.has(activeSessionId)) return prev;
@@ -741,7 +1062,10 @@ export function useChatActions({
     ? projectComposerReadiness(activeSession, activeConnection)
     : null;
   const activeStructuredStatus =
-    activeComposerReadiness?.chatMode === 'structured' ? activeComposerReadiness.status : null;
+    activeComposerReadiness &&
+    (activeComposerReadiness.path || activeComposerReadiness.chatMode === 'structured')
+      ? activeComposerReadiness.status
+      : null;
   useEffect(() => {
     if (activeStructuredStatus === 'ready') {
       setSendRefusal((prev) =>
@@ -763,6 +1087,7 @@ export function useChatActions({
     handleEscape,
     handleSend,
     handleRetryMessage,
+    handlePutBackMessage,
     handleReply,
     handleClearReply,
   };

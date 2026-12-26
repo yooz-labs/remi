@@ -43,6 +43,12 @@ function entry(cmd: string, desc: string, width = 30): string {
 // ---------------------------------------------------------------------------
 
 import { configPathForDisplay } from '../config/remi-home.ts';
+import {
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+  type HarnessSubcommand,
+  harnessSubcommand,
+} from '../harness/registry.ts';
 import type { Subcommand } from './arg-parser.ts';
 
 /** `~/.remi/config.toml`, or the real path under `REMI_HOME` (#1126). */
@@ -50,7 +56,7 @@ const CONFIG_HINT = configPathForDisplay();
 export const PROFILE_USAGE =
   'Usage: remi profile ls | add <id> | show <id> | login <id> | rename <id> | remove <id> | remote <id>';
 
-const commandHelp: Record<Subcommand, string[]> = {
+const commandHelp: Record<Exclude<Subcommand, HarnessSubcommand>, string[]> = {
   profile: [
     'Manage account profiles.',
     '',
@@ -137,7 +143,7 @@ const commandHelp: Record<Subcommand, string[]> = {
     entry('--recent', 'Pick from recent project directories'),
     entry('--host HOST', 'Create session on remote daemon'),
     entry('--port PORT', 'Remote daemon port'),
-    entry('--harness ID', 'Override [harness] default: claude, codex, or agy'),
+    entry('--harness ID', `Override [harness] default: ${harnessChoices()}`),
     entry('--remi-profile ID', 'Select a local account profile'),
     '',
     dim('  With --host only the words after `--` are sent, and a loose word is refused (exit 2).'),
@@ -148,107 +154,6 @@ const commandHelp: Record<Subcommand, string[]> = {
     dim('  is refused); an older remi does not know'),
     dim('  the field, so this command refuses to send arguments or a harness to one that does not'),
     dim('  list the harness, and nothing is started.'),
-  ],
-  claude: [
-    'Start Claude Code with monitoring, overriding [harness] default.',
-    '',
-    bold('Usage:'),
-    entry('remi claude', 'Start Claude explicitly'),
-    entry('remi claude --dir <path>', 'Start Claude in directory'),
-    entry('remi claude --host <ip> -- --model <name>', 'Create Claude session remotely'),
-    entry('remi claude --resume <id>', 'Resume a Claude session'),
-    '',
-    dim('  Remi options are read before `--`; later words belong to Claude Code.'),
-  ],
-  codex: [
-    'Start a Codex session with monitoring (checked against Codex 0.160.0 on 2026-10-04; subagent requests not yet).',
-    '',
-    dim(
-      '  Runs `codex --no-alt-screen` in a terminal session the phone can see: the session and its',
-    ),
-    dim(
-      '  status (working, waiting, idle) show up, and so does a command Codex asks to run: answer',
-    ),
-    dim(
-      '  it from the phone or in the terminal, the first answer wins. Other requests (file changes,',
-    ),
-    dim(
-      '  extra permissions, questions) show up as a notice to answer in the terminal. With Codex',
-    ),
-    dim("  'Approve for me' Codex approves commands itself and remi sees no request."),
-    dim(
-      '  A finished turn is pushed when it ran at least `turn_complete_min_seconds` (60 by default),',
-    ),
-    dim(
-      '  ended with a final answer, `notifications.on_turn_complete` is on and a device wants it;',
-    ),
-    dim(
-      '  a failed turn is pushed to a device with failure notices on. The session history is shown',
-    ),
-    dim('  read-only (turn pushes and history: not run against a real Codex yet).'),
-    dim('  A message typed from the phone is refused: type in the terminal.'),
-    dim(
-      '  remi never starts or stops the shared Codex app-server; if it cannot be reached for 30 s',
-    ),
-    dim(
-      '  it logs that and sends a system message (some clients, the web client today, do not show it).',
-    ),
-    '',
-    bold('Usage:'),
-    entry('remi codex', 'Start Codex in the current directory'),
-    entry('remi codex "fix the tests"', 'Start Codex with a first prompt'),
-    entry('remi codex -m <model>', 'Also allowed: -a, -s, --add-dir, -i, --yolo'),
-    entry('', '(-a takes only on-request or never in Codex 0.160.0)'),
-    entry('', '(-i/--image cannot be combined with resume)'),
-    entry('remi codex resume <thread id>', 'Resume a Codex thread (the whole id)'),
-    entry('remi --sessions', 'Lists Codex sessions, with the id to resume'),
-    entry('remi codex --host <ip> -- -m <model>', 'Start Codex on a remote remi instead'),
-    '',
-    bold('Options:'),
-    entry('--dir PATH', 'Working directory (mutually exclusive with --recent)'),
-    entry('--recent', 'Pick from recent project directories'),
-    entry('--host HOST', 'Start the session on a remote remi (it must list codex)'),
-    entry('--port PORT', 'WebSocket port'),
-    '',
-    dim('  With --host the words after `--` are not a prompt: the remote remi accepts only'),
-    dim('  -m/--model <name>, -s read-only and `resume <thread id>`, and refuses the request'),
-    dim(
-      "  otherwise: a remote request may tighten the host's sandbox setting, never loosen it, and",
-    ),
-    dim(
-      "  carries no -a at all (no value of it can be shown to tighten the host's approval policy;",
-    ),
-    dim("  set that in the host's Codex configuration). The session has no terminal:"),
-    dim('  Codex may wait at an Update or Trust prompt that only a terminal can answer; if it'),
-    dim('  does not respond, answer it in the session this command attaches you to (unverified'),
-    dim('  against a real Codex); `remi attach <host>:<port>/<id>` reaches it from anywhere else.'),
-    '',
-    dim('  remi reads its own flags (-h, --help, -v, --version, --dir, --port, --resume, ...)'),
-    dim('  wherever they stand before a `--`, so a Codex flag with the same name cannot be passed'),
-    dim('  through remi. Everything after `--` is the first prompt, as text, never a flag: put a'),
-    dim('  prompt that starts with a dash there. Any other Codex flag, and every Codex subcommand'),
-    dim('  but `resume`, is refused: run codex directly for those.'),
-  ],
-  agy: [
-    'Start Antigravity (`agy`) with monitoring in a local PTY session.',
-    '',
-    bold('Usage:'),
-    entry('remi agy', 'Start Antigravity in the current directory'),
-    entry('remi --agy', 'Top-level flag equivalent to `remi agy`'),
-    entry('remi agy --dir <path>', 'Start Antigravity in directory'),
-    entry('remi agy -r <id>', 'Resume a previous Antigravity conversation by UUID'),
-    entry('remi agy -- --model <name>', 'Pass Antigravity flags cleanly after `--`'),
-    entry('remi --sessions', 'List Antigravity sessions with their conversation id'),
-    '',
-    bold('Options:'),
-    entry('--dir PATH', 'Working directory (mutually exclusive with --recent)'),
-    entry('--recent', 'Pick from recent project directories'),
-    entry('--port PORT', 'WebSocket port'),
-    '',
-    dim('  Workspace hooks are managed in <cwd>/.agents/hooks.json; permission cards reach the'),
-    dim(
-      '  phone and untrusted workspaces defer hooks until folder trust is confirmed in terminal.',
-    ),
   ],
   recent: [
     'Browse recent project directories from session history.',
@@ -454,11 +359,148 @@ const commandHelp: Record<Subcommand, string[]> = {
   ],
 };
 
-export function formatCommandHelp(command: string): string {
-  if (!(command in commandHelp)) {
+/** The pages written for one harness. A row of `HARNESS_LAUNCH` without one gets `harnessPage`. */
+const harnessHelp: Partial<Record<string, string[]>> = {
+  claude: [
+    'Start Claude Code with monitoring, overriding [harness] default.',
+    '',
+    bold('Usage:'),
+    entry('remi claude', 'Start Claude explicitly'),
+    entry('remi claude --dir <path>', 'Start Claude in directory'),
+    entry('remi claude --host <ip> -- --model <name>', 'Create Claude session remotely'),
+    entry('remi claude --resume <id>', 'Resume a Claude session'),
+    '',
+    dim('  Remi options are read before `--`; later words belong to Claude Code.'),
+  ],
+  codex: [
+    'Start a Codex session with monitoring (checked against Codex 0.160.0 on 2026-10-04; subagent requests not yet).',
+    '',
+    dim(
+      '  Runs `codex --no-alt-screen` in a terminal session the phone can see: the session and its',
+    ),
+    dim(
+      '  status (working, waiting, idle) show up, and so does a command Codex asks to run: answer',
+    ),
+    dim(
+      '  it from the phone or in the terminal, the first answer wins. Other requests (file changes,',
+    ),
+    dim(
+      '  extra permissions, questions) show up as a notice to answer in the terminal. With Codex',
+    ),
+    dim("  'Approve for me' Codex approves commands itself and remi sees no request."),
+    dim(
+      '  A finished turn is pushed when it ran at least `turn_complete_min_seconds` (60 by default),',
+    ),
+    dim(
+      '  ended with a final answer, `notifications.on_turn_complete` is on and a device wants it;',
+    ),
+    dim(
+      '  a failed turn is pushed to a device with failure notices on. The session history is shown',
+    ),
+    dim('  read-only (turn pushes and history: not run against a real Codex yet).'),
+    dim('  A message typed from the phone is refused: type in the terminal.'),
+    dim(
+      '  remi never starts or stops the shared Codex app-server; if it cannot be reached for 30 s',
+    ),
+    dim(
+      '  it logs that and sends a system message (some clients, the web client today, do not show it).',
+    ),
+    '',
+    bold('Usage:'),
+    entry('remi codex', 'Start Codex in the current directory'),
+    entry('remi codex "fix the tests"', 'Start Codex with a first prompt'),
+    entry('remi codex -m <model>', 'Also allowed: -a, -s, --add-dir, -i, --yolo'),
+    entry('', '(-a takes only on-request or never in Codex 0.160.0)'),
+    entry('', '(-i/--image cannot be combined with resume)'),
+    entry('remi codex resume <thread id>', 'Resume a Codex thread (the whole id)'),
+    entry('remi --sessions', 'Lists Codex sessions, with the id to resume'),
+    entry('remi codex --host <ip> -- -m <model>', 'Start Codex on a remote remi instead'),
+    '',
+    bold('Options:'),
+    entry('--dir PATH', 'Working directory (mutually exclusive with --recent)'),
+    entry('--recent', 'Pick from recent project directories'),
+    entry('--host HOST', 'Start the session on a remote remi (it must list codex)'),
+    entry('--port PORT', 'WebSocket port'),
+    '',
+    dim('  With --host the words after `--` are not a prompt: the remote remi accepts only'),
+    dim('  -m/--model <name>, -s read-only and `resume <thread id>`, and refuses the request'),
+    dim(
+      "  otherwise: a remote request may tighten the host's sandbox setting, never loosen it, and",
+    ),
+    dim(
+      "  carries no -a at all (no value of it can be shown to tighten the host's approval policy;",
+    ),
+    dim("  set that in the host's Codex configuration). The session has no terminal:"),
+    dim('  Codex may wait at an Update or Trust prompt that only a terminal can answer; if it'),
+    dim('  does not respond, answer it in the session this command attaches you to (unverified'),
+    dim('  against a real Codex); `remi attach <host>:<port>/<id>` reaches it from anywhere else.'),
+    '',
+    dim('  remi reads its own flags (-h, --help, -v, --version, --dir, --port, --resume, ...)'),
+    dim('  wherever they stand before a `--`, so a Codex flag with the same name cannot be passed'),
+    dim('  through remi. Everything after `--` is the first prompt, as text, never a flag: put a'),
+    dim('  prompt that starts with a dash there. Any other Codex flag, and every Codex subcommand'),
+    dim('  but `resume`, is refused: run codex directly for those.'),
+  ],
+  agy: [
+    'Start Antigravity (`agy`) with monitoring in a local PTY session.',
+    '',
+    bold('Usage:'),
+    entry('remi agy', 'Start Antigravity in the current directory'),
+    entry('remi --agy', 'Top-level flag equivalent to `remi agy`'),
+    entry('remi agy --dir <path>', 'Start Antigravity in directory'),
+    entry('remi agy -r <id>', 'Resume a previous Antigravity conversation by UUID'),
+    entry('remi agy -- --model <name>', 'Pass Antigravity flags cleanly after `--`'),
+    entry('remi --sessions', 'List Antigravity sessions with their conversation id'),
+    '',
+    bold('Options:'),
+    entry('--dir PATH', 'Working directory (mutually exclusive with --recent)'),
+    entry('--recent', 'Pick from recent project directories'),
+    entry('--port PORT', 'WebSocket port'),
+    '',
+    dim('  Workspace hooks are managed in <cwd>/.agents/hooks.json; permission cards reach the'),
+    dim(
+      '  phone and untrusted workspaces defer hooks until folder trust is confirmed in terminal.',
+    ),
+  ],
+};
+
+function harnessPage({ id, subcommand, label, resume }: HarnessLaunchRow): string[] {
+  const command = `remi ${subcommand}`;
+  return [
+    `Start ${label} with monitoring, overriding [harness] default.`,
+    '',
+    bold('Usage:'),
+    entry(command, `Start ${label} in the current directory`),
+    entry(`${command} --dir <path>`, `Start ${label} in directory`),
+    ...(resume.argument ? [entry(`${command} ${resume.argument} <id>`, 'Resume a session')] : []),
+    '',
+    bold('Options:'),
+    entry('--dir PATH', 'Working directory (mutually exclusive with --recent)'),
+    entry('--recent', 'Pick from recent project directories'),
+    entry('--host HOST', `Start the session on a remote remi (it must list ${id})`),
+    entry('--port PORT', 'WebSocket port'),
+  ];
+}
+
+/** The ids `--harness` takes, as `a, b, or c`. */
+export function harnessChoices(table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH): string {
+  const ids = table.map((row) => row.id);
+  return `${ids.slice(0, -1).join(', ')}, or ${ids.at(-1)}`;
+}
+
+export function formatCommandHelp(
+  command: string,
+  table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): string {
+  const row = harnessSubcommand(command, table);
+  if (!row && !Object.hasOwn(commandHelp, command)) {
     return `No help available for '${command}'. Run 'remi --help' for all commands.`;
   }
-  const lines = commandHelp[command as Subcommand];
+  const custom =
+    row && Object.hasOwn(harnessHelp, row.subcommand) ? harnessHelp[row.subcommand] : undefined;
+  const lines = row
+    ? (custom ?? harnessPage(row))
+    : commandHelp[command as keyof typeof commandHelp];
   return ['', bold(`remi ${command}`), '', ...lines, ''].join('\n');
 }
 
@@ -532,7 +574,7 @@ export function formatHelp(version: string): string {
     bold('Options:'),
     entry('--port PORT', 'WebSocket port (default: 18765; hub base port reserved; env: REMI_PORT)'),
     entry('--host HOST', 'Remote daemon host (default: localhost)'),
-    entry('--harness ID', 'Override session default: claude, codex, or agy'),
+    entry('--harness ID', `Override session default: ${harnessChoices()}`),
     entry('--remi-profile ID', 'Select a local account profile'),
     entry('--bind HOST', 'Bind address (default: 127.0.0.1, loopback only)'),
     entry('--local', 'Localhost-only mode'),

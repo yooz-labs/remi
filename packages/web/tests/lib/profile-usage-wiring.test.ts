@@ -64,6 +64,35 @@ test('capability, pairing, replacement, disconnect and reconnect', () => {
   state.setOpen(false);
   expect(sent).toHaveLength(3);
 });
+test('reopening Settings clears refresh outcomes while the form keeps its usage subscription', () => {
+  const sent: Array<{ readonly id: string; readonly type: string }> = [];
+  const state = new ProfileUsageState((_id, message) => {
+    sent.push(message);
+    return true;
+  }, () => {});
+  state.hello('one', createHelloAck('fixture', null, { capabilities: ['profile_usage'] }), 'Studio');
+  state.setOpen(true, 'one');
+  const response: ProfileUsageResponseMessage = {
+    type: 'profile_usage_response', id: generateId(), timestamp: new Date().toISOString(),
+    requestId: sent[0]!.id,
+    profiles: [{
+      id: 'work', label: 'Work', billing: 'unknown', refreshSource: 'codex',
+      thresholds: { warn: 90, offer: 95 }, windows: [],
+    }],
+  };
+  state.receive('one', response);
+  state.refresh('one', 'work');
+  state.receive('one', {
+    ...response, requestId: sent[1]!.id, refresh: { id: 'work', outcome: 'refreshed' },
+  });
+  state.setOpen(false, 'one');
+  expect(state.views()[0]?.outcomes).toEqual({ work: 'refreshed' });
+  state.setOpen(true, 'one');
+  expect(state.views()[0]).toMatchObject({ subscribed: true, profiles: response.profiles });
+  expect(state.views()[0]?.outcomes).toEqual({});
+  expect(sent.map(({ type }) => type)).toEqual(['profile_usage_request', 'profile_usage_refresh_request']);
+});
+
 test('App routes observed frames, preferences and warning taps', () => {
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
   const protocolSource = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');

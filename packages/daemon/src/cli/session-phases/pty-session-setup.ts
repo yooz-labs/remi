@@ -108,6 +108,12 @@ export interface PtySessionSetupDeps {
    * early (#1885).
    */
   onLocalWriteDetach?: () => void;
+  /** Whether a prompt is up in the program (`PTYSessionConfig.promptUp`). */
+  promptUp?: () => boolean;
+  /** Whether nothing runs in the program (`PTYSessionConfig.atRest`). */
+  atRest?: () => boolean;
+  /** `PTYSessionConfig.interruptClears`. */
+  interruptClears?: boolean;
 }
 
 export interface PtySessionSetupArgs {
@@ -240,6 +246,9 @@ export function createPtySessionForSession(
     exitProcess = (code: number) => process.exit(code),
     observeLocalPtyOutput,
     onLocalWriteDetach,
+    promptUp,
+    atRest,
+    interruptClears,
   } = deps;
   const { sessionId, workingDirectory, extraArgs, passThrough, reservedRows = 0, launch } = args;
 
@@ -264,6 +273,10 @@ export function createPtySessionForSession(
   const command = launch?.command ?? 'claude';
   const env = launch?.childEnv ?? buildClaudeChildEnv(wsPort, reservedRows);
 
+  // One reading for both: whoever gets the output answers the program's queries.
+  const localTerminalFd = (): number | null =>
+    passThrough && !isWrapperDetached() ? getPtyStdoutFd() : null;
+
   const ptySession: PTYSession = new PTYSession(
     {
       command,
@@ -272,12 +285,16 @@ export function createPtySessionForSession(
       size: termSize,
       env,
       completeEnv: launch?.completeEnv ?? false,
+      hasLocalTerminal: () => localTerminalFd() !== null,
+      ...(promptUp !== undefined && { promptUp }),
+      ...(atRest !== undefined && { atRest }),
+      ...(interruptClears !== undefined && { interruptClears }),
     },
     {
       onRawData: (data: Uint8Array) => {
         // Write to the local terminal when wrapper is still attached.
-        const stdoutFd = getPtyStdoutFd();
-        if (passThrough && stdoutFd !== null && !isWrapperDetached()) {
+        const stdoutFd = localTerminalFd();
+        if (stdoutFd !== null) {
           let wroteToLocalTerminal = false;
           try {
             fs.writeSync(stdoutFd, data);

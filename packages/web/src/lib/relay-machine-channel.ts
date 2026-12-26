@@ -1,4 +1,27 @@
-import { type ProtocolMessage, createPong, deserialize, relayV2, serialize } from '@remi/shared';
+import {
+  type ChatMediaMessage,
+  type ChatMediaRequest,
+  type ChatMediaResponse,
+  type ProtocolMessage,
+  createPong,
+  decodeChatMediaFrame,
+  deserialize,
+  encodeChatMediaFrame,
+  isChatMediaCandidate,
+  relayV2,
+  serialize,
+} from '@remi/shared';
+
+const MAX_PENDING_PONGS = 64;
+
+function isChatMediaRequest(message: ChatMediaMessage): message is ChatMediaRequest {
+  return (
+    message.type === 'chat_media_list_request' ||
+    message.type === 'chat_media_fetch_begin' ||
+    message.type === 'chat_media_fetch_read' ||
+    message.type === 'chat_media_fetch_cancel'
+  );
+}
 
 export interface RelayMachinePin {
   readonly relayUrl: string;
@@ -10,6 +33,7 @@ export type RelayPhase = 'opening' | 'handshake' | 'confirmation' | 'connected' 
 export interface RelayMachineEvents {
   readonly onPhase?: (phase: RelayPhase, fingerprint?: string) => void;
   readonly onMessage?: (message: ProtocolMessage) => void;
+  readonly onChatMedia?: (message: ChatMediaResponse) => void;
   readonly onReady?: (pin: RelayMachinePin) => void | Promise<void>;
   readonly onClose?: (end: relayV2.StreamEnd) => void;
   readonly onError?: (error: Error) => void;
@@ -213,6 +237,14 @@ export class RelayMachineChannel {
         return;
       }
       if (this.closing || this.generation !== generation || !this.identityCurrent()) return;
+      if (isChatMediaCandidate(plaintext)) {
+        const media = decodeChatMediaFrame(plaintext);
+        if (!media || isChatMediaRequest(media)) {
+          throw new Error('Unsupported relay application message.');
+        }
+        this.events.onChatMedia?.(media);
+        return;
+      }
       // Preserve the original BOM for the shared strict frame decoders (#1207).
       const message = deserialize(
         new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(plaintext),
@@ -226,13 +258,21 @@ export class RelayMachineChannel {
           'raw_pty_output',
           'terminal_resize',
           'chat_submit_request',
+          'composer_submit_request',
+          'composer_clear_request',
+          'image_upload_begin',
+          'image_upload_chunk',
+          'image_upload_complete',
+          'image_upload_cancel',
         ].includes(message.type)
       ) {
         throw new Error('Unsupported relay application message.');
       }
       // Match the direct transport: the machine Connection's heartbeat is
       // answered here, even when application reads are routed elsewhere (#1202).
-      if (message.type === 'ping') this.send(createPong(message.id));
+      // Never drop a pong while the channel lives: if the outbound queue is full,
+      // queue it to go out as soon as a slot frees, ahead of the next image request.
+      if (message.type === 'ping') this.queuePong(message.id);
       this.events.onMessage?.(message);
       return;
     }
@@ -334,8 +374,72 @@ export class RelayMachineChannel {
     throw new Error('Unexpected relay handshake state.');
   }
 
+  private readonly pendingPongs: string[] = [];
+
   /** Register outcome waiters before this call. A queued send never implies delivery. */
   send(message: ProtocolMessage): boolean {
+    let raw: string;
+    try {
+      raw = serialize(message);
+    } catch {
+      return false;
+    }
+    return this.sendEncoded(raw);
+  }
+
+  /** Strict ADR 0054 request frame over the encrypted relay channel. */
+  sendChatMedia(request: ChatMediaRequest): boolean {
+    this.drainPongs();
+    if (this.pendingPongs.length > 0) return false;
+    let raw: string;
+    try {
+      raw = encodeChatMediaFrame(request);
+    } catch {
+      return false;
+    }
+    return this.sendEncoded(raw);
+  }
+
+  private queuePong(pingId: string): void {
+    if (!this.connected || !this.channel || !this.identityCurrent() || this.closing) return;
+    let raw: string;
+    try {
+      raw = serialize(createPong(pingId));
+    } catch {
+      return;
+    }
+    this.pendingPongs.push(raw);
+    this.drainPongs();
+    if (this.pendingPongs.length > MAX_PENDING_PONGS) {
+      this.fail(new Error('Relay pending pong queue limit exceeded.'));
+    }
+  }
+
+  private drainPongs(): void {
+    while (
+      this.pendingPongs.length > 0 &&
+      this.connected &&
+      this.channel &&
+      this.identityCurrent() &&
+      !this.closing &&
+      this.pendingSends < relayV2.MAX_PENDING_SENDS
+    ) {
+      const raw = this.pendingPongs.shift();
+      if (raw === undefined) break;
+      if (!this.enqueueRaw(raw)) {
+        this.pendingPongs.unshift(raw);
+        break;
+      }
+    }
+  }
+
+  private sendEncoded(raw: string): boolean {
+    this.drainPongs();
+    if (this.pendingPongs.length > 0) return false;
+    return this.enqueueRaw(raw);
+  }
+
+  private enqueueRaw(raw: string): boolean {
     if (
       !this.connected ||
       !this.channel ||
@@ -343,12 +447,7 @@ export class RelayMachineChannel {
       this.pendingSends >= relayV2.MAX_PENDING_SENDS
     )
       return false;
-    let plaintext: Uint8Array;
-    try {
-      plaintext = new TextEncoder().encode(serialize(message));
-    } catch {
-      return false;
-    }
+    const plaintext = new TextEncoder().encode(raw);
     if (plaintext.length === 0 || plaintext.length > relayV2.MAX_PLAINTEXT) return false;
     ++this.pendingSends;
     const channel = this.channel;
@@ -360,6 +459,7 @@ export class RelayMachineChannel {
       })
       .finally(() => {
         --this.pendingSends;
+        this.drainPongs();
       });
     this.outbound = this.outbound.then(() => job);
     return true;
@@ -370,6 +470,7 @@ export class RelayMachineChannel {
       this.events.onError?.(error instanceof Error ? error : new Error('Relay connection failed.'));
     this.failed = true;
     this.closing = true;
+    this.pendingPongs.length = 0;
     ++this.generation;
     this.clearTimers();
     if (this.ws && this.ws.readyState < WebSocket.CLOSING)
@@ -387,6 +488,7 @@ export class RelayMachineChannel {
   async close(): Promise<void> {
     if (!this.closing) {
       this.closing = true;
+      this.pendingPongs.length = 0;
       this.drainingSend = true;
       this.clearTimers();
       this.first?.abort();
@@ -420,6 +522,7 @@ export class RelayMachineChannel {
   private finish(): Promise<void> {
     if (this.finished) return this.finished;
     this.closing = true;
+    this.pendingPongs.length = 0;
     ++this.generation;
     this.clearTimers();
     this.first?.abort();

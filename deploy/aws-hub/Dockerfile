@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.2 AS builder
+FROM oven/bun:1.5.0 AS builder
 WORKDIR /build
 
 COPY package.json bun.lock tsconfig.json ./

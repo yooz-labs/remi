@@ -2,7 +2,7 @@
 
 This is a runnable local gate, not a receipt that it passed.
 Record the immutable source head, runtime versions, complete logs and exit status for each run.
-The separate [Relay R7 workflow](../.github/workflows/relay-r7.yml) runs existing controls and the opt-in soak on Bun 1.4.2 (#1273) with an esbuild Worker bundle.
+The separate [Relay R7 workflow](../.github/workflows/relay-r7.yml) runs existing controls and the opt-in soak on Bun 1.5.0 (ADR 0007) with an esbuild Worker bundle.
 It runs nightly at 08:17 UTC against `develop`, manually via `workflow_dispatch`, and when the `relay-soak` label is applied to a PR targeting `main` or `develop` (#1900).
 GitHub schedules use the default branch workflow, so the nightly cadence starts once this workflow reaches `main`; it checks out `develop`.
 An opt-in PR runs the full soak even when its diff would otherwise be scoped out; remove and reapply the label to test a later head.

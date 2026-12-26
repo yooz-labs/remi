@@ -1,3 +1,11 @@
+import {
+  CHAT_MEDIA_CAPABILITY,
+  COMPOSER_CLEAR_CAPABILITY,
+  SESSION_ACTIONS_RELAY_CAPABILITY,
+  SESSION_CONTROLS_CAPABILITY,
+  UNIFIED_COMPOSER_CAPABILITY,
+} from '@remi/shared';
+
 /**
  * The base capabilities this daemon lists on every `hello_ack` (#1237, ADR 0035).
  * `image_staging` and `image_insertion` are selected per actual signed direct attachment by the service
@@ -17,16 +25,29 @@
  * - `session_profiles` (#1749): `session_profiles_request` lists selectable profiles
  *   (`cli/handlers/session-profiles-events.ts`); `create_session_request.profile`
  *   chooses one (`cli/handlers/create-session-events.ts`).
+ * - `unified_composer` (ADR 0053): `composer_submit_request` is understood. It is listed also where
+ *   nothing takes a message, such as on a hub; the ack's `composer` says what a session takes.
  */
 export const DAEMON_CAPABILITIES: readonly string[] = [
   'workspaces',
   'session_profiles',
   'profile_usage',
   'subagent_board',
+  UNIFIED_COMPOSER_CAPABILITY,
 ];
 
 /** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
-export const HUB_CAPABILITIES: readonly string[] = ['profile_status'];
+export const HUB_CAPABILITIES: readonly string[] = [
+  SESSION_ACTIONS_RELAY_CAPABILITY,
+  SESSION_CONTROLS_CAPABILITY,
+  'profile_status',
+  'terminal_view_relay',
+  'terminal_view_styled',
+  'terminal_view_history',
+  COMPOSER_CLEAR_CAPABILITY,
+  // The hub has no image. It carries the frames of a session behind it (ADR 0054).
+  CHAT_MEDIA_CAPABILITY,
+];
 
 /**
  * Hub capabilities listed per connection, never on every hello (#1805, ADR 0052): `config` (the

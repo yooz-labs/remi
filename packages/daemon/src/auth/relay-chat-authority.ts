@@ -4,6 +4,7 @@ import { isSmallOrderPublicKey } from '@remi/shared';
 import type { SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store';
 import type { Connection } from '../server/connection';
 import { isAuthorityEpoch } from '../storage/authority-epoch';
+import type { IdentityStore } from './identity-store';
 
 export const RELAY_CHAT_AUTHORITY_HEADER = 'x-remi-relay-chat';
 
@@ -69,24 +70,41 @@ export function connectionDeviceKey(connection: Connection): string | null {
     null
   );
 }
+/** Child proxy authority is full Relay authority. Read enrollment before grant. */
+export function readConnectionAuthorizationEpoch(
+  connection: Connection,
+  trust: IdentityStore,
+  relayAuthority?: SecurePushStore,
+): string | null {
+  const proxy = connection.structuredChatProxyAuthority;
+  if (proxy) return relayAuthority?.isCurrentFullAuthority(proxy) ? proxy.authorizationEpoch : null;
+  const key = connection.connectionClientPublicKey;
+  return key ? trust.readAuthorizationEpoch(key) : null;
+}
+
+/** Resolve the actor after its grant has been checked. */
+export function connectionDeviceIdentity(
+  connection: Connection,
+  grant: string | null,
+): ConnectionDeviceIdentity | null {
+  if (!grant) return null;
+  const proxy = connection.structuredChatProxyAuthority;
+  if (proxy) {
+    if (connection.connectionClientPublicKey || connection.connectionClientFingerprint) return null;
+    return { publicKey: proxy.publicKey, fingerprint: proxy.fingerprint, proxy };
+  }
+  const publicKey = connection.connectionClientPublicKey;
+  const fingerprint = connection.connectionClientFingerprint;
+  return publicKey && fingerprint ? { publicKey, fingerprint, proxy: null } : null;
+}
+
 /** Caller already holds the original device grant lock; this never acquires it again. */
 export function connectionDeviceIdentityInsideLock(
   connection: Connection,
   grant: string | null,
   relayAuthority?: SecurePushStore,
 ): ConnectionDeviceIdentity | null {
-  if (!grant) return null;
   const proxy = connection.structuredChatProxyAuthority;
-  if (proxy) {
-    if (
-      connection.connectionClientPublicKey ||
-      connection.connectionClientFingerprint ||
-      !relayAuthority?.isCurrentAuthorityInsideLock(proxy, grant)
-    )
-      return null;
-    return { publicKey: proxy.publicKey, fingerprint: proxy.fingerprint, proxy };
-  }
-  const publicKey = connection.connectionClientPublicKey;
-  const fingerprint = connection.connectionClientFingerprint;
-  return publicKey && fingerprint ? { publicKey, fingerprint, proxy: null } : null;
+  if (proxy && !relayAuthority?.isCurrentFullAuthorityInsideLock(proxy, grant)) return null;
+  return connectionDeviceIdentity(connection, grant);
 }

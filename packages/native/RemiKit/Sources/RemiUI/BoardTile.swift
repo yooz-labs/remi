@@ -82,8 +82,16 @@ public struct RemiBoardTileExtras {
     public var imageAvailability: RemiBoardTileImageAvailability?
     /// Sends a delegated worker's Take over or Hand back (M2); nil shows no control.
     public var onSubagentControl: ((SubagentControlAction) -> Void)?
-    public var onPrepareStructuredChat: (() -> Void)?
-    public var onReconnectStructuredChat: (() -> Void)?
+    public var onPrepareComposer: (() -> Void)?
+    public var onReconnectComposer: (() -> Void)?
+    /// Inline clear-the-computer-draft actions (#2008).
+    public var clearComputerDraft: RemiComposerClearActions?
+    /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
+    public var onPutBackOutgoing: ((String) -> Void)?
+    /// Takes the image off the draft, as on the session screen.
+    public var onRemoveImage: (() -> Void)?
+    /// Opens the usage of the session's profile, from the menu; nil where the badge opens none.
+    public var onShowUsage: (() -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -94,12 +102,20 @@ public struct RemiBoardTileExtras {
         cornerResize: RemiBoardCornerResize? = nil,
         imageAvailability: RemiBoardTileImageAvailability? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
-        onPrepareStructuredChat: (() -> Void)? = nil,
-        onReconnectStructuredChat: (() -> Void)? = nil
+        onPrepareComposer: (() -> Void)? = nil,
+        onReconnectComposer: (() -> Void)? = nil,
+        clearComputerDraft: RemiComposerClearActions? = nil,
+        onPutBackOutgoing: ((String) -> Void)? = nil,
+        onRemoveImage: (() -> Void)? = nil,
+        onShowUsage: (() -> Void)? = nil
     ) {
+        self.onShowUsage = onShowUsage
         self.onSubagentControl = onSubagentControl
-        self.onPrepareStructuredChat = onPrepareStructuredChat
-        self.onReconnectStructuredChat = onReconnectStructuredChat
+        self.onPrepareComposer = onPrepareComposer
+        self.onReconnectComposer = onReconnectComposer
+        self.clearComputerDraft = clearComputerDraft
+        self.onPutBackOutgoing = onPutBackOutgoing
+        self.onRemoveImage = onRemoveImage
         self.sizeChoices = sizeChoices
         self.height = height
         self.preview = preview
@@ -127,10 +143,11 @@ public struct RemiBoardTile<Question: View>: View {
     private let pendingMessageCount: Int
     /// The session's conversation so far; the tile shows the latest entries.
     private let entries: [RemiTranscriptEntry]
-    @Binding private var draft: String
+    /// The session's own draft, which its conversation screen shows too.
+    private let draft: SessionDraft
     private let focus: FocusState<String?>.Binding
     private let onOpen: () -> Void
-    private let onSend: (String) async -> Bool
+    private let onSend: (SessionSendIntent) async -> Bool
     private let onSetSize: (RemiTileSize) -> Void
     private let onTogglePin: () -> Void
     /// What dragging the tile's header carries (``RemiBoardOrder/payload(for:)``); nil makes the
@@ -143,12 +160,15 @@ public struct RemiBoardTile<Question: View>: View {
     private let externalSendState: Binding<RemiBoardTileSendState>?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     /// Local fallback keeps Mac tiles and other callers independent of screen-owned state.
     @State private var internalSendState = RemiBoardTileSendState()
     /// Grows the tile's fixed heights with the reader's text size, so large type is not clipped.
     @ScaledMetric(relativeTo: .body) private var heightScale: CGFloat = 1
     /// The question's natural height, so its area is as tall as it needs up to a cap.
     @State private var questionHeight: CGFloat = 0
+    @State private var pinWidth: CGFloat = 0
+    @State private var activityWidth: CGFloat = 0
     @State private var moveHovered = false
     @State private var hoveredResize: PlacementControl?
     @GestureState private var placementDragging = false
@@ -168,10 +188,10 @@ public struct RemiBoardTile<Question: View>: View {
         isPinned: Bool,
         pendingMessageCount: Int = 0,
         entries: [RemiTranscriptEntry] = [],
-        draft: Binding<String>,
+        draft: SessionDraft,
         focus: FocusState<String?>.Binding,
         onOpen: @escaping () -> Void,
-        onSend: @escaping (String) async -> Bool,
+        onSend: @escaping (SessionSendIntent) async -> Bool,
         onSetSize: @escaping (RemiTileSize) -> Void = { _ in },
         onTogglePin: @escaping () -> Void,
         dragPayload: String? = nil,
@@ -185,7 +205,7 @@ public struct RemiBoardTile<Question: View>: View {
         self.isPinned = isPinned
         self.pendingMessageCount = pendingMessageCount
         self.entries = entries
-        _draft = draft
+        self.draft = draft
         self.focus = focus
         self.onOpen = onOpen
         self.onSend = onSend
@@ -219,9 +239,10 @@ public struct RemiBoardTile<Question: View>: View {
         return RemiBoardCardResize.trailingControlInset
     }
     private var canSend: Bool {
-        RemiBoardTileStateRules.canSend(
-            draft: draft, isLive: session.isLive, state: sendState,
-            acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil
+        !draft.isSending && RemiBoardTileStateRules.canSend(
+            draft: draft.text, isLive: session.isLive, state: sendState,
+            acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil,
+            composer: session.composer, imageHoldsText: session.imageHoldsText
         )
     }
 
@@ -259,10 +280,23 @@ public struct RemiBoardTile<Question: View>: View {
                 rowSummary
             }
             if size.showsComposer {
-                if session.isLive, !session.hasComposer { readOnlyNotice } else { quickComposer }
+                if session.isLive, !session.hasComposer { readOnlyNotice } else {
+                    if let clear = session.composer?.clear {
+                        RemiComposerClearNotice(
+                            clear: clear,
+                            actions: extras.clearComputerDraft ?? RemiComposerClearActions()
+                        )
+                        .padding(.trailing, cornerResizeTrailingInset)
+                    }
+                    quickComposer
+                    composerStatus
+                }
             }
         }
         .padding(RemiTheme.Spacing.s)
+        #if os(macOS)
+        .remiEscapeScope()
+        #endif
         .modifier(BoardTileSizing(
             placement: extras.placement,
             height: tileHeight,
@@ -280,8 +314,8 @@ public struct RemiBoardTile<Question: View>: View {
         .onChange(of: placementDragging) { _, active in
             if !active { extras.placement?.onCancelDrag() }
         }
-        .task(id: session.structuredChatTransportID) {
-            if session.structuredChat != nil { extras.onPrepareStructuredChat?() }
+        .task(id: session.composerTransportID) {
+            if session.composer != nil || session.structuredChat != nil { extras.onPrepareComposer?() }
         }
         .onDisappear { extras.placement?.onCancelDrag() }
     }
@@ -298,23 +332,22 @@ public struct RemiBoardTile<Question: View>: View {
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: RemiTheme.Size.statusDot, height: RemiTheme.Size.statusDot)
-                .accessibilityHidden(true)
+            RemiStatusDot(status: session.status)
             headerTitle
             if isPinned {
                 Image(systemName: "pin.fill")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Pinned")
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { pinWidth = $0 }
             }
-            if let activity = RemiBoardOrder.activityDate(session.lastActivity) {
+            if let activity {
                 Text(activity, style: .relative)
                     .font(RemiTheme.Typography.metadata)
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { activityWidth = $0 }
             }
             if extras.placement != nil { movementGrip }
         }
@@ -322,13 +355,58 @@ public struct RemiBoardTile<Question: View>: View {
         .padding(.trailing, cornerResizeTrailingInset)
     }
 
+    private var activity: Date? { RemiBoardOrder.activityDate(session.lastActivity) }
+
+    /// The pin and the time stand beside the title only, so the lines below it also use their width.
+    private var widthBelowActivity: CGFloat {
+        (isPinned ? pinWidth + RemiTheme.Spacing.xs : 0) + (activity == nil ? 0 : activityWidth + RemiTheme.Spacing.xs)
+    }
+
     private var headerTitleContent: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(session.name).font(.headline).lineLimit(1)
-            Text(subtitle).font(RemiTheme.Typography.metadata).foregroundStyle(.secondary).lineLimit(1)
+            headerDetails.padding(.trailing, -widthBelowActivity)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
+    }
+
+    private var headerDetails: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            if let usage = session.usage, !usage.isWait {
+                // Beside the subtitle when both fit whole, else below it; gone only when the tile is
+                // narrower than the marker.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: RemiTheme.Spacing.xs) {
+                        subtitleLine
+                        usageLabel(usage)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        subtitleLine.frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        usageLabel(usage)
+                    }
+                    subtitleLine
+                }
+            } else {
+                subtitleLine
+                if let usage = session.usage {
+                    usageLabel(usage)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Hidden, because the tile's own label says it, also when the tile is too narrow to show it.
+    private func usageLabel(_ usage: SessionUsageSignal) -> some View {
+        RemiSessionUsageLabel(usage)
+            .font(RemiTheme.Typography.metadata)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+    }
+
+    private var subtitleLine: some View {
+        Text(subtitle).font(RemiTheme.Typography.metadata).foregroundStyle(.secondary).lineLimit(1)
     }
 
     @ViewBuilder private var headerTitle: some View {
@@ -380,7 +458,9 @@ public struct RemiBoardTile<Question: View>: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-                    ForEach(shown) { entry in FeedLine(entry: entry.escapedForDisplay) }
+                    ForEach(shown) { entry in
+                        FeedLine(entry: entry.escapedForDisplay, onPutBack: extras.onPutBackOutgoing)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -482,7 +562,7 @@ public struct RemiBoardTile<Question: View>: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if sendFailed {
+        if sendFailed, session.composer == nil {
             Label("Not sent. Your text is still here.", systemImage: "exclamationmark.triangle.fill")
                 .font(RemiTheme.Typography.metadata)
                 .foregroundStyle(.secondary)
@@ -500,8 +580,10 @@ public struct RemiBoardTile<Question: View>: View {
     /// field, so focus never lands on a disabled one.
     private var readOnlyNotice: some View {
         Group {
-            if let structuredChat = session.structuredChat {
-                RemiStructuredChatNotice(state: structuredChat, onReconnect: extras.onReconnectStructuredChat)
+            if let composer = session.composer {
+                RemiComposerSentence(composer: composer, onReconnect: extras.onReconnectComposer)
+            } else if let structuredChat = session.structuredChat {
+                RemiStructuredChatNotice(state: structuredChat, onReconnect: extras.onReconnectComposer)
             } else {
                 Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: RemiReadOnlyChat.symbol(harness: session.harness))
                     .foregroundStyle(.secondary)
@@ -515,16 +597,31 @@ public struct RemiBoardTile<Question: View>: View {
             .padding(.trailing, cornerResizeTrailingInset)
     }
 
+    /// The same chip and sentence as on the session screen, where an image is added.
+    @ViewBuilder private var composerStatus: some View {
+        if let composer = session.composer {
+            RemiComposerImageChip(image: composer.image, onRemove: extras.onRemoveImage)
+            RemiComposerSentence(composer: composer, showsWaitingPrompt: true, onReconnect: extras.onReconnectComposer)
+                .padding(.trailing, cornerResizeTrailingInset)
+        } else if session.imageHoldsText {
+            RemiHeldImage(onRemove: extras.onRemoveImage).padding(.trailing, cornerResizeTrailingInset)
+        }
+    }
+
     private var quickComposer: some View {
         HStack(alignment: .bottom, spacing: RemiTheme.Spacing.xs) {
-            if session.structuredChat == nil, RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
+            if let composer = session.composer {
+                if composer.takesImages {
+                    RemiImageAttachmentButton(compact: true, availability: .openSession, onOpenSession: onOpen)
+                }
+            } else if session.structuredChat == nil, RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
                 RemiImageAttachmentButton(
                     compact: true,
                     availability: extras.imageAvailability,
                     onOpenSession: onOpen
                 )
             }
-            TextField(session.isLive ? "Message" : "Finished", text: $draft, axis: .vertical)
+            TextField(session.isLive ? "Message" : "Finished", text: draft.binding, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...4)
                 .focused(focus, equals: tileKey)
@@ -540,7 +637,7 @@ public struct RemiBoardTile<Question: View>: View {
                     #endif
             }
             .buttonStyle(.plain)
-            .foregroundStyle(canSend ? AnyShapeStyle(RemiTheme.Color.activityDot) : AnyShapeStyle(.tertiary))
+            .foregroundStyle(canSend ? AnyShapeStyle(RemiTheme.Color.accentText) : AnyShapeStyle(.tertiary))
             .disabled(!canSend)
             .accessibilityLabel("Send")
         }
@@ -553,6 +650,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     @ViewBuilder private var menu: some View {
         Button("Open conversation", systemImage: "arrow.up.forward.app", action: onOpen)
+        if let onShowUsage = extras.onShowUsage { RemiShowUsageButton(action: onShowUsage) }
         Divider()
         if !extras.sizeChoices.isEmpty {
             Picker("Size", selection: Binding(get: { size }, set: onSetSize)) {
@@ -620,7 +718,7 @@ public struct RemiBoardTile<Question: View>: View {
             let control: PlacementControl = top ? .resizeTop : .resizeBottom
             BoardResizeCorner(top: top)
                     .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                    .foregroundStyle(needsYou ? RemiTheme.Color.attention : RemiTheme.Color.hairline)
+                    .foregroundStyle(needsYou ? RemiTheme.Color.accentText : RemiTheme.Color.hairline)
                     .frame(width: 15, height: 15)
                     .frame(width: 26, height: 26)
                     .background(
@@ -686,16 +784,6 @@ public struct RemiBoardTile<Question: View>: View {
         Self.subtitleText(for: session)
     }
 
-    private var dotColor: Color {
-        switch session.status {
-        case .needsYou: RemiTheme.Color.attention
-        case .working: RemiTheme.Color.activityDot
-        case .connecting: .orange
-        case .idle: .secondary
-        case .offline: .secondary.opacity(0.4)
-        }
-    }
-
     private var tileBackground: some ShapeStyle {
         needsYou ? AnyShapeStyle(RemiTheme.Color.attentionWash) : AnyShapeStyle(RemiTheme.Color.surface)
     }
@@ -705,8 +793,9 @@ public struct RemiBoardTile<Question: View>: View {
     @ViewBuilder private var border: some View {
         let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
         if needsYou {
-            if reduceMotion {
-                shape.stroke(RemiTheme.Color.attention, lineWidth: 2.5).allowsHitTesting(false)
+            // Not breathing with Increase Contrast either: it is faint for half of the time.
+            if reduceMotion || contrast == .increased {
+                shape.stroke(RemiTheme.Color.attentionOutline(contrast), lineWidth: 2.5).allowsHitTesting(false)
             } else {
                 BreathingBorder().allowsHitTesting(false)
             }
@@ -718,6 +807,7 @@ public struct RemiBoardTile<Question: View>: View {
     private var accessibilityLabel: String {
         var parts = [session.name, session.machineName, session.project]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
+        if let usage = session.usage { parts.append(usage.accessibilityLabel) }
         if let subagent = session.subagent { parts.append(subagent.accessibilityLabel) }
         if let attention = session.subagentAttention { parts.append(attention.text) }
         if needsYou {
@@ -732,14 +822,12 @@ public struct RemiBoardTile<Question: View>: View {
     }
 
     private func send() {
-        guard canSend else { return }
-        let text = draft
+        guard canSend, let intent = draft.beginSend(draft.text) else { return }
         sendState = RemiBoardTileSendState(isSending: true, sendFailed: sendState.sendFailed)
         Task {
-            let sent = await onSend(text)
+            let sent = await onSend(intent)
+            draft.endSend(intent, taken: sent)
             sendState = sent ? RemiBoardTileSendState() : RemiBoardTileSendState(sendFailed: true)
-            // Text typed while the send was in flight is not the sent text; keep it.
-            if sent, draft.utf8.elementsEqual(text.utf8) { draft = "" }
         }
     }
 }
@@ -787,10 +875,10 @@ public extension RemiBoardTile where Question == EmptyView {
         isPinned: Bool,
         pendingMessageCount: Int = 0,
         entries: [RemiTranscriptEntry] = [],
-        draft: Binding<String>,
+        draft: SessionDraft,
         focus: FocusState<String?>.Binding,
         onOpen: @escaping () -> Void,
-        onSend: @escaping (String) async -> Bool,
+        onSend: @escaping (SessionSendIntent) async -> Bool,
         onSetSize: @escaping (RemiTileSize) -> Void = { _ in },
         onTogglePin: @escaping () -> Void,
         dragPayload: String? = nil,
@@ -808,6 +896,7 @@ public extension RemiBoardTile where Question == EmptyView {
 /// One line of the conversation on a tile: quieter than the full conversation view.
 private struct FeedLine: View {
     let entry: RemiTranscriptEntry
+    var onPutBack: ((String) -> Void)?
 
     var body: some View {
         switch entry {
@@ -819,22 +908,13 @@ private struct FeedLine: View {
                 .padding(.vertical, RemiTheme.Spacing.xxs)
                 .background(RemiTheme.Color.attentionWash, in: .rect(cornerRadius: RemiTheme.Radius.compact))
                 .frame(maxWidth: .infinity, alignment: .trailing)
-        case .pending(_, let text, let state):
+        case .pending(let id, let text, let state):
             VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xxs) {
-                Text(text).font(.callout).lineLimit(3)
-                if state.isStructured {
-                    Text(state.title).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, RemiTheme.Spacing.xs)
-            .padding(.vertical, RemiTheme.Spacing.xxs)
-            .overlay {
-                RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
-                    .stroke(RemiTheme.Color.attention.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: state.confirmsAcceptance ? [] : [4, 3]))
+                pending(text, state)
+                RemiPutBackControl(state: state, onPutBack: onPutBack.map { putBack in { putBack(id) } })
+                    .controlSize(.small)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .accessibilityElement(children: .combine)
-            .accessibilityHint(state.isStructured ? state.guidance : "")
         case .agent(_, let text):
             Text(text)
                 .font(.callout)
@@ -874,6 +954,25 @@ private struct FeedLine: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private extension FeedLine {
+    func pending(_ text: String, _ state: RemiOutgoingState) -> some View {
+        VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xxs) {
+            Text(text).font(.callout).lineLimit(3)
+            if state.isStructured {
+                Text(state.title).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, RemiTheme.Spacing.xs)
+        .padding(.vertical, RemiTheme.Spacing.xxs)
+        .overlay {
+            RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
+                .stroke(RemiTheme.Color.attention.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: state.confirmsAcceptance ? [] : [4, 3]))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(state.isStructured ? state.guidance : "")
     }
 }
 
@@ -927,7 +1026,7 @@ private struct RemiBoardResizeHandle: View {
     private var handle: some View {
         BoardResizeCorner(top: top)
             .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-            .foregroundStyle(needsYou ? RemiTheme.Color.attention : RemiTheme.Color.hairline)
+            .foregroundStyle(needsYou ? RemiTheme.Color.accentText : RemiTheme.Color.hairline)
             .frame(width: 15, height: 15)
             .frame(width: 26, height: 26)
             .background(

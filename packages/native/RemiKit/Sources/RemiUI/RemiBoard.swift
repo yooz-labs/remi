@@ -498,8 +498,8 @@ public enum RemiBoardOrder {
     /// Whether the person is writing, so the board should hold still: a composer has focus, or
     /// a tile that is on screen with a composer has text waiting. A draft of a tile that is
     /// gone or hidden does not count.
-    public static func isWriting(hasFocus: Bool, drafts: [String: String], composerKeys: Set<String>) -> Bool {
-        hasFocus || drafts.contains { composerKeys.contains($0.key) && !$0.value.isEmpty }
+    public static func isWriting(hasFocus: Bool, drafted: Set<String>, composerKeys: Set<String>) -> Bool {
+        hasFocus || !drafted.isDisjoint(with: composerKeys)
     }
 
     /// The slot each shown tile holds while the person writes; a repeated key keeps its first.
@@ -523,12 +523,17 @@ public enum RemiBoardOrder {
     /// The sessions the board shows. Finished sessions stay off it (they are one search or the
     /// machine's list away) unless `showFinished` asks for them.
     public static func visible(
-        _ sessions: [RemiSessionSummary], machineID: String?, onlyNeedsYou: Bool, showFinished: Bool
+        _ sessions: [RemiSessionSummary],
+        machineID: String?,
+        onlyNeedsYou: Bool,
+        showFinished: Bool,
+        profileKey: RemiProfileFilterKey? = nil
     ) -> [RemiSessionSummary] {
         sessions.filter { session in
             (showFinished || session.isLive)
                 && (machineID == nil || session.machineID == machineID)
                 && (!onlyNeedsYou || session.status == .needsYou)
+                && RemiProfileFilter.matches(session, selection: profileKey)
         }
     }
 

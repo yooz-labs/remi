@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { Terminal } from '@xterm/headless';
 import { headlessPackageRoot } from '../../../../scripts/terminal-engine/source';
 import { BoundedScreen } from '../../src/terminal/screen';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 test('installed and published engines preserve actual colored buffer behavior', async () => {
   const module = await import(
@@ -81,28 +82,33 @@ test('installed and published engines preserve actual colored buffer behavior', 
   }
 });
 
-test('the installed engine stays within the monochrome backing-store budget', async () => {
+test('the installed engine charges backing rows and lazy color storage separately', async () => {
   const model = new BoundedScreen(240, 60);
   try {
-    expect(
-      model.observe(
-        new TextEncoder().encode('normal\x1b[?1049h\x1b[H\x1b[38;5;8malternate\x1b[0m'),
-      ),
-    ).toBe(true);
+    const encoder = new TextEncoder();
+    expect(model.observe(encoder.encode('normal\x1b[60;1H\n'))).toBe(true);
+    await model.whenIdle();
+    expect(model.observe(encoder.encode('\x1b[?1049h\x1b[H\x1b[38;5;8malternate\x1b[0m'))).toBe(
+      true,
+    );
     await model.whenIdle();
     expect(model.snapshot()?.lines[0]).toBe('alternate');
     const terminal = Reflect.get(model, 'terminal');
-    let bytes = 0;
-    let lines = 0;
+    // T2 keeps one normal scrollback row to copy as it leaves the viewport.
+    expect(terminal.buffer.normal.length).toBe(61);
+    expect(terminal.buffer.alternate.length).toBe(60);
+    let cellBytes = 0;
+    let colorBytes = 0;
     for (const buffer of [terminal.buffer.normal, terminal.buffer.alternate]) {
       for (let row = 0; row < buffer.length; row++) {
         const line = Reflect.get(buffer.getLine(row), '_line');
-        for (const key of ['_data', '_fg', '_bg']) bytes += Reflect.get(line, key)?.byteLength ?? 0;
-        lines++;
+        cellBytes += Reflect.get(line, '_data').byteLength;
+        for (const key of ['_fg', '_bg']) colorBytes += Reflect.get(line, key)?.byteLength ?? 0;
       }
     }
-    expect(lines).toBe(120);
-    expect(bytes).toBeLessThanOrEqual(115200);
+    expect(cellBytes).toBe((60 + 60 + 1) * 240 * 4);
+    // Only the alternate row with SGR foreground needs a lazily allocated color plane.
+    expect(colorBytes).toBe(240 * 4);
   } finally {
     model.retire();
     await model.whenIdle();
@@ -117,6 +123,7 @@ test('the installed derived engine reproduces from pinned source and patch', asy
     {
       cwd: root,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: join(home, 'state'),
         TMPDIR: home,

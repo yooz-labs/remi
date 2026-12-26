@@ -5,26 +5,20 @@ import type { ChatSubmitOutcome, ChatSubmitRequest, ChatSubmitResult } from '@re
 import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
 import {
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../../auth/relay-chat-authority';
+import { type SessionComposer, composerOf } from '../../composer/index';
 import type { AnswerCommit, AnswerCommitResult } from '../../harness/decision';
 import { SubmissionSequence } from '../../harness/submission-sequence';
-import type {
-  HarnessStructuredChat,
-  RegisteredHarnessSession,
-  SessionRuntime,
-} from '../../harness/types';
+import type { InputOutcome, RegisteredHarnessSession, SessionRuntime } from '../../harness/types';
 import type { SecurePushAuthority, SecurePushStore } from '../../notifications/secure-push-store';
 import type { Connection } from '../../server/connection';
 import type { SessionBindingStore } from '../../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../../session/session-registry';
-
-export type AuthorizationEpochAcquirer = <T>(
-  publicKey: string,
-  operation: (current: string | null) => T,
-  migrate?: boolean,
-) => T;
+import { InterprocessFileLockError } from '../../storage/interprocess-file-lock';
 
 interface Host {
   readonly identityStore: IdentityStore;
@@ -51,7 +45,8 @@ interface Authority {
    */
   readonly sessionRuntime: SessionRuntime;
   readonly attachment: object;
-  readonly writer: HarnessStructuredChat;
+  readonly composer: SessionComposer;
+  /** The composer's context at admission: another link, thread or runtime has another one. */
   readonly runtime: object;
   readonly threadId: string;
   readonly proxy: SecurePushAuthority | null;
@@ -75,7 +70,7 @@ function same(a: Authority | null, b: Authority | null): boolean {
       a.session === b.session &&
       a.sessionRuntime === b.sessionRuntime &&
       a.attachment === b.attachment &&
-      a.writer === b.writer &&
+      a.composer === b.composer &&
       a.runtime === b.runtime &&
       a.threadId === b.threadId
     )
@@ -91,6 +86,32 @@ function response(request: ChatSubmitRequest, outcome: ChatSubmitOutcome): ChatS
     requestId: request.id,
     seq: request.seq,
   };
+}
+
+/** The composer's outcome in this frame's older codes. Codex has no others: it steers. */
+function chatOutcome(result: InputOutcome | { readonly outcome: 'queued' }): ChatSubmitOutcome {
+  switch (result.outcome) {
+    case 'accepted':
+      return result.turnId === undefined || result.delivery === 'pty_submitted'
+        ? { outcome: 'uncertain', code: 'delivery_unknown' }
+        : {
+            outcome: 'accepted',
+            method: result.delivery === 'started' ? 'turn/start' : 'turn/steer',
+            turnId: result.turnId,
+          };
+    case 'refused':
+      switch (result.code) {
+        case 'malformed':
+        case 'binding_changed':
+        case 'prompt_up':
+        case 'busy':
+          return { outcome: 'refused', code: result.code };
+        default:
+          return refused();
+      }
+    default:
+      return { outcome: 'uncertain', code: 'delivery_unknown' };
+  }
 }
 
 export class StructuredChatService {
@@ -118,17 +139,23 @@ export class StructuredChatService {
     return connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
   }
 
-  /** Must run inside the grant lock. It never re-enters that lock. */
-  private authority(id: UUID, sessionId: UUID, grant: string | null): Authority | null {
+  private authority(
+    id: UUID,
+    sessionId: UUID,
+    grant: string | null,
+    look = false,
+  ): Authority | null {
     if (this.closed || !grant) return null;
     const connection = this.direct(id);
     const session = this.host.sessions.getSessionForConnection(id);
     const attachment = this.host.sessions.getAttachmentToken(id);
     const identity = this.host.bindings.getIdentity(sessionId);
     const harnessSession = this.host.harnessFor(sessionId);
-    const writer = harnessSession?.structuredChat;
-    const runtime = writer?.context();
-    const actor = connection ? this.identity(connection, grant) : null;
+    const composer = harnessSession?.structuredChat ? composerOf(harnessSession) : undefined;
+    const runtime = composer?.context();
+    const actor =
+      connection &&
+      (look ? connectionDeviceIdentity(connection, grant) : this.identity(connection, grant));
     if (
       !connection ||
       !actor ||
@@ -139,7 +166,7 @@ export class StructuredChatService {
       !attachment ||
       identity?.harness !== 'codex' ||
       !identity.harnessSessionId ||
-      !writer ||
+      !composer ||
       !runtime
     )
       return null;
@@ -150,7 +177,7 @@ export class StructuredChatService {
       session,
       sessionRuntime: session.runtime,
       attachment,
-      writer,
+      composer,
       runtime,
       threadId: identity.harnessSessionId,
     };
@@ -158,8 +185,16 @@ export class StructuredChatService {
 
   private capture(id: UUID, sessionId: UUID): Authority | null {
     try {
-      const publicKey = this.publicKey(this.direct(id));
-      if (!publicKey) return null;
+      const connection = this.direct(id);
+      const publicKey = this.publicKey(connection);
+      if (!connection || !publicKey) return null;
+      const epoch = readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
+      if (epoch || connection.structuredChatProxyAuthority)
+        return this.authority(id, sessionId, epoch, true);
       return this.host.identityStore.withAuthorizationEpochNonblocking(
         publicKey,
         (grant) => this.authority(id, sessionId, grant),
@@ -193,8 +228,25 @@ export class StructuredChatService {
     };
   }
 
-  /** Hold the original grant through the operation's synchronous effect/delivery. */
-  private own(authority: Authority, operation: () => void): boolean {
+  private current(authority: Authority): boolean {
+    try {
+      const epoch = readConnectionAuthorizationEpoch(
+        authority.connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
+      return same(
+        authority,
+        this.authority(authority.connection.id, authority.session.sessionId, epoch, true),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Guard the synchronous app-server send. Only acquisition failures are retryable. */
+  private own(authority: Authority, operation: () => void): 'committed' | 'refused' | 'busy' {
+    let invoked = false;
     try {
       return this.host.identityStore.withAuthorizationEpochNonblocking(
         authority.publicKey,
@@ -205,42 +257,37 @@ export class StructuredChatService {
               this.authority(authority.connection.id, authority.session.sessionId, grant),
             )
           )
-            return false;
+            return 'refused';
+          invoked = true;
           operation();
-          return true;
+          return 'committed';
         },
       );
-    } catch {
-      return false;
+    } catch (error) {
+      if (invoked) throw error;
+      return error instanceof InterprocessFileLockError && error.retryable ? 'busy' : 'refused';
     }
   }
 
-  isAvailable(id: UUID, options?: { readonly acquire?: AuthorizationEpochAcquirer }): boolean {
+  isAvailable(id: UUID): boolean {
     // Availability describes this actual handler/writer; first-turn binding can
     // arrive after hello. Admission still requires a live exact bound context.
     try {
       const connection = this.direct(id);
       const publicKey = this.publicKey(connection);
       if (this.closed || !connection || !publicKey) return false;
-      const acquire: AuthorizationEpochAcquirer =
-        options?.acquire ??
-        ((key, operation, migrate) =>
-          this.host.identityStore.withAuthorizationEpochNonblocking(key, operation, migrate));
-      return acquire(
-        publicKey,
-        (grant) => {
-          const session = this.host.sessions.getSessionForConnection(id);
-          return !!(
-            !this.closed &&
-            grant &&
-            this.identity(connection, grant) &&
-            connection === this.direct(id) &&
-            session?.runtime.isRunning &&
-            this.host.harnessFor(session.sessionId)?.structuredChat &&
-            this.host.sessions.getAttachmentToken(id)
-          );
-        },
-        true,
+      const grant = readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
+      const session = this.host.sessions.getSessionForConnection(id);
+      return !!(
+        grant &&
+        connectionDeviceIdentity(connection, grant) &&
+        session?.runtime.isRunning &&
+        this.host.harnessFor(session.sessionId)?.structuredChat &&
+        this.host.sessions.getAttachmentToken(id)
       );
     } catch {
       return false;
@@ -280,20 +327,65 @@ export class StructuredChatService {
       pair.authority = authority;
     }
     const result = await pair.sequence.submit(request, async (value) => {
-      if (!authority || !this.own(authority, () => {})) return refused();
+      if (!authority || !this.current(authority)) return refused();
       if (authority.threadId !== value.binding.harnessSessionId)
         return { outcome: 'refused', code: 'binding_changed' };
-      const submit = (): Promise<ChatSubmitOutcome> =>
-        authority.writer.submit(
-          value,
-          () => this.own(authority, () => {}),
-          (send) => this.own(authority, send),
-        );
+      const submit = async (): Promise<ChatSubmitOutcome> => {
+        let busy = false;
+        const outcome = await authority.composer.send({
+          id: value.id,
+          text: value.content,
+          context: authority.runtime,
+          conversationId: authority.threadId,
+          admission: {
+            current: () => this.current(authority),
+            commit: (send) => {
+              const result = this.own(authority, send);
+              busy = result === 'busy';
+              return result === 'committed';
+            },
+          },
+        });
+        return busy && outcome.outcome === 'refused'
+          ? { outcome: 'refused', code: 'busy' }
+          : chatOutcome(outcome);
+      };
       return this.host.humanChat ? this.host.humanChat(submit) : submit();
     });
     // Receipt reuse and fresh writes have the same delivery authority. A changed
     // owner may not receive an old accepted result/turn id, even on this socket.
-    if (authority && this.own(authority, () => deliver(result))) return;
+    if (authority) {
+      const effect = (grant: string | null) => {
+        if (!same(authority, this.authority(id, request.sessionId, grant))) return false;
+        deliver(result);
+        return true;
+      };
+      let entered = false;
+      try {
+        if (
+          await this.host.identityStore.withAuthorizationEpochAsync(
+            authority.publicKey,
+            (grant) => {
+              entered = true;
+              return effect(grant);
+            },
+          )
+        )
+          return;
+      } catch (error) {
+        if (entered) throw error;
+        if (
+          connection === this.direct(id) &&
+          result.outcome === 'refused' &&
+          error instanceof InterprocessFileLockError &&
+          error.retryable &&
+          this.current(authority)
+        ) {
+          deliver(response(request, { outcome: 'refused', code: 'busy' }));
+          return;
+        }
+      }
+    }
     if (connection !== this.direct(id)) return;
     deliver(
       response(

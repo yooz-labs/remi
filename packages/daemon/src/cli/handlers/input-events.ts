@@ -309,6 +309,7 @@ const PROMPT_UP_MESSAGE: Readonly<Record<PromptUp, string>> = {
   held: PROMPT_WAITING_HELD_MESSAGE,
   terminal: PROMPT_WAITING_TERMINAL_MESSAGE,
   menu: PROMPT_WAITING_MESSAGE,
+  reported: PROMPT_WAITING_MESSAGE,
 };
 
 /**
@@ -319,11 +320,16 @@ const PROMPT_UP_MESSAGE: Readonly<Record<PromptUp, string>> = {
 const CHAT_NOT_ACCEPTED_MESSAGE =
   'This session does not take typed messages from the app yet; type in the terminal.';
 
+const CLEARING_MESSAGE = 'The terminal message box is being cleared.';
+const UNSAFE_DRAFT_MESSAGE =
+  'Message was not submitted. Check the terminal for a draft or shell mode.';
+
 /** The `input_refused` trace record's reason, by source. */
 const PROMPT_UP_TRACE_REASON: Readonly<Record<PromptUp, string>> = {
   held: 'chat-into-held-prompt',
   terminal: 'chat-into-terminal-prompt',
   menu: 'chat-into-menu',
+  reported: 'chat-into-reported-prompt',
 };
 
 /** The daemon log's wording, by source. */
@@ -331,6 +337,7 @@ const PROMPT_UP_LOG: Readonly<Record<PromptUp, string>> = {
   held: 'a held prompt is on screen',
   terminal: 'a prompt handed to the terminal may be on screen',
   menu: 'a prompt menu is on screen',
+  reported: 'the program reports that it is blocked',
 };
 
 /** The tracker reads the answer guards use (`QuestionPresenceTracker`). */
@@ -457,7 +464,8 @@ interface ScreenRefusal {
     | 'free-text-into-menu'
     | 'free-text-on-held-card'
     | 'terminal-only'
-    | 'selections-not-held';
+    | 'selections-not-held'
+    | 'unsent-text';
   /** `SessionRegistry.removeQuestion` signal for the refused card. */
   readonly removalReason: string;
   /** STALE_ANSWER message to the client. */
@@ -510,6 +518,14 @@ const SCREEN_REFUSALS = {
     message:
       'This prompt cannot take a structured answer from the phone; answer it in the terminal',
     logLine: () => 'a structured answer for a card no held hook stands behind',
+  },
+  // ADR 0053: the option's digit alone can close the dialog, and the Enter after it then sends what
+  // is in the message box under it.
+  unsentText: {
+    reason: 'unsent-text',
+    removalReason: 'user_answer:unsent_text',
+    message: 'An unsent message is in the terminal; answer this prompt in the terminal',
+    logLine: () => 'an answer while unsent text is in the message box',
   },
 } as const satisfies Record<string, ScreenRefusal>;
 
@@ -1310,10 +1326,27 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       const screenOptions = observedPromptOptions?.(session.sessionId) ?? null;
       const refusal = screenRefusal(active, answer, ptyInput, screenOptions);
       if (refusal !== null) return refuseSubmit(refusal, ptyInput, screenOptions);
+      if (!terminal.input.mayWrite('message')) {
+        return refuseSubmit(SCREEN_REFUSALS.unsentText, ptyInput, screenOptions);
+      }
 
       // Only enqueue is synchronous under the final authorization check;
       // waiting for the queued text/Enter runs after its lock has released.
-      const submitted = applyAnswerCommit(() => terminal.submitInput(ptyInput), commit);
+      // It answers a prompt on the screen, which the harness never reports as a message (U1a).
+      let leftText = false;
+      const submitted = applyAnswerCommit(
+        () =>
+          terminal.submitInput(
+            ptyInput,
+            (phase) => {
+              // Again at the write: a Send that was queued before this answer can leave its text.
+              if (phase === 'text') leftText = !terminal.input.mayWrite('message');
+              return !leftText;
+            },
+            'dialog',
+          ),
+        commit,
+      );
       if (submitted.kind === 'refused') {
         preserveQuestion = true;
         return 'stale';
@@ -1326,6 +1359,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         }
       }
       await submitted.value;
+      if (leftText) return refuseSubmit(SCREEN_REFUSALS.unsentText, ptyInput, screenOptions);
 
       // #752: the answer applied (PTY submit succeeded) — recorded directly
       // after application, so a throwing submit is never recorded (its
@@ -1426,6 +1460,10 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     // observes (a subprocess `(y/n)` prompt is observed too, with options
     // "y"/"n", and it takes typed text, so it does not count). Null:
     // nothing is known to be up, so the text is typed as before.
+    if (snapshot.terminal.input.clearing) {
+      send(connectionId, createPromptWaitingError(session.sessionId, messageId, CLEARING_MESSAGE));
+      return;
+    }
     const up = promptUp?.(session.sessionId) ?? null;
     if (up !== null) {
       const screenValues = (observedPromptOptions?.(session.sessionId) ?? []).map((o) => o.value);
@@ -1511,9 +1549,15 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         if (acceptsTypedChat?.(session.sessionId) === false) {
           return refuse(PROMPT_WAITING_ERROR_CODE, CHAT_NOT_ACCEPTED_MESSAGE);
         }
+        if (terminal.input.clearing) return refuse(PROMPT_WAITING_ERROR_CODE, CLEARING_MESSAGE);
         const currentPrompt = promptUp?.(session.sessionId) ?? null;
         if (currentPrompt !== null) {
           return refuse(PROMPT_WAITING_ERROR_CODE, PROMPT_UP_MESSAGE[currentPrompt]);
+        }
+        // Text of an earlier message would be sent with this one, perhaps for another person. An
+        // inserted image is not that: it waits for this message.
+        if (phase === 'text' && !terminal.input.mayWrite('appended')) {
+          return refuse('INPUT_NOT_DELIVERED', UNSAFE_DRAFT_MESSAGE);
         }
         // From this synchronous boundary onward, a failed write may have typed text.
         inputMayBePartial = true;
@@ -1613,7 +1657,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         try {
           // A delegated worker's latch is set before the keystroke can reach it (M1).
           humanInput?.noteRaw(session.sessionId);
-          await session.terminal.write(content);
+          await session.terminal.write(content, undefined, 'attach');
         } catch (err) {
           log(`[PTY] raw write failed: ${errorToString(err)}`);
           // Tell the sender (#1140 review). It used to be a log line only, so
@@ -1662,6 +1706,13 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       const snapshot = chatSnapshot(session, connectionId);
       if (snapshot === null) {
         send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
+        return;
+      }
+      if (snapshot.terminal.input.clearing) {
+        send(
+          connectionId,
+          createPromptWaitingError(session.sessionId, messageId, CLEARING_MESSAGE),
+        );
         return;
       }
       if (humanInput !== undefined) {

@@ -9,6 +9,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DAEMON_BASE_PORT, DAEMON_PORT_RANGE, errorToString } from '@remi/shared';
 import { parse as parseToml } from 'smol-toml';
+import {
+  type ConfiguredHarnessDefault,
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+} from '../harness/registry.ts';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
 import {
   type Profiles,
@@ -16,6 +21,7 @@ import {
   profileCheckIntervalSeconds,
   profileCheckTimeoutSeconds,
 } from '../profiles/profile-config.ts';
+import { parseClaudeModels } from './claude-models.ts';
 import { remiHome } from './remi-home.ts';
 import { registryTemplateTable, settingNamesInTable } from './settings-registry.ts';
 
@@ -224,7 +230,7 @@ export interface FeaturesConfig {
 
 /** #1473: the CLI's session launch default; wire/store omission still means Claude. */
 export interface HarnessConfig {
-  readonly default: 'claude' | 'codex' | 'agy';
+  readonly default: ConfiguredHarnessDefault;
 }
 
 /** Antigravity (`agy`) permission card installation policy (#1881). */
@@ -242,6 +248,7 @@ const RETIRED_AGY_KEYS: ReadonlySet<string> = new Set(['hub_backend', 'acp_home'
 export interface RemiConfig {
   readonly profiles: Profiles;
   readonly harness: HarnessConfig;
+  readonly claudeModels: ReturnType<typeof parseClaudeModels>;
   readonly agy: AgyConfig;
   readonly daemon: DaemonConfig;
   readonly awake: AwakeConfig;
@@ -259,6 +266,7 @@ export interface RemiConfig {
 export const DEFAULT_CONFIG: RemiConfig = {
   profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
+  claudeModels: [],
   agy: { permission_cards: 'auto' },
   awake: {
     level1: true,
@@ -385,6 +393,7 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
   return {
     profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
+    claudeModels: parseClaudeModels(partial['claude']),
     agy: mergeSection(base.agy, partial['agy'] as Record<string, unknown> | undefined),
     daemon: mergedDaemon,
     awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
@@ -530,7 +539,11 @@ function validateAwake(cfg: AwakeConfig, configPath: string): void {
 }
 
 /** Validate before merging: scalar/array tables and unknown keys must not disappear. */
-function validateHarnessTable(table: unknown, configPath: string): void {
+export function validateHarnessTable(
+  table: unknown,
+  configPath: string,
+  launchTable: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): void {
   if (table === undefined) return;
   if (typeof table !== 'object' || table === null || Array.isArray(table)) {
     throw new Error(`Invalid harness in ${configPath}: expected a table with default`);
@@ -543,10 +556,11 @@ function validateHarnessTable(table: unknown, configPath: string): void {
     throw new Error(`Invalid harness in ${configPath}: only default is supported`);
   }
   const value = (table as Record<string, unknown>)['default'];
-  if (value !== undefined && value !== 'claude' && value !== 'codex' && value !== 'agy') {
-    throw new Error(
-      `Invalid harness.default in ${configPath}: expected "claude", "codex" or "agy"`,
-    );
+  const defaults = launchTable.filter((row) => row.configurableDefault);
+  if (value !== undefined && !defaults.some((row) => row.id === value)) {
+    const names = defaults.map((row) => JSON.stringify(row.id));
+    const expected = [names.slice(0, -1).join(', '), names.at(-1)].filter(Boolean).join(' or ');
+    throw new Error(`Invalid harness.default in ${configPath}: expected ${expected}`);
   }
 }
 
@@ -924,8 +938,15 @@ export function generateDefaultConfig(): string {
 # expects = "subscription"
 
 [harness]
-# CLI session launches only; remi claude/remi codex/remi agy and --harness override this.
+# CLI session launches only; ${HARNESS_LAUNCH.map((row) => `remi ${row.subcommand}`).join('/')} and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
+
+# Optional Claude model choices offered by the hub. Restart the hub after editing.
+# [[claude.models]]
+# id = "sonnet"
+# label = "Claude Sonnet"
+# efforts = ["low", "medium", "high"]
+# default_effort = "medium"
 
 [agy]
 # Antigravity PreToolUse permission cards (#1881): "auto" | "always" | "never".

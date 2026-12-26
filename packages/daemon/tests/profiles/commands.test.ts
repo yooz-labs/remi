@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { runProfileCommand } from '../../src/profiles/cmd-profile.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const cli = path.resolve(import.meta.dir, '../../src/cli.ts');
 const bun = process.execPath;
@@ -18,7 +19,13 @@ function fixture() {
   const script = `#!/bin/sh\nprintf '%s\\n' "$*" >> "$FAKE_LOG"\ncase "$*" in\n  'auth status --json') printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"planted@example.com"}';;\nesac\n`;
   for (const name of ['claude', 'codex'])
     fs.writeFileSync(path.join(bin, name), script, { mode: 0o700 });
-  const env = { HOME: root, REMI_HOME: remi, PATH: `${bin}:/usr/bin:/bin`, FAKE_LOG: log };
+  const env = {
+    ...NO_AGENT_STATE,
+    HOME: root,
+    REMI_HOME: remi,
+    PATH: `${bin}:/usr/bin:/bin`,
+    FAKE_LOG: log,
+  };
   const run = (...args: string[]) => {
     const result = Bun.spawnSync([bun, cli, 'profile', ...args], {
       cwd: root,
@@ -353,6 +360,7 @@ test('concurrent adds do not lose either profile', async () => {
   const f = fixture();
   try {
     const env = {
+      ...NO_AGENT_STATE,
       HOME: f.root,
       REMI_HOME: f.remi,
       PATH: `${f.bin}:/usr/bin:/bin`,

@@ -1,4 +1,5 @@
 import Foundation
+import RemiKit
 
 /// What the iPhone Inbox shows, decided from plain values so the rule is testable.
 public enum RemiInboxPresentation {
@@ -109,10 +110,10 @@ public enum RemiInboxPresentation {
         wasExpanded && cardCount > 2
     }
 
-    /// How many cards wait for the person across every machine: pending or sending, never the
-    /// resolved notes. This is the Mac sidebar's Inbox badge.
-    public static func waitingCount(questions: [RemiQuestionCardModel]) -> Int {
-        questions.count(where: \.isWaiting)
+    /// How many questions wait for the person across every machine, never the resolved notes and never
+    /// a notice of usage. Every Inbox badge and the menu bar show this count.
+    @MainActor public static func waitingCount(in store: MachineStore) -> Int {
+        store.machines.reduce(0) { $0 + $1.questions.count }
     }
 
     /// The spoken form of the Inbox badge: "Inbox, 3 need you", or "Inbox, nothing needs you".

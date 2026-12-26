@@ -1,6 +1,7 @@
 import {
   type ProtocolMessage,
   type SessionChatMode,
+  type SessionControls,
   type UUID,
   createQuestionSnapshot,
   errorToString,
@@ -9,12 +10,14 @@ import type { ProfileLimitWait } from '@remi/shared';
 import type { MachineDescriptor } from '@remi/shared';
 import type { ResolvedBy } from '@remi/shared';
 import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
+import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
 import { SubagentViewRegistry } from '../api/subagent-view-registry.ts';
 import type { RemiConfig } from '../config/config.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
 import type { DelegatedSession } from '../mcp/delegated-session.ts';
+import type { ChatMediaService } from '../media/service.ts';
 import type { NotificationDispatcher } from '../notifications/notification-dispatcher.ts';
 import type { SecurePushRuntime } from '../notifications/secure-push-contexts.ts';
 import { AwakeWiring } from '../power/awake-wiring.ts';
@@ -47,15 +50,17 @@ import type { ImageStagingService } from '../tunnel/image-staging-service.ts';
 import { WorkspaceCache } from '../workspace/describe.ts';
 import type { ParsedArgs } from './arg-parser.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
+import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import {
+  broadcastSessionList,
   broadcastWorkspaceChange,
-  pushCodexBindingCommit,
+  publishSessionControls,
+  pushHarnessBindingCommit,
   sessionChatMode,
   sessionHasChatWriter,
 } from './handlers/session-list-entries.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
-import type { AuthorizationEpochAcquirer } from './handlers/structured-chat-events.ts';
 import { log, logError } from './logger.ts';
 import { causeOfSessionClose } from './question-resolution.ts';
 import type { QuestionResolver } from './question-resolution.ts';
@@ -153,9 +158,7 @@ interface CreateSessionRegistriesDeps {
   readonly awakeWiring: AwakeWiring;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly cliOrphanTimeout: number | undefined;
   readonly closeSecurePushRuntime: (
@@ -206,15 +209,12 @@ interface CreateSessionRegistriesDeps {
   readonly transcriptDiscovery: TranscriptDiscoveryType;
   readonly transcriptWatchers: Map<string, TranscriptWatcherType>;
   readonly visibleLivePorts: () => number[];
-  readonly withReadinessGrant: <T>(
-    key: string,
-    operation: (epoch: string | null) => T,
-    migrate?: boolean,
-  ) => T;
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
+    readonly chatMediaService: ChatMediaService | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHost | undefined;
+    readonly composerService: SessionComposerService | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
   };
   readonly delegation: { readonly delegatedSession: DelegatedSession | null };
@@ -268,13 +268,13 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
   const bindingObserversWanted = (daemonTls || relayWanted) && authEnabled && !serveMode;
   /**
    * Connections already refreshed via `publishSessionReadiness` during the currently flushing
-   * Codex binding commit, so every attached peer receives at most one scoped `hello_ack` per
+   * harness binding commit, so every attached peer receives at most one scoped `hello_ack` per
    * commit whether or not TLS/Relay readiness hosts (`fileDownloadSessionHost`, `terminalView`)
    * are enabled.
    */
-  const pendingCodexBindingPush = new Map<
+  const pendingHarnessBindingPush = new Map<
     UUID,
-    { readonly threadId: string; readonly sent: Set<UUID> }
+    { readonly conversationId: string; readonly harness: string; readonly sent: Set<UUID> }
   >();
   const sessionListBroadcastDeps = () => ({
     sessionRegistry,
@@ -287,6 +287,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     limitWait: deps.currentProfileLimitWait,
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    composer: (id: UUID) => deps.endpoints.composerService?.supportOf(id),
     subagentBoard: deps.subagentBoardFor,
     withholdTranscriptPaths: selectedProfile !== undefined,
     currentPort: () => deps.network.PORT,
@@ -294,10 +295,53 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     machine: machineDescriptor,
     broadcast: (message: ProtocolMessage) => deps.registry.broadcast(message),
   });
+  function publishSessionList(): void {
+    try {
+      remotePolicy.run(() => broadcastSessionList(sessionListBroadcastDeps()));
+    } catch (error) {
+      logError(`[SessionList] Could not broadcast: ${errorToString(error)}`);
+    }
+  }
+  function publishReportedSessionControls(id: UUID, controls: SessionControls | undefined): void {
+    try {
+      const adapter = deps.registry.getAdapter('websocket');
+      remotePolicy.run(() =>
+        publishSessionControls(
+          sessionListBroadcastDeps(),
+          id,
+          controls,
+          adapter instanceof WebSocketAdapter ? adapter : undefined,
+        ),
+      );
+    } catch (error) {
+      logError(`[SessionControls] Could not publish reported controls: ${errorToString(error)}`);
+    }
+  }
+  function publishContextUsage(
+    id: UUID,
+    usage: import('@remi/shared').ContextUsage | undefined,
+  ): void {
+    const session = sessionRegistry.getSession(id);
+    if (!session || (session.contextUsage === undefined && usage === undefined)) return;
+    session.contextUsage = usage;
+    try {
+      const adapter = deps.registry.getAdapter('websocket');
+      if (adapter instanceof WebSocketAdapter) {
+        remotePolicy.run(() =>
+          broadcastSessionList({
+            ...sessionListBroadcastDeps(),
+            broadcast: (message) => adapter.broadcast(message, 'session_context_usage'),
+          }),
+        );
+      }
+    } catch (error) {
+      logError(`[ContextUsage] Could not publish observation: ${errorToString(error)}`);
+    }
+  }
   const bindingStore = new SessionBindingStore(
     sessionStore,
     transcriptIndex,
-    // Attach observers on every non-hub session daemon so asynchronous Codex thread binding
+    // Attach observers on every non-hub session daemon so asynchronous Codex and Antigravity binding
     // propagates live over existing `hello_ack` and `session_list_response` frames; keep
     // TLS/relay/auth hosts behind `bindingObserversWanted`. M1: a delegated daemon also learns
     // of a rotation at the commit itself, not on its next poll.
@@ -310,6 +354,67 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
             terminalViewService.current?.forgetSession(id);
           },
           afterCommit: (id, expected, mirrorVerified) => {
+            if (expected && mirrorVerified) {
+              queueMicrotask(() => {
+                try {
+                  remotePolicy.run(() => {
+                    const current = deps.currentOwnedSession();
+                    const session = sessionRegistry.getSession(id);
+                    if (
+                      !session ||
+                      current?.sessionId !== id ||
+                      current.identity.harnessSessionId !== expected
+                    )
+                      return;
+                    for (const connectionId of session.attachedConnections) {
+                      const action = deps.endpoints.composerService?.captureSessionAction(
+                        connectionId,
+                        id,
+                      );
+                      if (!action) continue;
+                      action.commit(() =>
+                        deps.sendToConnection(
+                          connectionId,
+                          createConnectionHello(
+                            {
+                              machine: machineDescriptor,
+                              capabilitiesForConnection,
+                              harnesses: () => deps.harnessRegistry.available(),
+                              remiVersion: REMI_VERSION,
+                              acceptsTypedChat: sessionAcceptsChat,
+                              chatMode: sessionChatModeFor,
+                              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
+                              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
+                              composerModelSelection: (connId, sid) =>
+                                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+                              composer: (connId, sid) =>
+                                deps.endpoints.composerService?.supportFor(connId, sid),
+                              terminalUnavailable: (sid) =>
+                                deps.terminalViewService.current?.whyUnavailable(sid),
+                              subagentBoard: deps.subagentBoardFor,
+                            },
+                            connectionId,
+                            id,
+                            {
+                              attachState: 'attached',
+                              binding: {
+                                identity: current.identity,
+                                transcriptPath: current.transcriptPath,
+                              },
+                              ...(current.profile && { profile: current.profile }),
+                            },
+                          ),
+                        ),
+                      );
+                    }
+                  });
+                } catch (error) {
+                  logError(
+                    `[SessionActions] Could not refresh attachment: ${errorToString(error)}`,
+                  );
+                }
+              });
+            }
             deps.delegation.delegatedSession?.noteIncarnation();
             if (!bindingObserversWanted) return;
             deps.endpoints.browserSessionHost?.afterBindingCommit(id, expected, mirrorVerified);
@@ -322,11 +427,13 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
             // Track per-commit readiness deliveries BEFORE queuing any readiness microtasks
             // so `publishSessionReadiness` (file_download / terminal_view) runs first and
             // records which attached connections it already refreshed with the new binding.
-            const codexPush =
-              !serveMode && committedHarness === 'codex' && expected !== null
-                ? { threadId: expected, sent: new Set<UUID>() }
+            const bindingPush =
+              !serveMode &&
+              (committedHarness === 'codex' || committedHarness === 'agy') &&
+              expected !== null
+                ? { conversationId: expected, harness: committedHarness, sent: new Set<UUID>() }
                 : null;
-            if (codexPush) pendingCodexBindingPush.set(id, codexPush);
+            if (bindingPush) pendingHarnessBindingPush.set(id, bindingPush);
             if (bindingObserversWanted) {
               deps.endpoints.fileDownloadSessionHost?.afterHarnessIdentityCommit(
                 id,
@@ -336,14 +443,14 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
               );
               if (terminalViewEnabled && expected && committed) deps.scheduleTerminalReadiness(id);
             }
-            if (codexPush && expected !== null) {
+            if (bindingPush && expected !== null) {
               // Defer one microtask (queued after any readiness microtasks above) so
               // `codex-session.ts` / `ThreadTracker.commit` update `trackedId`/`chatEpoch`
-              // and any readiness refresh deduplicates into `codexPush.sent`.
+              // and any readiness refresh deduplicates into `bindingPush.sent`.
               queueMicrotask(() => {
                 try {
                   remotePolicy.run(() =>
-                    pushCodexBindingCommit(
+                    pushHarnessBindingCommit(
                       {
                         ...sessionListBroadcastDeps(),
                         currentOwnedSession: deps.currentOwnedSession,
@@ -351,14 +458,19 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                           createConnectionHello(
                             {
                               machine: machineDescriptor,
-                              capabilitiesForConnection: (connectionId) =>
-                                capabilitiesForConnection(connectionId, {
-                                  structuredChatAcquire: deps.withReadinessGrant,
-                                }),
+                              capabilitiesForConnection,
                               harnesses: () => deps.harnessRegistry.available(),
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,
                               chatMode: sessionChatModeFor,
+                              contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
+                              controls: (sid) => sessionRegistry.getSession(sid)?.controls,
+                              composer: (connId, sid) =>
+                                deps.endpoints.composerService?.supportFor(connId, sid),
+                              composerModelSelection: (connId, sid) =>
+                                deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+                              terminalUnavailable: (sid) =>
+                                deps.terminalViewService.current?.whyUnavailable(sid),
                               subagentBoard: deps.subagentBoardFor,
                             },
                             connId,
@@ -377,16 +489,16 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                       id,
                       expected,
                       committed,
-                      codexPush.sent,
+                      bindingPush.sent,
                     ),
                   );
                 } catch (err) {
                   logError(
-                    `[CodexBinding] Binding push failed for ${id.slice(0, 8)}: ${errorToString(err)}`,
+                    `[HarnessBinding] Binding push failed for ${id.slice(0, 8)}: ${errorToString(err)}`,
                   );
                 } finally {
-                  if (pendingCodexBindingPush.get(id) === codexPush) {
-                    pendingCodexBindingPush.delete(id);
+                  if (pendingHarnessBindingPush.get(id) === bindingPush) {
+                    pendingHarnessBindingPush.delete(id);
                   }
                 }
               });
@@ -435,6 +547,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
         deps.endpoints.browserSessionHost?.retireSession(sessionId, reason !== 'pty_exit');
         deps.endpoints.fileDownloadSessionHost?.retireSession(sessionId);
         terminalViewService.current?.forgetSession(sessionId);
+        deps.endpoints.chatMediaService?.forgetSession(sessionId);
         terminalCaptureHost.retireSession(sessionId);
         void deps.endpoints.fileDownloadSessionHost?.closeSession(sessionId);
         void deps.endpoints.imageStagingService?.invalidateSession(sessionId);
@@ -584,6 +697,9 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
       resolveStopOnClose = value;
     },
     transcriptIndex,
-    pendingCodexBindingPush,
+    pendingHarnessBindingPush,
+    publishSessionControls: publishReportedSessionControls,
+    publishContextUsage,
+    publishSessionList,
   };
 }

@@ -5,6 +5,7 @@
  */
 
 import type { ImageUploadState } from '@/components/chat/ImageUpload';
+import type { SessionControls } from '@remi/shared';
 import type { HarnessId, SessionChatMode, SessionProfileRef } from '@remi/shared';
 import type { QuestionResolvedMessage } from '@remi/shared/protocol.ts';
 import type { AgentStatus, MessageState, Timestamp, UUID } from '@remi/shared/types.ts';
@@ -125,6 +126,12 @@ export interface ConnectionState {
   readonly structuredChatRelayResumingSessionId?: string | null;
   /** Per-child structured chat route snapshots observed on a relay connection. */
   readonly structuredChatRelayChildren?: readonly StructuredChatChildRoute[];
+  /** Every session an ack of this socket named, and the way its messages go (ADR 0053). */
+  readonly composerRoutes?: readonly import('@/lib/composer-routes').ComposerRoute[];
+  /** The session whose composer message waits for its first result on this connection. */
+  readonly composerPending?: string | null;
+  /** An outcome left this socket unusable for another composer message. */
+  readonly composerNeedsReconnect?: boolean;
   /** Protocol version on this connection's latest hello_ack, for `hubSupport` (M2). */
   readonly protocolVersion?: unknown;
   /**
@@ -179,16 +186,32 @@ export interface UIMessage {
   readonly state: UIMessageState;
   /** Text may be in the terminal but Enter was withheld; never retry blindly (#1488). */
   readonly inputMayBePartial?: boolean;
+  /** Images that went out with this message through the composer. */
+  readonly imageCount?: number;
+  /**
+   * This waited for its history entry together with another message with the same text, and one of
+   * them had images. Which entry is whose is not known, so its entry shows no image and no count.
+   */
+  readonly entryInDoubt?: boolean;
+  /**
+   * The time of the newest history entry that the session showed when this was sent, on the host's
+   * clock. An entry that is not later is older than this message.
+   */
+  readonly sentAfter?: Timestamp;
   /** Structured submission is distinct from a transport receipt or model completion. */
   readonly chatSubmission?: {
-    readonly outcome: 'pending' | 'accepted' | 'refused' | 'uncertain';
+    readonly outcome: 'pending' | 'queued' | 'accepted' | 'refused' | 'uncertain';
     readonly label: string;
   };
+  /** A refused message that is nowhere but on this row. A person can put it back into the box. */
+  readonly unsent?: import('@/lib/composer-draft').UnsentMessage;
   readonly isEditing: boolean;
   readonly editedAt?: Timestamp;
   readonly tool?: string;
   /** Transcript entry UUID for deduplication */
   readonly entryUuid?: string;
+  /** Conversation binding (`harnessSessionId` / `claudeSessionId`) when this transcript row arrived. */
+  readonly conversationId?: string;
   /** Source that produced this message (pty stream or transcript file) */
   readonly source?: MessageSource;
   /** Whether this message is currently being streamed */
@@ -276,6 +299,9 @@ export interface UISession {
   readonly harness?: HarnessId;
   /** Visible configured profile associated with this session, when present. */
   readonly profile?: SessionProfileRef;
+  readonly contextUsage?: import('@remi/shared').ContextUsage | undefined;
+  readonly controls?: SessionControls | undefined;
+  readonly reportsModel?: boolean;
   /** Whether the profile identity belongs on the card, header, or neither. */
   readonly profileDisplay?: 'hidden' | 'header' | 'card';
   /** Current harness thread, kept separate from the Claude-specific identity. */
@@ -427,6 +453,8 @@ export interface AppSettings {
   readonly sound: boolean;
   readonly autoReconnect: boolean;
   readonly showTimestamps: boolean;
+  /** The images in the chat: small previews, or one line that opens them. */
+  readonly imagesInChat: 'previews' | 'line';
 }
 
 /** @deprecated Unused v1 code-room configuration (#1202). */
@@ -453,4 +481,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sound: true,
   autoReconnect: true,
   showTimestamps: true,
+  imagesInChat: 'previews',
 };

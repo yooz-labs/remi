@@ -2,7 +2,7 @@
 import type { ImageStagingBinding } from './image-staging';
 import {
   type Guard,
-  binding,
+  claudeBinding,
   date,
   encoded,
   exact,
@@ -62,7 +62,8 @@ function validated(value: unknown): ImageInsertionMessage | null {
     sessionId: uuid,
   };
   if (type === 'image_insert_request') {
-    if (!exact(object, { ...fields, binding, artifactId: encoded(16, 16) })) return null;
+    if (!exact(object, { ...fields, binding: claudeBinding, artifactId: encoded(16, 16) }))
+      return null;
   } else if (type === 'image_insert_result') {
     if (
       !exact(object, {

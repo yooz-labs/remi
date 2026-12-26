@@ -45,6 +45,7 @@ import { SessionBindingStore } from '../../src/session/session-binding-store';
 import { SessionRegistry } from '../../src/session/session-registry';
 import { SessionStore } from '../../src/session/session-store';
 import { ImageInsertionCoordinator } from '../../src/tunnel/image-insertion-coordinator';
+import type { ImageInsertionLease } from '../../src/tunnel/image-insertion-lease';
 import {
   type ImageStagingRequest,
   type ImageStagingResponse,
@@ -52,6 +53,7 @@ import {
 } from '../../src/tunnel/image-staging-service';
 import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storage';
 import { Reservations } from '../../src/tunnel/reservations';
+import { grantLockProcess, revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { findTestPort, pollUntil } from '../integration/hub-test-utils';
 
 const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
@@ -384,6 +386,16 @@ async function stagedForInsertion(file = 'fixture.png', parent = tmpdir()) {
   return { f, result, prepare };
 }
 
+/** The staged file's path. The artifact is free for another request afterwards. */
+function peek(prepare: () => ImageInsertionLease): string {
+  const lease = prepare();
+  try {
+    return lease.referencePath();
+  } finally {
+    lease.release();
+  }
+}
+
 const noPrompt = () => promptUpFor(undefined, undefined) !== null;
 
 function insertionRequest(
@@ -426,7 +438,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
   test(`strict signed wire inserts ${file} once and replays equivalent reordered fields`, async () => {
     const { f, result: staged, prepare } = await stagedForInsertion(file);
     const request = insertionRequest(f, staged.artifactId);
-    const reference = prepare().referencePath();
+    const reference = peek(prepare);
     const ledger = f.ledger();
     const first = await wireInsertion(f, request);
     expect(first.outcome).toBe('inserted');
@@ -474,7 +486,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
   expect(f.output()).toBe('');
   expect(f.ledger()).toEqual(ledger);
   const beforeRemoval = f.owner.received.length;
-  expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+  revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   // #1305 retires the revoked connection before a malformed hint reaches the service.
   f.owner.socket.send(raw);
   await pollUntil(
@@ -504,7 +516,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
 
 test('strict wire held hook refuses without input; a fresh explicit ID works after release', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
@@ -587,7 +599,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
     const coordinator = new ImageInsertionCoordinator(f.service, noPrompt);
     cleanup.push(async () => coordinator.close());
     const request = insertionRequest(f, staged.artifactId);
-    const reference = prepare().referencePath();
+    const reference = peek(prepare);
     const ledger = f.ledger();
     const [first, concurrent] = await Promise.all([
       coordinator.handle(f.owner.id, request),
@@ -621,7 +633,7 @@ test('coordinator captures caller fields and refuses request reuse after an actu
   cleanup.push(async () => coordinator.close());
   const request = insertionRequest(f, staged.artifactId);
   const original = { ...request, binding: { ...request.binding } };
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const earlier = f.pty.submitInput('EARLIER');
   const pending = coordinator.handle(f.owner.id, request);
   request.binding.harnessSessionId = generateId();
@@ -663,7 +675,7 @@ test('coordinator held-hook refusal stays correlated; only a fresh explicit ID c
   );
   cleanup.push(async () => coordinator.close());
   const request = insertionRequest(f, staged.artifactId);
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const earlier = f.pty.submitInput('EARLIER');
   const pending = coordinator.handle(f.owner.id, request);
   const hook = gate.resolvePermission({
@@ -708,12 +720,12 @@ for (const change of [
     const coordinator = new ImageInsertionCoordinator(f.service, noPrompt);
     cleanup.push(async () => coordinator.close());
     const request = insertionRequest(f, staged.artifactId);
-    const reference = prepare().referencePath();
+    const reference = peek(prepare);
     const earlier = f.pty.submitInput('EARLIER');
     const pending = coordinator.handle(f.owner.id, request);
     const observed = Promise.allSettled([earlier, pending]);
     if (change === 'grant') {
-      expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+      revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
       await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
     } else if (change === 'reattach') {
       f.registry.detachConnection(f.owner.id);
@@ -760,7 +772,7 @@ test('cached insertion results disclose nothing to a foreign socket or a revoked
 
 test('actual closed terminal after retirement records uncertain and no fresh ID can replay it', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const process = Reflect.get(f.pty, 'process') as { terminal?: { close(): void } };
   if (!process.terminal) throw new Error('Actual fixture terminal missing');
   const terminal = process.terminal;
@@ -920,7 +932,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
     const before = f.ledger();
     const names = readdirSync(join(f.home, 'image-staging/scratch'));
     const lease = prepare();
-    const competing = prepare();
+    expect(() => prepare()).toThrow(expect.objectContaining({ code: 'busy' }));
     const reference = lease.referencePath();
     expect(lease.pty).toBe(f.pty);
     expect(lease.expiresAt).toBe(result.artifactExpiresAt);
@@ -937,14 +949,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
     await pollUntil(() => f.output() === text, 1000, 'Actual cat echoed one reference');
     expect(f.output()).not.toMatch(/[\r\n]/u);
     expect(lease.possibleWrite).toBe(true);
-    expect(competing.possibleWrite).toBe(false);
-    await expect(
-      competing.pty.insertText(text, () => {
-        competing.retire(reference, noPrompt);
-        return true;
-      }),
-    ).rejects.toThrow('Image insertion refused');
-    expect(() => prepare()).toThrow('Image insertion refused');
+    expect(() => prepare()).toThrow(expect.objectContaining({ code: 'conflict' }));
     expect(() => lease.referencePath()).toThrow('Image insertion refused');
     expect(f.output()).toBe(text);
     expect(f.ledger()).toEqual(before);
@@ -1151,7 +1156,7 @@ test('wrong sequence is terminal; actual cleanup and retained cancellation are c
 test('revoke and regrant do not revive an upload; changed binding retires only the owned partial', async () => {
   const f = await fixture();
   const first = await start(f);
-  expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+  revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
   const revoked = await invoke(
     f.service,
@@ -1537,3 +1542,111 @@ test('image staging shares exact managed storage scope while native owners close
     storage.close();
   }
 });
+
+for (const stage of ['chunk', 'complete'] as const) {
+  test(`a separate writer revokes a captured image upload before ${stage} takes effect`, async () => {
+    const f = await fixture();
+    const { accepted, bytes } = await start(f);
+    const responses: ImageStagingResponse[] = [];
+    const deliver = (response: ImageStagingResponse) => responses.push(response);
+    if (stage === 'complete') {
+      await chunks(f, accepted.transferId, bytes);
+      const completion = f.service.handle(
+        f.owner.id,
+        operation(f, accepted.transferId, 'image_upload_complete'),
+        deliver,
+      );
+      revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
+      await completion;
+    } else {
+      // The chunk's capture and write run in one event-loop turn. Revoke from the
+      // independent process after capture, at entry to the real ownership call.
+      const lock = f.store.withAuthorizationEpochNonblocking.bind(f.store);
+      let revoked = false;
+      f.store.withAuthorizationEpochNonblocking = (...args) => {
+        if (!revoked) {
+          revoked = true;
+          revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
+        }
+        return lock(...args);
+      };
+      try {
+        await f.service.handle(
+          f.owner.id,
+          {
+            type: 'image_upload_chunk',
+            id: generateId(),
+            timestamp: new Date().toISOString(),
+            sessionId: f.sessionId,
+            transferId: accepted.transferId,
+            seq: 0,
+            data: bytes.toString('base64url'),
+          },
+          deliver,
+        );
+        expect(revoked).toBe(true);
+      } finally {
+        Reflect.deleteProperty(f.store, 'withAuthorizationEpochNonblocking');
+      }
+    }
+    // The client is told that it ended, and nothing about why.
+    expect(responses).toMatchObject([{ type: 'image_upload_refused', code: 'unavailable' }]);
+    await f.service.maintain();
+    expect(f.ledger().every((entry) => entry.state === 'settled')).toBe(true);
+  });
+}
+
+for (const event of ['busy', 'reattach', 'close', 'retire'] as const) {
+  test(`an image refusal observes ${event} at delivery`, async () => {
+    const f = await fixture();
+    const { accepted, bytes, request: begin } = await start(f);
+    const holder = await grantLockProcess(join(f.home, 'auth'));
+    const responses: ImageStagingResponse[] = [];
+    const deliver = (response: ImageStagingResponse) => responses.push(response);
+    const chunk = {
+      type: 'image_upload_chunk' as const,
+      id: event === 'busy' ? generateId() : begin.id,
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      transferId: accepted.transferId,
+      seq: 0,
+      data: bytes.subarray(0, 32768).toString('base64url'),
+    };
+    await holder.lock();
+    let pending: Promise<void> | undefined;
+    try {
+      if (event === 'retire') {
+        f.service.refuseMalformed(
+          f.owner.id,
+          {
+            operation: chunk.type,
+            requestId: chunk.id,
+            sessionId: f.sessionId,
+            transferId: chunk.transferId,
+          },
+          deliver,
+        );
+        await f.service.invalidateSession(f.sessionId);
+      } else {
+        pending = f.service.handle(f.owner.id, chunk, deliver);
+        if (event === 'busy') {
+          expect(responses).toMatchObject([{ code: 'busy' }]);
+        } else if (event === 'close') {
+          expect(await f.service.close()).toBe(true);
+        } else {
+          f.registry.detachConnection(f.owner.id);
+          expect(f.registry.attachConnection(f.sessionId, f.owner.id).success).toBe(true);
+        }
+      }
+    } finally {
+      await holder.release();
+      await holder.close();
+      await pending;
+    }
+    if (event === 'busy') expect(responses).toMatchObject([{ code: 'busy' }]);
+    else if (event === 'retire') {
+      await pollUntil(() => responses.length > 0, 1000, 'deferred malformed refusal');
+      expect(responses).toMatchObject([{ code: 'unavailable' }]);
+    } else expect(responses).toMatchObject([{ code: 'unavailable' }]);
+  }, 10_000);
+}

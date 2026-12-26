@@ -327,7 +327,7 @@ public enum RemiBoardTileImageAvailability: Equatable, Sendable {
     case unavailable(String)
 }
 
-/// Leading composer control for explicit direct Claude image paste and attach (#1313).
+/// Leading composer control for explicit image paste and attach (#1313).
 public struct RemiImageAttachmentControl: View {
     let actions: RemiImageAttachmentActions
     @ScaledMetric(relativeTo: .body) private var controlSize: CGFloat = RemiTheme.Size.minimumTapTarget
@@ -398,7 +398,7 @@ public struct RemiImageAttachmentControl: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help(canPick
-            ? "Attach or paste an image for this Claude session"
+            ? "Attach or paste an image for this session"
             : "Finish or clear the current image attachment first")
         #else
         .buttonStyle(.plain)
@@ -408,7 +408,7 @@ public struct RemiImageAttachmentControl: View {
         .disabled(!canPick)
         .accessibilityLabel("Attach image")
         .accessibilityHint(canPick
-            ? "Choose a photo, file, or paste an image to stage for this Claude session"
+            ? "Choose a photo, file, or paste an image to stage for this session"
             : "Finish or clear the current image attachment first")
     }
 }
@@ -472,7 +472,7 @@ public struct RemiImageAttachmentStatusStrip: View {
                 }
                 if case .uploading(let sent, let total) = actions.state.phase, total > 0 {
                     ProgressView(value: Double(min(sent, total)), total: Double(total))
-                        .tint(RemiTheme.Color.attention)
+                        .tint(RemiTheme.Color.accentText)
                         .accessibilityLabel("Image upload progress")
                         .accessibilityValue("\(Self.formatBytes(sent)) of \(Self.formatBytes(total))")
                 }
@@ -490,11 +490,11 @@ public struct RemiImageAttachmentStatusStrip: View {
                 .padding(.top, 2)
         case .staged, .inserted, .sendRequested:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(RemiTheme.Color.accentText)
                 .accessibilityHidden(true)
         case .refused, .insertionRefused, .uncertain, .sendUncertain, .expired, .insertedExpired:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(RemiTheme.Color.attention)
+                .foregroundStyle(RemiTheme.Color.caution)
                 .accessibilityHidden(true)
         case .cancelled, .idle:
             Image(systemName: "photo")

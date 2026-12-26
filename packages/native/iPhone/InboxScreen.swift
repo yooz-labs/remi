@@ -9,9 +9,12 @@ struct InboxScreen: View {
     let sessionMachines: [MachineState]
     let errorMessage: String?
     let noticeMessage: String?
+    let usageNotices: [ProfileUsageNotice]
     let onAnswer: (String, String, String, String) -> Void
     let onSubmit: (String, String, String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (String, String, String) -> Void
+    let onOpenUsage: (ProfileUsageNotice) -> Void
+    let onDismissUsage: (ProfileUsageNotice) -> Void
     let onNewSession: () -> Void
     let onOpenQuestionSession: (RemiInboxPresentation.OpenTarget, String) -> Void
     let onPresentPairing: () -> Void
@@ -27,9 +30,12 @@ struct InboxScreen: View {
         sessionMachines: [MachineState] = [],
         errorMessage: String? = nil,
         noticeMessage: String? = nil,
+        usageNotices: [ProfileUsageNotice] = [],
         onAnswer: @escaping (String, String, String, String) -> Void = { _, _, _, _ in },
         onSubmit: @escaping (String, String, String, [RemiQuestionStepSelection]) -> Void = { _, _, _, _ in },
         onCancel: @escaping (String, String, String) -> Void = { _, _, _ in },
+        onOpenUsage: @escaping (ProfileUsageNotice) -> Void = { _ in },
+        onDismissUsage: @escaping (ProfileUsageNotice) -> Void = { _ in },
         onNewSession: @escaping () -> Void = {},
         onOpenQuestionSession: @escaping (RemiInboxPresentation.OpenTarget, String) -> Void = { _, _ in },
         onPresentPairing: @escaping () -> Void = {},
@@ -44,9 +50,12 @@ struct InboxScreen: View {
         self.sessionMachines = sessionMachines
         self.errorMessage = errorMessage
         self.noticeMessage = noticeMessage
+        self.usageNotices = usageNotices
         self.onAnswer = onAnswer
         self.onSubmit = onSubmit
         self.onCancel = onCancel
+        self.onOpenUsage = onOpenUsage
+        self.onDismissUsage = onDismissUsage
         self.onNewSession = onNewSession
         self.onOpenQuestionSession = onOpenQuestionSession
         self.onPresentPairing = onPresentPairing
@@ -68,6 +77,10 @@ struct InboxScreen: View {
                 }
 
                 PhoneMachineProblemRows(machines: machines, onManage: onManageMachines)
+
+                ForEach(usageNotices) { notice in
+                    RemiUsageNoticeRow(notice, onOpen: { onOpenUsage(notice) }, onDismiss: { onDismissUsage(notice) })
+                }
 
                 inboxContent
             }
@@ -215,6 +228,7 @@ private struct PhoneQuietInboxState: View {
             if canCreateSession {
                 Button("New session", systemImage: "plus.rectangle.on.folder", action: onNewSession)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
                     .controlSize(.large)
             }
         }

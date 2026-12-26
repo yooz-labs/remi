@@ -1,11 +1,13 @@
 import Foundation
 
-/// Routes image and structured chat envelopes to their strict decoders before `JSONDecoder`.
-/// The scanner also refuses oversized image, pane, and structured chat frames at their own limits.
+/// Routes image, structured chat and composer envelopes to their strict decoders before `JSONDecoder`.
+/// The scanner also refuses oversized image, pane and chat frames at their own limits.
 enum ImageIngressPreflight {
     enum InboundClass: Equatable {
         case image(type: String)
         case structuredChat
+        case composer
+        case chatMedia
         case other
     }
 
@@ -13,6 +15,10 @@ enum ImageIngressPreflight {
     static let paneTypePrefixes = ["session_terminal_", "file_fetch_"]
     private static let imageTypePrefixLimit = imageTypePrefixes.map { $0.utf8.count }.max() ?? 0
     private static let structuredChatPrefix = Array("chat_submit_".utf8)
+    private static let composerTypePrefixes = ["composer_submit_", "composer_clear_"]
+    private static let composerPrefixes = composerTypePrefixes.map { Array($0.utf8) }
+    private static let composerPrefixLimit = composerTypePrefixes.map { $0.utf8.count }.max() ?? 0
+    private static let chatMediaPrefix = Array("chat_media_".utf8)
     private static let maxTypeCaptureBytes = 64
 
     static func isImageType(_ type: String) -> Bool {
@@ -20,6 +26,10 @@ enum ImageIngressPreflight {
     }
 
     static func isStructuredChatType(_ type: String) -> Bool { type.hasPrefix("chat_submit_") }
+    static func isComposerType(_ type: String) -> Bool {
+        composerTypePrefixes.contains { type.hasPrefix($0) }
+    }
+    static func isChatMediaType(_ type: String) -> Bool { type.hasPrefix("chat_media_") }
 
     static func isPaneType(_ type: String) -> Bool {
         paneTypePrefixes.contains { type.hasPrefix($0) }
@@ -30,35 +40,40 @@ enum ImageIngressPreflight {
     ///   and malformed/duplicate-type envelopes (`malformedJSON`). Valid ordinary frames return `.other`.
     /// - Frames <= 65,536 bytes: identifies `image_upload_*` / `image_insert_*` directly so they bypass
     ///   `JSONDecoder` and enter the strict image codec directly.
-    static func classifyInbound(_ data: Data) throws -> InboundClass {
+    static func classifyInbound(_ data: Data, chatMediaEnabled: Bool = false) throws -> InboundClass {
         let count = data.count
         return try data.withUnsafeBytes { bytes in
-            try classifyInboundBytes(bytes, count: count)
+            try classifyInboundBytes(bytes, count: count, chatMediaEnabled: chatMediaEnabled)
         }
     }
 
     /// Scans a WebSocket text frame directly over its UTF-8 view before any `Data` copy (#1313).
-    static func classifyInbound(_ text: String) throws -> InboundClass {
+    static func classifyInbound(_ text: String, chatMediaEnabled: Bool = false) throws -> InboundClass {
         let utf8 = text.utf8
         let count = utf8.count
         if let classified = try utf8.withContiguousStorageIfAvailable({ buffer in
-            try classifyInboundBytes(UnsafeRawBufferPointer(buffer), count: count)
+            try classifyInboundBytes(UnsafeRawBufferPointer(buffer), count: count, chatMediaEnabled: chatMediaEnabled)
         }) {
             return classified
         }
-        return try classifyInboundBytes(utf8, count: count)
+        return try classifyInboundBytes(utf8, count: count, chatMediaEnabled: chatMediaEnabled)
     }
 
     private static func classifyInboundBytes<Bytes: Collection>(
         _ bytes: Bytes,
-        count: Int
+        count: Int,
+        chatMediaEnabled: Bool
     ) throws -> InboundClass where Bytes.Element == UInt8 {
         let oversized = count > ImageStagingLimits.frameBytes
-        var scanner = FrameTypeScanner(bytes: bytes)
+        var scanner = FrameTypeScanner(bytes: bytes, chatMediaEnabled: chatMediaEnabled)
         do {
             return try oversized ? scanner.scanOversized(count: count) : scanner.scanSmallInbound()
         } catch where scanner.sawStructuredChatType {
             throw WireFrameError.invalid("structured_chat")
+        } catch where scanner.sawComposerType {
+            throw WireFrameError.invalid("composer")
+        } catch where chatMediaEnabled && scanner.sawChatMediaType {
+            throw WireFrameError.invalid("chat_media")
         } catch {
             // Preserve the general decoder's error mapping for small ordinary frames.
             if oversized || scanner.sawImageType { throw error }
@@ -91,12 +106,16 @@ enum ImageIngressPreflight {
         private static var typeKey: [UInt8] { Array("type".utf8) }
 
         let bytes: Bytes
+        let chatMediaEnabled: Bool
         var index: Bytes.Index
         var sawImageType = false
         var sawStructuredChatType = false
+        var sawComposerType = false
+        var sawChatMediaType = false
 
-        init(bytes: Bytes) {
+        init(bytes: Bytes, chatMediaEnabled: Bool = false) {
             self.bytes = bytes
+            self.chatMediaEnabled = chatMediaEnabled
             self.index = bytes.startIndex
         }
 
@@ -144,7 +163,9 @@ enum ImageIngressPreflight {
             let prefixLimit = max(
                 ImageIngressPreflight.imageTypePrefixLimit,
                 ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0,
-                ImageIngressPreflight.structuredChatPrefix.count
+                ImageIngressPreflight.structuredChatPrefix.count,
+                ImageIngressPreflight.composerPrefixLimit,
+                ImageIngressPreflight.chatMediaPrefix.count
             )
             skipDocumentBOM()
             whitespace()
@@ -172,6 +193,13 @@ enum ImageIngressPreflight {
                                 throw WireFrameError.invalid("structured_chat")
                             }
                             matched = .structuredChat
+                        }
+                        if ImageIngressPreflight.isComposerType(text) {
+                            guard count <= ComposerFrame.frameBytes else { throw WireFrameError.invalid("composer") }
+                            matched = .composer
+                        }
+                        if chatMediaEnabled, ImageIngressPreflight.isChatMediaType(text) {
+                            throw WireFrameError.invalid("chat_media")
                         }
                         if ImageIngressPreflight.isPaneType(text) {
                             throw WireFrameError.invalid("pane_oversize")
@@ -220,6 +248,12 @@ enum ImageIngressPreflight {
                             } else if ImageIngressPreflight.isStructuredChatType(text) {
                                 sawStructuredChatType = true
                                 matched = .structuredChat
+                            } else if ImageIngressPreflight.isComposerType(text) {
+                                sawComposerType = true
+                                matched = .composer
+                            } else if chatMediaEnabled, ImageIngressPreflight.isChatMediaType(text) {
+                                sawChatMediaType = true
+                                matched = .chatMedia
                             }
                         }
                     } else {
@@ -366,6 +400,15 @@ enum ImageIngressPreflight {
                 if readingInboundType, result.length == ImageIngressPreflight.structuredChatPrefix.count,
                    result.prefix == ImageIngressPreflight.structuredChatPrefix {
                     sawStructuredChatType = true
+                }
+                if readingInboundType, ImageIngressPreflight.composerPrefixes.contains(where: {
+                    result.length == $0.count && result.prefix == $0
+                }) {
+                    sawComposerType = true
+                }
+                if chatMediaEnabled, readingInboundType, result.length == ImageIngressPreflight.chatMediaPrefix.count,
+                   result.prefix == ImageIngressPreflight.chatMediaPrefix {
+                    sawChatMediaType = true
                 }
             }
             throw WireFrameError.malformedJSON

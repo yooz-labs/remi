@@ -20,6 +20,7 @@ import { MESSAGE_DIRECTION } from '../src/protocol.ts';
 /** The Independent golden types: original #895 list plus explicit R3/R5/R6 additions. */
 const GOLDEN_TYPES = [
   'session_profiles_request',
+  'session_choices_request',
   'profile_status_request',
   'profile_check_request',
   'profile_settings_request',
@@ -27,6 +28,7 @@ const GOLDEN_TYPES = [
   'profile_usage_request',
   'profile_usage_refresh_request',
   'session_profiles_response',
+  'session_choices_response',
   'profile_status_response',
   'profile_settings_response',
   'profile_guide_response',
@@ -56,6 +58,10 @@ const GOLDEN_TYPES = [
   'browser_link_candidate',
   'chat_submit_request',
   'chat_submit_result',
+  'composer_submit_request',
+  'composer_submit_result',
+  'composer_clear_request',
+  'composer_clear_result',
   'image_insert_request',
   'image_insert_result',
   'image_upload_begin',
@@ -135,6 +141,8 @@ const GOLDEN_TYPES = [
   'user_input_result', // #1818
   'compact_request', // #1751
   'compact_result', // #1751
+  'handoff_brief_request', // #1791
+  'handoff_brief_result', // #1791
   'subagent_session_state', // M2
   'subagent_control_request', // M2
   'subagent_control_result', // M2
@@ -142,12 +150,12 @@ const GOLDEN_TYPES = [
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 117 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(117);
-    expect(new Set(GOLDEN_TYPES).size).toBe(117);
+  test('GOLDEN_TYPES has exactly 125 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(125);
+    expect(new Set(GOLDEN_TYPES).size).toBe(125);
   });
 
-  test('MESSAGE_DIRECTION keys are exactly the golden 117 types, no more, no fewer', () => {
+  test('MESSAGE_DIRECTION keys are exactly the golden types, no more, no fewer', () => {
     const registryTypes = Object.keys(MESSAGE_DIRECTION).sort();
     const golden = [...GOLDEN_TYPES].sort();
     expect(registryTypes).toEqual(golden);
@@ -178,6 +186,7 @@ describe('protocol registry golden equality (#895)', () => {
    */
   const INBOUND_ROUTED = [
     'session_profiles_request',
+    'session_choices_request',
     'profile_status_request',
     'profile_check_request',
     'profile_settings_request',
@@ -194,6 +203,7 @@ describe('protocol registry golden equality (#895)', () => {
     'image_upload_chunk',
     'image_upload_complete',
     'image_upload_cancel',
+    'composer_clear_request',
 
     'native_answer',
     'secure_push_register_request',
@@ -201,6 +211,7 @@ describe('protocol registry golden equality (#895)', () => {
     'hello',
     'user_input',
     'compact_request', // #1751
+    'handoff_brief_request', // #1791
     'subagent_control_request', // M2
     'answer',
     'bullet_expand_request',

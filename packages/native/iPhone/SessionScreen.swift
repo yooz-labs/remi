@@ -5,6 +5,7 @@ import UIKit
 
 struct SessionScreen: View {
     let session: RemiSessionSummary
+    let chatMediaStore: MachineStore?
     let transcript: [RemiTranscriptEntry]
     let questions: [RemiQuestionCardModel]
     let views: [SessionViewMeta]
@@ -16,28 +17,40 @@ struct SessionScreen: View {
     let onAnswer: (String, String) -> Void
     let onSubmit: (String, [RemiQuestionStepSelection]) -> Void
     let onCancel: (String) -> Void
-    let onSend: (String) async -> Bool
+    let onSend: (SessionSendIntent) async -> Bool
     let onDismissOutgoing: (String) -> Void
     let onTerminate: () -> Void
     let onClose: () -> Void
     let focusQuestionRequest: String?
-    /// Reports the draft, pushed conversation and reading position, so the shell can hand
+    /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
+    let onPutBackOutgoing: (String) -> Void
+    private let sessionDraft: SessionDraft?
+    /// Reports the pushed conversation and reading position, so the shell can hand
     /// them back if it rebuilds this screen (a switch between compact and regular width).
     let onViewStateChange: (RemiSessionViewState) -> Void
-    /// The terminal and files panes a machine offers (#1639); chat only by default.
+    /// The terminal, and the file download that a machine offers (#1639).
     let panes: SessionPanes
     /// Direct Claude image attachment state and actions for this session (#1313).
     let imageAttachment: SessionImageAttachment?
     /// Reconnects structured chat for this session.
-    let onStructuredChatReconnect: (() -> Void)?
+    let onComposerReconnect: (() -> Void)?
+    /// Inline clear-the-computer-draft actions (#2008).
+    let clearComputerDraft: RemiComposerClearActions
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
+    let profileUsage: RemiSessionProfileUsage?
+    let modelActions: RemiComposerModelActions?
 
-    @State private var pane: PhoneSessionPane
+    /// What the person chose; `shown` is what the present width can show of it.
+    @State private var chosenView: RemiSessionView
+    @State private var width = RemiSessionViewWidth(0)
+    @State private var answerRequest = 0
+    @State private var isShowingFiles = false
     @State private var presentingPhotoPicker = false
     @State private var presentingFilePicker = false
     @State private var localImagePickerError: String?
-    @State private var draft: String
+    /// Only where no session store gives one, as in a preview.
+    @State private var ownDraft = SessionDraft()
     @State private var selectedViewID: String
     @State private var composerDismissRequest = 0
     @State private var focusState: PhoneQuestionFocusState
@@ -58,6 +71,7 @@ struct SessionScreen: View {
 
     init(
         session: RemiSessionSummary,
+        chatMediaStore: MachineStore? = nil,
         transcript: [RemiTranscriptEntry],
         questions: [RemiQuestionCardModel],
         views: [SessionViewMeta] = [],
@@ -70,25 +84,34 @@ struct SessionScreen: View {
         onAnswer: @escaping (String, String) -> Void = { _, _ in },
         onSubmit: @escaping (String, [RemiQuestionStepSelection]) -> Void = { _, _ in },
         onCancel: @escaping (String) -> Void = { _ in },
-        onSend: @escaping (String) async -> Bool = { _ in true },
+        onSend: @escaping (SessionSendIntent) async -> Bool = { _ in true },
         onDismissOutgoing: @escaping (String) -> Void = { _ in },
         onTerminate: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {},
         focusQuestionRequest: String? = nil,
+        draft: SessionDraft? = nil,
+        onPutBackOutgoing: @escaping (String) -> Void = { _ in },
         restoredState: RemiSessionViewState = RemiSessionViewState(),
         onViewStateChange: @escaping (RemiSessionViewState) -> Void = { _ in },
-        panes: SessionPanes = .chatOnly,
-        initialPane: PhoneSessionPane = .chat,
+        panes: SessionPanes = SessionPanes(),
+        initialView: RemiSessionView = .chat,
         imageAttachment: SessionImageAttachment? = nil,
-        onStructuredChatReconnect: (() -> Void)? = nil,
-        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
+        onComposerReconnect: (() -> Void)? = nil,
+        clearComputerDraft: RemiComposerClearActions = RemiComposerClearActions(),
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
+        profileUsage: RemiSessionProfileUsage? = nil,
+        modelActions: RemiComposerModelActions? = nil
     ) {
-        self.onStructuredChatReconnect = onStructuredChatReconnect
+        self.onComposerReconnect = onComposerReconnect
+        self.clearComputerDraft = clearComputerDraft
         self.onSubagentControl = onSubagentControl
+        self.profileUsage = profileUsage
+        self.modelActions = modelActions
         self.panes = panes
         self.imageAttachment = imageAttachment
-        _pane = State(initialValue: panes.availability.state(for: initialPane).isAvailable ? initialPane : .chat)
+        _chosenView = State(initialValue: initialView)
         self.session = session
+        self.chatMediaStore = chatMediaStore
         self.transcript = transcript
         self.questions = questions
         self.views = views
@@ -96,7 +119,8 @@ struct SessionScreen: View {
         self.isLoadingTranscript = isLoadingTranscript
         // A conversation the route names (a notification) wins over the one left open.
         _selectedViewID = State(initialValue: initialConversationID ?? restoredState.selectedViewID)
-        _draft = State(initialValue: restoredState.draft)
+        sessionDraft = draft
+        self.onPutBackOutgoing = onPutBackOutgoing
         // A saved position inside a tool run that starts collapsed points at its group.
         let openViewID = initialConversationID ?? restoredState.selectedViewID
         _visibleEntryID = State(initialValue: RemiTranscriptGrouping.restoredRowID(
@@ -132,66 +156,36 @@ struct SessionScreen: View {
         }
     }
 
+    private var draft: SessionDraft { sessionDraft ?? ownDraft }
+
     private var viewState: RemiSessionViewState {
         RemiSessionViewState(
-            draft: draft,
             selectedViewID: selectedViewID,
             visibleEntryID: visibleEntryID,
             followsLatest: followsLatest
         )
     }
 
-    var body: some View {
-        switch pane {
-        case .chat:
-            chatBody
-        case .terminal:
-            paneBody { TerminalPane(panes: panes) }
-        case .files:
-            paneBody { FilesPane(panes: panes) }
-        }
+    private var shown: RemiSessionView { width.shown(chosenView, isLive: session.isLive) }
+
+    private var terminalPane: some View {
+        RemiTerminalPaneView(terminal: panes.terminal, onOpenChat: { chosenView = .chat })
+            .id(session.id)
     }
 
-    /// The terminal and files panes: the identity header, the switcher, and the pane.
-    private func paneBody<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
-            SessionIdentityHeader(
-                machineName: session.machineName, project: session.project, harness: session.harness,
-                status: session.status, profile: session.profileBadge
-            )
-            .padding(.horizontal, RemiTheme.Spacing.m)
-            .padding(.top, RemiTheme.Spacing.s)
-            PanePicker(offered: panes.availability.offeredPanes, selection: $pane)
-                .padding(.horizontal, RemiTheme.Spacing.m)
-            content()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .navigationTitle(session.displayTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if showsSessionActions {
-                ToolbarItem(placement: .topBarTrailing) { sessionActions }
-            }
-        }
-        .confirmationDialog(
-            // The full name: this confirms a destructive action, so it names the session exactly as the
-            // hub does and does not shorten it by the machine prefix (#1647).
-            "Exit \(session.name)?", isPresented: $confirmingTermination, titleVisibility: .visible
-        ) {
-            Button("Exit session", role: .destructive) {
-                onTerminate()
-                onClose()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The agent process and its Remi session will close. Its transcript remains available for later review.")
-        }
-        .onChange(of: panes.availability) { _, availability in
-            if !availability.state(for: pane).isAvailable { pane = .chat }
-        }
+    /// The question that waits while the conversation is not on screen.
+    private var waitingQuestion: String? {
+        shown == .terminal ? questions.first?.text : nil
     }
 
-    private var chatBody: some View {
+    private func answerWaitingQuestion() {
+        guard let question = questions.first else { return }
+        chosenView = .chat
+        focusState.request(question.questionID, loaded: questions.map(\.questionID))
+        answerRequest += 1
+    }
+
+    private var conversation: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 VStack(spacing: 0) {
@@ -214,12 +208,17 @@ struct SessionScreen: View {
                                 project: session.project,
                                 harness: session.harness,
                                 status: session.status,
-                                profile: session.profileBadge
+                                profile: session.profileBadge,
+                                controls: session.controls,
+                                contextUsage: chatMediaStore?.contextUsage(machineID: session.machineID, sessionID: session.id),
+                                profileUsage: profileUsage,
+                                usage: session.usage
                             )
 
+                            if let notice = sessionActionState?.notice {
+                                Text(verbatim: notice).accessibilityAddTraits(.updatesFrequently)
+                            }
                             subagentHeader
-
-                            PanePicker(offered: panes.availability.offeredPanes, selection: $pane)
 
                             if !views.isEmpty {
                                 ConversationPicker(
@@ -258,6 +257,7 @@ struct SessionScreen: View {
                                 RemiTranscriptEntryView(
                                     entry: entry,
                                     onDismissOutgoing: onDismissOutgoing,
+                                    onPutBackOutgoing: onPutBackOutgoing,
                                     isSearchMatch: matchingEntryIDs.contains(entry.id),
                                     isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
                                 )
@@ -326,6 +326,10 @@ struct SessionScreen: View {
                         accessibilityQuestionID = nil
                         Task { @MainActor in focusQuestion(using: proxy) }
                     }
+                    .onChange(of: answerRequest) { _, _ in
+                        accessibilityQuestionID = nil
+                        Task { @MainActor in focusQuestion(using: proxy) }
+                    }
                     .onChange(of: reviewState.selectedEntryID) { _, entryID in
                         scrollToSearchResult(entryID, using: proxy)
                     }
@@ -342,18 +346,40 @@ struct SessionScreen: View {
             }
 
         }
-        .remiSessionInteractionBar(
-            draft: $draft,
-            state: interactionState,
-            terminalAvailable: panes.availability.terminal.isAvailable,
-            structuredChat: session.structuredChat,
-            onReconnect: onStructuredChatReconnect,
-            atLatest: atLatest,
-            onJumpToLatest: jumpToLatestActivity,
-            imageAttachment: imageAttachmentActions,
-            onSend: onSend,
-            onInterrupt: nil
-        )
+    }
+
+    var body: some View {
+        RemiSessionPanes(shown: shown, width: width) {
+            conversation
+                .remiTerminalInPlace(shown == .terminal) { terminalPane }
+                .remiWaitingQuestionLine(waitingQuestion, onAnswer: answerWaitingQuestion)
+                .remiSessionInteractionBar(
+                    draft: draft,
+                    state: interactionState,
+                    composer: session.composer,
+                    clearComputerDraft: clearComputerDraft,
+                    structuredChat: session.structuredChat,
+                    onReconnect: onComposerReconnect,
+                    atLatest: atLatest || shown == .terminal,
+                    onJumpToLatest: jumpToLatestActivity,
+                    imageAttachment: imageAttachmentActions,
+                    controls: session.controls,
+                    modelActions: modelActions,
+                    profileUsage: profileUsage,
+                    onSend: onSend,
+                    onInterrupt: nil
+                )
+                .environment(\.remiQuestionLineIsShown, waitingQuestion != nil)
+        } terminal: {
+            terminalPane
+        }
+        .remiChatMedia(store: chatMediaStore,
+                       session: MachineSessionKey(machineID: session.machineID, sessionID: session.id),
+                       showing: shown != .terminal && selectedViewID.isEmpty, allowsSideViewer: shown != .both)
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = RemiSessionViewWidth($0) }
+        .remiSessionActionSheet(store: chatMediaStore, machineID: session.machineID,
+                                sessionID: session.id, conversation: selectedViewID)
+        .sheet(isPresented: $isShowingFiles) { FilesPane(panes: panes) }
         .phoneImageAttachmentPickers(
             attachment: imageAttachment,
             presentingPhotoPicker: $presentingPhotoPicker,
@@ -365,37 +391,22 @@ struct SessionScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if #available(iOS 27.0, *) {
-                // Jump and Search have nothing to act on in an empty conversation: show them
-                // once there are entries instead of as disabled noise.
-                if !visibleTranscript.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        latestActivityButton
-                    }
+                ToolbarItem(placement: .topBarTrailing) { viewSwitch }
                     .visibilityPriority(.high)
-                    ToolbarItem(placement: .topBarTrailing) {
-                        searchButton
-                    }
-                    .visibilityPriority(.high)
+                if width.usesWords, canSearch {
+                    ToolbarItem(placement: .topBarTrailing) { searchButton }
                 }
                 if showsSessionActions {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        sessionActions
-                    }
-                    .visibilityPriority(.low)
+                    ToolbarItem(placement: .topBarTrailing) { sessionActions }
+                        .visibilityPriority(.low)
                 }
             } else {
-                if !visibleTranscript.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        latestActivityButton
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        searchButton
-                    }
+                ToolbarItem(placement: .topBarTrailing) { viewSwitch }
+                if width.usesWords, canSearch {
+                    ToolbarItem(placement: .topBarTrailing) { searchButton }
                 }
                 if showsSessionActions {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        sessionActions
-                    }
+                    ToolbarItem(placement: .topBarTrailing) { sessionActions }
                 }
             }
         }
@@ -440,9 +451,6 @@ struct SessionScreen: View {
                 selectedViewID = ""
             }
         }
-        .onChange(of: panes.availability) { _, availability in
-            if !availability.state(for: pane).isAvailable { pane = .chat }
-        }
         .onChange(of: viewState) { _, state in onViewStateChange(state) }
         .onChange(of: viewsLoaded, initial: true) { _, loaded in
             guard loaded else { return }
@@ -471,38 +479,39 @@ struct SessionScreen: View {
         )
     }
 
+    private var viewSwitch: some View {
+        RemiSessionViewSwitch(
+            offered: width.offered(isLive: session.isLive), usesWords: width.usesWords,
+            selection: Binding(get: { shown }, set: { chosenView = $0 })
+        )
+    }
+
+    /// Search has nothing to act on in an empty conversation. From Terminal it goes to Chat, so that the
+    /// bar keeps its controls, and the switch its place, whatever is chosen.
+    private var canSearch: Bool { !visibleTranscript.isEmpty }
+
     private var searchButton: some View {
         Button("Search conversation", systemImage: "magnifyingglass") {
+            if shown == .terminal { chosenView = .chat }
             stopFollowing()
             isSearchPresented = true
             searchFocusRequest += 1
         }
-        .disabled(visibleTranscript.isEmpty)
+    }
+
+    private var sessionActionState: SessionActionPresentation? {
+        guard selectedViewID.isEmpty else { return nil }
+        return chatMediaStore?.sessionActions(machineID: session.machineID, sessionID: session.id)
     }
 
     private var sessionActions: some View {
         Menu("Session actions", systemImage: "ellipsis.circle") {
-            // Offered only for a pane the machine can serve (RemiPaneAvailability).
-            let offered = panes.availability.offeredPanes
-            if offered.count > 1 {
-                Section("View") {
-                    ForEach(offered, id: \.self) { offeredPane in
-                        Button {
-                            pane = offeredPane
-                        } label: {
-                            Label(PanePicker.title(offeredPane), systemImage: PanePicker.systemImage(offeredPane))
-                        }
-                        .disabled(offeredPane == pane)
-                    }
-                }
+            RemiSessionActionMenu(actions: sessionActionState) { kind in
+                chatMediaStore?.startSessionAction(kind, machineID: session.machineID, sessionID: session.id)
             }
-            // Terminal is never silently missing: when it cannot be offered, say why (T1).
-            if !offered.contains(.terminal), let reason = terminalUnavailableReason {
-                Button {} label: {
-                    Label(PanePicker.title(.terminal), systemImage: PanePicker.systemImage(.terminal))
-                    Text(reason)
-                }
-                .disabled(true)
+            if !width.usesWords, canSearch { searchButton }
+            if panes.filesBlock == nil {
+                Button("Files", systemImage: "arrow.down.doc") { isShowingFiles = true }
             }
             if session.canTerminate {
                 Button("Exit session", systemImage: "xmark.circle", role: .destructive) {
@@ -512,24 +521,14 @@ struct SessionScreen: View {
         }
     }
 
-    /// Why Terminal is not offered for this session, nil when it is.
-    private var terminalUnavailableReason: String? {
-        panes.availability.terminalUnavailableReason(isLiveSession: session.isLive)
-    }
-
-    /// The menu has something to hold: a pane switch, Exit, or Terminal's reason.
     private var showsSessionActions: Bool {
-        session.canTerminate || panes.availability.hasAnyPane || terminalUnavailableReason != nil
+        sessionActionState?.compact == true || sessionActionState?.brief == true ||
+            session.canTerminate || panes.filesBlock == nil || (!width.usesWords && canSearch)
     }
 
     private var latestActivityID: String? {
         RemiTranscriptNavigation.latestActivityID(entryIDs: visibleTranscript.map(\.id),
             questionIDs: visibleQuestions.map(\.questionID))
-    }
-
-    private var latestActivityButton: some View {
-        Button("Jump to latest activity", systemImage: "arrow.down.to.line", action: jumpToLatestActivity)
-            .disabled(latestActivityID == nil || atLatest)
     }
 
     private func jumpToLatestActivity() {
@@ -888,6 +887,12 @@ private struct SessionIdentityHeader: View {
     let status: RemiSessionStatus
     /// The session's profile (#1788); nil when its machine lacks `session_profiles`.
     var profile: RemiSessionProfileBadge?
+    /// Configured model and optional effort reported by the session (ADR 0056).
+    var controls: SessionControls?
+    var contextUsage: SessionContextUsage?
+    /// What a tap on the profile opens; nil where the machine reports no usage.
+    var profileUsage: RemiSessionProfileUsage?
+    var usage: SessionUsageSignal?
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -902,9 +907,17 @@ private struct SessionIdentityHeader: View {
                     harness: RemiHarnessDisplay.name(harness)
                 )
                 if let profile {
-                    RemiSessionProfileHeader(badge: profile)
+                    RemiSessionProfileHeader(badge: profile, usage: profileUsage)
                         .foregroundStyle(.secondary)
                 }
+                if let usage, usage.isWait {
+                    RemiSessionUsageLabel(usage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                RemiSessionModelHeader(controls: controls)
+                    .foregroundStyle(.secondary)
+                RemiSessionContextLabel(contextUsage)
             }
             .layoutPriority(1)
 

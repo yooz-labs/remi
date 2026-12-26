@@ -115,6 +115,13 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// Explicit remote chat mode (additive under `protocolVersion = 1`). Unknown wire strings
     /// decode to `nil` so callers fall back through `effectiveChatMode`.
     public let chatMode: SessionChatMode?
+    /// What this connection may send to the session through the composer (ADR 0053); nil when the
+    /// ack does not say or this app cannot read it.
+    public let composer: ComposerSupport?
+    public let composerModelSelection: ComposerModelSelectionMode?
+    /// Why the ack's session offers no `terminal_view`, where its daemon can say; nil when it offers it,
+    /// when it gives no reason and when this app does not know the reason.
+    public let terminalUnavailable: TerminalUnavailable?
     /// The ack's session's visible delegating parent and `human_active` latch (M2), as on its
     /// session-list entry; absent for an ordinary session, a session-less ack and an older daemon.
     public let parentSessionId: String?
@@ -129,6 +136,10 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// The attached session's visible profile (#1749); absent for the default or a hidden one.
     /// It grants nothing: the capability comes from `capabilities` alone.
     public let profile: SessionProfileRef?
+    /// Configured model and effort reported by the attached session (ADR 0056). Nil when absent,
+    /// unreadable, or on a sessionless ack.
+    public let contextUsage: SessionContextUsage?
+    public let controls: SessionControls?
 
     /// The explicit wire chat mode when known, else the legacy fallback from harness and flag.
     public var effectiveChatMode: SessionChatMode {
@@ -137,9 +148,10 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case type, id, timestamp, serverVersion, protocolVersion, capabilities, sessionId
-        case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode
+        case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode, composer
+        case terminalUnavailable, composerModelSelection
         case parentSessionId, humanActive, transcriptPath, isResume, replayCount, nextBulletId
-        case attachState, daemonVersion, machine, profile
+        case attachState, daemonVersion, machine, profile, controls, contextUsage
     }
 
     public init(from decoder: Decoder) throws {
@@ -158,6 +170,11 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         acceptsTypedChat = try values.decodeIfPresent(Bool.self, forKey: .acceptsTypedChat)
         chatMode = try values.decodeIfPresent(String.self, forKey: .chatMode)
             .flatMap(SessionChatMode.init(rawValue:))
+        composer = try? values.decodeIfPresent(ComposerSupport.self, forKey: .composer)
+        composerModelSelection = (try? values.decodeIfPresent(String.self, forKey: .composerModelSelection))
+            .flatMap(ComposerModelSelectionMode.init(rawValue:))
+        terminalUnavailable = (try? values.decodeIfPresent(String.self, forKey: .terminalUnavailable))
+            .flatMap(TerminalUnavailable.init(rawValue:))
         parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)
         humanActive = try values.decodeIfPresent(Bool.self, forKey: .humanActive)
         transcriptPath = try values.decodeIfPresent(String.self, forKey: .transcriptPath)
@@ -168,6 +185,10 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
         daemonVersion = try values.decodeIfPresent(String.self, forKey: .daemonVersion)
         machine = try values.decodeIfPresent(MachineDescriptor.self, forKey: .machine)
         profile = try values.decodeIfPresent(SessionProfileRef.self, forKey: .profile)
+        contextUsage = sessionId?.isEmpty == false
+            ? try? values.decodeIfPresent(SessionContextUsage.self, forKey: .contextUsage) : nil
+        let decodedControls = (try? values.decodeIfPresent(SessionControls.self, forKey: .controls)) ?? nil
+        controls = (sessionId?.isEmpty == false) ? decodedControls : nil
     }
 }
 
@@ -455,6 +476,9 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
     /// An explicit profile choice (#1749); sent only to a route that lists `session_profiles`.
     /// Absent on a legacy create, so an older daemon sees the frame it always did.
     public let profile: String?
+    /// Explicit model and effort choices (ADR 0056); sent only to a route that lists `session_controls`.
+    public let model: String?
+    public let effort: String?
 
     public init(
         id: String,
@@ -463,7 +487,9 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         harness: String? = nil,
         args: [String]? = nil,
         workspace: WorkspaceRequest? = nil,
-        profile: String? = nil
+        profile: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -472,6 +498,8 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         self.args = args
         self.workspace = workspace
         self.profile = profile
+        self.model = model
+        self.effort = effort
     }
 }
 
@@ -551,6 +579,8 @@ public struct CreateSessionResponseMessage: Decodable, Sendable, Equatable {
     public let sessionId: String?
     public let port: Int?
     public let error: String?
+    /// Wire refusal code (for example `CHOICE_UNAVAILABLE`, ADR 0056).
+    public let code: String?
     public let errorCode: String?
     public let notice: String?
     /// The created session's visible profile (#1749).
@@ -566,6 +596,8 @@ public struct ResumeSessionResponseMessage: Decodable, Sendable, Equatable {
     public let sessionId: String?
     public let port: Int?
     public let error: String?
+    /// Wire refusal code (for example `CHOICE_UNAVAILABLE`, ADR 0056).
+    public let code: String?
     public let errorCode: String?
 }
 
@@ -684,6 +716,17 @@ public struct SessionUpdateMessage: Decodable, Sendable, Equatable {
     public let id: String
     public let timestamp: String
     public let session: SessionWireState
+}
+
+/// Atomic conversation rotation pushed when a session switches to a new conversation (#438).
+public struct SessionRotatedMessage: Decodable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let sessionId: String
+    public let oldClaudeSessionId: String?
+    public let newClaudeSessionId: String
+    public let reason: String
 }
 
 /// Ephemeral daemon activity, also sent immediately after Hello (#754).

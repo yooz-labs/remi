@@ -15,7 +15,7 @@ struct ImageRecoveryFingerprint: Sendable, Equatable {
                      binding: AttachedBinding, imageDigest: Data) throws -> Self {
         guard secret.count == 32, machineKey.count == 32,
               !ClientIdentity.isSmallOrderPublicKey(machineKey), WireGuards.isUUID(sessionID),
-              binding.harness == .claude, WireGuards.isHarnessSessionId(binding.harnessSessionId),
+              WireGuards.isHarnessSessionId(binding.harnessSessionId),
               imageDigest.count == 32 else { throw Failure.invalidIdentity }
         let key = SymmetricKey(data: secret)
         let scopeInput = tuple([Data("remi-image-scope-v1".utf8), machineKey, Data(sessionID.utf8),
@@ -30,7 +30,7 @@ struct ImageRecoveryFingerprint: Sendable, Equatable {
     func matchesScope(secret: Data, machineKey: Data, sessionID: String, binding: AttachedBinding) -> Bool {
         guard secret.count == 32, machineKey.count == 32,
               !ClientIdentity.isSmallOrderPublicKey(machineKey), WireGuards.isUUID(sessionID),
-              binding.harness == .claude, WireGuards.isHarnessSessionId(binding.harnessSessionId) else {
+              WireGuards.isHarnessSessionId(binding.harnessSessionId) else {
             return false
         }
         let key = SymmetricKey(data: secret)
@@ -255,6 +255,15 @@ struct ImageRecoveryLedger: Sendable {
         let index = try recordIndex(id)
         guard case .insertionInFlight(let expiry) = records[index].exposure else { throw Failure.invalidTransition }
         records[index].exposure = .insertionRefusedAwaitingOrigin(expiry: expiry)
+    }
+
+    /// The host refused the message that named this image, on the socket that staged it, and so gave
+    /// the image back (ADR 0053). The caller checked that this socket still holds. The image can go
+    /// out again with another explicit send; nothing sends it by itself.
+    mutating func reofferStaged(_ id: UUID) throws {
+        let index = try recordIndex(id)
+        guard case .insertionRefusedAwaitingOrigin(let expiry) = records[index].exposure else { throw Failure.invalidTransition }
+        records[index].exposure = .staged(expiry: expiry)
     }
 
     /// Explicit per-case local abandonment is allowed only before insertion could occur.

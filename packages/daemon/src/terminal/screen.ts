@@ -1,4 +1,6 @@
-import { Terminal } from '@xterm/headless';
+import type { TerminalHistoryPosition, TerminalPictureRow } from '@remi/shared';
+import { type IMarker, Terminal } from '@xterm/headless';
+import { defaultStyles, projectRow } from './picture.ts';
 
 export const SCREEN_LIMITS = {
   columns: 240,
@@ -15,6 +17,9 @@ export const SCREEN_LIMITS = {
   frameBytes: 65536,
   parseDeadlineMs: 250,
   minimumWorkCells: 16384,
+  historyRows: 120,
+  historyBytes: 128 * 1024,
+  pageRows: 30,
 } as const;
 
 export interface ScreenSnapshot {
@@ -22,6 +27,16 @@ export interface ScreenSnapshot {
   readonly rows: number;
   readonly lines: readonly string[];
   readonly cursor: { readonly row: number; readonly column: number } | null;
+}
+
+export interface HistoryPage {
+  readonly generation: number;
+  readonly start: number;
+  readonly end: number;
+  readonly expired: boolean;
+  readonly earlier: boolean;
+  readonly columns: number;
+  readonly lines: readonly TerminalPictureRow[];
 }
 
 type Operation =
@@ -48,25 +63,41 @@ const safeOsc = new Set([
 // Covers the pinned Unicode-6 zero-width table, including Hangul V/T jamo.
 // Charge cumulatively: overwritten combined strings may remain in private line maps.
 const joining = /[\p{Mark}\p{Cf}\u06de\u1160-\u11ff]/u;
-const misleading = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+const misleading = /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
 
-function conceals(parameters: string): boolean {
-  // Mixed colon/semicolon color forms consume parameters differently in xterm.
-  // Retire rather than risk discarding an attribute that conceals source text.
-  if (!/^[0-9;]*$/u.test(parameters)) return true;
+function safeAttributes(parameters: string): string | null {
+  if (!/^[0-9;]*$/u.test(parameters)) return null;
   const fields = parameters.split(';');
+  // The pinned parser accepts at most 32 parameters. Keep the same interpretation
+  // for color operands and refuse ambiguous modes before forwarding any attributes.
+  if (fields.length > 32) return null;
+  const retained: string[] = [];
   for (let index = 0; index < fields.length; index++) {
-    const field = fields[index] ?? '';
-    const code = Number(field);
-    if (code === 8) return true;
+    const code = Number(fields[index]);
+    if (code === 8) return null;
     if ([38, 48, 58].includes(code)) {
-      // An RGB/palette component equal to 8 is not SGR conceal.
       const mode = fields[index + 1];
-      if (mode === '5') index += 2;
-      else if (mode === '2') index += 4;
+      const inputs = mode === '5' ? 1 : mode === '2' ? 3 : 0;
+      const values = fields.slice(index + 2, index + 2 + inputs);
+      if (
+        !inputs ||
+        values.length !== inputs ||
+        values.some((value) => !value.length || Number(value) > 255)
+      )
+        return null;
+      if (code !== 58) retained.push(String(code), String(mode), ...values);
+      index += inputs + 1;
+    } else if (
+      [0, 7, 27, 39, 49].includes(code) ||
+      (code >= 30 && code <= 37) ||
+      (code >= 40 && code <= 47) ||
+      (code >= 90 && code <= 97) ||
+      (code >= 100 && code <= 107)
+    ) {
+      retained.push(String(code));
     }
   }
-  return false;
+  return retained.length ? `\x1b[${retained.join(';')}m` : '';
 }
 
 /** Bounded read-only screen primitive (#1608): no PTY input, transport or domain authority. */
@@ -87,6 +118,12 @@ export class BoundedScreen {
   private synchronizedOutput = false;
   private refusal: string | undefined;
   private cachedSnapshot: ScreenSnapshot | undefined;
+  private historyRefused = false;
+  private historyMarker: IMarker | undefined;
+  private historyGeneration = 0;
+  private historyRowsSeen = 0;
+  private historyBytes = 0;
+  private readonly history: Buffer[] = [];
 
   constructor(columns: number, rows: number) {
     if (!this.validSize(columns, rows)) {
@@ -96,10 +133,34 @@ export class BoundedScreen {
     this.terminal = new Terminal({
       cols: columns,
       rows,
-      scrollback: 0,
+      scrollback: 1,
       allowProposedApi: true,
       disableStdin: true,
       logLevel: 'off',
+    });
+    this.terminal.onScroll(() => {
+      if (this.historyRefused) return;
+      try {
+        this.recordScroll();
+      } catch {
+        // The callback is inside the emulator's parser. Retire as soon as the slice returns.
+        this.historyRefused = true;
+      }
+    });
+    this.terminal.parser.registerEscHandler({ final: 'c' }, () => {
+      this.resetHistory();
+      return false;
+    });
+    this.terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
+      // DECSTR starts a new history generation and keeps the observer marker on the last row.
+      this.resetHistory(true);
+      return false;
+    });
+    this.terminal.parser.registerCsiHandler({ final: 'J' }, (params) => {
+      // The emulator erases only the active buffer. Keep the normal buffer's marker
+      // when erasing from the alternate screen so returning to normal cannot recopy its row.
+      if (params[0] === 3) this.resetHistory(this.terminal?.buffer.active.type === 'alternate');
+      return false;
     });
     if (this.terminal.unicode.activeVersion !== '6') this.retire('unsupported_screen');
     // Deliberately no onData/onBinary/title/link/clipboard sink or process reference.
@@ -189,6 +250,130 @@ export class BoundedScreen {
     }
   }
 
+  picture(): readonly TerminalPictureRow[] | null {
+    const terminal = this.terminal;
+    if (!terminal || !this.snapshot()) return null;
+    const active = terminal.buffer.active;
+    try {
+      const rows: TerminalPictureRow[] = [];
+      let bytes = 2;
+      let styled = true;
+      for (let row = 0; row < terminal.rows; row++) {
+        const line = active.getLine(active.viewportY + row);
+        if (!line) throw new Error('Missing terminal row');
+        const projected = projectRow(line, terminal.cols, styled);
+        rows.push(projected);
+        bytes += 1 + Buffer.byteLength(JSON.stringify(projected));
+        if (styled && bytes > SCREEN_LIMITS.frameBytes - 1024) {
+          styled = false;
+          bytes = 2;
+          for (const [index, styledRow] of rows.entries()) {
+            const plain = defaultStyles(styledRow);
+            rows[index] = plain;
+            bytes += 1 + Buffer.byteLength(JSON.stringify(plain));
+          }
+        }
+      }
+      if (bytes > SCREEN_LIMITS.frameBytes - 1024) throw new Error('Unsupported terminal frame');
+      return rows;
+    } catch {
+      this.retire('unsupported_screen');
+      return null;
+    }
+  }
+
+  historyPosition(): TerminalHistoryPosition {
+    return { generation: this.historyGeneration, before: this.historyRowsSeen };
+  }
+
+  page(
+    position: TerminalHistoryPosition,
+    count: number = SCREEN_LIMITS.pageRows,
+  ): HistoryPage | null {
+    const terminal = this.terminal;
+    if (!terminal || this.running || this.scanMode !== 'text' || this.synchronizedOutput)
+      return null;
+    if (position.before > this.historyRowsSeen && position.generation === this.historyGeneration)
+      return null;
+    const oldest = this.historyRowsSeen - this.history.length;
+    const expired =
+      position.generation !== this.historyGeneration || (oldest > 0 && position.before <= oldest);
+    const end = expired ? 0 : position.before;
+    let start = end;
+    let bytes = 2;
+    let textBytes = 0;
+    const lines: TerminalPictureRow[] = [];
+    if (!expired) {
+      while (start > oldest && lines.length < count) {
+        const row = this.history[start - oldest - 1];
+        if (!row) throw new Error('Missing retained terminal row');
+        bytes += row.byteLength + 1;
+        if (bytes > SCREEN_LIMITS.frameBytes - 1024) break;
+        const projected = JSON.parse(row.toString('utf8')) as TerminalPictureRow;
+        textBytes += Buffer.byteLength(projected.text);
+        if (textBytes > SCREEN_LIMITS.textBytes) break;
+        lines.push(projected);
+        start--;
+      }
+    }
+    return {
+      generation: this.historyGeneration,
+      start,
+      end,
+      expired: expired || (start === oldest && oldest > 0),
+      earlier: !expired && start > oldest,
+      columns: terminal.cols,
+      lines: lines.reverse(),
+    };
+  }
+
+  private resetHistory(keepMarker = false): void {
+    this.historyGeneration++;
+    this.historyRowsSeen = 0;
+    this.historyBytes = 0;
+    this.history.length = 0;
+    if (!keepMarker) {
+      this.historyMarker?.dispose();
+      this.historyMarker = undefined;
+    }
+  }
+
+  private recordScroll(): void {
+    const terminal = this.terminal;
+    if (
+      !terminal ||
+      terminal.buffer.active.type !== 'normal' ||
+      terminal.buffer.active.baseY !== 1 ||
+      this.historyMarker?.isDisposed === false
+    )
+      return;
+    const normal = terminal.buffer.normal;
+    const line = normal.getLine(0);
+    if (!line) return;
+    this.historyMarker = terminal.registerMarker(-1 - normal.cursorY);
+    let projected = projectRow(line, terminal.cols);
+    if (Buffer.byteLength(projected.text) > SCREEN_LIMITS.textBytes)
+      throw new Error('Unsupported terminal history text');
+    let row = Buffer.from(JSON.stringify(projected));
+    if (row.length > SCREEN_LIMITS.frameBytes - 1024) {
+      projected = defaultStyles(projected);
+      row = Buffer.from(JSON.stringify(projected));
+    }
+    // Allow for each Buffer, its index, and allocator overhead as well as encoded content.
+    const cost = row.byteLength + 192;
+    this.historyRowsSeen++;
+    while (
+      this.history.length >= SCREEN_LIMITS.historyRows ||
+      this.historyBytes + cost > SCREEN_LIMITS.historyBytes
+    ) {
+      const removed = this.history.shift();
+      if (!removed) throw new Error('Unsupported terminal history row');
+      this.historyBytes -= removed.byteLength + 192;
+    }
+    this.history.push(row);
+    this.historyBytes += cost;
+  }
+
   retire(reason = 'closed'): void {
     if (this.refusal === undefined) this.refusal = reason;
     const terminal = this.terminal;
@@ -198,6 +383,7 @@ export class BoundedScreen {
     this.queuedOperations = 0;
     this.control = '';
     this.cachedSnapshot = undefined;
+    this.resetHistory();
     this.finishWrite?.(false);
     this.finishWrite = undefined;
     terminal?.dispose();
@@ -239,7 +425,13 @@ export class BoundedScreen {
       const operation = this.queue.shift();
       if (!operation) break;
       if (operation.kind === 'resize') {
-        this.terminal.resize(operation.columns, operation.rows);
+        this.resetHistory();
+        // Drop xterm's single observer row before resize can reflow it.
+        const terminal = this.terminal;
+        terminal.options.scrollback = 0;
+        terminal.resize(operation.columns, operation.rows);
+        terminal.options.scrollback = 1;
+        this.resetHistory();
         if (!this.validate(this.terminal)) return;
       } else {
         for (
@@ -253,6 +445,10 @@ export class BoundedScreen {
           );
           if (!this.terminal) return;
           if (text && !(await this.writeOne(this.terminal, text))) return;
+          if (this.historyRefused) {
+            this.retire('unsupported_screen');
+            return;
+          }
           if (this.terminal && !this.validate(this.terminal)) return;
           await Bun.sleep(0);
         }
@@ -376,8 +572,12 @@ export class BoundedScreen {
               this.synchronizedOutput = character === 'h';
             }
           }
-          // Conceal cannot be silently turned into visible text in a monochrome view.
-          if (character === 'm' && conceals(this.control.slice(2, -1))) return this.unsupported();
+          // Project supported styles, but never expose text hidden by conceal.
+          if (character === 'm') {
+            const attributes = safeAttributes(this.control.slice(2, -1));
+            if (attributes === null) return this.unsupported();
+            if (attributes) output.push(attributes);
+          }
           if (!'mncqthl'.includes(character)) {
             const parameters = this.control.slice(2, -1);
             if (character === 'p' && parameters === '!') {
@@ -400,7 +600,7 @@ export class BoundedScreen {
                     : 1;
             }
           }
-          // Discard attributes/replies/window metadata; cursor restore (`u`) still applies.
+          // Attributes were normalized above. Ignore terminal replies and window metadata.
           if (!'mncqt'.includes(character)) output.push(this.control);
           this.control = '';
           this.scanMode = 'text';
@@ -439,9 +639,10 @@ export class BoundedScreen {
     let cell = terminal.buffer.normal.getLine(0)?.getCell(0);
     if (!cell) return Boolean(this.unsupported());
     for (const buffer of [terminal.buffer.normal, terminal.buffer.alternate]) {
-      if (buffer.length > terminal.rows) return Boolean(this.unsupported());
+      if (buffer.length > terminal.rows + (buffer.type === 'normal' ? 1 : 0))
+        return Boolean(this.unsupported());
       let bytes = 0;
-      for (let row = 0; row < buffer.length; row++) {
+      for (let row = buffer.baseY; row < buffer.length; row++) {
         const line = buffer.getLine(row);
         if (!line || line.length !== terminal.cols) return Boolean(this.unsupported());
         bytes += Buffer.byteLength(line.translateToString(true));

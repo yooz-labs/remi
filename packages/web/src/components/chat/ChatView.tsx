@@ -1,3 +1,5 @@
+import type { SessionActionsView } from '@/hooks/useSessionActions';
+import { SessionActionSheet } from './SessionActionSheet';
 /**
  * ChatView component.
  *
@@ -8,25 +10,34 @@
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useKeyboard } from '@/hooks/useKeyboard';
 import type { CodexVisibleNotice } from '@/lib/codex-startup-notice';
+import { draftKeyOf } from '@/lib/composer-draft';
 import {
   type ComposerConnection,
+  type ComposerReadiness,
   type ComposerSession,
-  type UnifiedComposerReadiness,
   projectComposerReadiness,
 } from '@/lib/composer-readiness';
 import { hapticImpact } from '@/lib/haptics';
+import {
+  type CodexComposerReadiness,
+  takesImageDraft,
+  usesStructuredChat,
+} from '@/lib/legacy-composer';
 import type { ReplyContext } from '@/lib/reply-format';
-import type { CodexComposerReadiness } from '@/lib/structured-chat';
+import type { ClearComputerDraft } from '@/lib/unified-composer';
 import type { UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrowserLinks, type BrowserLinksProps } from './BrowserLinks';
 import { FileDownload, type FileDownloadProps } from './FileDownload';
 import { ChatHeader, type ChatHeaderDelegation } from './ChatHeader';
+import { ComposerImageChips, ComposerImagePicker, type ComposerImagesProps } from './ComposerImages';
 import { ImageUpload } from './ImageUpload';
 import { InputArea } from './InputArea';
 import { MessageList } from './MessageList';
+import type { ChatMediaProps } from './ChatMediaStrip';
+import type { SentImagesProps } from './MessageImages';
 import { type AuqSelection, QuestionCard } from './QuestionCard';
 import type { ImageUploadState } from './ImageUpload';
 
@@ -39,8 +50,7 @@ export const DEFAULT_CODEX_THREAD_STALL_MS = 10_000;
 /**
  * Why the composer is off for a session, or null when it is ready.
  *
- * Delegates to the unified `projectComposerReadiness` state machine across Claude (`pty_guarded`),
- * Codex (`structured`), and `read_only` sessions on Direct and Relay routes.
+ * One projection for every session and route (`projectComposerReadiness`).
  */
 export function chatUnavailableReason(
   session: ComposerSession,
@@ -50,16 +60,17 @@ export function chatUnavailableReason(
   return readiness.status === 'ready' ? null : readiness.message;
 }
 
-/** Only an uncertain delivery on the currently attached structured route offers Reconnect. */
+/** Only an outcome that needs another socket offers Reconnect. */
 export function chatReconnectAvailable(
   session: ComposerSession,
   connection: ComposerConnection | null | undefined,
 ): boolean {
   const readiness = projectComposerReadiness(session, connection);
-  return readiness.chatMode === 'structured' && readiness.status === 'needs_reconnect';
+  return readiness.status === 'needs_reconnect';
 }
 
 interface ChatViewProps {
+  readonly sessionActions?: SessionActionsView | undefined;
   readonly session: UISession;
   readonly messages: readonly UIMessage[];
   /** Pending prompts for this session, oldest first. Multiple can be in flight
@@ -69,12 +80,18 @@ interface ChatViewProps {
   /** Send a regular user input message. Reply context (when set) is wrapped
    *  into a markdown blockquote inside this callback's caller (#401). Returning
    *  `false` indicates a pre-invocation refusal and keeps the draft. */
+  readonly modelChip?: React.ReactNode;
+  readonly modelNotice?: string | undefined;
+  readonly onDismissModelNotice?: () => void;
   readonly onSend: (message: string) => boolean | void;
-  readonly composerReadiness?: UnifiedComposerReadiness | null | undefined;
+  readonly composerReadiness?: ComposerReadiness | null | undefined;
   readonly codexReadiness?: CodexComposerReadiness | null | undefined;
   readonly codexNotice?: CodexVisibleNotice | null | undefined;
   readonly onDismissCodexNotice?: (() => void) | undefined;
   readonly sendRefusal?: string | null | undefined;
+  readonly clearComputerDraft?: ClearComputerDraft | undefined;
+  /** The refused message can go again as soon as the agent is idle. A person taps it. */
+  readonly offerSendAgain?: boolean | undefined;
   readonly onDismissSendRefusal?: (() => void) | undefined;
   readonly onDraftChange?: (() => void) | undefined;
   readonly onRefreshSession?: (() => void) | undefined;
@@ -97,6 +114,8 @@ interface ChatViewProps {
   readonly onReply?: (message: UIMessage) => void;
   /** Tap-to-retry a 'failed' message bubble (#663). */
   readonly onRetryMessage?: (message: UIMessage) => void;
+  /** Put a refused message, which stayed on its row, back into the empty message box. */
+  readonly onPutBackMessage?: (message: UIMessage) => void;
   /** Active reply context for this session, if any (#401). */
   readonly replyContext?: ReplyContext | null;
   /** Clear the active reply context (X button on the InputArea banner). */
@@ -119,6 +138,13 @@ interface ChatViewProps {
   readonly showTimestamps?: boolean;
   readonly browserLinks?: BrowserLinksProps;
   readonly fileDownload?: FileDownloadProps;
+  /** The images that this page sent, and how the chat shows them. */
+  readonly sentImages?: SentImagesProps | undefined;
+  /** The images of this session's chat history (ADR 0054). */
+  readonly chatMedia?: ChatMediaProps | undefined;
+  /** The images of the draft. On the older path only those that it has already. */
+  readonly composerImages?: ComposerImagesProps | undefined;
+  /** The older insertion flow, for a daemon without the composer. */
   readonly imageUpload?: {
     readonly enabled: boolean;
     readonly state: ImageUploadState;
@@ -127,7 +153,7 @@ interface ChatViewProps {
     readonly onDismiss: () => void;
     readonly onAddToDraft?: () => void;
     readonly onAbandonDraft?: () => void;
-  };
+  } | undefined;
   readonly className?: string;
 }
 
@@ -137,11 +163,16 @@ export function ChatView({
   questions,
   error,
   onSend,
+  modelChip,
+  modelNotice,
+  onDismissModelNotice,
   composerReadiness,
   codexReadiness,
   codexNotice,
   onDismissCodexNotice,
   sendRefusal,
+  clearComputerDraft,
+  offerSendAgain = false,
   onDismissSendRefusal,
   onDraftChange,
   onRefreshSession,
@@ -153,6 +184,7 @@ export function ChatView({
   onCancelQuestion,
   onReply,
   onRetryMessage,
+  onPutBackMessage,
   replyContext,
   onClearReply,
   onCancel,
@@ -168,8 +200,12 @@ export function ChatView({
   onDetach,
   onEndSession,
   delegation,
+  sessionActions,
   showTimestamps = true,
   imageUpload,
+  composerImages,
+  sentImages,
+  chatMedia,
   browserLinks,
   fileDownload,
   className,
@@ -216,20 +252,29 @@ export function ChatView({
   const swipeBackHandlers = useEdgeSwipeBack(handleEdgeSwipeBack);
 
   const activeReadiness = composerReadiness ?? codexReadiness;
+  // On the unified path a message on its way holds only the next Send, not the typing.
+  const routed = activeReadiness != null && 'path' in activeReadiness && activeReadiness.path != null;
   const isStructuredMode =
     activeReadiness != null &&
+    !routed &&
     ('chatMode' in activeReadiness
       ? activeReadiness.chatMode === 'structured'
-      : session.harness === 'codex');
+      : usesStructuredChat(session));
+  const isSubmitting = activeReadiness?.status === 'submitting' && routed;
   const composerUnavailable = activeReadiness
-    ? activeReadiness.status !== 'ready'
+    ? activeReadiness.status !== 'ready' && !isSubmitting
     : Boolean(chatUnavailable);
+  const submitRef = useRef<(() => void) | null>(null);
+  const draftImages = composerImages?.images ?? [];
+  const [boxEmpty, setBoxEmpty] = useState(true);
+  const draftEmpty = boxEmpty && !replyContext && draftImages.length === 0;
+  const imagesReady = draftImages.every((image) => image.phase === 'staged');
   const composerPlaceholder = !isConnected
     ? 'Not connected'
     : isQueued
       ? 'Read-only'
       : activeReadiness
-        ? activeReadiness.status === 'ready'
+        ? activeReadiness.status === 'ready' || isSubmitting
           ? isStructuredMode
             ? 'Message Codex…'
             : 'Type a message...'
@@ -273,7 +318,12 @@ export function ChatView({
         onDetach={onDetach}
         onEndSession={onEndSession}
         delegation={delegation}
+        sessionActions={sessionActions}
       />
+      {sessionActions && <SessionActionSheet actions={sessionActions} />}
+      {sessionActions?.notice && (
+        <div role="status" className="px-4 py-2 text-sm">{sessionActions.notice}</div>
+      )}
 
       {/* Read-only banner (#662/#663): another client holds the write lock.
           Rendered above the question stack so it's the first thing noticed. */}
@@ -309,9 +359,13 @@ export function ChatView({
         onBulletExpand={onBulletExpand}
         onReply={onReply}
         onRetryMessage={onRetryMessage}
+        onPutBackMessage={draftEmpty ? onPutBackMessage : undefined}
+        takesImages={routed && activeReadiness.path === 'unified'}
         viewMode={viewMode}
         keyboardVisible={keyboardVisible}
         showTimestamps={showTimestamps}
+        sentImages={sentImages}
+        chatMedia={chatMedia}
       />
 
       {/* Subagent views are read-only monitoring (their id is an agentId, not a
@@ -341,6 +395,10 @@ export function ChatView({
               )}
             </div>
           )}
+          {browserLinks && <BrowserLinks {...browserLinks} />}
+          {fileDownload && <FileDownload key={`file-download:${session.connectionId}:${session.id}`} {...fileDownload} />}
+          {imageUpload && takesImageDraft(session) && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
+          {/* Beside the box that they are about. */}
           <ComposerStatus
             key={JSON.stringify([session.connectionId, session.id, activeReadiness?.status])}
             readiness={activeReadiness}
@@ -350,12 +408,21 @@ export function ChatView({
             onRefreshSession={onRefreshSession}
             onReconnectChat={onReconnectChat}
           />
-          {sendRefusal && (
+          {sendRefusal && !clearComputerDraft && (
             <div
               role="alert"
               className="flex items-center gap-2 border-t border-[var(--color-error)]/30 bg-[var(--color-error)]/10 px-4 py-2 text-xs text-[var(--color-error)]"
             >
               <p className="flex-1">{sendRefusal}</p>
+              {offerSendAgain && session.status === 'idle' && !composerUnavailable && (
+                <button
+                  type="button"
+                  onClick={() => submitRef.current?.()}
+                  className="shrink-0 rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
+                >
+                  Send again
+                </button>
+              )}
               {onDismissSendRefusal && (
                 <button
                   type="button"
@@ -368,14 +435,37 @@ export function ChatView({
               )}
             </div>
           )}
-          {browserLinks && <BrowserLinks {...browserLinks} />}
-          {fileDownload && <FileDownload key={`file-download:${session.connectionId}:${session.id}`} {...fileDownload} />}
-          {imageUpload && (session.harness === undefined || session.harness === 'claude') && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
+          {composerImages && (
+            <ComposerImageChips
+              images={composerImages.images}
+              onRemove={composerImages.onRemove}
+              sendable={routed}
+            />
+          )}
+          {modelNotice && (
+            <div className="flex items-center justify-between gap-2 px-3 text-xs text-[var(--color-text-secondary)]">
+              <p role="status">{modelNotice}</p>
+              <button type="button" className="min-h-11 shrink-0" onClick={onDismissModelNotice} aria-label="Dismiss model notice">Dismiss</button>
+            </div>
+          )}
           <InputArea
+            key={JSON.stringify([session.connectionId, session.id])}
             onSend={onSend}
+            modelChip={modelChip}
+            clearComputerDraft={clearComputerDraft}
+            onCloseClearNotice={onDismissSendRefusal}
             onDraftChange={onDraftChange}
+            onEmptyChange={setBoxEmpty}
             hasImageDraft={
-              imageUpload?.state.phase === 'staged' && imageUpload.state.draft?.phase === 'inserted'
+              (draftImages.length > 0 && imagesReady) ||
+              (imageUpload?.state.phase === 'staged' && imageUpload.state.draft?.phase === 'inserted')
+            }
+            sendBlocked={isSubmitting || !imagesReady}
+            submitRef={submitRef}
+            leading={
+              composerImages?.available ? (
+                <ComposerImagePicker canAdd={composerImages.canAdd} onAdd={composerImages.onAdd} />
+              ) : undefined
             }
             onAnswer={(answer) => {
               if (primaryQuestion) onAnswer(primaryQuestion, answer);
@@ -394,7 +484,7 @@ export function ChatView({
             // Session-scoped draft persistence so a half-typed message survives
             // app suspension on iOS (#226) and switching to a different session
             // doesn't leak the draft across.
-            draftKey={`remi-draft-${session.id}`}
+            draftKey={draftKeyOf(session.id)}
             placeholder={composerPlaceholder}
           />
         </>
@@ -412,7 +502,7 @@ function ComposerStatus({
   onRefreshSession,
   onReconnectChat,
 }: {
-  readonly readiness: UnifiedComposerReadiness | CodexComposerReadiness | null | undefined;
+  readonly readiness: ComposerReadiness | CodexComposerReadiness | null | undefined;
   readonly chatUnavailable: ChatViewProps['chatUnavailable'];
   readonly stallMs: number;
   readonly suppressGenericStalledCopy?: boolean;
@@ -439,6 +529,9 @@ function ComposerStatus({
         : readiness.message
     : chatUnavailable;
   if (!message) return null;
+  // The message's own row says that it is on its way.
+  if (readiness?.status === 'submitting' && 'path' in readiness && readiness.forCurrentSession)
+    return null;
 
   const showRefreshAction = waitStalled ||
     (readiness?.status === 'unavailable' && readiness.canCheckSession === true);

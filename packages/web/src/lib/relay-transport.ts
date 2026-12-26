@@ -1,5 +1,5 @@
 import type { ConnectionStatus } from '@/types';
-import type { ProtocolMessage } from '@remi/shared';
+import type { ChatMediaRequest, ProtocolMessage } from '@remi/shared';
 import type {
   RelayMachineChannel,
   RelayMachineEvents,
@@ -12,6 +12,7 @@ export interface ConnectionTransport {
   readonly isHealthy: boolean;
   readonly structuredChatGeneration?: object | null;
   send(message: ProtocolMessage): boolean;
+  sendChatMedia(request: ChatMediaRequest): boolean;
   disconnect(): void;
   setConnected(): void;
   reconnectWithUrl(url: string): void;
@@ -65,6 +66,9 @@ export class RelayTransport implements ConnectionTransport {
   send(message: ProtocolMessage): boolean {
     return this.channel?.send(message) ?? false;
   }
+  sendChatMedia(request: ChatMediaRequest): boolean {
+    return this.channel?.sendChatMedia(request) ?? false;
+  }
   setConnected(): void {
     /* Only verified V2 ready establishes this transport. */
   }
@@ -109,6 +113,10 @@ export class RelayTransport implements ConnectionTransport {
           },
           onMessage: (message) => {
             if (generation === this.generation && !this.stopped) this.events.onMessage?.(message);
+          },
+          onChatMedia: (message) => {
+            if (generation === this.generation && !this.stopped)
+              this.events.onChatMedia?.(message);
           },
           onError: (error) => {
             if (generation === this.generation && !this.stopped) this.events.onError?.(error);

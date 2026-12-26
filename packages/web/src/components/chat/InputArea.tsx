@@ -4,7 +4,11 @@
  * Chat input with expanding textarea, send button, and quick actions.
  */
 
+import { useStoredDraft } from '@/hooks/useStoredDraft';
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
+import { touchDraft } from '@/lib/composer-draft';
+import type { ComposerClearOutcome } from '@remi/shared';
+import { COMPUTER_DRAFT, type ClearComputerDraft, clearOutcomeText } from '@/lib/unified-composer';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -13,6 +17,8 @@ import { CornerUpLeft, Send, StopCircle, X } from 'lucide-react';
 import {
   type ChangeEvent,
   type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useRef,
@@ -20,11 +26,22 @@ import {
 } from 'react';
 
 interface InputAreaProps {
+  readonly modelChip?: React.ReactNode;
   /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
-  /** Enables a separate explicit Send for a confirmed image already in the terminal draft. */
+  readonly clearComputerDraft?: ClearComputerDraft | undefined;
+  readonly onCloseClearNotice?: (() => void) | undefined;
+  /** Whether the box holds any text, also only a space. */
+  readonly onEmptyChange?: (empty: boolean) => void;
+  /** Enables Send without text: an image is in the terminal's draft, or waits with this one. */
   readonly hasImageDraft?: boolean;
+  /** Typing stays on and Send does nothing: a message or an image is on its way. */
+  readonly sendBlocked?: boolean;
+  /** Beside the text, for the image picker. */
+  readonly leading?: ReactNode;
+  /** Filled with this box's own Send, for a button elsewhere that repeats it. */
+  readonly submitRef?: RefObject<(() => void) | null>;
   /** Answer the active question (#401). Quick-response chips route here so
    *  tapping Yes/No on a 2-option permission sends `sendAnswer` not the
    *  literal "y"/"n" via `sendInput`. Required when `question` is set
@@ -57,13 +74,17 @@ function QuickResponse({
   label,
   onClick,
   variant = 'default',
+  buttonRef,
 }: {
   readonly label: string;
   readonly onClick: () => void;
   readonly variant?: 'default' | 'primary' | 'danger';
+  readonly buttonRef?: RefObject<HTMLButtonElement | null> | undefined;
 }) {
   return (
     <button
+      type="button"
+      ref={buttonRef}
       onClick={onClick}
       className={clsx(
         'rounded-full px-4 py-2 text-sm font-medium transition-colors',
@@ -80,10 +101,66 @@ function QuickResponse({
   );
 }
 
+type ClearNoticeState =
+  | { readonly phase: 'offer' | 'confirm' | 'waiting' | 'closed' }
+  | { readonly phase: 'finished'; readonly outcome: ComposerClearOutcome };
+
+export function ClearDraftNotice({
+  state,
+  keepRef,
+  onOffer,
+  onConfirm,
+  onKeep,
+  onClose,
+}: {
+  readonly state: ClearNoticeState;
+  readonly keepRef?: RefObject<HTMLButtonElement | null> | undefined;
+  readonly onOffer: () => void;
+  readonly onConfirm: () => void;
+  readonly onKeep: () => void;
+  readonly onClose: () => void;
+}) {
+  if (state.phase === 'closed') return null;
+  const outcome = state.phase === 'finished' ? state.outcome : undefined;
+  if (outcome?.outcome === 'cleared') return null;
+  const retry =
+    state.phase === 'offer' ||
+    outcome?.outcome === 'uncertain' ||
+    (outcome?.outcome === 'refused' &&
+      ['busy', 'prompt_up', 'too_soon'].includes(outcome.code));
+  const message = outcome ? clearOutcomeText(outcome) :
+    state.phase === 'confirm' ? 'Text typed at the computer will be lost.' :
+    state.phase === 'waiting' ? 'Clearing the message box at the computer.' : COMPUTER_DRAFT;
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 px-3 pt-2 text-xs text-[var(--color-text)]">
+      <p role="status" className="mr-auto">{message}</p>
+      {state.phase === 'confirm' ? (
+        <>
+          <QuickResponse label="Clear" onClick={onConfirm} variant="danger" />
+          <QuickResponse label="Keep" buttonRef={keepRef} onClick={onKeep} />
+        </>
+      ) : state.phase !== 'waiting' && (
+        <>
+          {retry && <QuickResponse label="Clear it..." onClick={onOffer} />}
+          <QuickResponse label="Close" onClick={onClose} />
+        </>
+      )}
+    </div>
+  );
+}
+
 export function InputArea({
   onSend,
+  modelChip,
   onDraftChange,
+  clearComputerDraft,
+  onCloseClearNotice,
+  onEmptyChange,
   hasImageDraft = false,
+  sendBlocked: otherSendBlocked = false,
+  leading,
+  submitRef,
   onAnswer,
   onCancel,
   disabled = false,
@@ -95,17 +172,7 @@ export function InputArea({
   onClearReply,
   draftKey,
 }: InputAreaProps) {
-  // Hydrate draft from localStorage when a draftKey is provided. The lazy
-  // initializer runs only on mount; subsequent draftKey changes (session
-  // switches) re-hydrate via the effect below.
-  const [value, setValue] = useState<string>(() => {
-    if (!draftKey) return '';
-    try {
-      return localStorage.getItem(draftKey) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const { value, change, handOff } = useStoredDraft(draftKey);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const sendingRef = useRef(false);
@@ -115,32 +182,50 @@ export function InputArea({
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressedRef = useRef(false);
   const [stopDialogOpen, setStopDialogOpen] = useState(false);
-
-  // Re-hydrate when the active session (and therefore draftKey) changes.
+  const keepRef = useRef<HTMLButtonElement>(null);
+  const clearInFlight = useRef(false);
+  const [clearNotice, setClearNotice] = useState<
+    ClearNoticeState & { readonly action: ClearComputerDraft }
+  >();
+  const notice = clearNotice?.action === clearComputerDraft ? clearNotice : undefined;
+  const sendBlocked = otherSendBlocked || notice?.phase === 'waiting';
   useEffect(() => {
-    if (!draftKey) return;
-    try {
-      setValue(localStorage.getItem(draftKey) ?? '');
-    } catch {
-      setValue('');
-    }
-  }, [draftKey]);
+    if (notice?.phase === 'confirm') keepRef.current?.focus();
+  }, [notice?.phase]);
 
-  // Persist on every keystroke. Empty drafts remove the key so localStorage
-  // doesn't grow unboundedly with one entry per session that was once
-  // visited.
-  useEffect(() => {
-    if (!draftKey) return;
+  const closeClear = () => {
+    if (!clearComputerDraft) return;
+    setClearNotice({ action: clearComputerDraft, phase: 'closed' });
+    onCloseClearNotice?.();
+    textareaRef.current?.focus();
+  };
+
+  const keepDraft = () => {
+    setClearNotice(undefined);
+    textareaRef.current?.focus();
+  };
+
+  const confirmClear = async () => {
+    if (!clearComputerDraft || notice?.phase !== 'confirm' || clearInFlight.current) return;
+    const action = clearComputerDraft;
+    clearInFlight.current = true;
+    setClearNotice({ action, phase: 'waiting' });
+    let outcome: Awaited<ReturnType<ClearComputerDraft>>;
     try {
-      if (value) {
-        localStorage.setItem(draftKey, value);
-      } else {
-        localStorage.removeItem(draftKey);
-      }
+      outcome = await action();
     } catch {
-      // Storage may be full or disabled (private mode); drop silently.
+      outcome = { outcome: 'uncertain' };
+    } finally {
+      clearInFlight.current = false;
     }
-  }, [value, draftKey]);
+    setClearNotice((current) => current?.action === action
+      ? { action, phase: 'finished', outcome }
+      : current);
+    textareaRef.current?.focus();
+  };
+
+  const empty = value === '';
+  useEffect(() => onEmptyChange?.(empty), [empty, onEmptyChange]);
 
   // Scroll input into view when focused on iOS (keyboard pushes content up)
   const handleFocus = useCallback(() => {
@@ -169,7 +254,8 @@ export function InputArea({
       return;
     }
     onDraftChange?.();
-    setValue(e.target.value);
+    if (draftKey) touchDraft(draftKey);
+    change(e.target.value);
   };
 
   // Handle key press - send on Enter, allow Shift+Enter for newlines
@@ -179,7 +265,7 @@ export function InputArea({
       e.stopPropagation();
 
       const trimmed = value.trim();
-      if ((!trimmed && !hasImageDraft) || disabled) {
+      if ((!trimmed && !hasImageDraft) || disabled || sendBlocked) {
         return;
       }
 
@@ -192,7 +278,7 @@ export function InputArea({
       }
 
       hapticImpact('light');
-      setValue(next.draft);
+      handOff();
 
       // Reset textarea height
       if (textareaRef.current) {
@@ -214,7 +300,7 @@ export function InputArea({
       return;
     }
     const trimmed = value.trim();
-    if ((!trimmed && !hasImageDraft) || disabled) {
+    if ((!trimmed && !hasImageDraft) || disabled || sendBlocked) {
       return;
     }
 
@@ -224,13 +310,17 @@ export function InputArea({
     }
 
     hapticImpact('light');
-    setValue(next.draft);
+    handOff();
 
     // Reset height
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
   };
+
+  useEffect(() => {
+    if (submitRef) submitRef.current = handleSend;
+  });
 
   // #624 review: the escape — send Esc to the session (interrupt running work /
   // cancel an on-screen prompt). Confirmed via the Stop dialog so it can never
@@ -281,6 +371,13 @@ export function InputArea({
   return (
     <div
       ref={containerRef}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && notice?.phase === 'confirm') {
+          event.preventDefault();
+          event.stopPropagation();
+          keepDraft();
+        }
+      }}
       className={clsx(
         'relative border-t border-[var(--color-border)] bg-[var(--color-surface)]',
         'safe-area-bottom',
@@ -344,12 +441,24 @@ export function InputArea({
         </div>
       )}
 
+      {clearComputerDraft && (
+        <ClearDraftNotice
+          state={notice ?? { phase: 'offer' }}
+          keepRef={keepRef}
+          onOffer={() => setClearNotice({ action: clearComputerDraft, phase: 'confirm' })}
+          onConfirm={() => void confirmClear()}
+          onKeep={keepDraft}
+          onClose={closeClear}
+        />
+      )}
       {/* Input row */}
-      <div className="flex items-end gap-2 p-3">
+      <div className={clsx("flex gap-2 p-3", modelChip ? "flex-wrap items-center" : "items-end")}>
+        {leading}
         {/* Text input */}
-        <div className="relative flex-1">
+        <div className={clsx("relative min-w-0", modelChip ? "order-first basis-full" : "flex-1")}>
           <textarea
             ref={textareaRef}
+            data-message-box
             value={value}
             onChange={handleChange}
             onKeyDown={handleKeyDown}
@@ -367,6 +476,7 @@ export function InputArea({
           />
         </div>
 
+        {modelChip && <div className="min-w-0 flex-1">{modelChip}</div>}
         {/* The one button: tap sends, long-press opens the Stop dialog (#624
             review). Not HTML-`disabled` when the text is empty — only when the
             whole input is disabled — so the long-press escape stays reachable
@@ -379,9 +489,10 @@ export function InputArea({
           onPointerLeave={cancelLongPress}
           onPointerCancel={cancelLongPress}
           disabled={disabled}
+          aria-disabled={sendBlocked || undefined}
           className={clsx(
             'flex size-10 shrink-0 select-none items-center justify-center rounded-full transition-all',
-            value.trim() || hasImageDraft
+            (value.trim() || hasImageDraft) && !sendBlocked
               ? 'bg-[var(--color-primary)] text-[var(--color-accent-ink)] hover:bg-[var(--color-primary-dark)] active:scale-95'
               : 'bg-[var(--color-surface-light)] text-[var(--color-text-muted)]',
             disabled && 'cursor-not-allowed opacity-50',

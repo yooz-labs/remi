@@ -28,7 +28,7 @@ describe('bindingRotated', () => {
 });
 
 test('rotation replaces or removes the old transcript path', () => {
-  const session = { claudeSessionId: 'old', transcriptPath: '/old' };
+  const session = { claudeSessionId: 'old', transcriptPath: '/old', contextUsage: { usedTokens: 5, windowTokens: 10, observedAt: 1 } };
   expect(applySessionRotation(session, { newClaudeSessionId: 'new' })).toEqual({ claudeSessionId: 'new' });
   expect(applySessionRotation(session, { newClaudeSessionId: 'new', newTranscriptPath: '/new' })).toEqual({ claudeSessionId: 'new', transcriptPath: '/new' });
 });

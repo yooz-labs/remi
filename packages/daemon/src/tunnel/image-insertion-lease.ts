@@ -11,6 +11,23 @@ export interface ImageInsertionLease {
   referencePath(): string;
   /** Call only at the actual serialized effect, before its first possible terminal write. */
   retire(expectedReference: string, promptUp: () => boolean): void;
+  /** Let another request have the artifact. A failed `retire` does this itself. */
+  release(): void;
+}
+
+/**
+ * Artifacts held for one request, through either image path. `epoch` is what the caller read under
+ * the device's grant lock, which it still holds. Each method throws `ImageInsertionError`.
+ */
+export interface ImageReservation {
+  /** The daemon's own files, in the order of the request. */
+  readonly paths: readonly string[];
+  /** Owner, binding, expiry and file only. This never allows a write. */
+  assertCurrent(epoch: string | null): void;
+  /** Check every artifact again and use all of them up, or none. */
+  retire(epoch: string | null): void;
+  /** Give back what is not used up. */
+  release(): void;
 }
 
 export class ImageInsertionError extends Error {

@@ -17,7 +17,7 @@ const row: ProfileUsageRow = {
     {
       id: 'codex:primary',
       source: 'codex',
-      usedPercent: 91.2,
+      usedPercent: 91.9,
       observedAt: now - 60000,
       resetsAt: nowSeconds + 3600,
       lengthMinutes: 300,
@@ -48,7 +48,7 @@ test('machines stay separate and numbers have source, age, reset and thresholds'
   for (const text of [
     'Studio',
     'Laptop',
-    '91% used',
+    '91% of the 5-hour limit used',
     'Reported by Codex',
     '1 min ago',
     `Resets ${new Date((nowSeconds + 3600) * 1000).toLocaleString()} (in 1 hr)`,
@@ -102,8 +102,8 @@ test('expired, unknown, unreported, billed, blocked, account changed and escaped
     'Usage is not reported',
   ])
     expect(html).toContain(text);
-  expect(html).not.toContain('91% used');
-  expect(html).not.toContain('0% used');
+  expect(html).not.toContain('91% of the 5-hour limit used');
+  expect(html).not.toContain('0% of the 5-hour limit used');
   expect(html).not.toContain('<unsafe>');
 });
 test('refresh outcomes, pending and offline are text', () => {
@@ -134,6 +134,19 @@ test('cooldown, retained reading ages, and null permission are explicit', () => 
   expect(render([{ ...machine, outcomes: { work: 'unexpected' } }])).toContain('Could not refresh');
 });
 
+test('Settings keeps the weekly and unspecified labels', () => {
+  const [window] = row.windows;
+  if (!window) throw Error('Expected a usage reading');
+  const html = render([{ ...machine, profiles: [{ ...row, windows: [
+    { ...window, lengthMinutes: 10080, resetsAt: nowSeconds - 60 },
+    { ...window, id: 'weekly-unknown', lengthMinutes: 10080, usedPercent: undefined },
+    { ...window, id: 'unknown-length', lengthMinutes: undefined },
+  ] }] }]);
+  expect(html).toContain('Weekly: Reset at');
+  expect(html).toContain('Weekly limit: Usage unknown');
+  expect(html).toContain('Usage window: 91% used');
+});
+
 test('golden fixture Unix-seconds resetsAt renders future countdown and expires at reset time', () => {
   const fixture = goldenUsageResponse as unknown as ProfileUsageResponseMessage;
   const resetsAtSeconds = fixture.profiles[0]!.windows[0]!.resetsAt!;
@@ -145,7 +158,7 @@ test('golden fixture Unix-seconds resetsAt renders future countdown and expires 
   const activeHtml = renderToStaticMarkup(
     <UsageSection machines={[fixtureMachine]} onRefresh={() => {}} now={observedAtMs} />,
   );
-  expect(activeHtml).toContain('90% used');
+  expect(activeHtml).toContain('90% of the 5-hour limit used');
   expect(activeHtml).toContain(
     `Resets ${new Date(resetsAtSeconds * 1000).toLocaleString()} (in 3 hr)`,
   );
@@ -157,5 +170,5 @@ test('golden fixture Unix-seconds resetsAt renders future countdown and expires 
   expect(expiredHtml).toContain(
     `Reset at ${new Date(resetsAtSeconds * 1000).toLocaleString()}; no reading since`,
   );
-  expect(expiredHtml).not.toContain('90% used');
+  expect(expiredHtml).not.toContain('90% of the 5-hour limit used');
 });

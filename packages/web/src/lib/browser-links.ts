@@ -47,6 +47,11 @@ const same = (a: BrowserLinkContext, b: BrowserLinkContext | null) =>
   a.sessionId === b.sessionId &&
   a.bindingId === b.bindingId;
 
+/** Which sessions can offer browser links. The receiver's request names a Claude conversation. */
+export function hasBrowserLinks(harness: string | undefined): boolean {
+  return harness === 'claude';
+}
+
 export class BrowserLinkController {
   private generation: object | null = null;
   private readonly sequences = new Map<string, number>();

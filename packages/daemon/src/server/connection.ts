@@ -1,3 +1,4 @@
+import type { HandoffBriefRequest } from '@remi/shared';
 /**
  * WebSocket Connection - Wraps a WebSocket with protocol handling.
  *
@@ -13,9 +14,11 @@
  *   Without auth: connecting -> connected -> disconnected
  */
 
+import { SESSION_CONTROLS_CAPABILITY, forSessionControlsClient } from '@remi/shared';
 import {
   MessageIdTracker,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
+  chatMediaCorrelation,
   createAck,
   createAnswerResult,
   createAuthResult,
@@ -30,14 +33,21 @@ import {
   createSecurePushRegisterResponse,
   createSecurePushUnregisterResponse,
   createSubagentControlResult,
+  decodeChatMediaIngress,
+  decodeComposerClearFrame,
+  decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageInsertionIngress,
   decodeImageStagingIngress,
   decodeStructuredChatFrame,
   deserialize,
+  encodeChatMediaFrame,
   extractImageInsertionRefusalCorrelation,
   extractImageStagingRefusalCorrelation,
   generateId,
+  isChatMediaCandidate,
+  isComposerCandidate,
+  isComposerClearCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -53,7 +63,9 @@ import type {
   AnswerMessage,
   AuthResponseMessage,
   BulletExpandRequestMessage,
+  ChatMediaResponse,
   CompactRequestMessage,
+  ComposerSubmitOutcome,
   ConfigReadRequestMessage,
   ConfigWriteRequestMessage,
   CreateSessionRequestMessage,
@@ -91,11 +103,17 @@ import {
   encodeFileDownloadFrame,
 } from '@remi/shared';
 import type { Authenticator } from '../auth/authenticator.ts';
+import { composerClearResult, composerResult } from '../harness/submission-sequence.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
+import { ActionRequestIds } from '../session/action-request-ids.ts';
 import { terminalIngress } from '../terminal/ingress.ts';
 import type { NativeTerminalTransport } from '../terminal/send-slot.ts';
 import { AnswerResults } from './answer-results.ts';
-import { type ClientMessageEvents, createSessionExtra } from './client-message-events.ts';
+import {
+  type ClientMessageEvents,
+  type SessionChoiceAuthority,
+  createSessionExtra,
+} from './client-message-events.ts';
 import { type ClientMessageHandlers, routeClientMessage } from './route-client-message.ts';
 
 /** Internal actual listener provenance, never a client assertion or wire field. */
@@ -160,6 +178,7 @@ export interface ConnectionConfig {
   readonly skipHelloAck?: boolean;
   /** Full peer grant, supplied only by the authenticated hub relay. */
   readonly profileUsageRelayCurrent?: () => boolean;
+  readonly sessionChoicesRelayAuthority?: SessionChoiceAuthority;
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
@@ -223,11 +242,16 @@ export class Connection {
   // is off there. `Omit` sidesteps the collapse regardless of the flag.
   private readonly config: Omit<
     Required<ConnectionConfig>,
-    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent' | 'nativeImageIngressEnabled'
+    | 'skipHelloAck'
+    | 'authenticator'
+    | 'profileUsageRelayCurrent'
+    | 'nativeImageIngressEnabled'
+    | 'sessionChoicesRelayAuthority'
   > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
     profileUsageRelayCurrent?: () => boolean;
+    sessionChoicesRelayAuthority?: SessionChoiceAuthority;
     nativeImageIngressEnabled?: boolean | undefined;
   };
   private readonly events: Partial<ConnectionEvents>;
@@ -265,6 +289,9 @@ export class Connection {
         (config.authenticator ? DEFAULT_AUTH_CONNECTION_TIMEOUT : DEFAULT_CONNECTION_TIMEOUT),
       skipHelloAck: config.skipHelloAck ?? false,
       authenticator: config.authenticator,
+      ...(config.sessionChoicesRelayAuthority && {
+        sessionChoicesRelayAuthority: config.sessionChoicesRelayAuthority,
+      }),
       ...(config.profileUsageRelayCurrent && {
         profileUsageRelayCurrent: config.profileUsageRelayCurrent,
       }),
@@ -373,11 +400,21 @@ export class Connection {
     );
   }
 
+  /**
+   * Where a native caller may upload an image: the signed public TLS socket above, or a relay child
+   * that its hub proved at the upgrade (ADR 0053).
+   */
+  get allowsNativeImageUpload(): boolean {
+    return (
+      this.allowsNativeImageIngressTransport ||
+      (this.isConnected && this.relayChatAuthority !== null)
+    );
+  }
+
   /** True when an opted-in native caller is blocked at the connection boundary (#1313). */
-  private isNativeImageIngressRefused(): boolean {
+  private isNativeImageIngressRefused(allowed: boolean): boolean {
     if (!this.requestsNativeImageIngress) return false;
-    if (this.config.nativeImageIngressEnabled !== true) return true;
-    return !this.allowsNativeImageIngressTransport;
+    return this.config.nativeImageIngressEnabled !== true || !allowed;
   }
 
   /** Check if connection is active */
@@ -389,9 +426,13 @@ export class Connection {
    * Handle incoming message.
    * Should be called by the WebSocket server's message handler.
    */
-  handleMessage(data: string): void {
+  handleMessage(data: string): void | Promise<void> {
     if (isTerminalViewCandidate(data)) {
       this.handleTerminalViewFrame(data);
+      return;
+    }
+    if (isChatMediaCandidate(data)) {
+      this.handleChatMediaFrame(data);
       return;
     }
     if (isFileDownloadCandidate(data)) {
@@ -406,6 +447,14 @@ export class Connection {
     }
     if (isStructuredChatCandidate(data)) {
       this.handleStructuredChatFrame(data);
+      return;
+    }
+    if (isComposerCandidate(data)) {
+      this.handleComposerFrame(data);
+      return;
+    }
+    if (isComposerClearCandidate(data)) {
+      this.handleComposerClearFrame(data);
       return;
     }
     if (isImageInsertionCandidate(data)) {
@@ -446,6 +495,8 @@ export class Connection {
     if (
       message.type !== 'native_answer' &&
       message.type !== 'subagent_control_request' &&
+      message.type !== 'compact_request' &&
+      message.type !== 'handoff_brief_request' &&
       this.messageTracker.checkAndMark(message.id)
     ) {
       if (message.type === 'answer') {
@@ -483,6 +534,7 @@ export class Connection {
       // Route by message type (#899): a total map over every client-to-daemon
       // type, so a new registry key breaks this object's compile until it is
       // decided, rather than silently falling through a switch's default.
+      const application: { pending?: Promise<void> | undefined } = {};
       const handlers: ClientMessageHandlers = {
         notification_host_request: (message) => {
           if (this.events.onNotificationHostRequest) this.events.onNotificationHostRequest(message);
@@ -502,6 +554,8 @@ export class Connection {
         file_fetch_cancel: () => this.close('Invalid file download route'),
         browser_link_receiver_request: () => this.close('Invalid browser link route'),
         chat_submit_request: () => this.close('Invalid structured chat route'),
+        composer_submit_request: () => this.close('Invalid composer route'),
+        composer_clear_request: () => this.close('Invalid composer clear route'),
         image_insert_request: () => this.close('Invalid image insertion route'),
         // Dedicated raw ingress above owns these, before ordinary deduplication.
         image_upload_begin: () => this.close('Invalid image staging route'),
@@ -527,6 +581,7 @@ export class Connection {
             createSecurePushUnregisterResponse(m.id, { success: false, error: 'UNSUPPORTED' }),
           ),
         user_input: (m) => this.handleUserInput(m),
+        handoff_brief_request: (m) => this.handleHandoffBrief(m),
         compact_request: (m) => this.handleCompactRequest(m),
         subagent_control_request: (m) => this.handleSubagentControlRequest(m),
         answer: (m) => this.handleAnswer(m),
@@ -553,6 +608,13 @@ export class Connection {
           }
           this.sendAck(m.id, 'delivered');
           this.events.onSessionProfilesRequest(m.id, m.directory);
+        },
+        session_choices_request: (m) => {
+          application.pending = this.runSessionChoice(
+            m.id,
+            this.events.onSessionChoicesRequest &&
+              (() => this.events.onSessionChoicesRequest?.(m, this.sessionChoiceAuthority)),
+          );
         },
         profile_status_request: (m) => {
           if (!this.events.onProfileStatusRequest) {
@@ -594,7 +656,10 @@ export class Connection {
           });
         },
         transcript_load_request: (m) => this.handleTranscriptLoadRequest(m),
-        create_session_request: (m) => this.handleCreateSessionRequest(m),
+        create_session_request: (m) => {
+          const pending = this.handleCreateSessionRequest(m);
+          if (pending) application.pending = pending;
+        },
         terminal_resize: (m) => this.handleTerminalResize(m),
         kill_session_request: (m) => this.handleKillSessionRequest(m),
         resume_session_request: (m) => this.handleResumeSessionRequest(m),
@@ -627,6 +692,7 @@ export class Connection {
       if (!routed) {
         this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${message.type}`);
       }
+      return application.pending;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       // Insurance consistent with this guard's own thesis (#916 review): NOT
@@ -671,6 +737,52 @@ export class Connection {
     }
   }
 
+  /** ADR 0054. A frame that cannot be answered ends the connection, as in ADR 0045. */
+  handleChatMediaFrame(data: string | Uint8Array): void {
+    if (!this.checkAuthorization()) return;
+    if (this.state === 'authenticating') {
+      // Still challenged: nothing of the frame is read.
+      this.sendError('AUTH_REQUIRED', 'Authentication required before other messages');
+      return;
+    }
+    const ingress = decodeChatMediaIngress(data);
+    if (!ingress || !this.isConnected) {
+      this.close('Invalid chat media frame');
+      return;
+    }
+    this.missedPongs = 0;
+    if (!this.events.onChatMedia) {
+      const { sessionId, requestId, operation } = chatMediaCorrelation(ingress);
+      this.sendChatMediaFrame({
+        type: 'chat_media_refused',
+        id: generateId(),
+        timestamp: now(),
+        sessionId,
+        requestId,
+        operation,
+        code: 'unavailable',
+      });
+      return;
+    }
+    try {
+      const pending = this.events.onChatMedia(ingress);
+      if (pending) void pending.catch(() => this.close('Chat media unavailable'));
+    } catch {
+      this.close('Chat media unavailable');
+    }
+  }
+
+  /**
+   * Whether the socket took the frame. A chunk needs an empty one: it never lengthens a queue that
+   * an answer would have to wait in, and the client asks for it again.
+   */
+  sendChatMediaFrame(message: ChatMediaResponse): boolean {
+    if (!this.isConnected || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (message.type === 'chat_media_fetch_chunk' && this.ws.getBufferedAmount?.() !== 0)
+      return false;
+    return this.ws.send(encodeChatMediaFrame(message)) !== 0;
+  }
+
   /** No generic ACK/error or approval-connection close for optional terminal pressure. */
   handleTerminalViewFrame(raw: string | Uint8Array): void {
     if (!this.checkAuthorization() || !this.isConnected || !this.events.onTerminalView) return;
@@ -691,7 +803,7 @@ export class Connection {
     const ping = ws.ping;
     if (
       !this.isConnected ||
-      this.connectionListenerTransport !== 'public-tls' ||
+      (this.connectionListenerTransport !== 'public-tls' && !this.terminalRelayChild) ||
       !buffered ||
       !ping
     )
@@ -704,6 +816,11 @@ export class Connection {
       send: (text) => ws.send(text),
       ping: (nonce) => ping.call(ws, nonce),
     };
+  }
+
+  /** The upgrade proved the local capability and the Relay descriptor. */
+  get terminalRelayChild(): boolean {
+    return this.structuredChatProxyAuthority !== null;
   }
 
   observeNativeSocket(observer: NativeSocketObserver): (() => void) | null {
@@ -834,6 +951,64 @@ export class Connection {
     }
   }
 
+  /** Strict original input (ADR 0053); the host owns admission, sequencing and the result. */
+  handleComposerFrame(data: string | Uint8Array): void {
+    if (!this.checkAuthorization()) return;
+    if (this.state === 'authenticating') {
+      // Still challenged: nothing of the frame is read.
+      this.sendError('AUTH_REQUIRED', 'Authentication required before other messages');
+      return;
+    }
+    const request = decodeComposerFrame(data);
+    if (request?.type !== 'composer_submit_request' || !this.isConnected) {
+      this.close('Invalid composer frame');
+      return;
+    }
+    this.missedPongs = 0;
+    const reply = (outcome: ComposerSubmitOutcome) => {
+      try {
+        this.send(composerResult(request, outcome));
+      } catch {
+        this.close('Composer unavailable');
+      }
+    };
+    const failed = () => reply({ outcome: 'uncertain', code: 'delivery_unknown' });
+    try {
+      if (!this.events.onComposerSubmit) reply({ outcome: 'refused', code: 'unavailable' });
+      else void Promise.resolve(this.events.onComposerSubmit(request)).catch(failed);
+    } catch {
+      failed();
+    }
+  }
+
+  handleComposerClearFrame(data: string | Uint8Array): void {
+    if (!this.checkAuthorization()) return;
+    if (this.state === 'authenticating') {
+      this.sendError('AUTH_REQUIRED', 'Authentication required before other messages');
+      return;
+    }
+    const request = decodeComposerClearFrame(data);
+    if (request?.type !== 'composer_clear_request' || !this.isConnected) {
+      this.close('Invalid composer clear frame');
+      return;
+    }
+    this.missedPongs = 0;
+    const reply = (outcome: import('@remi/shared').ComposerClearOutcome) => {
+      try {
+        this.send(composerClearResult(request, outcome));
+      } catch {
+        this.close('Composer unavailable');
+      }
+    };
+    const failed = () => reply({ outcome: 'uncertain' });
+    try {
+      if (!this.events.onComposerClear) reply({ outcome: 'refused', code: 'unavailable' });
+      else void Promise.resolve(this.events.onComposerClear(request)).catch(failed);
+    } catch {
+      failed();
+    }
+  }
+
   /**
    * Hub settings (#1805, ADR 0052). The frame was decoded strictly by `deserialize`; the installed
    * host decides the route and the grant. Without a host (a session daemon, a standalone process)
@@ -902,7 +1077,10 @@ export class Connection {
         this.close('Image insertion unavailable');
       }
     };
-    if (this.isNativeImageIngressRefused() || !this.events.onImageInsert) {
+    if (
+      this.isNativeImageIngressRefused(this.allowsNativeImageIngressTransport) ||
+      !this.events.onImageInsert
+    ) {
       const correlation = extractImageInsertionRefusalCorrelation(data);
       if (!correlation) {
         this.close('Invalid image insertion frame');
@@ -961,7 +1139,10 @@ export class Connection {
         this.close('Image staging unavailable');
       }
     };
-    if (this.isNativeImageIngressRefused() || !this.events.onImageUpload) {
+    if (
+      this.isNativeImageIngressRefused(this.allowsNativeImageUpload) ||
+      !this.events.onImageUpload
+    ) {
       const correlation = extractImageStagingRefusalCorrelation(data);
       if (!correlation) {
         this.close('Invalid image staging frame');
@@ -1029,7 +1210,8 @@ export class Connection {
    */
   send(message: ProtocolMessage): void {
     if (this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(serialize(message));
+      const visible = forSessionControlsClient(message, this.clientCapabilities);
+      if (visible) this.ws.send(serialize(visible));
     }
   }
 
@@ -1166,38 +1348,87 @@ export class Connection {
     });
   }
 
+  private readonly compactRequests = new ActionRequestIds(256);
+  private readonly handoffRequests = new ActionRequestIds(256);
+
   private handleCompactRequest(message: CompactRequestMessage): void {
-    if (this.state !== 'connected') {
+    if (!this.isConnected) {
       this.sendError('NOT_CONNECTED', 'Connection not established');
       return;
     }
     if (!this.events.onCompactRequest) {
-      this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${message.type}`);
+      this.sendError('UNKNOWN_MESSAGE', 'Compaction is unavailable');
       return;
     }
     if (this._mode === 'query') {
       this.send(
-        createCompactResult(message.id, message.sessionId, 'refused', {
-          code: 'not_attached',
-          reason: 'Query connections cannot compact a session.',
+        createCompactResult(message.id, message.sessionId, 'refused', { code: 'not_attached' }),
+      );
+      return;
+    }
+    if (message.id.length > 128 || !this.compactRequests.claim(message.id)) {
+      this.send(
+        createError('REQUEST_REFUSED', 'Compaction request already used or capacity reached', {
+          requestId: message.id,
         }),
       );
       return;
     }
     this.sendAck(message.id, 'delivered');
-    void Promise.resolve(
-      this.events.onCompactRequest(message.sessionId, message.id, message.instructions),
-    ).catch((err) => {
-      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
-      if (this.state === 'connected') {
+    const handle = this.events.onCompactRequest;
+    void Promise.resolve()
+      .then(() => handle(message.sessionId, message.id, message.instructions))
+      .catch((err) => {
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
         this.send(
-          createCompactResult(message.id, message.sessionId, 'failed', {
-            code: 'unavailable',
-            reason: 'Compaction failed unexpectedly.',
-          }),
+          createCompactResult(message.id, message.sessionId, 'failed', { code: 'unavailable' }),
         );
-      }
-    });
+      })
+      .finally(() => this.compactRequests.settle(message.id));
+  }
+
+  private handleHandoffBrief(message: HandoffBriefRequest): void {
+    if (!this.isConnected) {
+      this.sendError('NOT_CONNECTED', 'Connection not established');
+      return;
+    }
+    if (!this.events.onHandoffBrief || this._mode === 'query') {
+      this.send({
+        type: 'handoff_brief_result',
+        id: generateId(),
+        timestamp: now(),
+        requestId: message.id,
+        sessionId: message.sessionId,
+        outcome: 'refused',
+        code: this._mode === 'query' ? 'not_attached' : 'unavailable',
+      });
+      return;
+    }
+    if (message.id.length > 128 || !this.handoffRequests.claim(message.id)) {
+      this.send(
+        createError('REQUEST_REFUSED', 'Handoff request already used or capacity reached', {
+          requestId: message.id,
+        }),
+      );
+      return;
+    }
+    this.sendAck(message.id, 'delivered');
+    const handle = this.events.onHandoffBrief;
+    void Promise.resolve()
+      .then(() => handle(message, (result) => this.send(result)))
+      .catch((err) => {
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+        this.send({
+          type: 'handoff_brief_result',
+          id: generateId(),
+          timestamp: now(),
+          requestId: message.id,
+          sessionId: message.sessionId,
+          outcome: 'refused',
+          code: 'unavailable',
+        });
+      })
+      .finally(() => this.handoffRequests.settle(message.id));
   }
 
   private async handleNativeAnswer(message: NativeAnswerMessage): Promise<void> {
@@ -1279,13 +1510,69 @@ export class Connection {
     this.events.onTranscriptLoadRequest?.(message.sessionId, message.id);
   }
 
-  private handleCreateSessionRequest(message: CreateSessionRequestMessage): void {
+  private readonly sessionChoiceConnected = () =>
+    this.isConnected && this.ws.readyState === WebSocket.OPEN && this.checkAuthorization(true);
+
+  private readonly sessionChoiceAuthority: SessionChoiceAuthority = {
+    wait: () =>
+      this.sessionChoiceConnected() && (this.config.sessionChoicesRelayAuthority?.wait() ?? true),
+    current: () =>
+      this.sessionChoiceConnected() &&
+      (this.config.sessionChoicesRelayAuthority?.current() ?? true),
+  };
+
+  private choiceWindowUntil = 0;
+  private choicesInWindow = 0;
+
+  private async runSessionChoice(
+    requestId: UUID,
+    handle?: () => void | Promise<void>,
+  ): Promise<void> {
+    if (!this.isConnected) {
+      this.send(createError('NOT_CONNECTED', 'Connection not established', { requestId }));
+      return;
+    }
+    if (!handle || !this.clientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)) {
+      this.send(createError('UNSUPPORTED', 'Session choices are unavailable', { requestId }));
+      return;
+    }
+    const now = performance.now();
+    if (now >= this.choiceWindowUntil) {
+      this.choiceWindowUntil = now + 15_000;
+      this.choicesInWindow = 0;
+    }
+    if (this.choicesInWindow >= 8) {
+      this.send(createError('BUSY', 'Too many session choice requests', { requestId }));
+      return;
+    }
+    this.choicesInWindow++;
+    this.sendAck(requestId, 'delivered');
+    try {
+      await handle();
+    } catch (error) {
+      this.events.onError?.(error instanceof Error ? error : new Error(String(error)));
+      if (await this.sessionChoiceAuthority.wait())
+        this.send(createError('INTERNAL_ERROR', 'Session choices are unavailable', { requestId }));
+    }
+  }
+
+  private handleCreateSessionRequest(message: CreateSessionRequestMessage): void | Promise<void> {
+    const extra = createSessionExtra(message);
+    if (message.model !== undefined || message.effort !== undefined) {
+      return this.runSessionChoice(
+        message.id,
+        this.events.onCreateSessionRequest &&
+          (() =>
+            this.events.onCreateSessionRequest?.(
+              message.directory,
+              message.id,
+              extra,
+              this.sessionChoiceAuthority,
+            )),
+      );
+    }
     this.sendAck(message.id, 'delivered');
-    this.events.onCreateSessionRequest?.(
-      message.directory,
-      message.id,
-      createSessionExtra(message),
-    );
+    void this.events.onCreateSessionRequest?.(message.directory, message.id, extra);
   }
 
   private handleKillSessionRequest(message: KillSessionRequestMessage): void {
@@ -1386,7 +1673,7 @@ export class Connection {
   }
 
   /** Direct identities keep their grant only while it remains in the shared store (#1305). */
-  private checkAuthorization(): boolean {
+  private checkAuthorization(silent = false): boolean {
     if (this.state === 'disconnected') return false;
     if (
       !this.config.authenticator ||
@@ -1408,7 +1695,10 @@ export class Connection {
     }
     // Reuse the ordinary visible close and idempotent detach/cleanup. Capability
     // peers have no authenticator; relay peers retain HubRelay's authority gate.
-    this.close(reason);
+    if (silent) {
+      this.cleanup(reason);
+      this.ws.close();
+    } else this.close(reason);
     return false;
   }
 

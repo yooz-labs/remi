@@ -18,6 +18,12 @@ public struct RemiMenuBarStatus: Equatable, Sendable {
         showsHold = (base == .calm || base == .needsYou) && level1 == .holding
     }
 
+    /// What the menu bar shows of `store`; nil means that this Mac has no identity.
+    @MainActor public init(store: MachineStore?, level1: LocalHubStatus.Level1 = .unknown) {
+        self.init(pendingCount: store.map(RemiInboxPresentation.waitingCount(in:)) ?? 0, identityAvailable: store != nil,
+                  anyConnected: store?.machines.contains { $0.status == .connected } ?? false, level1: level1)
+    }
+
     public var needsYou: Bool { base == .needsYou }
     public var count: Int? { needsYou ? pendingCount : nil }
 

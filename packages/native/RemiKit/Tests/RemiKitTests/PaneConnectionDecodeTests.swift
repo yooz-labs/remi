@@ -348,7 +348,7 @@ struct PaneConnectionDecodeTests {
             try #require(await waitUntil {
                 store.machines.count == 2
                     && store.machines.allSatisfy { $0.status == .connected && $0.sessions.count == 1 }
-                    && store.machines.allSatisfy { store.paneBlock(machineID: $0.id, sessionID: sessionID, needs: .terminalView) == nil }
+                    && store.machines.allSatisfy { store.terminalIsReady(machineID: $0.id, sessionID: sessionID) }
             })
             let machineA = try #require(store.machines.first { $0.displayName == "A" }?.id)
             let machineB = try #require(store.machines.first { $0.displayName == "B" }?.id)
@@ -371,15 +371,61 @@ struct PaneConnectionDecodeTests {
             let staleRaw = try TerminalViewMessage.opened(staleOpen).encodedFrame()
             _ = try await fixture.command(["cmd": "send_inbound", "target": "childA", "raw": staleRaw])
             let wrongGen = try #require(store.connectionGenerations[wrongBEndpoint])
-            let aIndex = try #require(store.machines.firstIndex { $0.id == machineA })
-            store.receiveTerminalView(.opened(staleOpen), from: wrongBEndpoint, machineIndex: aIndex)
-            _ = wrongGen
+            store.receiveTerminalView(.opened(staleOpen), on: wrongBEndpoint, connection: wrongGen, machineID: machineA)
             try await Task.sleep(for: .milliseconds(50))
             #expect(store.terminalView(machineID: machineA, sessionID: sessionID)?.state == .opening)
         } catch {
             await fixture.stop()
             throw error
         }
+        await fixture.stop()
+    }
+
+    /// The one rule of the terminal's transport, in both directions, on a plain connection whose peer
+    /// knows the machine key and offers `terminal_view`.
+    @Test func plainDirectWritesNoPictureFrameAndReadsNone() async throws {
+        let client = ClientIdentity()
+        let fixture = try await FixtureIPC(mode: "decode-probe", client: client)
+        do {
+            let sessionID = try #require(fixture.meta["sessionId"] as? String)
+            let port = try #require(fixture.meta["plainPort"] as? Int)
+            let recorder = ConnectionRecorder()
+            let connection = RemiConnection(
+                configuration: .init(
+                    url: try #require(URL(string: "ws://127.0.0.1:\(port)/ws")),
+                    clientVersion: "test", clientId: "plain", expectedServerPublicKey: fixture.meta["publicKey"] as? String),
+                identity: client,
+                stateHandler: { s in Task { await recorder.state(s) } },
+                eventHandler: { e in Task { await recorder.event(e) } })
+            await connection.start()
+            try #require(await waitUntil(30) { await recorder.snapshot().admitted })
+
+            let id = "00000000-0000-4000-8000-000000000101", view = "AAECAwQFBgcICQoLDA0ODw"
+            let header = WireHeader(id: id, timestamp: Self.sampleStamp, sessionId: sessionID)
+            for request in [
+                TerminalViewMessage.open(SessionTerminalOpen(header: header, binding: AttachedBinding(harness: .claude, harnessSessionId: sessionID))),
+                .read(SessionTerminalRead(header: header, viewId: view, afterRevision: nil)),
+                .close(SessionTerminalClose(header: header, viewId: view)),
+            ] {
+                let frame = try request.encodedFrame()
+                await #expect(throws: PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)) {
+                    try await connection.sendEncodedFrame(frame)
+                }
+            }
+            let answers: [TerminalViewMessage] = [
+                .opened(SessionTerminalOpened(header: header, requestId: id, viewId: view, expiresAt: "2099-01-01T00:00:00.000Z")),
+                .snapshot(SessionTerminalSnapshot(header: header, requestId: id, viewId: view, revision: 1, columns: 10, rows: 1,
+                                                  lines: ["secret"], cursor: nil)),
+                .unchanged(SessionTerminalUnchanged(header: header, requestId: id, viewId: view, revision: 1)),
+            ]
+            for answer in answers {
+                _ = try await fixture.command(["cmd": "send_inbound", "target": "plain", "raw": try answer.encodedFrame()])
+            }
+            try #require(await waitUntil(30) { await recorder.snapshot().unsupported.count == answers.count })
+            #expect(await recorder.snapshot().terminals.isEmpty)
+            #expect(try await fixture.command(["cmd": "stats"])["wsTerminals"] as? Int == 0)
+            await connection.stop()
+        } catch { await fixture.stop(); throw error }
         await fixture.stop()
     }
 
@@ -495,7 +541,7 @@ struct PaneConnectionDecodeTests {
                 }
             }
 
-            // Relay refuses terminal AND file across send, sendEncodedFrame (even permissive), and sendOnce.
+            // This hub routes no terminal, so its relay refuses terminal AND file across send, sendEncodedFrame (even permissive), and sendOnce.
             await #expect(throws: PaneTransportBlocked.self) {
                 try await relayConn.send(GenericFrame(type: "session_terminal_open", id: uuid, timestamp: Self.sampleStamp, sessionId: relaySessionID))
             }
@@ -513,7 +559,7 @@ struct PaneConnectionDecodeTests {
                 GenericFrame(type: "session_terminal_open", id: uuid, timestamp: Self.sampleStamp, sessionId: relaySessionID),
                 origin: relayOrigin) {
             case .notInvoked: break
-            case .handedOff, .uncertain: Issue.record("Relay sendOnce must refuse terminal frames")
+            case .handedOff, .deviceKeyUnproven, .uncertain: Issue.record("Relay sendOnce must refuse terminal frames")
             }
 
             // Verify ordinary messages still flow and collect zero unqualified writes on servers.

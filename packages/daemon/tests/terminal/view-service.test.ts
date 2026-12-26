@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { UUID } from '@remi/shared';
 import { createPing, encodeTerminalViewFrame, serialize } from '@remi/shared';
 import { MessageAPI } from '../../src/api/message-api.ts';
+import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
 import {
   InterprocessFileLockError,
   withInterprocessFileLockNonblocking,
@@ -904,15 +906,19 @@ test('the actual native send executes while the original grant lock is held', as
   const native = Reflect.get(connection, 'ws') as { send(text: string): unknown };
   const original = native.send;
   let terminalCalls = 0;
+  let lockWasHeld = false;
   native.send = (text: string) => {
     if (text.includes('session_terminal_')) {
       terminalCalls++;
-      expect(() =>
+      try {
         withInterprocessFileLockNonblocking(
           join(f.files.home, 'auth/authorized_keys.json'),
           () => {},
-        ),
-      ).toThrow(InterprocessFileLockError);
+        );
+      } catch (error) {
+        if (!(error instanceof InterprocessFileLockError) || !error.retryable) throw error;
+        lockWasHeld = true;
+      }
     }
     return original.call(native, text);
   };
@@ -922,6 +928,7 @@ test('the actual native send executes while the original grant lock is held', as
     native.send = original;
   }
   expect(terminalCalls).toBe(1);
+  expect(lockWasHeld).toBe(true);
 });
 
 test('shared device quota omits an uncharged terminal reply and keeps ordinary protocol alive', async () => {
@@ -1150,6 +1157,53 @@ for (const change of ['runtime', 'attachment', 'binding'] as const)
     expect(peer.connection()?.isConnected).toBe(true);
   });
 
+test('a session says why nobody can see its terminal, and nothing while it is recorded', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  let off = true;
+  const service = new TerminalViewService({
+    identityStore: f.trust,
+    sessions: f.registry,
+    bindings: f.bindings,
+    capture: f.capture,
+    directAdapter: () => f.adapter,
+    runtimeFor: () => ({}),
+    enabled: () => !off,
+    turnedOff: () => off,
+  });
+  const ackOf = (sessionId: string | null) =>
+    createConnectionHello(
+      {
+        harnesses: () => ['claude'],
+        remiVersion: '0.0.0',
+        terminalUnavailable: (id) => service.whyUnavailable(id),
+      },
+      peer.id as UUID,
+      sessionId as UUID | null,
+    );
+  try {
+    expect(ackOf(f.sessionId).terminalUnavailable).toBe('off');
+    expect(ackOf(null)).not.toHaveProperty('terminalUnavailable');
+    off = false;
+    expect(service.whyUnavailable(f.sessionId)).toBeUndefined();
+    expect(ackOf(f.sessionId)).not.toHaveProperty('terminalUnavailable');
+    expect(service.whyUnavailable(crypto.randomUUID())).toBeUndefined();
+
+    f.registry.handlePTYExit(f.sessionId);
+    expect(service.whyUnavailable(f.sessionId)).toBeUndefined();
+    f.registry.registerSession(
+      f.sessionId,
+      f.files.work,
+      headlessLaunch(4244),
+      new MessageAPI({ sessionId: f.sessionId }),
+      true,
+    );
+    expect(service.whyUnavailable(f.sessionId)).toBe('no_terminal');
+  } finally {
+    service.close();
+  }
+});
+
 for (const harness of ['claude', 'codex', 'agy'] as const)
   test(`isAvailable and startup enabled gate qualify ${harness} on signed WSS and fail closed otherwise`, async () => {
     const f = await fixture({ harness });
@@ -1184,7 +1238,7 @@ for (const harness of ['claude', 'codex', 'agy'] as const)
         f.trust.withAuthorizationEpochNonblocking(
           clientKey,
           (epoch) => {
-            expect(gated.isAvailable(peer.id)).toBe(false);
+            expect(gated.isAvailable(peer.id)).toBe(true);
             expect(gated.isAvailable(peer.id, null)).toBe(false);
             return gated.isAvailable(peer.id, epoch);
           },
@@ -1236,4 +1290,50 @@ test('plain WS peer is always reported unavailable even when startup flag is ena
   const f = await fixture({ tls: false });
   const peer = await f.client();
   expect(f.service.isAvailable(peer.id)).toBe(false);
+});
+
+test('T2 styled and history reads use the existing signed WSS lease and read floor', async () => {
+  const f = await fixture({
+    initialOutput: 'red\r\n\x1b[31m界e\u0301\r\nmore\r\nrows\r\nlive\r\n',
+  });
+  const peer = await f.client();
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const read = {
+    ...peer.read(opened.viewId),
+    type: 'session_terminal_read_styled' as const,
+    afterRevision: null,
+  };
+  const picture = await peer.submit(read);
+  assert(picture.type === 'session_terminal_styled_snapshot');
+  expect(picture.history.before).toBeGreaterThan(0);
+  const page = {
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    sessionId: f.sessionId,
+    type: 'session_terminal_read_history' as const,
+    viewId: opened.viewId,
+    position: picture.history,
+  };
+  expect(await peer.submit(page)).toMatchObject({ type: 'session_terminal_refused', code: 'busy' });
+  await Bun.sleep(520);
+  expect(await peer.submit({ ...page, id: randomUUID() })).toMatchObject({
+    type: 'session_terminal_history_page',
+    lines: [{ text: 'red' }, { text: '界e\u0301' }],
+  });
+  await Bun.sleep(520);
+  expect(
+    await peer.submit({
+      ...page,
+      id: randomUUID(),
+      position: { ...page.position, before: page.position.before + 1 },
+    }),
+  ).toMatchObject({ type: 'session_terminal_refused', code: 'malformed' });
+  await Bun.sleep(520);
+  const legacy = await peer.submit(peer.read(opened.viewId));
+  expect(legacy).toMatchObject({
+    type: 'session_terminal_snapshot',
+    lines: ['more', 'rows', 'live', ''],
+  });
+  expect(legacy).not.toHaveProperty('history');
 });

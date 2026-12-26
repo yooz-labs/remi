@@ -11,19 +11,32 @@ import SwiftUI
 /// the profile's settings changed after the session started.
 public struct RemiSessionProfileHeader: View {
     private let badge: RemiSessionProfileBadge
+    private let usage: RemiSessionProfileUsage?
 
-    public init(badge: RemiSessionProfileBadge) { self.badge = badge }
+    /// With `usage` the badge opens the usage of the profile.
+    public init(badge: RemiSessionProfileBadge, usage: RemiSessionProfileUsage? = nil) {
+        self.badge = badge
+        self.usage = usage
+    }
+
+    private var label: some View {
+        Label {
+            Text(verbatim: badge.headerText)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "person.crop.square")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(badge.accessibilityLabel)
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-            Label {
-                Text(verbatim: badge.headerText)
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "person.crop.square")
+            if let usage {
+                RemiProfileUsageBadge(usage: usage) { label }
+            } else {
+                label
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(badge.accessibilityLabel)
             if let note = badge.changedNote {
                 Text(verbatim: note)
                     .foregroundStyle(.secondary)
@@ -34,82 +47,128 @@ public struct RemiSessionProfileHeader: View {
     }
 }
 
-/// The Profile rows of the new-session sheet's Agent section, beside Harness. Shown only when
-/// the draft creates through a profile; a legacy machine keeps the sheet it always had.
-public struct RemiNewSessionProfileRows: View {
-    @Bindable private var draft: NewSessionDraft
+/// The session details model line (ADR 0056), standing beside the profile in session details only
+/// (never in lists or on the Board). Values are bounded and escaped with `RemiDisplayText`.
+public struct RemiSessionModelHeader: View {
+    private let controls: SessionControls?
 
-    public init(draft: NewSessionDraft) { self.draft = draft }
+    public init(controls: SessionControls?) {
+        self.controls = controls
+    }
+
+    public static func displayText(for controls: SessionControls?) -> String {
+        guard let controls else { return SessionChoicesCopy.notReported }
+        let rawModel = (controls.model.label?.isEmpty == false ? controls.model.label : nil) ?? controls.model.id
+        let model = boundedOneLine(rawModel)
+        if let effort = controls.effort, !effort.isEmpty {
+            return "\(model) · \(effortDisplay(effort))"
+        }
+        return model
+    }
+
+    public static func accessibilityLabel(for controls: SessionControls?) -> String {
+        guard controls != nil else { return SessionChoicesCopy.notReported }
+        return "Model \(displayText(for: controls))"
+    }
+
+    private static func boundedOneLine(_ text: String) -> String {
+        let escaped = RemiDisplayText.escape(text)
+            .replacingOccurrences(of: "\n", with: "\\u000A")
+            .replacingOccurrences(of: "\t", with: "\\u0009")
+        return SessionChoicesCopy.choiceText(escaped)
+    }
+
+    private static func effortDisplay(_ effort: String) -> String {
+        let text = boundedOneLine(effort)
+        guard let first = text.unicodeScalars.first, (0x61...0x7A).contains(first.value) else {
+            return text
+        }
+        return String(first).uppercased() + String(text.unicodeScalars.dropFirst())
+    }
 
     public var body: some View {
-        content
+        let text = Self.displayText(for: controls)
+        Label {
+            Text(verbatim: text)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "slider.horizontal.3")
+        }
+        .font(.caption)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: Self.accessibilityLabel(for: controls)))
     }
+}
 
-    @ViewBuilder private var content: some View {
-        switch draft.profileSupport {
-        case .incapable, .unavailable:
-            if let blocker = draft.profileBlocker {
-                LabeledContent("Profile") {
-                    Text(verbatim: blocker).fixedSize(horizontal: false, vertical: true)
+/// Sign-in warning, hub-written commands and Check action for the selected profile (#1789).
+struct RemiNewSessionProfileSignInWarning: View {
+    @Bindable var draft: NewSessionDraft
+    let issue: NewSessionProfileSignInIssue
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+            Label {
+                Text(verbatim: issue.reasonText)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: issue.symbol)
+                    .foregroundStyle(issue.kind == .signedOut ? RemiTheme.Color.failure : RemiTheme.Color.caution)
+            }
+            .font(.callout)
+            .accessibilityElement(children: .combine)
+
+            ForEach(Array(draft.profileSignInGuideSteps.enumerated()), id: \.offset) { _, step in
+                RemiProfileCommandStep(step)
+            }
+
+            if draft.profileSignInGuideFailed, draft.profileSignInGuideSteps.isEmpty {
+                HStack(spacing: RemiTheme.Spacing.s) {
+                    Text("Could not load the sign-in command.")
+                        .font(.footnote)
+                        .foregroundStyle(RemiTheme.Color.answerDetail)
+                    retryGuideButton
                 }
             }
-        case .capable:
-            lookupContent
-        }
-    }
 
-    @ViewBuilder private var lookupContent: some View {
-        switch draft.profileLookup {
-        case .idle:
-            LabeledContent("Profile") {
-                Text(draft.profileBlocker ?? "Choose a folder first")
-                    .foregroundStyle(.secondary)
+            HStack(spacing: RemiTheme.Spacing.s) {
+                checkButton
+                if draft.isCheckingSelectedProfile {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if let note = draft.profileSignInCheckNote {
+                Text(verbatim: note)
+                    .font(.footnote)
+                    .foregroundStyle(RemiTheme.Color.answerDetail)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        case .loading:
-            LabeledContent("Profile") {
-                HStack(spacing: RemiTheme.Spacing.xs) {
-                    ProgressView().controlSize(.small)
-                    Text("Resolving…")
-                }
-            }
-            .accessibilityElement(children: .combine)
-        case .failed(_, let message):
-            LabeledContent("Profile") {
-                Text(verbatim: message).fixedSize(horizontal: false, vertical: true)
-            }
-            Button("Try again", systemImage: "arrow.clockwise") { draft.retryProfileLookup() }
-                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
-        case .ready(_, let response):
-            if let refusal = response.refusal {
-                LabeledContent("Profile") {
-                    Text(verbatim: refusal.text).fixedSize(horizontal: false, vertical: true)
-                }
-                Button("Try again", systemImage: "arrow.clockwise") { draft.retryProfileLookup() }
-                    .frame(minHeight: RemiTheme.Size.minimumTapTarget)
-            } else {
-                if !draft.eligibleProfiles.isEmpty {
-                    Picker("Profile", selection: selection) {
-                        Text("Choose a profile").tag("")
-                        ForEach(draft.eligibleProfiles) { profile in
-                            Text(verbatim: RemiSessionProfileBadge.oneLine(profile.label)).tag(profile.id)
-                        }
-                    }
-                    .disabled(draft.isCreatingInProfile)
-                }
-                if let reason = draft.profileReason {
-                    Text(verbatim: reason)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                RemiProfileGuideLink()
-            }
         }
+        .padding(.vertical, RemiTheme.Spacing.xxs)
     }
 
-    private var selection: Binding<String> {
-        Binding(get: { draft.selectedProfileID ?? "" }, set: { draft.selectProfile($0) })
+    @ViewBuilder private var retryGuideButton: some View {
+        let button = Button("Try again") { draft.retryProfileSignInGuide() }
+            .font(.footnote)
+            .foregroundStyle(RemiTheme.Color.accentText)
+        #if os(iOS)
+        button.buttonStyle(RemiSmallTouchButtonStyle(minimumSize: RemiTheme.Size.minimumTapTarget))
+        #else
+        button.buttonStyle(.borderless)
+        #endif
+    }
+
+    @ViewBuilder private var checkButton: some View {
+        let button = Button(draft.isCheckingSelectedProfile ? "Checking…" : "Check") {
+            draft.checkSelectedProfile()
+        }
+        .disabled(draft.isCheckingSelectedProfile)
+        #if os(iOS)
+        button.buttonStyle(RemiSmallTouchButtonStyle(minimumSize: RemiTheme.Size.minimumTapTarget))
+        #else
+        button.buttonStyle(.bordered).controlSize(.small)
+        #endif
     }
 }
 
@@ -156,12 +215,22 @@ public struct RemiProfileCreateResult: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: result.announcement))
                 if result.isUncertain {
-                    Button("I checked the session list", systemImage: "checkmark") { draft.acknowledgeUncertainCreate() }
-                        .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                    acknowledgeButton
                 }
             }
             .id(RemiProfileCreateResultPresentation.anchorID)
         }
+    }
+
+    @ViewBuilder private var acknowledgeButton: some View {
+        let button = Button("I checked the session list", systemImage: "checkmark") {
+            draft.acknowledgeUncertainCreate()
+        }
+        #if os(iOS)
+        button.buttonStyle(RemiSmallTouchButtonStyle(minimumSize: RemiTheme.Size.minimumTapTarget))
+        #else
+        button.buttonStyle(.bordered).controlSize(.small)
+        #endif
     }
 
     /// Posts the result to VoiceOver; call when `profileCreateResultRevision` changes.
@@ -179,9 +248,13 @@ public struct RemiProfileGuideLink: View {
     public var body: some View {
         Link(destination: AccountProfileCopy.guideURL) {
             Label(AccountProfileCopy.guideTitle, systemImage: "book")
+                #if os(iOS)
+                .frame(minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+                #endif
         }
         .font(.callout)
-        .frame(minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+        .foregroundStyle(RemiTheme.Color.accentText)
+        .tint(RemiTheme.Color.accentText)
     }
 }
 

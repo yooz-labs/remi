@@ -77,6 +77,8 @@
  * handleSessionStart`) was deleted outright -- `onSessionInfo` was wired to a
  * literal no-op regardless. `TranscriptBinder.preemptOnSessionStart` itself
  * is KEPT; `feedSyntheticRotation` is its only remaining caller.
+ * U1a registers the event again, as a `command` hook, and its listener here only
+ * passes the start on to `onSessionStart`: the binder still never sees it.
  *
  * The inline session-binding path this file used to also carry (pre-#453) and
  * the shadow-mode differential wiring (#453 phase 3, commit 3) were deleted in
@@ -114,6 +116,7 @@ import { TranscriptBinder } from '../../transcript/index.ts';
 import type { TranscriptWatcher } from '../../transcript/index.ts';
 import type { TranscriptDiscovery } from '../../transcript/transcript-discovery.ts';
 import { log, logError } from '../logger.ts';
+import type { TranscriptMediaSink } from '../transcript-watcher-setup.ts';
 
 /**
  * The notice wording for a hold released to the terminal (#1126): why
@@ -143,6 +146,10 @@ export interface HookBridgeDeps {
     rateLimit(): void;
     rotate(): void;
   };
+  onControlsChanged?: (
+    id: UUID,
+    controls: import('@remi/shared').SessionControls | undefined,
+  ) => void;
   withholdTranscriptPath: boolean;
   sessionRegistry: SessionRegistry;
   bindingStore: SessionBindingStore;
@@ -248,6 +255,8 @@ export interface HookBridgeDeps {
    * Throw-safe here.
    */
   pushTurnFailed?: (sessionId: UUID, input: StopFailureHookInput) => void;
+  /** The images that the live transcript brings (ADR 0054). */
+  onMedia?: TranscriptMediaSink;
   /**
    * Confirms a sent chat message to its sender once Claude reports the prompt it typed (#1818).
    * Called from the `UserPromptSubmit` listener for an admitted main-agent prompt only, so it
@@ -262,7 +271,14 @@ export interface HookBridgeDeps {
    * Non-blocking notification that Claude Code completed compaction (`PostCompact`, #1751).
    * Called for an admitted event without holding the HTTP hook response. Throw-safe here.
    */
-  onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+  onPostCompact?: (event: { binding: string; trigger: string; compactSummary?: string }) => void;
+  /** Runs on resolver entry, before the binder or gate can answer the request. */
+  onPermissionRequestObserved?: () => void;
+  /**
+   * Claude reported a `SessionStart` for this session. `newStart` is false for `clear` and
+   * `compact`, which arrive in a Claude that is already running. Throw-safe here.
+   */
+  onSessionStart?: (event: { source: string | undefined; newStart: boolean }) => void;
   /**
    * Clear the `turn_failed` notice this session may have pushed (#1153): the
    * quiet dismissal sharing its collapse key, fired on the next main-agent
@@ -773,6 +789,8 @@ export function setupHookBridge(
       onQueuedCommand: (id, prompt, timestamp, uuid) => {
         deps.chatAcceptance?.queuedCommand?.(id, prompt, timestamp, uuid);
       },
+      ...(deps.onMedia && { onMedia: deps.onMedia }),
+      ...(deps.onControlsChanged && { onControlsChanged: deps.onControlsChanged }),
       withholdTranscriptPath: deps.withholdTranscriptPath,
       messageApi,
       sendAndRecord,
@@ -926,6 +944,14 @@ export function setupHookBridge(
     dismissTurnFailedNotice();
     handlers.onPreToolUse?.(input);
   });
+  /** The call of a prompt ran, and no phone had answered it: a key at the terminal did. */
+  const noteChosen = (): void => {
+    try {
+      sessionRegistry.getSession(sessionId)?.terminal?.input.noteChosen();
+    } catch (err) {
+      logError(`[Hooks] input state update failed for ${sessionId}: ${errorToString(err)}`);
+    }
+  };
   hookServer.on('PostToolUse', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
@@ -985,12 +1011,13 @@ export function setupHookBridge(
     // prompt: Claude runs the tool and never closes the held request, and
     // this PostToolUse carries the tool_use_id the prompt was paired with.
     // The hold ends with the empty response Claude ignores.
-    autoApproveGate.cancelExternallyResolved(
+    const answered = autoApproveGate.cancelExternallyResolved(
       { toolName: input.tool_name, toolInput: input.tool_input, toolUseId: input.tool_use_id },
       'PostToolUse',
       // #1127 review S4: an unpaired AskUserQuestion / ExitPlanMode hold.
       { toolFinished: true },
     );
+    if (answered) noteChosen();
     autoApproveGate.noteToolUseEnded(input.tool_use_id);
     handlers.onPostToolUse?.(input);
   });
@@ -1031,6 +1058,7 @@ export function setupHookBridge(
   // pushed or parked. The binder binding runs first (as for any event); a
   // foreign event we do not own returns 'passthrough' ({}) so we ABSTAIN.
   hookServer.setPermissionResolver(async (input, signal) => {
+    deps.onPermissionRequestObserved?.();
     binder.onHookEvent(input);
     if (!binder.admits(input)) {
       // #593: a PermissionRequest we don't own returns passthrough so the owning
@@ -1180,12 +1208,13 @@ export function setupHookBridge(
     }
     // #1126: a Yes answered in the terminal whose tool then failed still
     // proves the held prompt was answered; same cancel as PostToolUse.
-    autoApproveGate.cancelExternallyResolved(
+    const answered = autoApproveGate.cancelExternallyResolved(
       { toolName: input.tool_name, toolInput: input.tool_input, toolUseId: input.tool_use_id },
       'PostToolUseFailure',
       // #1127 review S4: an unpaired AskUserQuestion / ExitPlanMode hold.
       { toolFinished: true },
     );
+    if (answered) noteChosen();
     autoApproveGate.noteToolUseEnded(input.tool_use_id);
     handlers.onPostToolUseFailure?.(input);
   });
@@ -1331,7 +1360,8 @@ export function setupHookBridge(
   // human submits it (`notifications/turn-timer.ts`, via HookServer's
   // `onAnyEvent`). Its other consumer, the auto-approve authority summary, was
   // deleted in #1125. The listener drives the binder like every other
-  // listener and, since #1126, closes stale main prompts (below):
+  // listener, since #1126 closes stale main prompts, and since U1a retires the submitted draft in
+  // the terminal's `input` (below):
   // `HookServer.dispatch` runs it SYNCHRONOUSLY before Claude Code's blocked
   // hook response, so it must stay this cheap.
   hookServer.on('UserPromptSubmit', (input) => {
@@ -1344,6 +1374,12 @@ export function setupHookBridge(
     // answered No in the terminal after its hold was released (that fires
     // no hook at all), so its open entry cannot outlive the turn.
     autoApproveGate.cancelStale('UserPromptSubmit', { mainOnly: true });
+    // U1a: Claude took a message, so the oldest Enter that waits for this is no draft any more.
+    try {
+      sessionRegistry.getSession(sessionId)?.terminal?.input.noteHarnessSubmit(input.prompt);
+    } catch (err) {
+      logError(`[Hooks] input state update failed for ${sessionId}: ${errorToString(err)}`);
+    }
     // #1818: Claude's own report that it submitted this prompt confirms the chat message the
     // daemon typed with exactly this text, if one is waiting. A terminal-typed prompt matches
     // nothing. A failure here must never reach the hook response.
@@ -1358,6 +1394,22 @@ export function setupHookBridge(
     // phone on each retry. The next main-agent tool call or `Stop` clears it.
   });
 
+  // ---- SessionStart (U1a) -------------------------------------------------
+  // Reports only; `binder.onHookEvent` is deliberately not called. After `/clear` the event has a
+  // new session id that the binder does not know yet, so it is taken when our main session has
+  // just ended and the hook ran under the Claude this daemon started.
+  hookServer.on('SessionStart', (input) => {
+    if (isSubagentEvent(input)) return;
+    const ownRestart = binder.isMainEnded() && input.remi_port === String(currentPort());
+    if (!binder.admits(input) && !ownRestart) return;
+    const { source } = input;
+    try {
+      deps.onSessionStart?.({ source, newStart: source !== 'clear' && source !== 'compact' });
+    } catch (err) {
+      logError(`[Hooks] SessionStart handling failed for ${sessionId}: ${errorToString(err)}`);
+    }
+  });
+
   // ---- PostCompact (#1751) ------------------------------------------------
   // Non-blocking observe-only completion signal for requested session compaction.
   // Never installs a blocking resolver; HookServer responds 200 {} immediately.
@@ -1366,6 +1418,7 @@ export function setupHookBridge(
     if (!binder.admits(input) || isSubagentEvent(input)) return;
     try {
       deps.onPostCompact?.({
+        binding: input.session_id,
         trigger: input.trigger,
         ...(typeof input.compact_summary === 'string' && { compactSummary: input.compact_summary }),
       });

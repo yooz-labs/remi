@@ -175,8 +175,14 @@ describe('a Claude daemon on the wire (#1179)', () => {
           'capabilities',
           'acceptsTypedChat',
           'chatMode',
+          'composer',
+          'terminalUnavailable',
         ]),
       ).toEqual(LEGACY_HELLO_ACK);
+      // T1b: terminal viewing is off by default, and the session says so.
+      expect(ack.terminalUnavailable).toBe('off');
+      // ADR 0053: a local peer of a daemon without authentication sends text, and no images.
+      expect(ack.composer).toEqual({ input: true, attachments: false });
       expect(ack.claudeSessionId).toBe(d.claudeSessionId);
       // #1881 P2: a Claude session has a chat writer, and its ack says so.
       expect(ack.acceptsTypedChat).toBe(true);
@@ -207,14 +213,20 @@ describe('a Claude daemon on the wire (#1179)', () => {
     try {
       const ack = received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
       expect(ack?.protocolVersion).toBe(1);
-      // A Claude daemon with its hook server also lists chat_acceptance (#1818) and session_compaction (#1751).
+      // A Claude daemon serves the images of its history (ADR 0054), here to this computer. With its
+      // hook server it lists chat_acceptance (#1818). The live, bound attachment advertises
+      // session_compaction and handoff_brief (#1791).
       expect(ack?.capabilities).toEqual([
         'workspaces',
         'session_profiles',
         'profile_usage',
         'subagent_board',
+        'unified_composer',
+        'chat_media',
         'chat_acceptance',
         'session_compaction',
+        'handoff_brief',
+        'composer_clear',
       ]);
     } finally {
       ws.close();
@@ -236,7 +248,13 @@ describe('a Claude daemon on the wire (#1179)', () => {
       );
       const entry = list?.sessions[0];
       if (!entry) throw new Error('no listed session');
-      const keys = without(entry, ['harness', 'harnessSessionId', 'acceptsTypedChat', 'chatMode']);
+      const keys = without(entry, [
+        'harness',
+        'harnessSessionId',
+        'acceptsTypedChat',
+        'chatMode',
+        'composer',
+      ]);
       expect(keys.filter((k) => !LEGACY_LISTED_OPTIONAL.includes(k))).toEqual(
         [...LEGACY_LISTED_REQUIRED].sort(),
       );

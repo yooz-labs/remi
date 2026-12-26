@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 test('actual source, installed and arbitrary-named compiled commands reexecute the same entry', () => {
   const cwd = mkdtempSync(resolve(tmpdir(), 'remi-command-entry-'));
@@ -10,6 +11,7 @@ test('actual source, installed and arbitrary-named compiled commands reexecute t
   const artifact = resolve(cwd, 'owned-arbitrary-darwin-arm64');
   const installed = resolve(cwd, 'remi');
   const env = {
+    ...NO_AGENT_STATE,
     PATH: '/usr/bin:/bin',
     HOME: cwd,
     REMI_HOME: resolve(cwd, 'state'),

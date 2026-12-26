@@ -1,3 +1,6 @@
+import { ComposerModelChip } from '@/components/chat/ComposerModelChip';
+import { useComposerModel } from '@/hooks/useComposerModel';
+import { type SessionActionResult, useSessionActions } from '@/hooks/useSessionActions';
 /**
  * Remi App - Claude Code Session Monitor
  *
@@ -39,6 +42,7 @@ import {
   useSessionState,
 } from '@/hooks/useSessionLifecycleActions';
 import { dismissCodexSessionNotice, selectVisibleCodexNotice } from '@/lib/codex-startup-notice';
+import { composerRouteOf } from '@/lib/composer-routes';
 import { deriveConnectionBannerError } from '@/lib/connection-banner';
 import { hasIdentity } from '@/lib/identity-client';
 import {
@@ -52,8 +56,8 @@ import { forgetNativeRelayPin } from '@/lib/native-push-trust';
 import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
-import { type SubagentControlAction } from '@remi/shared';
-import { useState } from 'react';
+import { type ErrorMessage, type SubagentControlAction } from '@remi/shared';
+import { useCallback, useMemo, useRef, useState } from 'react';
 
 function App() {
   const [deviceConnectionId, setDeviceConnectionId] = useState<ConnectionId | null>(null);
@@ -78,13 +82,23 @@ function App() {
   const handleRelayAnswerOutcome = useRelayAnswerOutcome({ session });
 
   const { settings, unlockedIdentity } = push;
+  const sessionActionResult = useRef<(id: string, result: SessionActionResult) => void>(() => {});
+  const sessionActionError = useRef<(id: string, error: ErrorMessage) => boolean>(() => false);
   const manager = useConnectionManager({
-    onMessage: handleMessage,
+    onMessage: (id, message) => {
+      if (message.type === 'compact_result' || message.type === 'handoff_brief_result') {
+        sessionActionResult.current(id, message);
+        return;
+      }
+      if (message.type === 'error' && sessionActionError.current(id, message)) return;
+      handleMessage(id, message);
+    },
     onAnswerOutcome: handleRelayAnswerOutcome,
     unlockedIdentity,
     clientId: 'remi-web',
     clientVersion: '0.0.1',
     autoReconnect: settings.autoReconnect,
+    imagePreviews: settings.imagesInChat === 'previews',
   });
   const {
     connections,
@@ -111,6 +125,20 @@ function App() {
     cancelImageUpload,
     dismissImageUpload,
     addImageToDraft,
+    composerImages,
+    sentImages,
+    loadSentImages,
+    chatMedia,
+    getChatMediaItem,
+    subscribeChatMediaItem,
+    setChatMediaVisible,
+    setChatMediaDialogOpen,
+    loadChatMedia,
+    retryChatMedia,
+    loadOlderChatMedia,
+    canAddComposerImage,
+    addComposerImage,
+    removeComposerImage,
     getOwnFingerprint,
     getConnectionMode,
     getDirectConnectionUrl,
@@ -131,7 +159,6 @@ function App() {
   } = profile;
   const { showConnectModal, setShowConnectModal, setModalConnectionId, openConnectModal } = modal;
 
-  const { usageMachines, profileStatusMachines } = useProfileSettingsViews({ profile, manager });
   protocol.connectionModeRef.current = getConnectionMode;
   protocol.directConnectionUrlRef.current = getDirectConnectionUrl;
   protocol.getSessionIdRef.current = getSessionId;
@@ -158,8 +185,13 @@ function App() {
     protocol,
     push,
   });
-  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus } =
+  const { newSessionHarnesses, newSessionProfilesEnabled, newSessionProfileStatus, choicesHub, connectionError, machineLabel } =
     useProfilePanelState({ manager, profile });
+  const { usageMachines, profileStatusMachines, formUsage: hubUsage } = useProfileSettingsViews({
+    profile,
+    manager,
+    usageConnectionId: profileSheetState.open ? choicesHub?.connectionId : undefined,
+  });
 
   // Get active session. Derive connectionStatus from live connection state
   // at render time to avoid stale status from session_list_response merge timing.
@@ -195,6 +227,7 @@ function App() {
     handleEscape,
     handleSend,
     handleRetryMessage,
+    handlePutBackMessage,
     handleReply,
     handleClearReply,
   } = useChatActions({
@@ -214,7 +247,6 @@ function App() {
     handleBulletExpand,
     handleResumeSession,
     handleOpenNewSession,
-    handleRequestSessionProfiles,
     handleStartSessionInDir,
     handleKillSession,
     handleEndSession,
@@ -295,14 +327,119 @@ function App() {
     activeConnection?.mode === 'relay' ? 'relay' : 'direct',
   );
 
+  const activeSessionKey = activeSession?.id ?? null;
+  const activeConversationId = activeSession?.harnessSessionId ?? activeSession?.claudeSessionId ?? null;
+  const activeChatMediaSession = activeSessionKey ? chatMedia.get(activeSessionKey) : undefined;
+  const handleChatMediaGetItem = useCallback(
+    (ref: string) => (activeSessionKey ? getChatMediaItem(activeSessionKey, ref) : undefined),
+    [activeSessionKey, getChatMediaItem],
+  );
+  const handleChatMediaSubscribeItem = useCallback(
+    (ref: string, listener: () => void) =>
+      activeSessionKey ? subscribeChatMediaItem(activeSessionKey, ref, listener) : () => {},
+    [activeSessionKey, subscribeChatMediaItem],
+  );
+  const handleChatMediaVisible = useCallback(
+    (ref: string, visible: boolean) => {
+      if (activeSessionKey) setChatMediaVisible(activeSessionKey, ref, visible);
+    },
+    [activeSessionKey, setChatMediaVisible],
+  );
+  const handleChatMediaDialogOpen = useCallback(
+    (ref: string | null) => {
+      if (activeSessionKey) setChatMediaDialogOpen(activeSessionKey, ref);
+    },
+    [activeSessionKey, setChatMediaDialogOpen],
+  );
+  const handleChatMediaLoad = useCallback(
+    (ref: string) => {
+      if (activeSessionKey) loadChatMedia(activeSessionKey, ref);
+    },
+    [activeSessionKey, loadChatMedia],
+  );
+  const handleChatMediaRetry = useCallback(
+    (ref: string) => {
+      if (activeSessionKey) retryChatMedia(activeSessionKey, ref);
+    },
+    [activeSessionKey, retryChatMedia],
+  );
+  const handleChatMediaLoadOlder = useCallback(() => {
+    if (activeSessionKey) loadOlderChatMedia(activeSessionKey);
+  }, [activeSessionKey, loadOlderChatMedia]);
+  const activeChatMediaProps = useMemo(
+    () => ({
+      view: settings.imagesInChat,
+      session: activeChatMediaSession,
+      conversationId: activeConversationId,
+      getItem: handleChatMediaGetItem,
+      subscribeItem: handleChatMediaSubscribeItem,
+      onVisible: handleChatMediaVisible,
+      onDialogOpen: handleChatMediaDialogOpen,
+      onLoad: handleChatMediaLoad,
+      onRetry: handleChatMediaRetry,
+      onLoadOlder: handleChatMediaLoadOlder,
+    }),
+    [
+      settings.imagesInChat,
+      activeChatMediaSession,
+      activeConversationId,
+      handleChatMediaGetItem,
+      handleChatMediaSubscribeItem,
+      handleChatMediaVisible,
+      handleChatMediaDialogOpen,
+      handleChatMediaLoad,
+      handleChatMediaRetry,
+      handleChatMediaLoadOlder,
+    ],
+  );
+
+  const actionRoute = activeSession && composerRouteOf(activeConnection, activeSession.id);
+  const actionScope =
+    activeSession &&
+    activeConnection?.status === 'connected' &&
+    actionRoute?.actionScope &&
+    (actionRoute.compact || actionRoute.brief)
+      ? {
+          sessionId: activeSession.id,
+          connectionId: activeSession.connectionId,
+          attachment: actionRoute.actionScope,
+          compact: !!actionRoute.compact,
+          brief: !!actionRoute.brief,
+        }
+      : undefined;
+  const sessionActions = useSessionActions(
+    actionScope,
+    (id, attachment, message) => manager.sendSessionAction(id as ConnectionId, attachment, message),
+    activeSession?.id,
+  );
+  sessionActionResult.current = (id, result) =>
+    sessionActions.receive(id, result, manager.sessionActionScope(id as ConnectionId, result.sessionId));
+  sessionActionError.current = (id, error) =>
+    sessionActions.receiveError(id, error, (sessionId) => manager.sessionActionScope(id as ConnectionId, sessionId));
+
+  const composerModel = useComposerModel({
+    session: activeSession,
+    connection: activeConnection,
+    connections,
+    sendMessage: manager.sendMessage,
+    requests: profile.composerChoicesRef,
+    usage: usageMachines,
+    send: handleSend,
+    openNewSession: handleOpenNewSession,
+  });
+
   // Main content
   const main = activeSession ? (
     <ChatView
       session={activeSession}
+      sessionActions={sessionActions}
       messages={sessionMessages}
       questions={sessionQuestions}
       error={chatError}
-      onSend={handleSend}
+      onSend={composerModel.send}
+      modelChip={<ComposerModelChip key={JSON.stringify([activeSession.connectionId, activeSession.id])} controls={activeSession.controls} picker={composerModel.picker} />}
+      modelNotice={composerModel.notice}
+      onDismissModelNotice={composerModel.dismissNotice}
       composerReadiness={activeComposerReadiness}
       codexNotice={activeCodexNotice}
       onDismissCodexNotice={() =>
@@ -311,9 +448,11 @@ function App() {
         )
       }
       sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
+      clearComputerDraft={sendRefusal?.sessionId === activeSession.id ? sendRefusal.clear : undefined}
+      offerSendAgain={sendRefusal?.sendAgain}
       onDismissSendRefusal={() => setSendRefusal(null)}
       onDraftChange={() =>
-        setSendRefusal((prev) => (prev?.sessionId === activeSession.id ? null : prev))
+        setSendRefusal((prev) => (prev?.sessionId === activeSession.id && !prev.clear ? null : prev))
       }
       onRefreshSession={() => {
         if (activeConnection?.mode === 'relay') {
@@ -333,6 +472,7 @@ function App() {
       onCancel={handleEscape}
       onReply={handleReply}
       onRetryMessage={handleRetryMessage}
+      onPutBackMessage={handlePutBackMessage}
       replyContext={sessionReplyContext}
       onClearReply={handleClearReply}
       onBack={handleBack}
@@ -345,6 +485,8 @@ function App() {
       onEndSession={activeSession?.source === 'daemon' ? handleEndSession : undefined}
       delegation={activeDelegation}
       showTimestamps={settings.showTimestamps}
+      sentImages={{ view: settings.imagesInChat, all: sentImages, onLoad: loadSentImages }}
+      chatMedia={activeChatMediaProps}
       browserLinks={{
         state:
           activeConnection?.mode === 'relay'
@@ -387,7 +529,23 @@ function App() {
         onSave: () => saveDownloadedFile(activeSession.connectionId, activeSession.id),
         onReleaseSave: () => releaseFileDownloadSave(activeSession.connectionId),
       }}
-      imageUpload={{
+      composerImages={
+        // On the older path only for images that are on the draft already.
+        activeComposerReadiness?.path || composerImages.has(activeSession.id)
+          ? {
+              available:
+                activeComposerReadiness?.path !== undefined &&
+                composerRouteOf(activeConnection, activeSession.id)?.composer?.attachments === true,
+              canAdd: canAddComposerImage(activeSession.connectionId, activeSession.id),
+              images: composerImages.get(activeSession.id) ?? [],
+              onAdd: (file) => {
+                void addComposerImage(activeSession.connectionId, activeSession.id, file);
+              },
+              onRemove: (id) => removeComposerImage(activeSession.id, id),
+            }
+          : undefined
+      }
+      imageUpload={activeComposerReadiness?.path ? undefined : {
         enabled:
           activeConnection?.mode === 'direct' &&
           activeConnection.sessionId === activeSession.id &&
@@ -542,13 +700,16 @@ function App() {
         onClose={() => dispatchProfileSheet({ type: 'close' })}
         directories={recentDirectories}
         harnesses={newSessionHarnesses}
-        selectedHarness={profileSheetState.selectedHarness}
-        onSelectHarness={(harness) => dispatchProfileSheet({ type: 'harness-selected', harness })}
         profilesEnabled={newSessionProfilesEnabled}
         profileState={profileSheetState}
         profileStatusMachine={newSessionProfileStatus}
+        modelChoicesEnabled={choicesHub !== undefined}
+        machineLabel={machineLabel}
+        connectionError={connectionError}
+        profileUsage={hubUsage?.subscribed
+          ? hubUsage.profiles.find((row) => row.id === profileSheetState.selectedProfile)
+          : undefined}
         onProfileAction={dispatchProfileSheet}
-        onRequestProfiles={handleRequestSessionProfiles}
         onStartSession={handleStartSessionInDir}
       />
     </>

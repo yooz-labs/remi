@@ -14,14 +14,17 @@ import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
 import type { IdentityStore } from '../auth/identity-store.ts';
 import {
   type ConnectionDeviceIdentity,
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../auth/relay-chat-authority.ts';
 import type { SessionRuntime, TerminalHandle } from '../harness/types.ts';
 import type { SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { Connection } from '../server/connection.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
+import { InterprocessFileLockError } from '../storage/interprocess-file-lock';
 import type { BrowserLinkProducerContext } from './browser-link-producer.ts';
 
 export interface BrowserLinkServiceHost {
@@ -157,12 +160,10 @@ export class BrowserLinkService {
     const connection = adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : null;
     return connection?.isConnected ? connection : null;
   }
-  private actor(connection: Connection, grant: string | null): Actor | null {
-    const identity = connectionDeviceIdentityInsideLock(
-      connection,
-      grant,
-      this.host.relayAuthority,
-    );
+  private actor(connection: Connection, grant: string | null, look = false): Actor | null {
+    const identity = look
+      ? connectionDeviceIdentity(connection, grant)
+      : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
     return grant && identity && this.connection(connection.id) === connection
       ? { connection, ...identity, grant }
       : null;
@@ -289,15 +290,14 @@ export class BrowserLinkService {
       const connection = this.connection(id);
       const key = connection ? connectionDeviceKey(connection) : null;
       if (this.closed || !connection || !key) return false;
-      return this.withGrant(
-        key,
-        (grant) => {
-          const actor = this.actor(connection, grant);
-          const session = this.host.sessions.getSessionForConnection(id);
-          return !!(actor && session && this.authority(actor, session.sessionId));
-        },
-        true,
+      const grant = readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
       );
+      const actor = this.actor(connection, grant, true);
+      const session = this.host.sessions.getSessionForConnection(id);
+      return !!(actor && session && this.authority(actor, session.sessionId));
     } catch {
       return false;
     }
@@ -310,11 +310,16 @@ export class BrowserLinkService {
       connection.close('Browser links unavailable');
       return;
     }
+    let request: BrowserLinkReceiverRequest | undefined;
+    let entered = false;
     try {
-      const request = capture(input);
+      const captured = capture(input);
+      request = captured;
       this.withGrant(
         key,
         (grant) => {
+          entered = true;
+          const request = captured;
           const actor = this.actor(connection, grant);
           if (!actor) {
             connection.close('Browser links unavailable');
@@ -421,10 +426,16 @@ export class BrowserLinkService {
           }
           send(result); // Same grant lock as the synchronous effect. Never roll back on send failure.
         },
-        true,
+        false, // The device grant was captured at admission.
       );
-    } catch {
-      connection.close('Browser links unavailable');
+    } catch (error) {
+      if (!entered && request && error instanceof InterprocessFileLockError && error.retryable) {
+        // This wire contract has no `busy`. Capacity lets the same receiver retry
+        // without dropping its child or assigning a sequence to this attempt.
+        connection.sendBrowserLinkFrame(
+          response(request, { outcome: 'refused', code: 'capacity' }),
+        );
+      } else connection.close('Browser links unavailable');
     } finally {
       this.flushEnded();
     }

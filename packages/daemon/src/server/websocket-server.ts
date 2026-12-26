@@ -7,6 +7,9 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  isChatMediaCandidate,
+  isComposerCandidate,
+  isComposerClearCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -414,7 +417,9 @@ export class WebSocketServer {
               connectionId: generateId(),
               peerAddress,
               hasCapability,
-              ...(relayChatAuthority ? { relayChatAuthority } : {}),
+              ...(relayChatAuthority && {
+                relayChatAuthority,
+              }),
             },
           });
 
@@ -637,9 +642,14 @@ export class WebSocketServer {
   /**
    * Broadcast a message to all connected clients.
    */
-  broadcast(message: ProtocolMessage): void {
+  broadcast(message: ProtocolMessage, clientCapability?: string): void {
     for (const connection of this.connections.values()) {
-      if (connection.isConnected) {
+      if (clientCapability && !connection.connectionClientCapabilities.includes(clientCapability))
+        continue;
+      if (
+        connection.isConnected &&
+        (message.type !== 'session_list_response' || connection.routeStillAuthorized())
+      ) {
         connection.send(message);
       }
     }
@@ -849,6 +859,10 @@ export class WebSocketServer {
         connection.handleTerminalViewFrame(message);
         return;
       }
+      if (typeof message !== 'string' && isChatMediaCandidate(message)) {
+        connection.handleChatMediaFrame(message);
+        return;
+      }
       if (typeof message !== 'string' && isFileDownloadCandidate(message)) {
         connection.handleFileDownloadFrame(message);
         return;
@@ -863,6 +877,14 @@ export class WebSocketServer {
       }
       if (typeof message !== 'string' && isStructuredChatCandidate(message)) {
         connection.handleStructuredChatFrame(message);
+        return;
+      }
+      if (typeof message !== 'string' && isComposerCandidate(message)) {
+        connection.handleComposerFrame(message);
+        return;
+      }
+      if (typeof message !== 'string' && isComposerClearCandidate(message)) {
+        connection.handleComposerClearFrame(message);
         return;
       }
       if (typeof message !== 'string' && isImageInsertionCandidate(message)) {

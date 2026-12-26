@@ -3,6 +3,7 @@
   "include": [
     "relay-r3*.ts",
     "relay-r7*.ts",
+    "composer-*.ts",
     "terminal-view-boundaries.test.ts",
     "../../packages/daemon/src/cli/qrcode.d.ts"
   ],

@@ -77,7 +77,7 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
   The drawer's Manage button and the problem lines open it.
 - **The session:** transcript and cards, with a composer.
   It opens at its latest message and has no back button; the drawer is the way out.
-  A session has a pane: chat, and a terminal or files once a hub capability and route back them (see Panes).
+  A live session shows Chat or Terminal, or both where there is room (see Panes).
   No control is drawn for a pane that cannot work.
 - **In a session the navigation bar minimizes on scroll** on iOS 27 and later, for sighted people at standard text sizes, to give the transcript reading room.
   It returns on a scroll up.
@@ -91,21 +91,35 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
 
 ## Panes: terminal and files
 
-- **Status today: direct terminal offered only behind startup opt-in over signed WSS; files and relay panes stay hidden.**
-  `[daemon.panes].terminal_view` defaults to `false`; when set to `true` at
-  daemon startup on a signed public WSS machine, attached Claude and Codex
-  child sessions advertise `terminal_view` through their per-route `hello_ack`
-  and N1 `SecureDirectAdmission`, while UIKit hides the terminal view before
-  app-switcher background capture. Plain `ws://`, unauthenticated TLS, hub
-  roots, relay connections, `file_download` UI/sends, image sends, PTY input
-  and remote resize stay hidden and blocked.
-- A session has panes beyond chat: a read-only terminal and a file download.
-  When offered, each is in the session actions menu and in a segmented switcher.
-  With none offered, no switcher and no menu entries are drawn, as before.
-- The terminal is a monochrome, monospaced grid of the screen the machine reports, with a block cursor, escaped text, and sideways scrolling at large text sizes.
-  It is read only and says so; answering and typing stay in chat.
-  A refused, expired or interrupted view says why in plain words and offers Try again.
-  After an interruption or expiry the last screen stays, dimmed, under the status line; leaving the pane, a refusal, and removing the machine clear it.
+- **One switch, Chat and Terminal,** in the bar of every live session, on Mac, iPhone and iPad.
+  It is always in the same place and never disabled.
+  Its two parts are symbols while the session is narrower than 600 points and words from there on.
+  From 900 points it has a third part, Both: the conversation at 420 to 480 points beside the terminal.
+  The width is the session's own, never the device's.
+  A finished session has no terminal and no switch.
+- **The message box stays** in every choice, with its draft; a person can send from Terminal.
+  At the accessibility text sizes its field has the whole width, over its buttons.
+  The conversation keeps its reading position.
+- **The terminal is the screen the machine reports,** read only, monochrome, with a block cursor and escaped text.
+  Its text is 13 points and shrinks to 11 so that the columns fit; below that it scrolls sideways.
+  "View only" stands above it in small letters.
+- **A picture travels over the relay or a signed `wss://` connection,** never over plain `ws://`.
+  When chat runs on plain `ws://`, the app opens the paired relay beside it for the picture only.
+- **It is asked for only while it is on screen.**
+  Leaving closes the view at once.
+  When the app is not in front, the place is empty, also in the app switcher.
+- **While a connection comes back** the last picture stays, dimmed, with its age, for ten seconds at most.
+  It goes at once when the permission, the route or the conversation is another one.
+- **No picture has one reason** (`TerminalReason`): a title, one sentence, one action.
+  A config key appears only as the lines to copy.
+  A reason that the app cannot prove is "Terminal is not available for this session" with "Open Chat".
+- **A waiting question** shows one line above the message box while the conversation is not on screen.
+  Its "Answer" goes to the card in Chat; the terminal itself answers nothing.
+  At the accessibility text sizes it takes up to six lines, with "Answer" under them.
+  The message box leaves its own hint out then, because the line says the same and needs the room.
+- **Escape on the Mac** goes from Terminal back to Chat, unless a question waits, a sheet is open or an input method is composing in the message box.
+  The focus has to be in the terminal, in the message box or nowhere; a field elsewhere in the window, such as the search, keeps the key.
+- **Files stay hidden** (`PaneTransportPolicy.current.directFileDownload` is false).
 - Files are downloaded by typing a path relative to the session workspace; there is no folder browser.
   The sheet shows the escaped name and size, progress, and "Verified" once every byte matched its checksum.
   The machine's offered name must equal the requested file's name, or the download stops.
@@ -141,7 +155,16 @@ These are built once and used by both apps:
 
 - `RemiUI/Theme.swift` holds color, typography, spacing, radius, size and motion tokens.
 - Spacing follows a compact 2, 4, 8, 12, 16, 24, 32, 48 point scale. Controls have a 44 point minimum tap target.
-- Colors come from semantic system colors where possible. The existing lime is retained only as the attention accent and uses a dark ink color for readable text.
+- Colors come from semantic system colors where possible. The lime `attention` is a fill for what waits for the person, and for Send.
+  - `attentionInk` is near black in light and in dark, so it is used only on a solid `attention` fill. `AttentionInkTests` lists every place.
+  - `accentText` (#3E7018 in light, #9ECC73 in dark) is the green that can be read without a fill: links, checkmarks and the working mark. The accent color assets hold the same pair.
+  - `accentFill` (#3E7018, #4A841D) is the fill of a prominent button, because the system writes its label in white: `.buttonStyle(.glassProminent)` is always followed by `.tint(RemiTheme.Color.accentFill)`. It belongs on the page color, not on `surface`.
+  - `caution` (#B05400, #FF9E33) is for marks only. `failure` (#C41F1A, #FF736B) is for failure marks, failure messages and destructive words.
+  - `surface` and `elevatedSurface` are 5.5 and 9 percent of the primary color in light, and 11 and 17 percent white in dark.
+  - `ThemeContrastTests` requires 4.5 to 1 for text and 3 to 1 for marks, for each of these colors on the backgrounds they are used on.
+- On a question card only the one-time yes, and Submit when the form is complete, are solid `attention`. A permission that lasts is neutral, like "No". The words always say what an answer does; the color never says it alone.
+- A choice of a form (`QuestionChoiceStyle`) looks the same on every device: a filled shape with an edge, and when chosen the accent wash, a stronger edge and a check mark. For VoiceOver it is the system's toggle.
+- The lime outline of a Board tile that needs the person is faint on a light page. That look is approved, because the dot and the words say the same; with Increase Contrast it is `accentText` in light, and answers get a real edge.
 - One accent marks "needs you" and pending approval; every other status uses neutral tones.
   There is one named exception: the composer's send action wears it when there is something to send, because it is the primary action of a session.
 - The saturated lime stays on small marks: counts, badges, the needs-you bar, the send action.

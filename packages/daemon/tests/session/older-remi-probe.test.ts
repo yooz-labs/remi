@@ -470,6 +470,7 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
       remiDir,
       pathEnv: envDir,
       env: {
+        HOME: homeDir,
         PATH: `${envDir}:/usr/bin:/bin`,
         REMI_PASSPHRASE: 'secret-p',
         REMI_PUSH_SECRET: 'secret-push',
@@ -510,6 +511,7 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
       remiDir,
       pathEnv: `${binDir}:${altBinDir}:${crashDir}:${hangDir}`,
       env: {
+        HOME: homeDir,
         PATH: `${binDir}:${altBinDir}:${crashDir}:${hangDir}:/usr/bin:/bin`,
       },
       ownVersion: '0.9.3-dev.5',

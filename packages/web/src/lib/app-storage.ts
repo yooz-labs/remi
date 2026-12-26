@@ -77,12 +77,31 @@ export function loadSettings(): AppSettings {
         ...DEFAULT_SETTINGS,
         ...parsed,
         theme: parseThemeSetting(parsed?.theme) ?? DEFAULT_SETTINGS.theme,
+        imagesInChat: parsed?.imagesInChat === 'line' ? 'line' : DEFAULT_SETTINGS.imagesInChat,
       };
     }
   } catch (err) {
     console.warn('Failed to load settings, using defaults:', err);
   }
   return DEFAULT_SETTINGS;
+}
+
+/**
+ * Save what a person chose, also when it is what this tab shows already, and nothing else: another
+ * tab can have changed any of it since. Returns the settings as they are now.
+ */
+export function saveSettingsChange(
+  shown: AppSettings,
+  chosen: Partial<AppSettings>,
+): AppSettings {
+  const settings: AppSettings = { ...loadSettings(), ...chosen };
+  try {
+    localStorage.setItem(LOCALSTORAGE_SETTINGS_KEY, JSON.stringify(settings));
+  } catch (err) {
+    console.warn('Failed to save settings:', err);
+    return { ...shown, ...chosen };
+  }
+  return settings;
 }
 
 export function applyTheme(theme: AppSettings['theme']) {

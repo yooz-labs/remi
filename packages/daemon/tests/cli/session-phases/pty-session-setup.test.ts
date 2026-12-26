@@ -20,6 +20,7 @@ import { OutputProcessor } from '../../../src/parser/output-processor.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { childEnv } from '../../helpers/child-env.ts';
 
 const SID = 'a1b2c3d4-e5f6-7890-abcd-ef0123456789' as UUID;
 const fakeMessageAPI = {
@@ -574,10 +575,10 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
     `;
 
     const proc = Bun.spawn([process.execPath, '-e', script], {
-      env: {
+      env: childEnv({
         PATH: `${fakeBin}:/usr/bin:/bin`,
         TERM: 'xterm-256color',
-      },
+      }),
       terminal: {
         cols: 80,
         rows: 24,
@@ -621,6 +622,83 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
 
     expect(fs.readFileSync(outPath, 'utf-8')).toBe('');
     expect(observedChunks).toHaveLength(0);
+  });
+
+  describe('who answers the OSC 7501 query of a wrapper session (U1a)', () => {
+    const QUERY = "printf '\\033]7501;?\\033\\\\'";
+    const REPLY =
+      '\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\';
+
+    /** An inert program in a real PTY; `$IN` receives what reaches it at the end of `script`. */
+    async function launched(script: string) {
+      const input = path.join(tmpDir, 'program-input');
+      fs.writeFileSync(input, '');
+      const pty = createPtySessionForSession(
+        {
+          sessionRegistry,
+          sessionStore,
+          liveSessionsRegistry,
+          outputSink: outputProcessor,
+          wsPort: 9999,
+          sendMessage: () => {},
+          cleanup: async () => {},
+          exitProcess: () => {},
+        },
+        {
+          sessionId: SID,
+          workingDirectory: tmpDir,
+          extraArgs: ['-c', `stty raw -echo; ${script}; exec cat > "$IN"`],
+          passThrough: true,
+          launch: { command: '/bin/sh', childEnv: { IN: input } },
+        },
+      );
+      await pty.start();
+      return { pty, received: () => fs.readFileSync(input, 'utf8') };
+    }
+
+    async function until(condition: () => boolean, what: string): Promise<void> {
+      const deadline = Date.now() + 5000;
+      while (!condition()) {
+        if (Date.now() > deadline) throw new Error(`Timed out: ${what}`);
+        await Bun.sleep(5);
+      }
+    }
+
+    test('the terminal while it is attached, and Remi once it has detached', async () => {
+      const { pty, received } = await launched(
+        `${QUERY}; printf ONE; head -c 1 > /dev/null; ${QUERY}; printf TWO`,
+      );
+      try {
+        const shown = () => fs.readFileSync(outPath, 'utf8');
+        await until(() => shown().includes('ONE'), 'the first query at the local terminal');
+        expect(shown()).toContain('\x1b]7501;?\x1b\\');
+        // As `detachLocalTerminal` does when the terminal window closes. The program runs on.
+        setWrapperDetached(true);
+        setPtyStdoutFd(null);
+        await pty.write('x');
+        await until(() => received().length > 0, "Remi's answer");
+        await pty.write('<END>');
+        await until(() => received().endsWith('<END>'), 'the end marker');
+        // Exactly one answer, to the second query, which the terminal never saw.
+        expect(received()).toBe(`${REPLY}<END>`);
+        expect(shown()).not.toContain('TWO');
+      } finally {
+        await pty.close(1000);
+      }
+    });
+
+    test('Remi, when the write that carries the query finds the terminal gone', async () => {
+      fs.closeSync(outFd);
+      outFd = fs.openSync(outPath, 'r');
+      setPtyStdoutFd(outFd);
+      const { pty, received } = await launched(QUERY);
+      try {
+        await until(() => received().length > 0, "Remi's answer");
+        expect(received()).toBe(REPLY);
+      } finally {
+        await pty.close(1000);
+      }
+    });
   });
 });
 

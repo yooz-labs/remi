@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { boundedEscape, createIdentity } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const CLI = path.resolve(import.meta.dir, '../../src/cli.ts');
 const AUTHORIZE = path.resolve(import.meta.dir, '../../src/cli/authorize.ts');
@@ -21,12 +22,7 @@ function isolatedHome() {
   return {
     dir,
     home,
-    env: {
-      HOME: dir,
-      REMI_HOME: home,
-      PATH: '/usr/bin:/bin',
-      NODE_ENV: 'test',
-    },
+    env: { ...NO_AGENT_STATE, HOME: dir, REMI_HOME: home, PATH: '/usr/bin:/bin', NODE_ENV: 'test' },
   };
 }
 

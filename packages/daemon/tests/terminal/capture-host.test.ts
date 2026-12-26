@@ -213,6 +213,7 @@ test('a predating PTY has no fabricated launch capture', async () => {
     await f.ready();
     expect(await f.host.prepare(f.sessionId, f.pty)).toBe(false);
     expect(f.host.contextFor(f.sessionId)).toBeNull();
+    expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
     expect(fs.existsSync(join(f.home, 'terminal-view'))).toBe(false);
     await f.pty.close(1000);
     expect(f.inputReceipt().inputBytes).toBe(0);
@@ -272,8 +273,12 @@ test('unsupported output retires capture while original PTY output continues', a
     await f.pty.start();
     await f.ready();
     (await take(f, 'FIRST')).release();
+    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
     await f.command('output', '\x1bPqowned unsupported\x1b\\AFTER');
     await until(() => f.host.contextFor(f.sessionId) === null);
+    expect(f.host.whyMissing(f.sessionId)).toBe('unsupported_screen');
+    f.host.retireSession(f.sessionId);
+    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
     await until(() => f.output.join('').includes('AFTER'));
     await until(() => ledgerRows(f.home).length === 0);
     await f.pty.close(1000);
@@ -291,6 +296,7 @@ test('full home budget disables optional capture and preserves agent output', as
     expect(f.host.contextFor(f.sessionId)).toBeNull();
     await until(() => f.output.join('').includes('FIRST'));
     expect(ledgerRows(f.home)).toHaveLength(8);
+    expect(f.host.whyMissing(f.sessionId)).toBe('no_place');
     await f.pty.close(1000);
     expect(f.inputReceipt().inputBytes).toBe(0);
     for (const reservation of reservations) ledger.release(reservation);
@@ -495,3 +501,61 @@ test.each(['starting', 'output', 'resized', 'ended'] as const)(
     });
   },
 );
+
+test('T2 off at launch makes no reservation and leaves the original PTY usable', async () => {
+  await fixture(async (f) => {
+    expect(await f.host.prepare(f.sessionId, f.pty, { disabled: true })).toBe(false);
+    expect(fs.existsSync(join(f.home, 'terminal-view'))).toBe(false);
+    await f.pty.start();
+    await f.ready();
+    expect(f.host.contextFor(f.sessionId)).toBeNull();
+    expect(f.output.join('')).toContain('FIRST');
+  });
+});
+
+test('T2 ledger contention and a proven policy failure have different reasons', async () => {
+  await fixture(async (f) => {
+    TerminalReservations.open(f.home);
+    const ledger = join(f.home, 'terminal-view', 'reservations.json');
+    let pending: Promise<boolean> | undefined;
+    // The callback starts a prepare under the actual cross-process lock. It must
+    // leave before we await the asynchronous retry and release the lock.
+    const lock = await import('../../src/storage/interprocess-file-lock.ts');
+    lock.withInterprocessFileLockNonblocking(ledger, () => {
+      pending = f.host.prepare(f.sessionId, f.pty);
+      expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
+    });
+    expect(await pending).toBe(true);
+    const other = randomUUID();
+    const original = fs.readFileSync(ledger);
+    try {
+      fs.writeFileSync(ledger, '{"version":2,"policy":{}}');
+      expect(await f.host.prepare(other, f.pty)).toBe(false);
+      expect(f.host.whyMissing(other)).toBe('storage_unavailable');
+    } finally {
+      fs.writeFileSync(ledger, original);
+    }
+  });
+});
+
+test('T2 a view reservation storage failure retires the live capture with its reason', async () => {
+  await fixture(async (f) => {
+    expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
+    await f.pty.start();
+    (await take(f, 'FIRST')).release();
+    const context = f.host.contextFor(f.sessionId);
+    if (!context) throw new Error('Missing live terminal capture');
+    const ledger = join(f.home, 'terminal-view', 'reservations.json');
+    const original = fs.readFileSync(ledger);
+    try {
+      fs.writeFileSync(ledger, '{"version":2,"policy":{}}');
+      expect(() => context.reserveView('device', 'connection')).toThrow(
+        expect.objectContaining({ code: 'unavailable' }),
+      );
+      expect(f.host.contextFor(f.sessionId)).toBeNull();
+      expect(f.host.whyMissing(f.sessionId)).toBe('storage_unavailable');
+    } finally {
+      fs.writeFileSync(ledger, original);
+    }
+  });
+});

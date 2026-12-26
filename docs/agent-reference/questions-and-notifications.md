@@ -237,6 +237,13 @@ that wiring), which says a prompt is up when any of three sources does:
   (`observedPromptOptions`; `isNumberedMenu`: every option value is numeric),
   which covers hook-less prompts.
 
+The managed input driver of Claude and agy reads the same function,
+`promptUpFor`, right before its paste and again right before its Enter; see "The
+session composer and the input drivers" in
+[harnesses-and-codex.md](harnesses-and-codex.md). Only `composer_submit_request`
+(ADR 0053) reaches that driver. The chat guard above protects `user_input`, which
+Telegram and older clients still send.
+
 Before #1155 Stop read only the screen parse and the chat guard only the parse
 and a main hold, so a dialog the parse missed (or that a text status had
 cleared) got the typed Enter. While a prompt is up the chat guard types nothing

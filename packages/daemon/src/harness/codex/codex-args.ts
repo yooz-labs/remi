@@ -210,7 +210,10 @@ function looksLikeFlag(token: string): boolean {
  * positional. `resumeThreadId` is the lowercased uuid of `resume <uuid>`, or
  * null for a fresh session.
  */
-export function validateCodexArgs(args: readonly string[]): CodexArgsResult {
+export function validateCodexArgs(
+  args: readonly string[],
+  selectedModel?: string,
+): CodexArgsResult {
   const separator = args.indexOf('--');
   const head = separator === -1 ? args : args.slice(0, separator);
   const userPromptWords = separator === -1 ? [] : args.slice(separator + 1);
@@ -232,11 +235,12 @@ export function validateCodexArgs(args: readonly string[]): CodexArgsResult {
       const name = token.split('=', 1)[0] as string;
       const joined = token.includes('=');
       if (VALUED_LONG_FLAGS.includes(name)) {
-        flags.push(token);
+        const replaced = name === '--model' && selectedModel !== undefined;
+        if (!replaced) flags.push(token);
         if (!joined) {
           const value = nextValue(i);
           if (value === null) return refuse(`remi codex: ${name} needs a value`);
-          flags.push(value);
+          if (!replaced) flags.push(value);
           i++;
         }
       } else if (BOOLEAN_LONG_FLAGS.includes(name) && !joined) {
@@ -254,11 +258,12 @@ export function validateCodexArgs(args: readonly string[]): CodexArgsResult {
       if (BOOLEAN_SHORT_FLAGS.includes(token)) {
         flags.push(token);
       } else if (VALUED_SHORT_LETTERS.includes(letter)) {
-        flags.push(token);
+        const replaced = letter === 'm' && selectedModel !== undefined;
+        if (!replaced) flags.push(token);
         if (token.length === 2) {
           const value = nextValue(i);
           if (value === null) return refuse(`remi codex: -${letter} needs a value`);
-          flags.push(value);
+          if (!replaced) flags.push(value);
           i++;
         }
       } else {

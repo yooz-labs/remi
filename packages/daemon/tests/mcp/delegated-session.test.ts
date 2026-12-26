@@ -10,6 +10,8 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { HookConfigManager } from '../../src/hooks/hook-config-manager.ts';
+import { REMI_REGISTERED_HOOK_EVENTS } from '../../src/hooks/hook-types.ts';
 import type { LaunchFrame } from '../../src/mcp/child-channel.ts';
 import {
   DelegatedSession,
@@ -217,6 +219,34 @@ describe("a worker daemon's own launch check (ADV-M1)", () => {
           claudeManagedPaths: [managed],
         }),
       ).toContain('managed');
+    } finally {
+      fs.rmSync(w.root, { recursive: true, force: true });
+    }
+  });
+
+  test('the hooks HookConfigManager writes pass without SessionStart, and refuse with it', async () => {
+    const w = worktree();
+    try {
+      const url = 'http://127.0.0.1:4200/hooks';
+      const refusal = async (opts: { sessionStart?: boolean }) => {
+        const manager = new HookConfigManager(w.directory, url, {
+          permissionRequestTimeout: 3600,
+          hooksDir: path.join(w.root, 'hooks'),
+          ...opts,
+        });
+        await manager.install();
+        expect(manager.isInstalled()).toBe(true);
+        return workerLaunchRefusal(child(policyDigest(clean.policy)), 'claude', w.directory, {
+          env: w.env,
+          codexHome: w.root,
+          remiHooks: { url, events: REMI_REGISTERED_HOOK_EVENTS },
+          claudeManagedPaths: [],
+        });
+      };
+      expect(await refusal({ sessionStart: false })).toBeNull();
+      expect(await refusal({})).toContain('the local Claude settings carry hooks');
+      // The next worker launch on the same settings removes the entry again.
+      expect(await refusal({ sessionStart: false })).toBeNull();
     } finally {
       fs.rmSync(w.root, { recursive: true, force: true });
     }

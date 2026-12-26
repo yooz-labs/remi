@@ -1,36 +1,90 @@
-import type { HarnessId } from '@remi/shared';
+import { DEFAULT_HARNESS, type HarnessId } from '@remi/shared';
+import {
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+  harnessSubcommand,
+  hostResumeRefusal,
+  launchRow,
+  noAdapterRefusal,
+} from '../harness/registry.ts';
 import type { ParsedArgs } from './arg-parser.ts';
 
 type LaunchArgs = Pick<
-  ParsedArgs,
+  ParsedArgs<string>,
   'subcommand' | 'harness' | 'install' | 'uninstall' | 'showSessions'
 >;
 
 /** #1473: the configured default belongs to CLI session launches, not hub/management commands. */
-export function isSessionLaunch(args: LaunchArgs): boolean {
+export function isSessionLaunch(
+  args: LaunchArgs,
+  table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): boolean {
   if (args.install || args.uninstall || args.showSessions) return false;
   return (
     args.subcommand === undefined ||
     args.subcommand === 'new' ||
-    args.subcommand === 'claude' ||
-    args.subcommand === 'codex' ||
-    args.subcommand === 'agy'
+    harnessSubcommand(args.subcommand, table) !== undefined
   );
 }
 
 /** Keep legacy remote omission for implicit Claude; every explicit choice is named. */
 export function resolveLaunchHarness(
   args: LaunchArgs,
-  configuredDefault: 'claude' | 'codex' | 'agy',
-): { harnessId: HarnessId; remoteHarness: HarnessId | undefined } {
-  const alias =
-    args.subcommand === 'claude' || args.subcommand === 'codex' || args.subcommand === 'agy'
-      ? args.subcommand
-      : undefined;
-  const explicit = args.harness ?? alias;
-  const harnessId = explicit ?? (isSessionLaunch(args) ? configuredDefault : 'claude');
+  configuredDefault: HarnessId,
+): { harnessId: HarnessId; remoteHarness: HarnessId | undefined };
+export function resolveLaunchHarness<Id extends string>(
+  args: LaunchArgs,
+  configuredDefault: Id,
+  table: readonly HarnessLaunchRow<Id>[],
+): { harnessId: HarnessId | Id; remoteHarness: HarnessId | Id | undefined };
+export function resolveLaunchHarness(
+  args: LaunchArgs,
+  configuredDefault: string,
+  table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): { harnessId: string; remoteHarness: string | undefined } {
+  const explicit = explicitLaunchHarness(args, table);
+  const harnessId =
+    explicit ?? (isSessionLaunch(args, table) ? configuredDefault : DEFAULT_HARNESS);
   return {
     harnessId,
-    remoteHarness: explicit ?? (harnessId === 'claude' ? undefined : harnessId),
+    remoteHarness: explicit ?? (harnessId === DEFAULT_HARNESS ? undefined : harnessId),
   };
+}
+
+export function explicitLaunchHarness<Id extends string>(
+  args: LaunchArgs,
+  table: readonly HarnessLaunchRow<Id>[],
+): HarnessId | Id | undefined {
+  return args.harness ?? harnessSubcommand(args.subcommand, table)?.id;
+}
+
+/** The ordering preserves which refusal wins when more than one flag is incompatible. */
+export function launchSelectionRefusal(
+  args: LaunchArgs,
+  harnessId: string,
+  mode: {
+    readonly resumeWithHost: boolean;
+    readonly resumeWithDaemon: boolean;
+    readonly serve: boolean;
+    readonly resume: boolean;
+    readonly configuredProfiles: boolean;
+  },
+  table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): string | null {
+  const row = launchRow(harnessId, table);
+  if (mode.resumeWithHost) return hostResumeRefusal(row);
+  if (!row) return noAdapterRefusal(harnessId);
+  if (mode.serve && harnessId !== DEFAULT_HARNESS) {
+    return 'The hub hosts no session of its own, so it takes no --harness.';
+  }
+  if (mode.resumeWithDaemon) {
+    return `remi: --daemon launches its harness with only the arguments after --, so a --resume before -- would be dropped; put the harness resume after --: ${row.resume.daemonForm}`;
+  }
+  if (
+    mode.resume &&
+    (args.harness === harnessId || args.subcommand === row.subcommand || !mode.configuredProfiles)
+  ) {
+    return row.resume.wrapperRefusal ?? null;
+  }
+  return null;
 }

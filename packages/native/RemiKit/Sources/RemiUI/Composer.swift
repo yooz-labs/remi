@@ -1,3 +1,4 @@
+import RemiKit
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -11,13 +12,13 @@ struct RemiComposerAction {
 
     static func resolve(draft: String, keyboardUp: Bool, atLatest: Bool,
         promptWaiting: Bool = false, isSending: Bool = false, hasJumpHandler: Bool = true,
-        hasConfirmedImageDraft: Bool = false) -> Self {
+        hasConfirmedImageDraft: Bool = false, sendDisabled: Bool = false) -> Self {
         if promptWaiting { return Self(role: .interrupt, label: "Interrupt agent", isEnabled: true) }
         if RemiComposerSubmission.content(from: draft) != nil {
-            return Self(role: .send, label: "Send message", isEnabled: !isSending)
+            return Self(role: .send, label: "Send message", isEnabled: !isSending && !sendDisabled)
         }
         if hasConfirmedImageDraft {
-            return Self(role: .send, label: "Send image draft", isEnabled: !isSending)
+            return Self(role: .send, label: "Send image draft", isEnabled: !isSending && !sendDisabled)
         }
         if keyboardUp { return Self(role: .hideKeyboard, label: "Hide keyboard", isEnabled: !isSending) }
         return Self(role: .jumpToLatest, label: "Jump to latest", isEnabled: !atLatest && hasJumpHandler && !isSending)
@@ -42,7 +43,9 @@ public extension EnvironmentValues {
 /// it to explain that image attachments are currently unavailable. Accessories should be as
 /// tall as the field (see `RemiTheme.Size.minimumTapTarget`) so the row stays aligned.
 public struct RemiComposer<LeadingAccessory: View>: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.remiOpaqueSurfaces) private var opaqueSurfaces
+    private var reduceTransparency: Bool { systemReduceTransparency || opaqueSurfaces }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Height of the field and diameter of the action button; grows with Dynamic Type so the
     /// glyph never outgrows its circle.
@@ -54,11 +57,15 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     private let promptWaiting: Bool
     private let isSending: Bool
     private let hasConfirmedImageDraft: Bool
+    @Environment(\.remiQuestionLineIsShown) private var questionLineIsShown
+    /// Send is off, while the field still takes text.
+    private let sendDisabled: Bool
     private let onSend: () -> Void
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
     private let onPasteImage: (() -> Void)?
+    private let controlsBelowField: Bool
     private let leadingAccessory: LeadingAccessory
 
     public init(
@@ -66,38 +73,46 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         promptWaiting: Bool,
         isSending: Bool = false,
         hasConfirmedImageDraft: Bool = false,
+        sendDisabled: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         onPasteImage: (() -> Void)? = nil,
         onSend: @escaping () -> Void,
         onInterrupt: (() -> Void)?,
+        controlsBelowField: Bool = false,
         @ViewBuilder leadingAccessory: () -> LeadingAccessory
     ) {
         _text = text
         self.promptWaiting = promptWaiting
         self.isSending = isSending
         self.hasConfirmedImageDraft = hasConfirmedImageDraft
+        self.sendDisabled = sendDisabled
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.onPasteImage = onPasteImage
         self.onSend = onSend
         self.onInterrupt = onInterrupt
+        self.controlsBelowField = controlsBelowField
         self.leadingAccessory = leadingAccessory()
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-            if promptWaiting {
-                Label("Answer the waiting prompt before sending another message.", systemImage: "questionmark.bubble")
+            // The question itself is right above then, and at the accessibility sizes it needs the room.
+            if promptWaiting, !(questionLineIsShown && dynamicTypeSize.isAccessibilitySize) {
+                Label(ComposerCopy.waitingPrompt, systemImage: "questionmark.bubble")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             GlassEffectContainer(spacing: RemiTheme.Spacing.xs) {
-                // Field and button share one height, so a single line is centered on the button
-                // and a growing field keeps the button on its last line.
-                HStack(alignment: .bottom, spacing: RemiTheme.Spacing.xs) {
+                // Give the field its own line when the controls include a model chip or use large text.
+                let layout = controlsBelowField || dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(RemiComposerRows(spacing: RemiTheme.Spacing.xs))
+                    : AnyLayout(HStackLayout(alignment: .bottom, spacing: RemiTheme.Spacing.xs))
+                layout {
                     leadingAccessory
+                        .layoutValue(key: RemiComposerRows.Key.self, value: .leading)
 
                     TextField("Message", text: $text, axis: .vertical)
                         .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 5))
@@ -155,6 +170,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
 
                     if !promptWaiting || onInterrupt != nil {
                         actionButton
+                            .layoutValue(key: RemiComposerRows.Key.self, value: .trailing)
                     }
                 }
             }
@@ -187,7 +203,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     #endif
 
     private var canSend: Bool {
-        !isSending && !promptWaiting
+        !isSending && !promptWaiting && !sendDisabled
             && RemiComposerSubmission.submissionContent(from: text, hasConfirmedImageDraft: hasConfirmedImageDraft) != nil
     }
 
@@ -199,7 +215,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         #endif
         return .resolve(draft: text, keyboardUp: keyboardUp, atLatest: atLatest,
             promptWaiting: promptWaiting, isSending: isSending, hasJumpHandler: onJumpToLatest != nil,
-            hasConfirmedImageDraft: hasConfirmedImageDraft)
+            hasConfirmedImageDraft: hasConfirmedImageDraft, sendDisabled: sendDisabled)
     }
 
     private var actionButton: some View {
@@ -260,6 +276,53 @@ public extension RemiComposer where LeadingAccessory == EmptyView {
             onInterrupt: onInterrupt,
             leadingAccessory: { EmptyView() }
         )
+    }
+}
+
+/// The message box over its buttons: the field across the whole width, and under it the accessory at the
+/// start and the action at the end. The three are the same views as in one line, so a change of the text
+/// size keeps the draft, the focus and the menu.
+struct RemiComposerRows: Layout {
+    enum Place { case field, leading, trailing }
+    struct Key: LayoutValueKey { static let defaultValue = RemiComposerRows.Place.field }
+
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 320
+        let field = height(of: subviews.filter { $0[Key.self] == .field }, width: width)
+        let leading = height(of: subviews.filter { $0[Key.self] == .leading },
+                             width: leadingWidth(width, subviews: subviews))
+        let trailing = height(of: subviews.filter { $0[Key.self] == .trailing }, width: nil)
+        let buttons = max(leading, trailing)
+        return CGSize(width: width, height: field + (buttons > 0 && field > 0 ? spacing : 0) + buttons)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let leading = leadingWidth(bounds.width, subviews: subviews)
+        for view in subviews {
+            let place = view[Key.self]
+            let point: (CGPoint, UnitPoint) = switch place {
+            case .field: (CGPoint(x: bounds.minX, y: bounds.minY), .topLeading)
+            case .leading: (CGPoint(x: bounds.minX, y: bounds.maxY), .bottomLeading)
+            case .trailing: (CGPoint(x: bounds.maxX, y: bounds.maxY), .bottomTrailing)
+            }
+            let width: CGFloat? = switch place {
+            case .field: bounds.width
+            case .leading: leading
+            case .trailing: nil
+            }
+            view.place(at: point.0, anchor: point.1, proposal: ProposedViewSize(width: width, height: nil))
+        }
+    }
+
+    private func leadingWidth(_ width: CGFloat, subviews: Subviews) -> CGFloat {
+        let trailingWidth = subviews.first { $0[Key.self] == .trailing }?.sizeThatFits(.unspecified).width
+        return max(0, width - (trailingWidth.map { $0 + spacing } ?? 0))
+    }
+
+    private func height(of views: [LayoutSubview], width: CGFloat?) -> CGFloat {
+        views.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }.max() ?? 0
     }
 }
 

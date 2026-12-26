@@ -18,42 +18,6 @@ import AppKit
     static let stamp = "2026-12-14T00:00:00.000Z"
     static let viewID = "AAECAwQFBgcICQoLDA0ODw"
 
-    private static var terminalOnlyAvailability: RemiPaneAvailability {
-        RemiPaneAvailability(
-            ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["terminal_view", "file_download"]),
-            isConnected: true,
-            terminalBlock: nil,
-            filesBlock: PaneTransportPolicy.fileDownloadDisabledReason
-        )
-    }
-
-    private static var bothCapabilitiesAvailability: RemiPaneAvailability {
-        RemiPaneAvailability(
-            ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["terminal_view", "file_download"]),
-            isConnected: true,
-            terminalBlock: nil,
-            filesBlock: nil
-        )
-    }
-
-    private static var relayBlockedAvailability: RemiPaneAvailability {
-        RemiPaneAvailability(
-            ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["terminal_view", "file_download"]),
-            isConnected: true,
-            terminalBlock: PaneTransportPolicy.relayBlockedReason,
-            filesBlock: PaneTransportPolicy.fileDownloadDisabledReason
-        )
-    }
-
-    private static var plainWSBlockedAvailability: RemiPaneAvailability {
-        RemiPaneAvailability(
-            ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["terminal_view"]),
-            isConnected: true,
-            terminalBlock: PaneTransportPolicy.insecureDirectReason,
-            filesBlock: PaneTransportPolicy.fileDownloadDisabledReason
-        )
-    }
-
     private static func makeMinimalImageData(type: UTType) throws -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let context = try #require(CGContext(
@@ -70,101 +34,6 @@ import AppKit
         CGImageDestinationAddImage(destination, image, nil)
         #expect(CGImageDestinationFinalize(destination))
         return buffer as Data
-    }
-
-    // MARK: - Pure Router Invariants
-
-    @Test func macOffersTerminalOnlyWhenCurrentlyAvailableAndNeverOffersFiles() {
-        #expect(RemiSessionPaneRouter.offeredMacPanes(for: Self.terminalOnlyAvailability) == [.chat, .terminal])
-        // Even if file downloads were marked available in an override, Mac keeps file controls disabled.
-        #expect(RemiSessionPaneRouter.offeredMacPanes(for: Self.bothCapabilitiesAvailability) == [.chat, .terminal])
-        #expect(RemiSessionPaneRouter.offeredMacPanes(for: Self.relayBlockedAvailability) == [.chat])
-        #expect(RemiSessionPaneRouter.offeredMacPanes(for: Self.plainWSBlockedAvailability) == [.chat])
-        #expect(RemiSessionPaneRouter.offeredMacPanes(for: RemiPaneAvailability(ack: nil, isConnected: false)) == [.chat])
-    }
-
-    @Test func switchingBetweenTwoMachinesWithSameSessionIDClosesAndDiscardsPreviousTerminal() {
-        let genA = UUID()
-        let genB = UUID()
-        let routeA = RemiSessionPaneRoute(machineID: "machine-alpha", sessionID: Self.sharedSession, routeGeneration: genA)
-        let routeB = RemiSessionPaneRoute(machineID: "machine-beta", sessionID: Self.sharedSession, routeGeneration: genB)
-
-        var router = RemiSessionPaneRouter()
-        let initial = router.synchronize(route: routeA, availability: Self.terminalOnlyAvailability)
-        #expect(initial.openTerminal == nil)
-        #expect(initial.leaveTerminal == nil)
-        #expect(router.selectedPane == .chat)
-        #expect(router.currentRoute == routeA)
-
-        // Open terminal on machine A.
-        let openA = router.select(.terminal, route: routeA, availability: Self.terminalOnlyAvailability)
-        #expect(openA.openTerminal == routeA)
-        #expect(openA.leaveTerminal == nil)
-        #expect(router.selectedPane == .terminal)
-        #expect(router.openedTerminalRoute == routeA)
-
-        // Selecting .files is ignored on Mac.
-        let filesIgnored = router.select(.files, route: routeA, availability: Self.bothCapabilitiesAvailability)
-        #expect(filesIgnored == RemiSessionPaneRouter.Transition())
-        #expect(router.selectedPane == .terminal)
-
-        // Switch to machine B with the exact same session ID: previous terminal on A is closed and discarded.
-        let switchToB = router.synchronize(route: routeB, availability: Self.terminalOnlyAvailability)
-        #expect(switchToB.leaveTerminal == routeA)
-        #expect(switchToB.openTerminal == nil)
-        #expect(switchToB.discardPaneState)
-        #expect(router.selectedPane == .chat)
-        #expect(router.currentRoute == routeB)
-        #expect(router.openedTerminalRoute == nil)
-
-        // Stale selection targeting machine A must be ignored.
-        let staleSelect = router.select(.terminal, route: routeA, availability: Self.terminalOnlyAvailability)
-        #expect(staleSelect == RemiSessionPaneRouter.Transition())
-        #expect(router.selectedPane == .chat)
-        #expect(router.openedTerminalRoute == nil)
-
-        // Target guard rejects stale machine A while admitting current machine B.
-        #expect(!RemiSessionPaneRouter.targetsCurrentSession(
-            machineID: "machine-alpha", sessionID: Self.sharedSession, currentRoute: router.currentRoute
-        ))
-        #expect(RemiSessionPaneRouter.targetsCurrentSession(
-            machineID: "machine-beta", sessionID: Self.sharedSession, currentRoute: router.currentRoute
-        ))
-    }
-
-    @Test func routeGenerationChangeAndWithdrawnAvailabilityDiscardTerminalState() {
-        let gen1 = UUID()
-        let gen2 = UUID()
-        let route1 = RemiSessionPaneRoute(machineID: "machine-alpha", sessionID: Self.sharedSession, routeGeneration: gen1)
-        let route2 = RemiSessionPaneRoute(machineID: "machine-alpha", sessionID: Self.sharedSession, routeGeneration: gen2)
-
-        var router = RemiSessionPaneRouter()
-        _ = router.synchronize(route: route1, availability: Self.terminalOnlyAvailability)
-        let opened = router.select(.terminal, route: route1, availability: Self.terminalOnlyAvailability)
-        #expect(opened.openTerminal == route1)
-
-        // Child reconnect/rebind changes routeGeneration: old pane closes and returns to chat.
-        let rebind = router.synchronize(route: route2, availability: Self.terminalOnlyAvailability)
-        #expect(rebind.leaveTerminal == route1)
-        #expect(rebind.discardPaneState)
-        #expect(router.selectedPane == .chat)
-        #expect(router.openedTerminalRoute == nil)
-
-        // Reopen on gen2, then withdraw eligibility (e.g., capability dropped or disconnected).
-        let reopened = router.select(.terminal, route: route2, availability: Self.terminalOnlyAvailability)
-        #expect(reopened.openTerminal == route2)
-        let withdrawn = router.synchronize(route: route2, availability: Self.plainWSBlockedAvailability)
-        #expect(withdrawn.leaveTerminal == route2)
-        #expect(withdrawn.discardPaneState)
-        #expect(router.selectedPane == .chat)
-        #expect(router.openedTerminalRoute == nil)
-
-        // Disappearing while terminal is open returns the active route to leave.
-        _ = router.synchronize(route: route2, availability: Self.terminalOnlyAvailability)
-        _ = router.select(.terminal, route: route2, availability: Self.terminalOnlyAvailability)
-        #expect(router.leaveCurrentTerminal() == route2)
-        #expect(router.selectedPane == .chat)
-        #expect(router.openedTerminalRoute == nil)
     }
 
     // MARK: - AppKit / Cross-Platform Terminal Display Concealment
@@ -362,7 +231,6 @@ import AppKit
         let machineB: String
         let childA: MachineEndpoint
         let childB: MachineEndpoint
-        let viewerRegistry = RemiMacTerminalViewerRegistry()
         var displayedGuard: RemiMacDisplayedSessionGuard
         var sentFrames: [String] = []
         var retiredStagingRoutes: [RemiSessionPaneRoute] = []
@@ -420,7 +288,8 @@ import AppKit
                 store.ownedObserveParentHello(child, key: authority)
                 let childAck: HelloAckMessage = try MacPaneRoutingTests.decodeFrame([
                     "type": "hello_ack", "serverVersion": "0.9.4", "protocolVersion": 1,
-                    "sessionId": MacPaneRoutingTests.sharedSession,
+                    "sessionId": MacPaneRoutingTests.sharedSession, "attachState": "attached",
+                    "harness": "claude", "harnessSessionId": "claude-\(name)",
                     "capabilities": ["terminal_view", "native_image_ingress", "image_staging", "image_insertion"],
                     "machine": descriptor,
                 ])
@@ -449,17 +318,7 @@ import AppKit
         }
 
         func makeCoordinator() -> RemiMacPaneSessionCoordinator {
-            RemiMacPaneSessionCoordinator(viewerRegistry: viewerRegistry)
-        }
-
-        func availability(machineID: String, sessionID: String) -> RemiPaneAvailability {
-            let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
-            return RemiPaneAvailability(
-                ack: inputs.ack,
-                isConnected: inputs.isConnected,
-                terminalBlock: inputs.terminalBlock,
-                filesBlock: inputs.filesBlock
-            )
+            RemiMacPaneSessionCoordinator()
         }
 
         func route(machineID: String, sessionID: String) -> RemiSessionPaneRoute {
@@ -475,19 +334,8 @@ import AppKit
         }
 
         func synchronize(_ coordinator: RemiMacPaneSessionCoordinator, to route: RemiSessionPaneRoute) {
-            let avail = availability(machineID: route.machineID, sessionID: route.sessionID)
             coordinator.synchronize(
                 route: route,
-                availability: avail,
-                openTerminal: { [self] in
-                    guard isDisplayed(route.machineID, route.sessionID) else {
-                        return .blocked("This session is no longer active.")
-                    }
-                    return store.openTerminal(machineID: route.machineID, sessionID: route.sessionID)
-                },
-                leaveTerminal: { [self] leaving in
-                    store.leaveTerminal(machineID: leaving.machineID, sessionID: leaving.sessionID)
-                },
                 releaseAdmission: { [self] token in
                     store.releaseImageAdmission(token)
                 },
@@ -509,29 +357,8 @@ import AppKit
             )
         }
 
-        func selectPane(_ pane: RemiSessionPane, in coordinator: RemiMacPaneSessionCoordinator, route: RemiSessionPaneRoute) {
-            let avail = availability(machineID: route.machineID, sessionID: route.sessionID)
-            coordinator.selectPane(
-                pane,
-                route: route,
-                availability: avail,
-                openTerminal: { [self] in
-                    guard isDisplayed(route.machineID, route.sessionID) else {
-                        return .blocked("This session is no longer active.")
-                    }
-                    return store.openTerminal(machineID: route.machineID, sessionID: route.sessionID)
-                },
-                leaveTerminal: { [self] leaving in
-                    store.leaveTerminal(machineID: leaving.machineID, sessionID: leaving.sessionID)
-                }
-            )
-        }
-
         func leaveSession(_ coordinator: RemiMacPaneSessionCoordinator) {
             coordinator.leaveCurrentSession(
-                leaveTerminal: { [self] leaving in
-                    store.leaveTerminal(machineID: leaving.machineID, sessionID: leaving.sessionID)
-                },
                 releaseAdmission: { [self] token in
                     store.releaseImageAdmission(token)
                 },
@@ -610,6 +437,23 @@ import AppKit
         }
     }
 
+    @Observable final class SelectedRoute {
+        var route: RemiSessionPaneRoute
+        init(_ route: RemiSessionPaneRoute) { self.route = route }
+    }
+
+    struct TerminalOfSelectedRoute: View {
+        let store: MachineStore
+        let selected: SelectedRoute
+        var body: some View {
+            RemiTerminalPaneView(
+                terminal: RemiSessionTerminal(store: store, machineID: selected.route.machineID, sessionID: selected.route.sessionID, onPairRelay: {}),
+                onOpenChat: {})
+                .id(selected.route.sessionKey)
+        }
+    }
+
+    #if os(macOS)
     @Test func productionCoordinatorSwitchBetweenTwoMachinesWithSameSessionIDBlocksLateProviderCompletion() async throws {
         let harness = try MachineHarness()
         defer { harness.cleanup() }
@@ -622,10 +466,13 @@ import AppKit
         let coordinator = harness.makeCoordinator()
         harness.synchronize(coordinator, to: routeA)
 
-        // Open terminal on machine A through the production coordinator.
-        harness.selectPane(.terminal, in: coordinator, route: routeA)
-        #expect(coordinator.selectedPane == .terminal)
-        #expect(harness.viewerRegistry.activeViewerCount(for: routeA.sessionKey) == 1)
+        // The real pane of machine A opens its terminal, as `MacSessionDetail` places it.
+        let selected = SelectedRoute(routeA)
+        let window = RenderedView(TerminalOfSelectedRoute(store: harness.store, selected: selected).environment(\.scenePhase, .active),
+                                  size: CGSize(width: 500, height: 400))
+        defer { window.close() }
+        try await window.settle()
+        #expect(harness.store.terminalView(machineID: harness.machineA, sessionID: Self.sharedSession)?.state == .opening)
         guard case .open(let openMsgA)? = harness.decodedTerminal().last else {
             Issue.record("Expected open frame for machine A")
             return
@@ -676,16 +523,21 @@ import AppKit
             selectedSessionID: Self.sharedSession
         )
         harness.synchronize(coordinator, to: routeB)
+        selected.route = routeB
+        try await window.settle()
 
-        // Production transition closed machine A's terminal, cleared its screen, revoked presented
-        // pickers, and synchronously cancelled machine A's provider task.
-        guard case .close(let closeA)? = harness.decodedTerminal().last else {
-            Issue.record("Expected close frame for machine A")
-            return
+        // The pane that went away closed machine A's terminal and cleared its screen, and the one that came
+        // opened machine B's. The transition revoked presented pickers, and synchronously cancelled machine
+        // A's provider task.
+        let closes = harness.decodedTerminal().compactMap { message -> SessionTerminalClose? in
+            if case .close(let close) = message { return close }
+            return nil
         }
+        let closeA = try #require(closes.first, "Expected close frame for machine A")
+        #expect(closes.count == 1)
+        #expect(harness.store.terminalView(machineID: harness.machineB, sessionID: Self.sharedSession)?.state == .opening)
         #expect(closeA.viewId == Self.viewID)
         #expect(harness.store.terminalView(machineID: harness.machineA, sessionID: Self.sharedSession)?.screen == nil)
-        #expect(harness.viewerRegistry.activeViewerCount(for: routeA.sessionKey) == 0)
         #expect(harness.revokedPickerCount == 1)
         #expect(providerTaskA.isCancelled)
         #expect(coordinator.activeAdmissionCount == 0)
@@ -707,6 +559,7 @@ import AppKit
         #expect(harness.store.imageAttachment(machineID: harness.machineA, sessionID: Self.sharedSession).phase == .idle)
         #expect(harness.store.imageAttachment(machineID: harness.machineB, sessionID: Self.sharedSession).phase != .idle)
     }
+    #endif
 
     @Test func productionLeaveSessionPathRevokesAdmissionsAndRetiresOnlyPreInsertionStaging() async {
         #expect(RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .preparing))
@@ -725,16 +578,13 @@ import AppKit
         // Verify coordinator invokes retireInFlightStaging ONLY when THIS coordinator owns
         // an in-flight staging transfer and the phase is pre-insertion staging.
         let routeA = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.sharedSession, routeGeneration: UUID())
-        let coordinator = RemiMacPaneSessionCoordinator(viewerRegistry: RemiMacTerminalViewerRegistry())
+        let coordinator = RemiMacPaneSessionCoordinator()
         var retiredRoutes: [RemiSessionPaneRoute] = []
         var releasedTokens: [ImageAttachmentAdmissionToken] = []
         var pickerRevokes = 0
 
         coordinator.synchronize(
             route: routeA,
-            availability: Self.terminalOnlyAvailability,
-            openTerminal: { .started },
-            leaveTerminal: { _ in },
             releaseAdmission: { releasedTokens.append($0) },
             imagePhase: { _ in .idle },
             retireInFlightStaging: { retiredRoutes.append($0) },
@@ -773,7 +623,6 @@ import AppKit
 
         // Leaving while `.uploading` retires owned staging AND revokes the admission.
         coordinator.leaveCurrentSession(
-            leaveTerminal: { _ in },
             releaseAdmission: { releasedTokens.append($0) },
             imagePhase: { _ in .uploading(sentBytes: 50, totalBytes: 100) },
             retireInFlightStaging: { retiredRoutes.append($0) },
@@ -815,7 +664,6 @@ import AppKit
         }
         await Task.yield()
         coordinator.leaveCurrentSession(
-            leaveTerminal: { _ in },
             releaseAdmission: { releasedTokens.append($0) },
             imagePhase: { _ in .inserting(expiry: Self.stamp) },
             retireInFlightStaging: { retiredRoutes.append($0) },
@@ -871,9 +719,6 @@ import AppKit
 
         // User leaves the session during the pre-install await.
         coordinator.leaveCurrentSession(
-            leaveTerminal: { [harness] leaving in
-                harness.store.leaveTerminal(machineID: leaving.machineID, sessionID: leaving.sessionID)
-            },
             releaseAdmission: { [harness] token in
                 releasedTokens.append(token)
                 harness.store.releaseImageAdmission(token)
@@ -901,12 +746,9 @@ import AppKit
 
     @Test func pickerCallbacksBindStrictlyToPresentationIDAndCannotHijackOrDropNewerPresentation() throws {
         let routeA = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.sharedSession, routeGeneration: UUID())
-        let coordinator = RemiMacPaneSessionCoordinator(viewerRegistry: RemiMacTerminalViewerRegistry())
+        let coordinator = RemiMacPaneSessionCoordinator()
         coordinator.synchronize(
             route: routeA,
-            availability: Self.terminalOnlyAvailability,
-            openTerminal: { .started },
-            leaveTerminal: { _ in },
             releaseAdmission: { _ in },
             imagePhase: { _ in .idle },
             retireInFlightStaging: { _ in },
@@ -1004,9 +846,8 @@ import AppKit
 
     @Test func departingWindowThatDidNotInitiateUploadDoesNotCancelOtherWindowsActiveUpload() async {
         let routeA = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.sharedSession, routeGeneration: UUID())
-        let registry = RemiMacTerminalViewerRegistry()
-        let windowA = RemiMacPaneSessionCoordinator(viewerRegistry: registry)
-        let windowB = RemiMacPaneSessionCoordinator(viewerRegistry: registry)
+        let windowA = RemiMacPaneSessionCoordinator()
+        let windowB = RemiMacPaneSessionCoordinator()
 
         var sharedPhase: ImageAttachmentState.Phase = .idle
         var retiredByWindow: [(String, RemiSessionPaneRoute)] = []
@@ -1014,9 +855,6 @@ import AppKit
         func sync(_ coordinator: RemiMacPaneSessionCoordinator, label: String, to route: RemiSessionPaneRoute) {
             coordinator.synchronize(
                 route: route,
-                availability: Self.terminalOnlyAvailability,
-                openTerminal: { .started },
-                leaveTerminal: { _ in },
                 releaseAdmission: { _ in },
                 imagePhase: { _ in sharedPhase },
                 retireInFlightStaging: { departing in
@@ -1066,7 +904,6 @@ import AppKit
 
         // Window B leaves the session (e.g., closes or switches away): Window A's upload MUST stay active!
         windowB.leaveCurrentSession(
-            leaveTerminal: { _ in },
             releaseAdmission: { _ in },
             imagePhase: { _ in sharedPhase },
             retireInFlightStaging: { departing in
@@ -1086,7 +923,6 @@ import AppKit
 
         // When Window A (the owner) leaves while still `.uploading`, Window A DOES cancel its upload.
         windowA.leaveCurrentSession(
-            leaveTerminal: { _ in },
             releaseAdmission: { _ in },
             imagePhase: { _ in sharedPhase },
             retireInFlightStaging: { departing in
@@ -1153,20 +989,15 @@ import AppKit
         #expect(snapshot.profiles.map(\.endpoint.host) == ["192.0.2.32"])
     }
 
-    @Test func multiWindowViewerRegistryClosesStoreTerminalOnlyWhenLastViewerLeaves() throws {
+    @Test func theTerminalClosesOnlyWhenTheLastWindowLeavesIt() throws {
         let harness = try MachineHarness()
         defer { harness.cleanup() }
-
-        let routeA = harness.route(machineID: harness.machineA, sessionID: Self.sharedSession)
-        let window1 = harness.makeCoordinator()
-        let window2 = harness.makeCoordinator()
-
-        harness.synchronize(window1, to: routeA)
-        harness.synchronize(window2, to: routeA)
+        let window1 = UUID(), window2 = UUID()
+        func look(_ viewer: UUID) { harness.store.openTerminal(machineID: harness.machineA, sessionID: Self.sharedSession, viewer: viewer) }
+        func leave(_ viewer: UUID) { harness.store.leaveTerminal(machineID: harness.machineA, sessionID: Self.sharedSession, viewer: viewer) }
 
         // Window 1 opens terminal and receives a live snapshot.
-        harness.selectPane(.terminal, in: window1, route: routeA)
-        #expect(harness.viewerRegistry.activeViewerCount(for: routeA.sessionKey) == 1)
+        look(window1)
         guard case .open(let openMsg)? = harness.decodedTerminal().last else {
             Issue.record("Expected open frame for Window 1")
             return
@@ -1186,19 +1017,17 @@ import AppKit
         #expect(harness.store.terminalView(machineID: harness.machineA, sessionID: Self.sharedSession)?.screen?.lines == ["SHARED_TERMINAL_SCREEN"])
 
         // Window 2 opens the same session's terminal.
-        harness.selectPane(.terminal, in: window2, route: routeA)
-        #expect(harness.viewerRegistry.activeViewerCount(for: routeA.sessionKey) == 2)
+        look(window2)
         let frameCountBeforeWindow1Leaves = harness.sentFrames.count
 
         // Window 1 leaves terminal (e.g., returns to Chat or closes window): Window 2's terminal MUST stay open.
-        harness.leaveSession(window1)
-        #expect(harness.viewerRegistry.activeViewerCount(for: routeA.sessionKey) == 1)
+        leave(window1)
+        leave(window1)
         #expect(harness.sentFrames.count == frameCountBeforeWindow1Leaves)
         #expect(harness.store.terminalView(machineID: harness.machineA, sessionID: Self.sharedSession)?.screen?.lines == ["SHARED_TERMINAL_SCREEN"])
 
         // Window 2 leaves terminal (last viewer): NOW close frame is sent and screen is cleared.
-        harness.leaveSession(window2)
-        #expect(harness.viewerRegistry.activeViewerCount(for: routeA.sessionKey) == 0)
+        leave(window2)
         guard case .close(let closeMsg)? = harness.decodedTerminal().last else {
             Issue.record("Expected close frame once the last window viewer leaves")
             return
@@ -1228,7 +1057,7 @@ import AppKit
         #expect(!entitlements.contains("temporary-exception"))
     }
 
-    @Test func macViewsWireCoordinatorViewerRegistrySendControllerAndBoundedImagePaths() throws {
+    @Test func macViewsWireCoordinatorSendControllerTerminalAndBoundedImagePaths() throws {
         let nativeRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -1236,25 +1065,16 @@ import AppKit
             .deletingLastPathComponent()
         let macDir = nativeRoot.appendingPathComponent("Mac", isDirectory: true)
 
-        let terminalPane = try String(contentsOf: macDir.appendingPathComponent("MacSessionTerminalPane.swift"), encoding: .utf8)
         let sessionDetail = try String(contentsOf: macDir.appendingPathComponent("MacSessionDetail.swift"), encoding: .utf8)
         let liveRoot = try String(contentsOf: macDir.appendingPathComponent("MacLiveRootView.swift"), encoding: .utf8)
         let preferences = try String(contentsOf: macDir.appendingPathComponent("MacPreferencesView.swift"), encoding: .utf8)
         let imagePicker = try String(contentsOf: macDir.appendingPathComponent("MacImageAttachmentPicker.swift"), encoding: .utf8)
 
-        // Read-only terminal pane: no PTY writes, no remote resize, Escape returns locally.
-        #expect(terminalPane.contains("RemiTerminalScreenView"))
-        #expect(terminalPane.contains(".focusable(false)"))
-        #expect(terminalPane.contains(".keyboardShortcut(.cancelAction)"))
-        #expect(!terminalPane.contains("user_input"))
-        #expect(!terminalPane.contains("terminal_resize"))
-        #expect(!terminalPane.contains("sendChat"))
-
         // Session detail wires production coordinator, hoisted send controller, and gesture-time image entry.
-        #expect(sessionDetail.contains("RemiMacPaneSessionCoordinator(viewerRegistry: .shared)"))
+        #expect(sessionDetail.contains("RemiMacPaneSessionCoordinator()"))
         #expect(sessionDetail.contains("RemiSessionSendController()"))
         #expect(sessionDetail.contains("sendController: sendController"))
-        #expect(sessionDetail.contains("MacSessionTerminalPane"))
+        #expect(sessionDetail.contains("RemiTerminalPaneView("))
         #expect(sessionDetail.contains("macImageAttachmentPickers"))
         #expect(sessionDetail.contains("MacImageAttachmentPickerModifier.beginPhotoPicker"))
         #expect(sessionDetail.contains("MacImageAttachmentPickerModifier.beginFilePicker"))
@@ -1267,7 +1087,7 @@ import AppKit
         #expect(liveRoot.contains("store.retireImageAttachmentsForLifecycle()"))
         #expect(liveRoot.contains("$draft.secureTransport"))
         #expect(liveRoot.contains("RemiMacDisplayedSessionGuard"))
-        #expect(liveRoot.contains("store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)"))
+        #expect(liveRoot.contains("RemiSessionTerminal(store: store, machineID: session.machineID, sessionID: session.id"))
         #expect(liveRoot.contains("store.imageAttachmentBlock(machineID: machineID, sessionID: sessionID)"))
         #expect(liveRoot.contains("onRetireInFlightStaging"))
 

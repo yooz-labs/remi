@@ -23,6 +23,7 @@ import {
 import type { AuthResultMessage, ProtocolMessage } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { pairFlow } from '../../src/cli/cmd-pair.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 
 const CLI = path.resolve(import.meta.dir, '../../src/cli.ts');
@@ -68,7 +69,13 @@ async function pairThroughHub(hosts?: readonly string[]) {
       '--no-telegram',
     ],
     {
-      env: { HOME: dir, REMI_HOME: remiHome, PATH: '/usr/bin:/bin', NODE_ENV: 'test' },
+      env: {
+        ...NO_AGENT_STATE,
+        HOME: dir,
+        REMI_HOME: remiHome,
+        PATH: '/usr/bin:/bin',
+        NODE_ENV: 'test',
+      },
       cwd: dir,
       stdout: 'pipe',
       stderr: 'pipe',

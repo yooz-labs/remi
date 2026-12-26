@@ -1,3 +1,4 @@
+import type { HandoffBriefRequest, HandoffBriefResult } from '@remi/shared';
 /**
  * The one declaration of the client-to-daemon per-message event contract
  * (#900, C7 of epic #883).
@@ -39,7 +40,10 @@
  */
 import type {
   AnswerExtras,
+  ChatMediaIngress,
   ChatSubmitRequest,
+  ComposerClearRequest,
+  ComposerSubmitRequest,
   ConfigReadRequestMessage,
   ConfigWriteRequestMessage,
   CreateSessionRequestMessage,
@@ -50,6 +54,8 @@ import type {
   NotificationHostRequest,
   ProfileGuideRequestMessage,
   PushPreferences,
+  SessionChoiceSelection,
+  SessionChoicesRequestMessage,
   SubagentControlAction,
   UUID,
 } from '@remi/shared';
@@ -60,7 +66,7 @@ import type { TerminalIngress } from '../terminal/ingress.ts';
  * What a create request asks of a harness (#1179), as it arrived: untrusted JSON, so `unknown`.
  * The handler checks both fields (`isHarnessId`, the harness's remote allowlist) before it spawns.
  */
-export interface CreateSessionExtra {
+export interface CreateSessionExtra extends SessionChoiceSelection {
   readonly profile?: unknown;
   readonly harness?: unknown;
   readonly args?: unknown;
@@ -74,12 +80,17 @@ export interface CreateSessionExtra {
  * (direct and HubRelay virtual `Connection`), so they cannot drift on which fields they forward.
  */
 export function createSessionExtra(
-  message: Pick<CreateSessionRequestMessage, 'harness' | 'args' | 'workspace' | 'profile'>,
+  message: Pick<
+    CreateSessionRequestMessage,
+    'harness' | 'args' | 'workspace' | 'profile' | 'model' | 'effort'
+  >,
 ): CreateSessionExtra | undefined {
   if (
     message.harness === undefined &&
     message.args === undefined &&
-    message.profile === undefined
+    message.profile === undefined &&
+    message.model === undefined &&
+    message.effort === undefined
   ) {
     return message.workspace === undefined ? undefined : { workspace: message.workspace };
   }
@@ -88,6 +99,8 @@ export function createSessionExtra(
     args: message.args,
     ...(message.workspace !== undefined && { workspace: message.workspace }),
     ...(message.profile !== undefined && { profile: message.profile }),
+    ...(message.model !== undefined && { model: message.model }),
+    ...(message.effort !== undefined && { effort: message.effort }),
   };
 }
 
@@ -97,11 +110,21 @@ export function createSessionExtra(
  * args added later to carry structured AskUserQuestion answers and
  * message-id echoing without breaking existing positional callers.
  */
+export interface SessionChoiceAuthority {
+  wait(): boolean | Promise<boolean>;
+  current(): boolean;
+}
+
 export interface ClientMessageEventArgs {
   onTerminalView: [ingress: TerminalIngress];
+  /** ADR 0054: a strictly decoded request, or what its refusal needs; authority stays on the host. */
+  onChatMedia: [ingress: ChatMediaIngress];
   onFileDownload: [ingress: Exclude<FileDownloadIngressResult, { kind: 'uncorrelatable' }>];
   onBrowserLinkReceiver: [request: BrowserLinkReceiverRequest];
   onStructuredChat: [request: ChatSubmitRequest];
+  /** Strictly decoded (ADR 0053); admission and authority stay on the host. */
+  onComposerSubmit: [request: ComposerSubmitRequest];
+  onComposerClear: [request: ComposerClearRequest];
   /** Strictly decoded hub settings request (#1805); route and grant checks stay on the host. */
   onConfigRequest: [request: ConfigReadRequestMessage | ConfigWriteRequestMessage];
   onImageInsert: [ingress: Exclude<ImageInsertionIngressResult, { kind: 'uncorrelatable' }>];
@@ -122,6 +145,7 @@ export interface ClientMessageEventArgs {
   ];
 
   /** Request compaction of the attached session (#1751). */
+  onHandoffBrief: [request: HandoffBriefRequest, deliver: (result: HandoffBriefResult) => void];
   onCompactRequest: [sessionId: UUID, requestId: UUID, instructions?: string];
 
   /** Take over or hand back a delegated worker (M2); the host decides authority. */
@@ -145,6 +169,7 @@ export interface ClientMessageEventArgs {
   /** The repositories of the machine's recent sessions (#1236 phase C). */
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
+  onSessionChoicesRequest: [request: SessionChoicesRequestMessage, allowed: SessionChoiceAuthority];
   onProfileStatusRequest: [requestId: UUID];
   onProfileCheckRequest: [requestId: UUID, profileId: string];
   onProfileSettingsRequest: [requestId: UUID, profileId: string];
@@ -163,6 +188,7 @@ export interface ClientMessageEventArgs {
     directory: string | undefined,
     requestId: UUID,
     extra?: CreateSessionExtra,
+    allowed?: SessionChoiceAuthority,
   ];
 
   /** Terminal resize from attached CLI client. */
@@ -203,15 +229,19 @@ export interface ClientMessageEventArgs {
  */
 export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onTerminalView',
+  'onChatMedia',
   'onFileDownload',
   'onBrowserLinkReceiver',
   'onStructuredChat',
+  'onComposerSubmit',
+  'onComposerClear',
   'onConfigRequest',
   'onImageInsert',
   'onImageUpload',
   'onNativeAnswer',
   'onNotificationHostRequest',
   'onUserInput',
+  'onHandoffBrief',
   'onCompactRequest',
   'onSubagentControl',
   'onAnswer',
@@ -219,6 +249,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onSessionListRequest',
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
+  'onSessionChoicesRequest',
   'onProfileStatusRequest',
   'onProfileCheckRequest',
   'onProfileSettingsRequest',
@@ -286,10 +317,15 @@ export type ClientMessageEvents = {
             | 'onImageUpload'
             | 'onImageInsert'
             | 'onStructuredChat'
+            | 'onComposerSubmit'
+            | 'onComposerClear'
             | 'onConfigRequest'
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
+            | 'onChatMedia'
+            | 'onSessionChoicesRequest'
+            | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
 };
@@ -316,10 +352,15 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onImageUpload'
             | 'onImageInsert'
             | 'onStructuredChat'
+            | 'onComposerSubmit'
+            | 'onComposerClear'
             | 'onConfigRequest'
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
+            | 'onChatMedia'
+            | 'onSessionChoicesRequest'
+            | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
 };

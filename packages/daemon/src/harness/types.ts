@@ -17,8 +17,12 @@
  */
 
 import type {
+  ChatMediaItem,
+  ChatMediaType,
   CompactResultCode,
   CompactResultOutcome,
+  ComposerClearOutcome,
+  ComposerModelSelection,
   ProtocolMessage,
   QuestionOption,
   TranscriptContentMessage,
@@ -103,6 +107,8 @@ export interface DecisionChannel {
   hasMainHold(): boolean;
   /** Is a hook-backed dialog on screen, or possibly so (held or waiting in the terminal)? */
   hasOpenHookPrompt(): boolean;
+  /** Does the program itself report a prompt, or may its terminal show one? Part of `promptUpFor`. */
+  readonly reportsBlocked?: (() => boolean) | undefined;
   /** A bare Escape reached the terminal through remi: resolve the main agent's waiting prompts. */
   noteTerminalEscape(): void;
   /** The `remi unstick` escape: resolve and dismiss every open escalation. */
@@ -121,6 +127,28 @@ export interface HistoryEntryOrigin {
   readonly timed: boolean;
 }
 
+/** The bytes of one image as the history has them, not checked, or why there are none. */
+export type HarnessMediaRead =
+  | { readonly bytes: Uint8Array; readonly mediaType: ChatMediaType }
+  | 'gone'
+  | 'unsupported'
+  | 'too_large';
+
+/**
+ * The images in one reading of a session's history (ADR 0054): what each entry has, and the bytes
+ * of one. A `ref` is the harness's own; `read` finds it only in this history and never as a path.
+ */
+export interface HarnessMedia {
+  /** The transcript file, if there is one. This counts only while a history load reads the same. */
+  readonly filePath?: string;
+  /** Oldest first. It grows while the history is read, and with a live session. */
+  readonly items: readonly ChatMediaItem[];
+  item(ref: string): ChatMediaItem | undefined;
+  /** False once the history that they were found in is another one, or gone. */
+  isCurrent(): boolean;
+  read(ref: string): Promise<HarnessMediaRead>;
+}
+
 /** History from a harness's session or transcript file. The harness sends live updates separately. */
 export interface HarnessChat {
   /**
@@ -131,6 +159,8 @@ export interface HarnessChat {
   readHistory(
     emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
   ): Promise<number>;
+  /** The images of that history, complete once `readHistory` has returned. Absent: none are served. */
+  readonly media?: HarnessMedia;
 }
 
 export type TranscriptFileReader = (sessionId: UUID, filePath: string) => HarnessChat;
@@ -145,6 +175,108 @@ export interface HarnessStructuredChat {
     guard: () => boolean,
     commit: (send: () => void) => boolean,
   ): Promise<ChatSubmitOutcome>;
+}
+
+/**
+ * Whether a session takes a message now. `busy` is a turn that a message may not join, `prompt_up` a
+ * question that waits for an answer, and `tui_busy` text that a person left in the message box.
+ */
+export type InputReadiness =
+  | 'ready'
+  | 'starting'
+  | 'busy'
+  | 'prompt_up'
+  | 'tui_busy'
+  | 'unavailable';
+
+/** The sender's authority, held by the caller. A driver never learns who the sender is. */
+export interface InputAdmission {
+  /** A cheap early exit. It never authorizes an effect. */
+  current(): boolean;
+  /**
+   * Runs `effect` synchronously while the sender's original authority is held, or does not run it.
+   * Returns whether it ran.
+   */
+  commit(effect: () => void): boolean;
+}
+
+/** Why nothing was written. */
+export type InputRefusal =
+  | 'malformed'
+  | 'unavailable'
+  | 'starting'
+  | 'binding_changed'
+  | 'prompt_up'
+  | 'tui_busy'
+  | 'busy'
+  | 'queue_full'
+  | 'queue_expired'
+  | 'conflict'
+  | 'unsupported'
+  | 'attachment_unavailable'
+  | 'shell_text';
+
+/**
+ * `pty_submitted`: the text and its Enter were written, and no signal said which turn took them.
+ * `partial_input`: the text was written and its Enter was not.
+ */
+export type InputOutcome =
+  | {
+      readonly outcome: 'accepted';
+      readonly delivery: 'started' | 'steered' | 'pty_submitted';
+      readonly turnId?: string;
+      readonly observedModelSelection?: ComposerModelSelection;
+    }
+  | { readonly outcome: 'refused'; readonly code: InputRefusal }
+  | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' | 'partial_input' };
+
+/** The staged images of one message, reserved for it. The paths are the daemon's own files. */
+export interface InputAttachments {
+  readonly paths: readonly string[];
+  /**
+   * Check every image again and use all of them up, or none. A driver calls it inside `commit`,
+   * after its own checks and right before the write, and writes nothing when it says no.
+   */
+  retire(): boolean;
+}
+
+/**
+ * How a message reaches one harness. `SessionComposer` is its only caller. Every effect (a paste, an
+ * Enter, a request) runs inside `admission.commit`; a yes from `current()` alone writes nothing.
+ */
+export interface HarnessInputDriver {
+  readonly tier: 'structured' | 'managed_pty';
+  /** True when a send during a turn joins that turn and the harness says so (Codex). */
+  readonly steers: boolean;
+  /** Whether a message to this harness can carry staged images (D6). */
+  readonly takesImages: boolean;
+  readonly modelSelectionMode?: 'message' | 'thread' | undefined;
+  /** Replaced on runtime, link or main-conversation change; null while unavailable. */
+  context(): object | null;
+  readiness(): InputReadiness;
+  /**
+   * What is known of the turn, for a driver that does not steer. `idle` rests on a positive signal.
+   * `interrupted` is only the guess that an Escape ended the turn: enough for a person's Send, never
+   * for a queued one.
+   */
+  turn?(): 'idle' | 'running' | 'interrupted';
+  readonly clear?:
+    | ((context: object, admission: InputAdmission) => Promise<ComposerClearOutcome>)
+    | undefined;
+  submit(
+    input: {
+      readonly id: string;
+      readonly text: string;
+      /** The conversation that the sender was admitted for. See `ComposerSend.conversationId`. */
+      readonly conversationId?: string;
+      /** Write only while `turn()` is `idle`, so that the text never joins a running turn. */
+      readonly idleOnly?: boolean;
+      /** Only for a driver that `takesImages`. The text may then be blank. */
+      readonly attachments?: InputAttachments;
+      readonly modelSelection?: ComposerModelSelection;
+    },
+    admission: InputAdmission,
+  ): Promise<InputOutcome>;
 }
 
 /** Sanitized usage travels across the harness seam; identity never leaves the host. */
@@ -164,7 +296,14 @@ export interface CodexUsageSink {
   update(generation: number, patch: CodexPatch): boolean;
 }
 
+export interface BriefHistory {
+  readonly users: readonly string[];
+  readonly final?: string;
+  readonly truncated: boolean;
+}
+
 export interface CompactionRequest {
+  readonly commit?: (effect: () => void) => boolean;
   readonly instructions?: string | undefined;
   readonly timeoutMs?: number | undefined;
 }
@@ -237,12 +376,22 @@ export interface HarnessSession {
    * file.
    */
   readonly chat?: HarnessChat | undefined;
-  readonly structuredChat?: HarnessStructuredChat | undefined;
+  /**
+   * Set when the session takes structured chat (Codex). It only says so, and which context a sender
+   * was admitted against: the text goes through `input`.
+   */
+  readonly structuredChat?: Pick<HarnessStructuredChat, 'context'> | undefined;
+  /** How the composer sends a message. Absent: the composer refuses every send as `unavailable`. */
+  readonly input?: HarnessInputDriver | undefined;
   /**
    * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
    * on an idle thread and refuses `busy` while one runs, never steering it.
    */
   readonly agentChat?: HarnessStructuredChat | undefined;
+  /** A link-backed harness retires this identity on app-server loss. */
+  readonly actionContext?: () => object | null;
+  readonly readBrief?: (binding: string, signal: AbortSignal) => Promise<BriefHistory>;
+  readonly compactAvailable?: () => boolean;
   readonly compact?:
     | ((
         request: CompactionRequest,
@@ -265,7 +414,18 @@ export interface HarnessSession {
   dispose(): void;
 }
 
+export type ListSessionChoices = (context: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly command: string;
+  readonly running: boolean;
+  readonly signal: AbortSignal;
+}) => Promise<{
+  readonly status: import('@remi/shared').SessionChoicesStatus;
+  readonly models: readonly import('@remi/shared').SessionModelChoice[];
+}>;
+
 export interface Harness {
+  readonly listSessionChoices?: ListSessionChoices;
   /**
    * What a graceful Stop types into the harness's PTY (followed by Enter), or
    * `null` when the harness has no such input. `null` routes a Stop straight
@@ -289,6 +449,9 @@ export interface Harness {
    * Claude: `<projectsDir>/<project path with every "/" replaced by "-">/<id>.jsonl`.
    */
   transcriptPath(projectPath: string, harnessSessionId: string): string | null;
+
+  /** The histories of this harness give their images: `HarnessChat.media` is there (ADR 0054). */
+  readonly chatMedia?: boolean;
 
   /** Build a history reader for an already resolved transcript file. */
   openTranscriptChat?(sessionId: UUID, filePath: string): HarnessChat;

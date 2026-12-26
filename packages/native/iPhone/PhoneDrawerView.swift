@@ -19,6 +19,8 @@ struct PhoneDrawerView: View {
     let onManageMachines: () -> Void
     let onResumeSession: (String, String) -> Void
     let onNewSessionHere: (String, String) -> Void
+    /// What "Show Usage" does for a session; nil where its badge opens no usage.
+    let usageAction: (RemiSessionSummary) -> (() -> Void)?
     let onSelectBoard: () -> Void
     let onSelectInbox: () -> Void
     let onSelectSession: (RemiSessionSummary) -> Void
@@ -36,6 +38,7 @@ struct PhoneDrawerView: View {
     @State private var snapshot: RemiSessionGrouping
     @State private var displayed: RemiSessionGrouping
     @State private var query = ""
+    @State private var profileFilter = RemiProfileFilterState()
     @AccessibilityFocusState private var headerFocused: Bool
     @FocusState private var searchFocused: Bool
 
@@ -53,6 +56,7 @@ struct PhoneDrawerView: View {
         onManageMachines: @escaping () -> Void = {},
         onResumeSession: @escaping (String, String) -> Void = { _, _ in },
         onNewSessionHere: @escaping (String, String) -> Void = { _, _ in },
+        usageAction: @escaping (RemiSessionSummary) -> (() -> Void)? = { _ in nil },
         onSelectBoard: @escaping () -> Void,
         onSelectInbox: @escaping () -> Void,
         onSelectSession: @escaping (RemiSessionSummary) -> Void,
@@ -72,6 +76,7 @@ struct PhoneDrawerView: View {
         self.onManageMachines = onManageMachines
         self.onResumeSession = onResumeSession
         self.onNewSessionHere = onNewSessionHere
+        self.usageAction = usageAction
         self.onSelectBoard = onSelectBoard
         self.onSelectInbox = onSelectInbox
         self.onSelectSession = onSelectSession
@@ -103,12 +108,31 @@ struct PhoneDrawerView: View {
                 regularColumn
             }
         }
-        .onChange(of: sessions) { _, _ in refresh() }
+        .onChange(of: sessions) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey)
+            refresh()
+        }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            if profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey) {
+                refresh(reordering: true)
+            }
+        }
+        .onChange(of: machines.map { "\($0.id)|\($0.reachability)|\($0.hasCurrentSessionList)" }) { _, _ in
+            if profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey) {
+                refresh(reordering: true)
+            }
+        }
         .onChange(of: orderFrozen) { _, _ in refresh() }
         // A new filter or query is not a reorder of what is on screen: show the result
         // at once instead of holding the old order.
-        .onChange(of: filter) { _, _ in refresh(reordering: true) }
+        .onChange(of: filter) { _, _ in
+            profileFilter.reconcile(options: profileOptions, machines: machines, machineKey: filteredKey)
+            refresh(reordering: true)
+        }
         .onChange(of: query) { _, _ in refresh(reordering: true) }
+        .onChange(of: profileFilter.selection) { _, _ in
+            refresh(reordering: true)
+        }
         .onChange(of: isOpen) { _, open in
             if open { headerFocused = true }
         }
@@ -120,6 +144,7 @@ struct PhoneDrawerView: View {
     private var regularColumn: some View {
         VStack(spacing: 0) {
             strip
+            profileFilterRow
             // While the keyboard is up, keep the strip and search and give the list the room.
             if !searchFocused { problemRows }
             if showsSearch { searchField }
@@ -144,12 +169,32 @@ struct PhoneDrawerView: View {
                     Divider().padding(.bottom, RemiTheme.Spacing.xs)
                 }
                 strip
+                profileFilterRow
                 if !searchFocused { problemRows }
                 if showsSearch { searchField }
                 listContent
             }
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machines: machines, machineKey: filteredKey)
+    }
+
+    @ViewBuilder private var profileFilterRow: some View {
+        let options = profileOptions
+        if !options.isEmpty || profileFilter.goneNotice != nil {
+            RemiProfileFilterChip(
+                options: options,
+                selection: profileFilter.binding(options: options),
+                goneNotice: profileFilter.goneNotice,
+                onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, RemiTheme.Spacing.m)
+            .padding(.bottom, RemiTheme.Spacing.xs)
+        }
     }
 
     private var strip: some View {
@@ -207,7 +252,12 @@ struct PhoneDrawerView: View {
     /// list takes the live order and that becomes the next snapshot.
     private func refresh(reordering: Bool = false) {
         let live = RemiSessionGrouping(
-            sessions: RemiSessionFilter.apply(to: sessions, query: query, machineKey: filteredKey)
+            sessions: RemiSessionFilter.apply(
+                to: sessions,
+                query: query,
+                machineKey: filteredKey,
+                profileKey: profileFilter.selection
+            )
         )
         if orderFrozen && !reordering {
             displayed = live.frozen(to: snapshot)
@@ -319,15 +369,29 @@ struct PhoneDrawerView: View {
 
     @ViewBuilder
     private var emptyStateView: some View {
-        switch emptyState {
-        case .content:
-            EmptyView()
-        case .nothing:
-            if machines.isEmpty { firstRunHint }
-        case .noMatch:
-            noMatches
-        case .machineEmpty:
-            machineEmpty
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }),
+           query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            VStack(spacing: RemiTheme.Spacing.xs) {
+                Text(verbatim: RemiProfileFilter.emptyMessage(for: option))
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Button("Show all") { profileFilter.select(nil, options: profileOptions) }
+                    .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                    .contentShape(.rect)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(RemiTheme.Spacing.m)
+        } else {
+            switch emptyState {
+            case .content:
+                EmptyView()
+            case .nothing:
+                if machines.isEmpty { firstRunHint }
+            case .noMatch:
+                noMatches
+            case .machineEmpty:
+                machineEmpty
+            }
         }
     }
 
@@ -352,6 +416,7 @@ struct PhoneDrawerView: View {
                 .multilineTextAlignment(.center)
             Button("Clear search and filter") {
                 query = ""
+                profileFilter.select(nil, options: profileOptions)
                 if !blocksTaps { onSelectAllMachinesIfFiltered() }
             }
             .frame(minHeight: RemiTheme.Size.minimumTapTarget)
@@ -418,7 +483,8 @@ struct PhoneDrawerView: View {
                     otherSessions: projects.others(than: session),
                     onSelectOther: { other in if !blocksTaps { onSelectSession(other) } },
                     onResume: { onResumeSession(session.machineID, session.id) },
-                    onNewSessionHere: { onNewSessionHere(session.machineID, session.projectPath) }
+                    onNewSessionHere: { onNewSessionHere(session.machineID, session.projectPath) },
+                    onShowUsage: usageAction(session)
                 )
             }
         }
@@ -477,6 +543,7 @@ private struct PhoneDrawerSessionRow: View {
     let onSelectOther: (RemiSessionSummary) -> Void
     let onResume: () -> Void
     let onNewSessionHere: () -> Void
+    let onShowUsage: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .center, spacing: RemiTheme.Spacing.s) {
@@ -541,7 +608,7 @@ private struct PhoneDrawerSessionRow: View {
             session: session, otherSessions: otherSessions, isLastKnown: isLastKnown,
             machineLabel: machineLabel, canRunOnMachine: canRunOnMachine,
             onSelectOther: onSelectOther, onResume: onResume, onNewSessionHere: onNewSessionHere,
-            close: close)
+            onShowUsage: onShowUsage, close: close)
         withAnimation(.snappy) {
             projectMenu.wrappedValue = PhoneProjectMenu(
                 id: "\(session.machineID)|\(session.id)", anchor: frame.rect,
@@ -561,13 +628,8 @@ private struct PhoneDrawerSessionRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-            if let profile = presentation.profileLine {
-                Text(verbatim: profile)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .truncationMode(.tail)
-            }
+            RemiSessionProfileLine(profile: presentation.profileLine, usage: session.usage)
+                .font(.caption)
             if let resumeError = session.resumeError {
                 Text(resumeError)
                     .font(.caption)
@@ -587,7 +649,7 @@ private struct PhoneDrawerSessionRow: View {
             // where a badge would crowd the title and subtitle.
             if dynamicTypeSize.isAccessibilitySize || horizontalSizeClass == .compact {
                 Circle()
-                    .fill(RemiTheme.Color.activityDot)
+                    .fill(RemiTheme.Color.accentText)
                     .frame(width: statusDotSize, height: statusDotSize)
                     .accessibilityHidden(true)
             } else {
@@ -704,6 +766,7 @@ private struct PhoneDrawerActions: View {
             .contentShape(.rect)
         }
         .buttonStyle(.glassProminent)
+        .tint(RemiTheme.Color.accentFill)
         .disabled(!canCreateSession)
         .accessibilityHint(canCreateSession ? "Starts a session on a connected machine" : "Connect a machine first")
     }

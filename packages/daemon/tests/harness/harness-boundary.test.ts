@@ -52,13 +52,15 @@ import { moduleSpecifiers } from '../helpers/module-specifiers.ts';
 const SRC = resolve(import.meta.dir, '..', '..', 'src');
 
 /** Directories whose every `.ts` file is harness-neutral. */
-const NEUTRAL_DIRS = ['cli/handlers', 'api', 'session'] as const;
+const NEUTRAL_DIRS = ['cli/handlers', 'api', 'session', 'composer'] as const;
 /** Individual harness-neutral files. */
 const NEUTRAL_FILES = [
   'harness/types.ts',
   'harness/decision.ts',
   // The registry of harnesses a create request may name (#1179): it knows ids and commands, not Claude.
   'harness/registry.ts',
+  // Types into any program's terminal; what one program needs comes from its adapter (U1b).
+  'harness/managed-pty-driver.ts',
   'cli/current-session.ts',
   // The PTY spawn takes its command, environment and output sink as
   // parameters (#1176), so a second harness can use it without Claude's parser.
@@ -865,6 +867,7 @@ const AGY_DIR = 'harness/agy';
 const AGY_IMPORTERS = ['cli.ts'] as const;
 
 const AGY_MAY_IMPORT: ReadonlyArray<{ readonly target: string; readonly why: string }> = [
+  { target: 'harness/model-args', why: 'validated launch model arguments and model tokens' },
   {
     target: 'harness/types',
     why: 'the harness contract: Harness, HarnessLaunchContext, HarnessSession',
@@ -894,6 +897,10 @@ const AGY_MAY_IMPORT: ReadonlyArray<{ readonly target: string; readonly why: str
   {
     target: 'notifications/turn-events',
     why: 'TurnEventSink type-only import for Stop notifications',
+  },
+  {
+    target: 'harness/managed-pty-driver',
+    why: 'ManagedPtyWrapperDriver, which sends a message while agy waits for one (U1b, Q5), and its prompt signal',
   },
 ];
 

@@ -526,11 +526,13 @@ browserTest(
           (connection: {
             status: string;
             attachState: string | null;
-            imageUploadEnabled: boolean;
+            composerRoutes: { composer: { attachments: boolean } | null }[];
+            composerNeedsReconnect: boolean;
           }) =>
             connection.status === 'connected' &&
             connection.attachState === 'attached' &&
-            connection.imageUploadEnabled,
+            connection.composerRoutes[0]?.composer?.attachments &&
+            !connection.composerNeedsReconnect,
         );
       });
 
@@ -555,7 +557,7 @@ browserTest(
         return { connection: connections.at(-1) };
       });
       expect(matchingEffectConnection.connection?.status).toBe('connected');
-      expect(matchingEffectConnection.connection?.imageUploadEnabled).toBe(true);
+      expect(matchingEffectConnection.connection?.composerNeedsReconnect).toBe(false);
 
       const replacementRevision = await page.evaluate(async () => {
         const path = '/tests/browser/approval-harness.tsx';
@@ -573,8 +575,11 @@ browserTest(
         const connections = JSON.parse(output?.textContent ?? '[]');
         return connections.at(-1);
       });
+      // The socket spoke for the replaced key, so it is gone. The daemon does not know the new one.
+      expect(finalConnection?.status).not.toBe('connected');
+      expect(finalConnection?.composerRoutes).toEqual([]);
       expect(finalConnection?.imageUploadEnabled).toBe(false);
-      expect(finalConnection?.attachState).toBe('attached');
+      expect(finalConnection?.attachState).toBeNull();
     } catch (error) {
       const browserTrace = await page
         .evaluate(async () => {

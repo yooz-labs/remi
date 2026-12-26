@@ -31,6 +31,7 @@ import { remiHome } from '../config/remi-home.ts';
 import { isAuthorityEpoch, newAuthorityEpoch } from '../storage/authority-epoch.ts';
 import {
   withInterprocessFileLock,
+  withInterprocessFileLockAsync,
   withInterprocessFileLockNonblocking,
 } from '../storage/interprocess-file-lock.ts';
 import { purgeSecurePushSubscriptionsLocked } from '../storage/secure-push-subscriptions.ts';
@@ -320,6 +321,18 @@ export class IdentityStore {
     this.atomicWrite(this.authorizedKeysPath, JSON.stringify(file, null, 2));
   }
 
+  /** One atomic grant snapshot. Legacy records get an epoch only on capture. */
+  readAuthorizationEpoch(publicKey: string): string | null {
+    return this.authorizedKey(this.loadAuthorizedKeys(), publicKey)?.authorizationEpoch ?? null;
+  }
+
+  private authorizedKey(
+    file: AuthorizedKeysFile,
+    publicKey: string,
+  ): StoredAuthorizedKey | undefined {
+    return file.keys.find((candidate) => candidate.publicKey === publicKey);
+  }
+
   /** Capture a durable generation only for a currently present grant, migrating old records lazily. */
   captureAuthorizationEpoch(publicKey: string): string | null {
     return this.withAuthorizationEpoch(publicKey, (epoch) => epoch, true);
@@ -338,6 +351,19 @@ export class IdentityStore {
   ): T {
     return this.transaction(() => this.decideAuthorizationEpoch(publicKey, operation, migrate));
   }
+  /** Wait for ownership off the main loop, then invoke the synchronous decision once. */
+  withAuthorizationEpochAsync<T>(
+    publicKey: string,
+    operation: (current: string | null) => T,
+    migrate = false,
+  ): Promise<T> {
+    this.ensureDir();
+    return withInterprocessFileLockAsync(
+      this.authorizedKeysPath,
+      () => this.decideAuthorizationEpoch(publicKey, operation, migrate),
+      1000,
+    );
+  }
   /** Current generation under one ownership attempt; migration is explicit and grants no new key. */
   withAuthorizationEpochNonblocking<T>(
     publicKey: string,
@@ -355,9 +381,7 @@ export class IdentityStore {
     migrate: boolean,
   ): T {
     const file = this.loadAuthorizedKeys();
-    const key = file.keys.find((candidate) => candidate.publicKey === publicKey) as
-      | StoredAuthorizedKey
-      | undefined;
+    const key = this.authorizedKey(file, publicKey);
     let epoch = key?.authorizationEpoch;
     if (key && epoch === undefined && migrate) {
       epoch = newAuthorityEpoch();
@@ -521,20 +545,38 @@ export class IdentityStore {
       (key) => key.fingerprint === fp && key.publicKey === publicKey,
     );
   }
+  private updateKeyLastUsed(fp: Fingerprint): void {
+    const file = this.loadAuthorizedKeys();
+    if (!file.keys.some((key) => key.fingerprint === fp)) return;
+    this.writeAuthorizedKeys({
+      ...file,
+      keys: file.keys.map((key) =>
+        key.fingerprint === fp ? { ...key, lastUsedAt: new Date().toISOString() } : key,
+      ),
+    });
+  }
   touchAuthorizedKey(fp: Fingerprint): void {
     try {
-      this.transaction(() => {
-        const file = this.loadAuthorizedKeys();
-        this.writeAuthorizedKeys({
-          ...file,
-          keys: file.keys.map((key) =>
-            key.fingerprint === fp ? { ...key, lastUsedAt: new Date().toISOString() } : key,
-          ),
-        });
+      this.transaction(() => this.updateKeyLastUsed(fp));
+    } catch (err) {
+      this.logLastUsedError(fp, err);
+    }
+  }
+  async touchAuthorizedKeyAsync(
+    fp: Fingerprint,
+    publicKey: string,
+    original: string,
+  ): Promise<void> {
+    try {
+      await this.withAuthorizationEpochAsync(publicKey, (epoch) => {
+        if (epoch === original) this.updateKeyLastUsed(fp);
       });
     } catch (err) {
-      console.warn(`Failed to update lastUsedAt for key ${fp}: ${errorToString(err)}`);
+      this.logLastUsedError(fp, err);
     }
+  }
+  private logLastUsedError(fp: Fingerprint, err: unknown): void {
+    console.warn(`Failed to update lastUsedAt for key ${fp}: ${errorToString(err)}`);
   }
   listAuthorizedKeys(): readonly AuthorizedKey[] {
     return this.loadAuthorizedKeys().keys;

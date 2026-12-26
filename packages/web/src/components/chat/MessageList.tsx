@@ -11,7 +11,10 @@ import { clsx } from 'clsx';
 import { ArrowDown, MessageSquare } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ViewMode } from './ChatView';
+import { type ChatMediaProps, ChatMediaStrip, OlderImagesButton } from './ChatMediaStrip';
+import { type PlacedMediaStrip, placeChatMedia } from './chat-media-placement';
 import { ErrorBubble, MessageBubble, TypingIndicator } from './MessageBubble';
+import type { SentImagesProps } from './MessageImages';
 
 interface MessageListProps {
   readonly messages: readonly UIMessage[];
@@ -23,9 +26,17 @@ interface MessageListProps {
   readonly onReply?: (message: UIMessage) => void;
   /** Tap-to-retry a 'failed' message bubble (#663). */
   readonly onRetryMessage?: (message: UIMessage) => void;
+  /** Put a refused message back into the message box. Absent while the box holds a draft. */
+  readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
+  /** Whether the message box can send images on this connection. */
+  readonly takesImages?: boolean;
   readonly viewMode?: ViewMode;
   readonly keyboardVisible?: boolean;
   readonly showTimestamps?: boolean;
+  /** The images that this page sent, and how to show them. */
+  readonly sentImages?: SentImagesProps | undefined;
+  /** The images of this session's chat history (ADR 0054). */
+  readonly chatMedia?: ChatMediaProps | undefined;
   readonly className?: string;
 }
 
@@ -131,9 +142,13 @@ export function MessageList({
   onBulletExpand,
   onReply,
   onRetryMessage,
+  onPutBackMessage,
+  takesImages = false,
   viewMode = 'compact',
   keyboardVisible = false,
   showTimestamps = true,
+  sentImages,
+  chatMedia,
   className,
 }: MessageListProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -163,7 +178,7 @@ export function MessageList({
     if (shouldAutoScrollRef.current && bottomRef.current) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages, agentStatus]);
+  }, [messages, agentStatus, sentImages?.all, sentImages?.view, chatMedia?.session?.items.length]);
 
   const jumpToLatest = useCallback(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -189,6 +204,41 @@ export function MessageList({
   // In chat mode, collapse tool messages into inline summaries
   const filterTools = viewMode === 'chat';
   const grouped = groupMessages(messages, filterTools);
+  const placedMedia = placeChatMedia(grouped, chatMedia?.session, chatMedia?.conversationId);
+  const renderStrips = (strips: readonly PlacedMediaStrip[] | undefined) => {
+    if (!chatMedia || !strips || strips.length === 0) return null;
+    return strips.map((strip) => (
+      <ChatMediaStrip
+        key={strip.id}
+        items={strip.items}
+        mode={chatMedia.view}
+        align={strip.align}
+        labelPrefix={strip.align === 'end' ? 'Your image' : 'Image'}
+        groupLabel={
+          strip.align === 'end'
+            ? strip.items.length === 1
+              ? 'Image in your message'
+              : 'Images in your message'
+            : strip.items.length === 1
+              ? 'Image from agent'
+              : 'Images from agent'
+        }
+        getItem={chatMedia.getItem}
+        subscribeItem={chatMedia.subscribeItem}
+        onVisible={chatMedia.onVisible}
+        onDialogOpen={chatMedia.onDialogOpen}
+        onLoad={chatMedia.onLoad}
+        onRetry={chatMedia.onRetry}
+      />
+    ));
+  };
+  const olderButton = chatMedia?.session?.hasMore ? (
+    <OlderImagesButton
+      loading={chatMedia.session.loadingMore}
+      error={chatMedia.session.moreError}
+      onLoadOlder={chatMedia.onLoadOlder}
+    />
+  ) : null;
 
   return (
     <div className="relative flex-1 min-h-0 overflow-hidden">
@@ -198,7 +248,7 @@ export function MessageList({
         className={clsx('h-full overflow-y-auto px-4 py-2', 'scroll-smooth', className)}
       >
         {/* Empty state */}
-        {messages.length === 0 && !error && (
+        {messages.length === 0 && placedMedia.beforeAll.length === 0 && !olderButton && !error && (
           <div className="flex h-full flex-col items-center justify-center text-[var(--color-text-muted)]">
             <MessageSquare className="mb-3 size-10 opacity-40" />
             <p className="text-sm">Waiting for agent output</p>
@@ -207,9 +257,22 @@ export function MessageList({
 
         {/* Messages */}
         <div className="space-y-2">
+          {placedMedia.olderAnchor?.where === 'beforeAll' && olderButton}
+          {renderStrips(placedMedia.beforeAll)}
           {grouped.map((item, index) => {
+            const afterStrips = placedMedia.afterGroup.get(index);
+            const olderHere =
+              placedMedia.olderAnchor?.where === 'afterGroup' &&
+              placedMedia.olderAnchor.index === index;
+
             if (item.type === 'tools') {
-              return <ToolSummary key={`tools-${index}`} tools={item.messages} />;
+              return (
+                <div key={`tools-${index}`} className="space-y-1">
+                  {olderHere && olderButton}
+                  <ToolSummary tools={item.messages} />
+                  {renderStrips(afterStrips)}
+                </div>
+              );
             }
 
             const { message } = item;
@@ -224,18 +287,38 @@ export function MessageList({
             }
             const showDateSeparator =
               index === 0 || (prevMessage !== null && isDifferentDay(prevMessage, message));
+            const userHistoryImages = message.entryUuid
+              ? placedMedia.byUserEntryUuid.get(message.entryUuid)
+              : undefined;
+            const olderBeforeUser =
+              placedMedia.olderAnchor?.where === 'userEntry' &&
+              message.entryUuid === placedMedia.olderAnchor.entryUuid;
 
             return (
               <div key={message.id}>
                 {showDateSeparator && <DateSeparator date={formatDate(message.timestamp)} />}
+                {olderBeforeUser && olderButton}
                 <MessageBubble
                   message={message}
                   onBulletExpand={onBulletExpand}
                   onReply={onReply}
                   onRetryMessage={onRetryMessage}
+                  onPutBackMessage={onPutBackMessage}
+                  takesImages={takesImages}
                   viewMode={viewMode}
                   showTimestamp={showTimestamps}
+                  sentImages={sentImages}
+                  historyImages={userHistoryImages}
+                  historyImagesView={chatMedia?.view}
+                  getHistoryImageItem={chatMedia?.getItem}
+                  subscribeHistoryImageItem={chatMedia?.subscribeItem}
+                  onHistoryImageVisible={chatMedia?.onVisible}
+                  onHistoryImageDialogOpen={chatMedia?.onDialogOpen}
+                  onHistoryImageLoad={chatMedia?.onLoad}
+                  onHistoryImageRetry={chatMedia?.onRetry}
                 />
+                {olderHere && olderButton}
+                {renderStrips(afterStrips)}
               </div>
             );
           })}

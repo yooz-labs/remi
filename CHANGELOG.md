@@ -4,6 +4,82 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- Add Compact now and Handoff brief to live Claude Code and Codex sessions, and show reported context usage on Codex.
+- **Next-message model on Antigravity:** Select a model from the current profile in the web, Mac, iPhone and iPad composer, and see when Antigravity reports it.
+- **Your own sent image in chat on iPhone, iPad and Mac:** When you send an image through the unified composer on a supporting WSS or relay connection, the chat now shows it above your words as soon as the outgoing row appears, including while sending, queued, accepted, uncertain, or kept on a refused row (and omits the `[Image]` placeholder on image-only sends).
+  One tap opens the shared full-screen or 900-point side viewer with zoom, Escape or Close dismissal, and focus return.
+  The existing **Images in chat** setting applies here too (**One line** performs no display decode before a tap).
+  Local sent images stay in memory only under a 64 MiB app-wide limit, drop with their outgoing row when the transcript takes its place (history media appears independently on its exact `entryUuid`), release their viewer on background or lock, clear on sign-out, machine or session removal, lost authority or conversation change, and never appear on the Board, in push notifications, on the lock screen or in logs.
+- **Claude Code and Antigravity model choices:** Choose a model at launch on web, iPhone, iPad and Mac, and see the model reported by the latest Claude answer or Antigravity invocation.
+- **Model and effort for a new session on iPhone, iPad and Mac (ADR 0056):** The new-session sheet now uses two groups ("Where" and "Agent") with a Start button, one line of profile usage under Profile, and a Model picker with efforts on hubs that advertise `session_controls`.
+  Choosing Default sends neither model nor effort, switching profile or agent resets the model choice, a lost connection keeps your entered fields while disabling Start and rechecks on reconnect without switching accounts silently, and hubs without `session_controls` or agents returning `not_offered` keep the existing "Model (optional)" text field.
+  Session details show the agent's latest reported model and effort beside the profile (or "Model unreported"), while lists and the Board stay unchanged.
+- **Chat history images on iPhone, iPad and Mac:** Claude history shows images under the steps and messages they came from on supporting WSS and relay connections.
+  Tap a preview to zoom, use **Show older images** for another page, or choose **One line** in **Images in chat** to load previews only on demand.
+- **Clear unsent text at the computer on iPhone, iPad and Mac (#2008):** When unsent text at the computer blocks a message on a supporting session daemon (and on Relay, a supporting hub), the apps offer **Clear it...** above the message box with an inline confirmation.
+  Remi keeps your draft and attached image intact for your next Send and never sends automatically.
+- **Model and effort on the web:** Choose a profile, model and effort when starting a session on a supporting hub, and see the agent's latest reported model and effort in the session header.
+- **Codex session controls:** Supporting clients can list model and effort choices for a profile, select them at creation, and read the session's configured values.
+- **Chat and Terminal in the Mac, iPhone and iPad apps:** Every live session has one switch, "Chat" and "Terminal", and "Both" where there is room.
+  - **The terminal also comes over the relay.** With the relay paired, it shows while chat runs on a plain direct connection, and chat stays where it is. A picture never travels over plain `ws://`.
+  - **It is view only,** asked for only while it is on screen, and hidden when the app is not in front. You can still write and send from the message box below it.
+  - **Terminal shows ANSI colors and keeps wide and combining characters aligned** on supporting sessions.
+    Use **Earlier lines** at the top to read recent output and **Back to live** to return to the current screen.
+  - **Without a picture the app says why,** in one sentence with one step, such as the two lines to copy when terminal viewing is off on the computer.
+  - **To turn it on,** set `terminal_view = true` under `[daemon.panes]` on the computer, then restart the hub and your sessions. It stays off by default.
+- **Profile usage on iPhone, iPad and Mac (#1790):** Open Profiles to see reported usage windows with their source, age and reset time.
+  The machine's Profile Usage view includes all visible profiles and keeps each machine's readings separate.
+  Refresh reads through a running Codex session or rereads Claude Code's latest report, and keeps the readings when it fails.
+- **Usage where you work, on iPhone, iPad and Mac (#1790):** A session whose profile comes close to a usage limit shows a small gauge with, for example, "Weekly 91%" on its row and Board tile, and nothing at other times.
+  When Claude Code waits for a reset by itself, the session says so when the updated session list arrives, and until when if the time is known.
+  With a hub or session from before this version, the wait can stay on the screen until the next session list.
+  A tap on the profile in a session's header opens that profile's usage, and so does **Show Usage** in the menu of a row or tile.
+  One notification warns you before a limit, and the Inbox shows one quiet row that you can dismiss on each device.
+  Turn the notification off with **Usage warning** in Preferences on the iPhone or in Settings on the Mac.
+- **No old percentage after a reset (#1790):** When Codex reports only a new reset time, the hub no longer shows the percentage of the period before.
+- **The agent's images and your own images after reload (web):** In a Claude session that supports chat history images, the web chat now shows the images the agent looked at or made as small previews under the step they belong to, and shows your own images in your messages again after a page reload, over both direct connections and the relay.
+  Images load on screen only (newest first, one at a time over the relay and two direct), wait behind messages and answers, verify their length and SHA-256 before decoding, and live in memory only up to 64 MB.
+  Older images load on demand via "Show older images", "One line" loads nothing before a tap, and older hubs or sessions keep working unchanged ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
+- **Native profile manager on iPhone, iPad and Mac (`#1789`):** Machines whose `hello_ack` advertises `profile_status` now expose a read-only profile manager in the iPhone and iPad Machines sheet (side by side at regular width) and on Mac in Settings, the machine context menu ("Profiles and Usage…") and the Go menu ("Show Profiles and Usage", Option-Command-P).
+  Each profile row shows every agent's sign-in state on one compact line with its own symbol and check age, marks non-current or offline checks as "when last checked", supports inline non-blocking Check beside Sign-in (up to 130 seconds) following the hub's interval, lists up to 5 tappable sessions on the profile plus overflow count, displays read-only settings and Claude/Codex rules in plain words, and offers hub-generated commands for Add, Sign in, Rename, Remove and List with Copy inside the command box (suppressing Copy on hidden, format or control characters).
+  Both apps restore the last-known profile list on launch (complete file protection, backup excluded, email-shaped labels replaced by id) with an explicit Offline label at readable contrast, and clear both disk and open manager state on Forget or removal; the new-session sheet asks for fresh status on open, shows selected-agent sign-in guidance with retry, and disables Create only on a current signed-out or wrong-credential result while leaving stale, failed or unknown results enabled; session lists and the Board add a neutral profile filter chip and profile-label search without affecting Inbox or notifications.
+  The apps never write configuration, run commands or sign in; verification covers Swift unit, offscreen-render and source-hub integration tests plus unsigned Xcode builds, while the docs site, simulator largest-text captures and signed devices remain open.
+- **Images from the chat history:** A Claude session now tells a client that asks for it which images belong to its history: those that the person sent, and those that the agent looked at or made.
+  The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
+  They come only from the session's own history, never from a path, and are never in a push notification or a log.
+  The web app asks for them, as do iPhone, iPad and Mac on supporting WSS and relay connections. Older apps keep their existing transcript behavior ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
+- **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
+  Remi reads the phone's permission while other sessions use the file.
+  If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.
+  A longer fault ends the connection, and the phone can reconnect after the store recovers.
+  Taking a device's permission away still ends its connection at once.
+- **Readable in dark (Mac, iPhone and iPad):** "Yes" and Submit on a question card are dark text on solid lime, where they were near black on dark olive. A permission that lasts longer than one time is now neutral, like "No". The question count in the Mac session list has its lime capsule. Checkmarks, the working mark and warning marks have colors that can be seen in light and in dark, and dark surfaces are lighter. What each answer sends is unchanged.
+- **Claude Code and Antigravity shell mode:** Remi now resets an empty shell box before sending text.
+  Claude Code was also affected in 0.9.7, where an empty box still in shell mode could run an incoming message as a command without asking.
+- **One message box for every agent (`#1981`-`#1987`, [ADR 0053](.context/decisions/0053-unified-composer.md)):** Web, Mac and iPhone now send messages to Claude Code, Codex and Antigravity (`agy`) in the same way, over a direct connection or the relay.
+  - **Antigravity takes messages** from the apps while it waits for one. It takes no images.
+  - **Images go out with the text in one Send,** to Claude Code and to Codex, also over the relay. The web client sends up to four per message, the Mac and iPhone apps one. On Mac and iPhone they need `[daemon.panes].native_images`, which stays off by default, and the relay or a signed `wss://` connection.
+  - **Every send has a clear end.** A refusal says why and keeps the text: it returns to the message box, or stays on the message if you have started a new one. Images come back with it while the host still has them; one that expired or that the host no longer has must be added again. When the outcome is unknown the app says so. Nothing is sent again by itself.
+  - **Stop never sends text that was left in the terminal.** When a message was typed and its Enter was not, Stop closes the session without typing `/exit`. Until that text is sent, or cleared with Ctrl-C in the terminal, an older app's message, a parent agent's message, `/compact` and an answer that Remi would type are refused. The last three are also refused while a person's own unsent text is in the terminal.
+  - **A message whose sent text starts with `!` is refused** for Claude Code and Antigravity, because their message box would run it as a shell command without asking. A reply starts with the quoted text, so it is not refused for this.
+  - **Restart the hub and your sessions after updating.** Until the session's daemon, and on the relay also the hub, runs this version, the apps keep using the older way for that session.
+- **Clear a Claude Code draft from the browser (#2008).** When unsent text at the computer blocks a message, choose **Clear it...** and confirm.
+  Remi keeps the browser draft for your next Send.
+  Clear requires an updated session daemon and, on Relay, an updated hub.
+- **Antigravity approvals (`#1982`):** For each command, write and edit that Remi does not already hold for an answer on the phone, a hook now notes the call. While such a call may have an approval open, a message from an app is refused and not typed into it. The hook adds no phone card and no extra prompt.
+- **Adding an agent (`#1986`):** The daemon starts, resumes and creates sessions from one table of agents.
+- **Your own images in your messages (web):** A message that you sent with images shows small previews of them, and a click opens one large. The browser makes the previews and keeps at most 64 MB of them in memory, never in its storage, so they show until you reload the page, and only in the browser that sent them. A new setting for each browser, "Images in chat", chooses "Small previews" (the default) or "One line".
+- **A busy computer is not an unreadable image (`#1993`):** The host said "could not read this image" for a valid image whenever its check did not finish.
+  Now only an image that the decoder refuses is called unreadable; after a check that ran out of time, did not start or broke, the person is asked to choose the same image again.
+  The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
+  The log names the kind of failure and the time it took.
+- **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
+- **Image check speed (for `#1993`):** Removed `BUN_JSC_useJIT: '0'` from the disposable image-decoder worker environment in `packages/daemon/src/tunnel/image-process.ts`. The setting dated from a Bun 1.3.11 macOS startup trap (`#1417`, `#1453`) that did not reproduce on Bun 1.4.2 or 1.5.0, and it forced a 4032 x 3024 JPEG to spend more than 8 s of CPU time against the 5 s decode limit. The worker environment stays private (`PATH`, `LANG`, `TMPDIR`), and limits and crash handling are unchanged.
+- **Bun 1.5.0 (#1273):** Remi is built and tested with Bun 1.5.0 instead of 1.4.2.
+  On an Apple Silicon Mac a hub at rest used about 60% less processor time (22 ms instead of 56 ms per minute), and a hub with eight sessions at rest about 28% less.
+  The program is about twice as large (143 MB instead of 65 MB on macOS arm64, 164 MB instead of 85 MB on Linux x64), and a process uses about 10 MB more memory at rest.
+  The hub now ends a relay connection itself when the Worker does not answer its close; with the new Bun it would otherwise have reconnected 20 seconds later.
+
 ## [0.9.8] - 2026-12-23
 
 - **High CPU use in every remi process (`#1988`):** Since 0.9.1, building a session list walked every folder in `~/.claude/projects` again for each transcript that it listed, and each session's status change made every remi process with a sibling session build one, also with no client connected. The list now takes one walk, and a status change builds none while nobody is connected.

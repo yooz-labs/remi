@@ -78,6 +78,7 @@ export type {
   ClientToDaemonType,
   HelloMessage,
   HelloAckMessage,
+  TerminalUnavailable,
   AgentOutputMessage,
   StructuredAgentOutputMessage,
   UserInputMessage,
@@ -124,6 +125,8 @@ export type {
   ProfileStatusEntry,
   ProfileStatusRefusal,
   ProfileStatusRequestMessage,
+  SessionChoicesRequestMessage,
+  SessionChoicesResponseMessage,
   ProfileCheckRequestMessage,
   ProfileStatusResponseMessage,
   ProfileSettingsHarness,
@@ -220,6 +223,9 @@ export {
   createUserInputResult,
   hasUniqueRootType,
   sanitizeClientCapabilities,
+  forSessionControlsClient,
+  createSessionChoicesRequest,
+  createSessionChoicesResponse,
   MAX_CLIENT_CAPABILITIES,
   MAX_CLIENT_CAPABILITY_LENGTH,
   COMPACT_RESULT_OUTCOMES,
@@ -425,11 +431,14 @@ export * from './image-staging.ts';
 // Accepted structural vocabulary; availability still requires the insertion caller gates.
 export * from './image-insertion.ts';
 export {
+  isChatMediaCandidate,
   isFileDownloadCandidate,
   isTerminalViewCandidate,
   isBrowserLinkCandidate,
   isImageStagingCandidate,
   isImageInsertionCandidate,
+  isComposerCandidate,
+  isComposerClearCandidate,
   isStructuredChatCandidate,
   extractImageStagingRefusalCorrelation,
   extractImageInsertionRefusalCorrelation,
@@ -437,11 +446,15 @@ export {
   type BoundedImageInsertionRefusalCorrelation,
 } from './image-staging-ingress.ts';
 export * from './structured-chat.ts';
+export * from './composer.ts';
+export * from './session-controls.ts';
 // Browser-link vocabulary; service availability is scoped to the current connection.
 export * from './browser-links.ts';
 // Structural file-download vocabulary; host admission and HTTPS/WSS release gates remain required.
 export * from './file-download.ts';
 export * from './file-download-ingress.ts';
+// The images of a session's chat history (ADR 0054). Its messages are outside ProtocolMessageMap.
+export * from './chat-media.ts';
 
 // Structural terminal view contract; no capability or runtime availability implied.
 export type {
@@ -456,11 +469,25 @@ export type {
   TerminalViewMessage,
   TerminalViewRequest,
   TerminalViewBinding,
+  TerminalPictureRow,
+  TerminalHistoryPosition,
+  TerminalReadRequest,
+  TerminalReadReply,
+  SessionTerminalReadStyled,
+  SessionTerminalReadHistory,
+  SessionTerminalStyledSnapshot,
+  SessionTerminalHistoryPage,
   TerminalViewOperation,
   TerminalViewRefusalCode,
 } from './terminal-view.ts';
 export {
   TERMINAL_VIEW_LIMITS,
+  TERMINAL_STYLED_CAPABILITY,
+  TERMINAL_HISTORY_CAPABILITY,
+  isTerminalRead,
+  isTerminalPicture,
+  terminalReadCapabilities,
+  terminalReadMatches,
   TERMINAL_VIEW_OPERATIONS,
   TERMINAL_VIEW_REFUSAL_CODES,
   decodeTerminalViewFrame,
@@ -469,3 +496,5 @@ export {
 
 export { PROFILE_EMAIL_REFUSAL, validateProfileLabel } from './profile-label.ts';
 export { PROFILE_PATH_MARKER, replaceLocalPaths } from './profile-paths.ts';
+
+export * from './session-actions.ts';

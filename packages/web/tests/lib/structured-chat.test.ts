@@ -9,10 +9,12 @@ import { formatReplyMessage } from '../../src/lib/reply-format';
 import {
   type CodexComposerConnection,
   type CodexComposerSession,
+  projectCodexComposerReadiness,
+} from '../../src/lib/legacy-composer';
+import {
   StructuredChatController,
   chatSubmissionLabel,
   localChatSubmitRefusalReason,
-  projectCodexComposerReadiness,
 } from '../../src/lib/structured-chat';
 import { WebSocketClient } from '../../src/lib/websocket-client';
 import type { ConnectionId, UIMessage } from '../../src/types';

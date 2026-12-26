@@ -18,6 +18,7 @@
 
 import { readFileSync } from 'node:fs';
 import { decodeBrowserLinkFrame } from '../../../src/browser-links.ts';
+import { decodeComposerClearFrame, decodeComposerFrame } from '../../../src/composer.ts';
 import { decodeFileDownloadFrame } from '../../../src/file-download.ts';
 import { identityFromClaudeId } from '../../../src/harness.ts';
 import { decodeImageInsertionFrame } from '../../../src/image-insertion.ts';
@@ -73,6 +74,8 @@ import {
   createReplayBatch,
   createResumeSessionRequest,
   createResumeSessionResponse,
+  createSessionChoicesRequest,
+  createSessionChoicesResponse,
   createSessionHistoryRequest,
   createSessionHistoryResponse,
   createSessionListRequest,
@@ -517,6 +520,10 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   browser_link_candidate: () => browserVector('browser_link_candidate'),
   chat_submit_request: () => chatVector('chat_submit_request'),
   chat_submit_result: () => chatVector('chat_submit_result'),
+  composer_submit_request: () => composerVector('composer_submit_request'),
+  composer_submit_result: () => composerVector('composer_submit_result'),
+  composer_clear_request: () => composerClearVector('composer_clear_request'),
+  composer_clear_result: () => composerClearVector('composer_clear_result'),
   image_insert_request: () => insertionVector('image_insert_request'),
   image_insert_result: () => insertionVector('image_insert_result'),
   image_upload_begin: () => imageVector('image_upload_begin'),
@@ -552,6 +559,22 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   secure_push_unregister_response: () =>
     createSecurePushUnregisterResponse(REQUEST_ID, { success: true }),
   user_input_result: () => createUserInputResult(SESSION_ID, MESSAGE_ID, 'accepted'),
+  handoff_brief_request: () => ({
+    type: 'handoff_brief_request',
+    id: REQUEST_ID,
+    timestamp: FIXED_TIME,
+    sessionId: SESSION_ID,
+  }),
+  handoff_brief_result: () => ({
+    type: 'handoff_brief_result',
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+    sessionId: SESSION_ID,
+    requestId: REQUEST_ID,
+    outcome: 'ready',
+    brief: 'Directory: /fixture',
+    omitted: ['branch'],
+  }),
   compact_request: () => ({
     ...createCompactRequest(SESSION_ID, 'Focus on remaining test failures'),
     id: REQUEST_ID,
@@ -688,6 +711,24 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
       REQUEST_ID,
       [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] }],
       { id: 'default', source: 'built_in' },
+    ),
+  session_choices_request: () => createSessionChoicesRequest('work', 'codex'),
+  session_choices_response: () =>
+    createSessionChoicesResponse(
+      { id: REQUEST_ID, profileId: 'work', harness: 'codex' },
+      {
+        status: 'listed',
+        observedAt: FIXED_TIME,
+        models: [
+          {
+            id: 'fixture-model',
+            label: 'Fixture model',
+            efforts: ['low', 'xhigh'],
+            defaultEffort: 'low',
+            isDefault: true,
+          },
+        ],
+      },
     ),
   profile_status_request: () => createProfileStatusRequest(),
   profile_check_request: () => createProfileCheckRequest('work'),
@@ -898,6 +939,30 @@ function chatVector<K extends 'chat_submit_request' | 'chat_submit_result'>(
   return message as ProtocolMessageMap[K];
 }
 
+function composerVector<K extends 'composer_submit_request' | 'composer_submit_result'>(
+  type: K,
+): ProtocolMessageMap[K] {
+  const vectors = JSON.parse(
+    readFileSync(new URL('../composer/vectors.json', import.meta.url), 'utf8'),
+  ) as { positive: { raw: string; expected: { type: string } }[] };
+  const vector = vectors.positive.find((entry) => entry.expected.type === type);
+  const message = vector && decodeComposerFrame(vector.raw);
+  if (!message || message.type !== type) throw new Error('Missing strict composer fixture');
+  return message as ProtocolMessageMap[K];
+}
+
+function composerClearVector<K extends 'composer_clear_request' | 'composer_clear_result'>(
+  type: K,
+): ProtocolMessageMap[K] {
+  const vectors = JSON.parse(
+    readFileSync(new URL('../composer-clear/vectors.json', import.meta.url), 'utf8'),
+  ) as { positive: { raw: string; expected: { type: string } }[] };
+  const vector = vectors.positive.find((entry) => entry.expected.type === type);
+  const message = vector && decodeComposerClearFrame(vector.raw);
+  if (!message || message.type !== type) throw new Error('Missing composer clear fixture');
+  return message as ProtocolMessageMap[K];
+}
+
 /**
  * A second golden for a message type whose wire shape grew: the shape an older peer still sends
  * (#1179 review, G16). `FIXTURE_BUILDERS` holds one current shape per registry type; a variant is
@@ -907,6 +972,71 @@ const variants: Record<
   string,
   { type: keyof ProtocolMessageMap; build: () => ProtocolMessageMap[keyof ProtocolMessageMap] }
 > = {
+  create_session_request_controls: {
+    type: 'create_session_request',
+    build: () =>
+      createCreateSessionRequest('/Users/fixture/project', {
+        profile: 'work',
+        harness: 'codex',
+        model: 'fixture-model',
+        effort: 'xhigh',
+      }),
+  },
+  create_session_response_choice_unavailable: {
+    type: 'create_session_response',
+    build: () =>
+      createCreateSessionResponse(
+        false,
+        REQUEST_ID,
+        undefined,
+        'Choice unavailable',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'CHOICE_UNAVAILABLE',
+      ),
+  },
+  hello_ack_controls: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        harness: 'codex',
+        controls: { model: { id: 'fixture-model', label: 'Fixture model' }, effort: 'xhigh' },
+      }),
+  },
+  session_list_response_controls: {
+    type: 'session_list_response',
+    build: () =>
+      createSessionListResponse(
+        [{ ...FIXED_DISCOVERABLE_SESSION, controls: { model: { id: 'fixture-model' } } }],
+        REQUEST_ID,
+      ),
+  },
+  session_choices_response_signed_out: {
+    type: 'session_choices_response',
+    build: () =>
+      createSessionChoicesResponse(
+        { id: REQUEST_ID, profileId: 'work', harness: 'codex' },
+        { status: 'signed_out', models: [], observedAt: FIXED_TIME },
+      ),
+  },
+  session_choices_response_not_offered: {
+    type: 'session_choices_response',
+    build: () =>
+      createSessionChoicesResponse(
+        { id: REQUEST_ID, profileId: 'work', harness: 'agy' },
+        { status: 'not_offered', models: [], observedAt: FIXED_TIME },
+      ),
+  },
+  session_choices_response_unavailable: {
+    type: 'session_choices_response',
+    build: () =>
+      createSessionChoicesResponse(
+        { id: REQUEST_ID, profileId: 'work', harness: 'codex' },
+        { status: 'unavailable', models: [], observedAt: FIXED_TIME },
+      ),
+  },
   create_session_request_profile: {
     type: 'create_session_request',
     build: () => createCreateSessionRequest('/Users/fixture/project', { profile: 'work' }),
@@ -1149,6 +1279,61 @@ const variants: Record<
             acceptsTypedChat: false,
           },
           { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'claude-chat', acceptsTypedChat: true },
+          { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'older-daemon' },
+        ],
+        REQUEST_ID,
+      ),
+  },
+  hello_ack_composer: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'agy', harnessSessionId: null },
+          transcriptPath: null,
+        },
+        acceptsTypedChat: false,
+        chatMode: 'read_only',
+        capabilities: ['workspaces', 'unified_composer'],
+        composer: { input: true, attachments: false },
+      }),
+  },
+  hello_ack_terminal_unavailable: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'codex', harnessSessionId: 'fixture-codex-thread-id' },
+          transcriptPath: null,
+        },
+        capabilities: ['workspaces'],
+        terminalUnavailable: 'off',
+      }),
+  },
+  hello_ack_composer_clear: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'claude', harnessSessionId: null },
+          transcriptPath: null,
+        },
+        chatMode: 'pty_guarded',
+        capabilities: ['workspaces', 'unified_composer', 'composer_clear'],
+        composer: { input: true, attachments: false },
+      }),
+  },
+  session_list_response_composer: {
+    type: 'session_list_response',
+    build: () =>
+      createSessionListResponse(
+        [
+          {
+            ...FIXED_DISCOVERABLE_SESSION,
+            acceptsTypedChat: true,
+            chatMode: 'pty_guarded',
+            composer: { input: true, attachments: true },
+          },
           { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'older-daemon' },
         ],
         REQUEST_ID,

@@ -52,6 +52,7 @@ import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../src/transcript/transcript-discovery.ts';
 import { CLI_TS, pollUntil } from '../integration/hub-test-utils.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 import { emptySidecar, noProfiles } from './no-profiles-policy.ts';
 
 const ROOT = resolve(import.meta.dir, '../../../..');
@@ -262,10 +263,11 @@ export async function relayChatAcceptanceFixture(
     // External input only: the real daemon writes the PTY, and its hook bridge settles the result.
     writeFileSync(
       join(bin, 'claude'),
-      '#!/bin/sh\nstty -echo\nexec /usr/bin/tee -a "$REMI_FIXTURE_INPUT" >/dev/null\n',
+      '#!/bin/sh\nstty -echo erase undef\nexec /usr/bin/tee -a "$REMI_FIXTURE_INPUT" >/dev/null\n',
       { mode: 0o700 },
     );
     const env = {
+      ...NO_AGENT_STATE,
       HOME: directory,
       REMI_HOME: home,
       PATH: `${bin}:/usr/bin:/bin`,
@@ -489,7 +491,8 @@ export async function relayChatAcceptanceFixture(
           () => {
             // The PTY can split writes; only a complete recorded line proves Enter reached it.
             const lines = readFileSync(terminalInput, 'utf8').split(/\r?\n/).slice(0, -1);
-            return lines.includes(text);
+            // Backspace goes first only at rest, or when shell mode is possible (ADR 0053).
+            return lines.some((line) => line === text || line === `\x7f${text}`);
           },
           4000,
           'input and Enter in real Claude daemon PTY',

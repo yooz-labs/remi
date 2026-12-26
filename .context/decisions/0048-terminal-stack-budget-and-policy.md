@@ -1,6 +1,6 @@
 # ADR 0048: Versioned accounting for the complete terminal stack
 
-**Status:** accepted budget; source, lease and compiled qualification recorded in PR #1655; conditional signed direct WSS advertisement behind `[daemon.panes].terminal_view` (default false) added in #1641 without changing any quota, bound or relay refusal
+**Status:** accepted budget with Direct qualification in PR #1655 and Relay receipt accounting in T1a
 **Date:** 2026-10-23
 **Owner:** Yahya
 
@@ -70,3 +70,52 @@ acceptance remains separate. Finite retained state is not an OS/RSS ceiling.
   PR #1655 and the source/lease receipt. The old1MiB failure remains in history.
 - The session decision and exact source/binary/owned artifacts are retained in
   the task's private owner-four-mib-decision.json and APPROVED-FOUR-MIB-PLAN.md.
+
+## Amendment: snapshot ownership through Relay (T1a and fix round 1)
+
+This replaces the Consequences requirement that a qualified real caller precede
+advertisement. The lead approved the additive daemon capability before its first
+caller, which T1b adds. The combined Relay qualification remains separate.
+
+The child borrows the existing model and view for its encoded frame.
+The native WebSocket pong ordered after that frame and an empty local native
+queue settle the child's charge. If the local socket ends before settlement, the
+child retains the existing quarantine. When the device channel ends during a
+forwarded read, the hub removes the child from routing immediately and leaves its
+local socket open only for the reply and its automatic native pong. The hub
+discards the reply and closes the socket after the pong, after a refusal with no
+pong due, after one second at most, or immediately on hub shutdown.
+A missing device pong never holds that child charge.
+There is no private receipt header, heartbeat, or cancellation between child and hub.
+
+Each enrolled Relay channel has one terminal lane for one plaintext snapshot
+of at most 65,536 bytes and its one encrypted frame, from arrival until the
+matching encrypted device pong. This is beside the existing 64 pending Relay
+sends of up to 524,288 plaintext bytes each. The hub waits for ordinary work
+before assigning a snapshot counter. Its separate terminal control queue holds
+at most eight control replies or reservations and retries a busy grant lock.
+Once all eight positions are occupied, further requests receive no reply.
+The client keeps its own request timer and sends only a few requests at a time.
+
+These rules replace the earlier T1a amendment's two-hop child receipt,
+15-second child quarantine, private cancellation, and fresh-channel recovery.
+The hub discards an unsent snapshot and answers an unanswered read on close,
+detach, lost child or binding change. It refuses an unanswered read after 15
+seconds with `expired`. If the snapshot already supplied the result, the
+hub remembers its challenge and refuses further reads with `busy` until the
+matching pong or channel closure, including after the original deadline.
+A challenge that fails before counter assignment is retried while its channel and authority remain current.
+The 4 MiB model, 32 MiB home, eight model and 1/2/4/8 view caps are unchanged.
+
+The recorded six compiled Direct cells do not establish combined Relay
+resource qualification. Signed devices and deployment have separate gates.
+
+## Amendment: styled view and history pages (T2)
+
+The relay snapshot lane also carries styled pictures and history pages. A
+matching native receipt settles the child's borrow and a matching ordered
+device pong settles the relay lane. A pending page competes with a viewport
+read for the same slot, and the existing authority, deadline and read-spacing
+checks cover both. Ordinary chat and held decisions use their existing
+priority. The independent primitive limit includes history, and complete-stack
+qualification includes the existing native and TLS allowances.

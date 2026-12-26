@@ -32,7 +32,7 @@ import { type SealFn, aeadKey, aeadOpen, aeadSeal } from './primitives.ts';
 
 /** The transport a channel writes to. `close` is the WebSocket close. */
 export interface ChannelIO {
-  emit(frame: Uint8Array): void | Promise<void>;
+  emit(frame: Uint8Array, current?: () => boolean): void | Promise<void>;
   close(code: number, reason: string): void;
 }
 
@@ -119,11 +119,11 @@ export class Channel {
   }
 
   /** Queue one message. Resolves once its frame has been emitted. */
-  send(plaintext: Uint8Array): Promise<void> {
+  send(plaintext: Uint8Array, current?: () => boolean): Promise<void> {
     if (this.sendEnded) return Promise.reject(new RelayError('ENDED'));
     if (plaintext.length === 0) return Promise.reject(new RelayError('MALFORMED'));
     if (plaintext.length > MAX_PLAINTEXT) return Promise.reject(new RelayError('OVERSIZE'));
-    return this.enqueue(TYPE_DATA, plaintext);
+    return this.enqueue(TYPE_DATA, plaintext, current);
   }
 
   /**
@@ -136,7 +136,7 @@ export class Channel {
     return this.enqueue(TYPE_BYE, new Uint8Array(0));
   }
 
-  private enqueue(type: number, plaintext: Uint8Array): Promise<void> {
+  private enqueue(type: number, plaintext: Uint8Array, current?: () => boolean): Promise<void> {
     if (this.pending >= MAX_PENDING_SENDS) return Promise.reject(new RelayError('QUEUE_FULL'));
     if (this.nextSend > MAX_COUNTER) {
       this.fail();
@@ -156,7 +156,10 @@ export class Channel {
       try {
         if (this.sendKey === null) throw new RelayError('CLOSED');
         const ciphertext = await this.seal(this.sendKey, type, this.direction, counter, data);
-        await this.io.emit(encodeDataFrame(counter, ciphertext, type));
+        // A numbered frame cannot be skipped. Retire this channel if an app attachment no
+        // longer permits that frame; the transport checks again at the actual socket write.
+        if (current && !current()) throw new RelayError('CLOSED');
+        await this.io.emit(encodeDataFrame(counter, ciphertext, type), current);
       } catch (e) {
         this.fail();
         throw asRelayError(e);
