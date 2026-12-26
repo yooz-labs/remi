@@ -7,7 +7,7 @@ Moved verbatim out of `AGENTS.md` to keep it under the instruction-size limit; `
 | Method | When to use |
 |---|---|
 | Direct connection | Default WS over a private network/tunnel, or optional HTTPS/WSS ([setup](../../docs/DIRECT-TLS.md)) |
-| Signaling relay | V2 hub daemon and web client in source, off by default; deployed/signed R7 acceptance pending |
+| Signaling relay | Opt-in v2 hub relay for web and native clients. The Worker was deployed on 2026-10-20. Signed-device and R7 acceptance remain separate. |
 
 **Direct connection now requires setting `daemon.bind` (#880).** The default is
 `127.0.0.1`, so a stock daemon accepts only loopback: SSH tunnels work with
@@ -79,20 +79,21 @@ The old `RelayAdapter`, signaling code client and permanent code store are remov
 `remi code` and `--permanent-code` refuse with migration guidance. The `kexSigningInput` compatibility encoding/export/fixtures remain unchanged;
 its legacy Authenticator methods have no current production callers. Direct
 Connection auth uses `createChallenge`/`verifyResponse`; detached direct `/answer` remains.
-This relay branch includes the web relay client (`App` → `ConnectModal` →
-`RelayPairingForm`), sealed secure-push sender and signed native-answer daemon
-contracts. `cli.ts` builds `SecurePushService` and `NativeAnswerLedger`; question,
+Web relay pairing runs through `App` → `ConnectModal` → `RelayPairingForm`.
+The native apps use the relay pairing token through `MachineEndpoint` and
+`MachineStore`. `cli.ts` builds `SecurePushService` and `NativeAnswerLedger`; question,
 turn and harness-denied notifications call the secure sender, and
 `SecurePushTransport` seals the content before `/v2/push/<rid>`. The web app wires
 `SecurePushSubscriptions`. Swift background and Watch answers (#1242/#1201),
 signed hardware acceptance and the R7 gate remain unfinished. The Worker itself is deployed (below), and secure push through it to a signed device is not verified.
 Legacy plaintext `/push` is a separate path; the semantic channel does not protect it.
 
-**The Worker in this repository is v2 (R2, #1197); the owner deployed it on 2026-10-20 ([receipt](../relay-production-2026-10-20.md)).** Later source changes to it are not deployed until the owner does so again.
+**The owner deployed the v2 Worker (R2, #1197) on 2026-10-20.**
+The [deployment receipt](../relay-production-2026-10-20.md) identifies the deployed revision.
 It is one Durable Object per machine, named by the room id (the hash of the machine's public key), with no time-to-live: a socket is admitted by a signature over a Worker-issued nonce (the host by the machine key, a client by an enrolled device key or a single-use pairing ticket) before anything else happens, the enrolled set changes only on the host's `enroll` and `revoke`, and a client and the host's pipe are then paired and every message is forwarded unparsed.
 Its rate limits go through one global Durable Object (`GlobalLimiter`), and its numbers are unmeasured defaults.
 What it sees and what it does not, its routes and messages, its limits and the known gaps are in `docs/relay-worker-v2.md`; the deploy steps for the owner are in `docs/relay-worker-deploy-runbook.md`.
-`/connect/<code>` and `/answer/<code>` are deleted. R3 tests construct the real source hub and capability-verified controlled children against this Worker; shipped R4 clients and deployed acceptance remain pending.
+`/connect/<code>` and `/answer/<code>` are deleted. R3 tests construct the source hub and capability-verified controlled children against the local Worker test runtime.
 Those tests run the real Durable Object in workerd under Miniflare (`bun test packages/signaling`); that is not the deployed Cloudflare runtime, and the hibernation threshold, alarm precision and billing there are unverified.
 The legacy `POST /push` stays on by default on the Worker (only `LEGACY_PUSH_ENABLED` set to a false value turns it off) and behind the push secret, until the R7 gate flips the daemon's default; the sealed `POST /v2/push/<rid>` route (R5) sits beside it and needs both the machine signature and that bearer secret.
 

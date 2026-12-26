@@ -41,9 +41,9 @@ export interface DaemonPanesConfig {
 }
 
 const DEFAULT_DAEMON_PANES: DaemonPanesConfig = {
-  // Signed direct WSS read-only terminal pane (#1641). Restart required to change.
+  // Read-only terminal over signed direct WSS or Relay (#1641). Restart required.
   terminal_view: false,
-  // Signed direct WSS native Claude image staging and draft insertion (#1313). Restart required.
+  // Native Claude and Codex image uploads (ADR 0053). Restart required.
   native_images: false,
 };
 
@@ -979,14 +979,16 @@ allowed_origins = []
 # private_key_file = "certificates/server.key"
 
 # [daemon.panes]
-# Signed direct WSS read-only terminal pane (restart required). Kept off by default (#1641).
+# Read-only terminal over signed direct WSS or Relay (restart required, off by default, #1641).
+# Relay requires a hub with terminal_view_relay.
 # terminal_view = ${DEFAULT_DAEMON_PANES.terminal_view}
-# Signed direct WSS native Claude image staging and draft insertion (restart required). Kept off by default (#1313).
+# Native Claude and Codex image uploads over signed direct WSS or Relay (ADR 0053).
+# Restart required. Off by default.
 # native_images = ${DEFAULT_DAEMON_PANES.native_images}
 
 [network]
 mdns = ${DEFAULT_CONFIG.network.mdns}
-# Opt-in authenticated hub relay (#1198); client/deployed acceptance pending.
+# Opt-in authenticated hub relay (#1198). The v2 Worker was deployed on 2026-10-20.
 # remi serve --relay opts in; --no-relay wins. Pair locally with remi pair --relay.
 relay = ${DEFAULT_CONFIG.network.relay}
 signaling_url = "${DEFAULT_CONFIG.network.signaling_url}"

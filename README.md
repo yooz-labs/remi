@@ -2,7 +2,9 @@
 
 > Your agents need you. Yes or No.
 
-Remi is a cross-platform monitor for Claude Code sessions. Run your AI agents on an Apple Silicon Mac or Linux host, walk away, and stay connected from your phone, tablet, or browser. Get notified when Claude needs input. Respond with a tap. Never lose a session.
+Remi monitors Claude Code, Codex and Antigravity sessions on Apple Silicon Macs and Linux hosts.
+Stay connected from the web or the native Mac, iPhone and iPad apps.
+Get notified when a supported agent needs input and respond from the app.
 
 ## The Problem
 
@@ -16,7 +18,7 @@ You start a Claude Code session on your workstation. It's working on a complex t
 
 **3. Chat Interface** - Monitor your agents from a clean chat view on your phone. See the conversation without the code noise. Answer questions, approve actions, keep things moving.
 
-**Permissions stay with Claude Code.** Remi does not decide permissions; Claude Code's own settings do (auto mode, `permissions.allow` / `permissions.deny`). Whatever Claude still asks shows in your terminal at once and is pushed to your phone, and whichever answers first wins. A Yes/No permission prompt is answered through Claude's own hook, never by typing into the terminal: Yes, No, or, where Claude offers one, a standing grant for this session (the daemon also accepts a note for Claude with a No; the app does not send one yet). In a wrapper session, if nobody answers a permission prompt from the phone within `[prompts] hold_seconds` (default 90), the phone is told to answer at the terminal, where the dialog is still showing. A session with no terminal of its own (daemon or hub) waits up to `[prompts] daemon_hold_seconds` (default 3540) and then points you to `remi attach`. A background agent's prompt in a terminal session is answered at the terminal, and the phone gets a notice. In a wrapper session, Claude's questions (AskUserQuestion) and plan approvals stay held until answered, capped by `[prompts] daemon_hold_seconds` (default 3540). They are answered through the hook the same way: every question is answered from the phone (with your own text for a single-choice question, if you like), and an answer that leaves a question out is refused, so the question keeps waiting; a plan is approved with edits auto-accepted or approved manually, or sent back to keep planning (the daemon also accepts a note for Claude with it; the app does not send one yet). Auto mode is offered only in the terminal's dialog. Prompts Claude raises without a permission hook (sandbox network, folder trust) and permission prompts that offer their own list of choices are still typed into Claude's dialog when they reach the phone, only when the option you chose has the same label at the same number on screen; otherwise remi refuses and you answer at the terminal. Question tools other than AskUserQuestion (an MCP tool asking questions, for example) are answered only at the terminal: the phone shows their questions and says so. Not every such prompt reaches the phone: a daemon session's startup folder-trust dialog has to be answered with `remi attach` (#1147). Coming from an older Remi with an `[auto_approve]` section in `~/.remi/config.toml`? Run `remi migrate-permissions` to print your old allow/deny rules as Claude Code `permissions` JSON; it never writes a file, so paste the result into `~/.claude/settings.json` yourself. Review the deny rules: Remi matched a deny entry anywhere in a command, Claude Code matches from the start of each command, so a migrated deny is narrower, and patterns that only appear mid-command (`push --force`) are listed as not carried over instead.
+**Permissions stay with Claude Code.** Remi does not decide permissions; Claude Code's own settings do (auto mode, `permissions.allow` / `permissions.deny`). Whatever Claude still asks shows in your terminal at once and is pushed to your phone, and whichever answers first wins. A Yes/No permission prompt is answered through Claude's own hook, never by typing into the terminal: Yes, No, or, where Claude offers one, a standing grant for this session (the daemon also accepts a note for Claude with a No; the app does not send one yet). In a wrapper session, if nobody answers a permission prompt from the phone within `[prompts] hold_seconds` (default 90), the phone is told to answer at the terminal, where the dialog is still showing. A session with no terminal of its own (daemon or hub) waits up to `[prompts] daemon_hold_seconds` (default 3540) and then points you to `remi attach`. A background agent's prompt in a terminal session is answered at the terminal, and the phone gets a notice. In a wrapper session, Claude's questions (AskUserQuestion) and plan approvals stay held until answered, capped by `[prompts] daemon_hold_seconds` (default 3540). They are answered through the hook the same way: every question is answered from the phone (with your own text for a single-choice question, if you like), and an answer that leaves a question out is refused, so the question keeps waiting; a plan is approved with edits auto-accepted or approved manually, or sent back to keep planning (the daemon also accepts a note for Claude with it; the app does not send one yet). Auto mode is offered only in the terminal's dialog. Prompts Claude raises without a permission hook (sandbox network, folder trust) and permission prompts that offer their own list of choices are still typed into Claude's dialog when they reach the phone, only when the option you chose has the same label at the same number on screen; otherwise remi refuses and you answer at the terminal. Question tools other than AskUserQuestion (an MCP tool asking questions, for example) are answered only at the terminal: the phone shows their questions and says so. Not every such prompt reaches the phone: a daemon session's startup folder-trust dialog has to be answered with `remi attach` (#1147).
 
 ## Quick Start
 
@@ -37,6 +39,7 @@ remi
 # Choose explicitly
 remi claude
 remi codex
+remi agy
 
 # Detach: Ctrl+B d
 # List sessions
@@ -65,19 +68,19 @@ default = "codex"
 
 The next `remi` or `remi new` launch uses Codex.
 Use `default = "claude"` for Claude Code, the built-in default.
-`remi claude`, `remi codex` and `--harness` choose explicitly;
-conflicting explicit choices are refused.
+`remi claude`, `remi codex`, `remi agy` and `--harness` choose explicitly.
+Conflicting explicit choices are refused.
 This setting also applies to CLI remote starts with `--host`.
 App-created sessions use the harness selected by that client.
 
 Use `remi claude --resume <session-id>` for a Claude resume when Codex is your
 default, or `remi codex resume <thread-id>` for Codex.
 
-### From Your Phone
+### From the Apps
 
-1. Open the web app or install the mobile app (iOS/Android)
-2. Connect by direct address: through an SSH tunnel, or over your LAN or Tailscale once you widen `daemon.bind` (permanent relay codes are retired; see [Connection Methods](#connection-methods))
-3. Monitor and respond to all your agent sessions
+1. Open the web app or use the native app for Mac, iPhone or iPad.
+2. Connect by direct address or pair with a hub over Relay. See [Connection Methods](#connection-methods).
+3. Open a session to follow the conversation and respond to supported prompts.
 
 ### Codex (status, command approvals, turn notifications and chat; approvals checked live against Codex 0.160.0 on 2026-10-04, except subagents; bounded turn and chat checks on 2026-10-05)
 
@@ -102,7 +105,7 @@ On the legacy push path, the final answer goes through the signaling Worker and 
 The secure push path seals the body to a registered device push key; activating secure push disables legacy pushes for the whole machine.
 A message that you send from an attached app with write access goes to Codex as a structured turn, never as typed keys: it starts a turn, or steers the one that is running. An older app or an older daemon may still refuse it; update both.
 The command is in the card and in the legacy push notification (the ask, up to 120 characters in the title and 200 in the body), which travels through the signaling Worker and Apple's push service in plaintext; a command can contain a secret.
-The v2 relay daemon and web client are implemented in source as an opt-in hub service. See [daemon relay behavior](docs/relay-daemon-v2.md). Secure push and signed native-answer contracts are also implemented in source; deployed-Worker and signed-device acceptance remain unverified.
+The v2 relay is an opt-in hub service. Secure push through the deployed Worker to a signed device remains unverified. See [daemon relay behavior](docs/relay-daemon-v2.md).
 The card's command and directory are kept in memory only: the live-sessions file, the hub's session list and the menu-bar app show a fixed label ("Permission: Codex command"), and the remi log carries lengths, never the command, the directory, or a thread id beyond its last eight characters (a thread id is a UUIDv7, whose first eight characters are a timestamp that two threads created within about a minute share).
 The one exception is a headless Codex (a hub's child) that dies within ten seconds of starting, before it names a thread: its first and last kilobyte of output is logged once, with every UUID cut to its last eight characters and the working directory and your home directory shown as `<cwd>` and `~`, so a flag error is not opaque; anything else Codex printed, such as a config excerpt or a URL, can still appear in it.
 Whenever remi starts following a new Codex thread (a `/new` in the terminal, or another `codex` window in the same directory), the session says so, and approvals then come from the new thread.
@@ -165,50 +168,55 @@ A plain window and a remi-spawned one are indistinguishable in `thread/started`,
 - **Human-readable session names** - `hostname/project/branch` instead of UUIDs
 - **Inline Claude rendering** - remi sets `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1` for the Claude it runs, because its status bar and prompt detection need the inline renderer. This overrides Claude's `tui` setting and `CLAUDE_CODE_NO_FLICKER`. To opt out, start remi with `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0` set (the status bar is then unverified against fullscreen). An in-session `/tui` switch can still move Claude to the alternate screen (#1135)
 - **LAN discovery** - mDNS/Bonjour finds Remi daemons on your network, once you widen `daemon.bind`. Not on by default (#880): a stock daemon is loopback-only and does not advertise
-- **Direct connection methods** - Direct WebSocket over an SSH tunnel, or over your LAN or Tailscale once `daemon.bind` is widened. The v2 relay daemon is opt-in; deployed and signed-device acceptance remain pending
-- **Chat view** - Clean conversation interface without terminal noise
+- **Direct connections** over an SSH tunnel, or over LAN or Tailscale after widening `daemon.bind`.
+- **Chat** uses one composer for Claude Code, Codex and Antigravity on supporting connections.
+  Claude Code and Codex take image attachments, and Claude Code history can show images in context.
+  Native uploads require `[daemon.panes].native_images` and signed WSS or Relay.
+- **Session controls** offer profile-specific model and effort choices when starting a session on a supporting hub.
+  [Session controls protocol](docs/agent-reference/protocol-and-workspaces.md#the-composer-contract-adr-0053)
+- **Read-only terminal view** in the native apps supports colors and recent scrollback over signed WSS or Relay.
+  Enable `[daemon.panes].terminal_view` on the host and restart the hub and sessions.
 - **Live updates** - Agent messages stream in real-time as work progresses
-- **Cross-platform** - iOS, Android, Web, macOS, Windows, Linux
-- **Notifications** - Push alerts when Claude needs your input, and when a turn ends on an error such as a usage or rate limit. The legacy `/push` path sends prompt and excerpt text to the Worker and APNS in plaintext and is on by default until the R7 gate. This relay branch also implements sealed per-device content through `/v2/push/<rid>` and web subscription wiring. Relay enrollment permanently retires legacy push for the whole machine; secure delivery requires a registered device key and token, an enabled secure sender, and a deployment push secret. Deployed and signed-device acceptance remain unverified.
-- **Relay daemon (opt-in, R3)** - `remi serve --relay` runs the machine-owned v2 channel when authentication is enabled. `remi pair --relay` displays a short-lived pairing token and asks the machine owner to confirm the client's exact fingerprint in a local terminal. Enrolled clients receive encrypted semantic messages; raw PTY frames are refused. `remi devices` lists or revokes devices. The Worker sees routing and delivery metadata and ciphertext. `remi code` and `--permanent-code` are retired. This relay branch includes the web relay client, sealed secure-push sender and signed native-answer daemon contracts. Swift background and Watch answers (#1242/#1201), deployment, signed hardware acceptance and the R7 gate remain unfinished; see [the current daemon contract](docs/relay-daemon-v2.md).
+- **Notifications** - Push alerts when Claude needs your input, and when a turn ends on an error such as a usage or rate limit. The legacy `/push` path sends prompt and excerpt text to the Worker and APNS in plaintext and is on by default until the R7 gate. The daemon also supports sealed per-device content through `/v2/push/<rid>` and web subscription wiring. Relay enrollment permanently retires legacy push for the whole machine; secure delivery requires a registered device key and token, an enabled secure sender, and a deployment push secret. Deployed and signed-device acceptance remain unverified.
+- **Relay daemon (opt-in, R3)** - `remi serve --relay` runs the machine-owned v2 channel when authentication is enabled. `remi pair --relay` displays a short-lived pairing token and asks the machine owner to confirm the client's exact fingerprint in a local terminal. Enrolled clients receive encrypted semantic messages; raw PTY frames are refused. `remi devices` lists or revokes devices. The Worker sees routing and delivery metadata and ciphertext. `remi code` and `--permanent-code` are retired. The v2 Worker was deployed on 2026-10-20. Swift background and Watch answers (#1242/#1201), signed-device acceptance and the R7 gate remain unfinished. See [the current daemon contract](docs/relay-daemon-v2.md).
 - **Authentication on by default (#873)** - `auth.enabled = "auto"` requires an authorized Ed25519 identity on every bind, including loopback. CLI clients may instead present the local capability token over a real loopback TCP connection. Compare the fingerprint shown on your client with `remi keys` on the daemon machine, then run `remi authorize <exact-fingerprint> --label phone` there and retry the connection. Or run `remi pair` on that machine: it shows a QR code for the app to scan, then asks you there to approve the phone by typing the first four characters of its fingerprint, which you compare with the app (#1275); the code works once and approves nothing by itself. By default the code carries up to four of the machine's addresses, LAN before Tailscale, so the phone can try each (version 2, #1794; `--qr-version 1` makes the one-address form, and a setup a version 2 code cannot carry falls back to it with a line saying why). Native iPhone TestFlight app 0.2.0 (11) reads the version 1 form (#1283); whether a distributed build reads version 2 has not been checked, so use `--qr-version 1` with an app that predates #1574. Candidates expire after ten minutes, with at most 32 waiting, four of those slots kept for pairing claims; retries do not extend expiry. Explicit public-key imports still work; share only `remi export-key --public-only` output. To authorize a device before it connects, or on machines that are rebuilt, see [docs/PROVISIONING.md](docs/PROVISIONING.md). `--no-auth` or `[auth] enabled = false` disables this protection and prints a visible warning. Old `daemon.require_local_auth` settings are ignored with a retirement notice. Signed HTTP answers require an already authorized identity and cannot request approval. Small-order Ed25519 public keys are refused before trust or authentication. Malformed `auth.enabled` values fail before a listener opens. Storage failures return the generic `AUTH_STORE_ERROR` code; private diagnostics stay on the daemon machine. Physical signed iPhone and sandboxed macOS acceptance remains unverified by the automated tests.
-- **No cloud dependency** - direct connections never touch a server at all. On a stock install only the SSH tunnel works out of the box: LAN and Tailscale direct need `daemon.bind` widened first (#880). Do **not** use `tailscale serve` for this: it is a same-host reverse proxy, so the actual remote peer address is lost. Authentication remains required; use the documented SSH or direct-bind setup. The relay daemon is off by default; deployed and signed-device acceptance remain pending
+- **No cloud dependency** - direct connections never touch a server at all. On a stock install only the SSH tunnel works out of the box: LAN and Tailscale direct need `daemon.bind` widened first (#880). Do **not** use `tailscale serve` for this: it is a same-host reverse proxy, so the actual remote peer address is lost. Authentication remains required; use the documented SSH or direct-bind setup. The relay daemon is off by default.
 
 ## Connection Methods
 
 ```
-Phone/Browser ──► Direct WebSocket (same network, Tailscale, VPN — needs daemon.bind widened)
+App / browser ──► Direct WebSocket (same network, Tailscale, VPN — needs daemon.bind widened)
                 ──► SSH Tunnel (ssh -L 28765:localhost:28765 server)
-                ──► Relay (v2 daemon opt-in; client acceptance pending)
+                ──► Relay (v2 hub opt-in, device pairing required)
 ```
 
-Use an SSH tunnel, or a direct connection over LAN or Tailscale with `daemon.bind` widened and authentication enabled. The opt-in v2 daemon path is described in [relay-daemon-v2.md](docs/relay-daemon-v2.md); deployed and signed-device acceptance are pending. Permanent connection codes are retired.
+Use an SSH tunnel, or a direct connection over LAN or Tailscale with `daemon.bind` widened and authentication enabled. To pair over the opt-in Relay, follow the [v2 daemon guide](docs/relay-daemon-v2.md). Permanent connection codes are retired.
 
-Optional [direct HTTPS/WSS setup](docs/DIRECT-TLS.md) is available for WSS-capable clients. Local CLI commands use the host's private control connection automatically. The native app source can add a separate secure (WSS) machine entry with normal OS certificate trust and no pin; no distributed build includes it yet. Legacy mDNS/direct QR and remote CLI WSS remain separate work; read those limits before enabling TLS.
+Optional [direct HTTPS/WSS setup](docs/DIRECT-TLS.md) is available for WSS-capable clients. Local CLI commands use the host's private control connection automatically. The native apps support a separate secure machine entry with OS certificate trust. Legacy mDNS/direct QR and remote CLI WSS remain separate work; read those limits before enabling TLS.
 
 ## Architecture
 
 ```
 ┌─────────────────────┐                      ┌─────────────────────┐
-│   Your Phone        │                      │   Your Dev Machine  │
+│   App or browser    │                      │   Your Dev Machine  │
 │   (Remi App)        │◄════════════════════►│   (Remi Daemon)     │
-│                     │   WebSocket (direct)  │   mDNS: _remi._tcp │
-│   Chat View         │   (client relay pending)   ├─────────────────────┤
+│                     │   Direct or Relay    │   mDNS: _remi._tcp │
+│   Chat View         │                      ├─────────────────────┤
 │   Session List      │                      │   PTY Manager       │
 │   Notifications     │                      │   Session Registry  │
 └─────────────────────┘                      │   Transcript Parser │
                                              └──────────┬──────────┘
                                                         │ PTY
                                              ┌──────────▼──────────┐
-                                             │   Claude Code CLI   │
+                                             │    Agent CLI        │
                                              └─────────────────────┘
 ```
 
 ## Tech Stack
 
-- **Backend:** Bun + TypeScript, native PTY support
-- **Frontend:** React + Vite + Capacitor (iOS/Android/Web)
-- **Transport:** WebSocket (direct). The v2 hub relay uses encrypted semantic WebSocket frames and is off by default; deployed and signed-device acceptance are pending
+- **Backend** uses Bun and TypeScript with native PTY support. CI and release builds pin Bun 1.5.0.
+- **Frontend** uses React and Vite for web and SwiftUI for Mac, iPhone and iPad.
+- **Transport** uses WebSocket for direct connections. The opt-in v2 hub relay carries encrypted semantic frames.
 - **Discovery:** mDNS/Bonjour (`_remi._tcp`), off unless `daemon.bind` is non-loopback
 - **Protocol:** Structured messages with delivery states and deduplication
 
@@ -240,7 +248,7 @@ Remi is open core, and the license is set per directory.
 
 - **Daemon, CLI and shared protocol** (`packages/daemon`, `packages/shared`): [**Apache License 2.0**](packages/daemon/LICENSE).
   Use, modify and redistribute them, commercially or not, under the terms of that license.
-- **Mobile and web client, hosted relay, and the Mac and iPhone apps** (`packages/web`, `packages/signaling`, `packages/native`): [**PolyForm Shield 1.0.0**](packages/web/LICENSE.md).
+- **Web and Capacitor clients, hosted relay, and native Mac, iPhone and iPad apps** (`packages/web`, `packages/signaling`, `packages/native`): [**PolyForm Shield 1.0.0**](packages/web/LICENSE.md).
   You can read, fork, modify and use them for any purpose **except** building a competing product, so you cannot offer a re-skinned commercial fork of the app or the relay.
   For the strategic rationale, see [`yooz-engine/LICENSING.md`](https://github.com/yooz-labs/yooz-engine/blob/main/LICENSING.md).
 - **Everything else** (scripts, docs, CI configuration): Apache-2.0 unless a file says otherwise.
