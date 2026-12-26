@@ -378,6 +378,9 @@ public struct RemiSessionInteractionBar: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
+                .onChange(of: modelActions?.target, initial: true) {
+                    modelActions?.reconcile()
+                }
                 #if os(macOS)
                 .remiEscapeScope()
                 #endif

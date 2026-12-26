@@ -76,7 +76,6 @@ struct RemiComposerModelChip: View {
             }
         }
         .onChange(of: actions?.target, initial: true) {
-            actions?.reconcile()
             showing = false
             choices = nil
         }
