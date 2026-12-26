@@ -2,10 +2,8 @@
  * Level 2 settings (ADR 0050, #1773): the `[awake]` keys of the lid-closed
  * mode, their defaults and a pure validator.
  *
- * Nothing reads these from `config.toml` yet: L2-HUB adds every key to the
- * `[awake]` table in one commit and calls `validateLevel2Settings` from
- * `validateAwake`. Until then an `[awake]` line naming one of these keys is an
- * unsupported key, which stops every `remi` command at config load.
+ * The config loader reads these keys from `[awake]` in `config.toml` and
+ * validates them through `validateAwake`.
  *
  * The owner's rule of 2026-11-17: every number is a setting with a default, and
  * validation is sanity only (the type; positive, or 0 where 0 turns a rule off;
@@ -17,7 +15,7 @@
 
 export type Level2ThermalSetting = 'moderate' | 'heavy' | 'trapping';
 
-/** Uses the configuration key names, so L2-HUB can pass the `[awake]` values unchanged. */
+/** Uses the configuration key names so the hub passes the `[awake]` values unchanged. */
 export interface Level2Settings {
   readonly level2: boolean;
   readonly level2_start_battery_percent: number;
@@ -41,8 +39,7 @@ export interface Level2Settings {
   readonly level2_max_resumes_per_day: number;
   readonly level2_breaker_failures: number;
   readonly level2_wake_gap_seconds: number;
-  // Mechanism and format bounds (owner, Q16 (b)): validated here, read by
-  // L2-CORE, L2-HUB and L2-CLI once each has a caller.
+  // Mechanism and format bounds (owner, Q16 (b)) for the controller, hub and CLI.
   readonly clock_skew_tolerance_seconds: number;
   readonly switch_deadline_ms: number;
   readonly switch_sync_deadline_ms: number;
@@ -119,9 +116,8 @@ export function representableEndSeconds(leaseIntegerMaxDigits: number, wallNow: 
 }
 
 /**
- * How long `remi stop` waits for the hub before SIGKILL (`cli/daemon-manager.ts`,
- * `timeout = 5000`). L2-HUB makes it `[daemon] stop_timeout_seconds` (Q17) and
- * passes the configured value as `stopWaitMs`.
+ * The default stop budget used for validation, matching how long `remi stop`
+ * waits before SIGKILL in `cli/daemon-manager.ts`.
  */
 export const DEFAULT_REMI_STOP_WAIT_MS = 5000;
 

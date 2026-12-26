@@ -1765,11 +1765,13 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   try {
     await registry.startAllExcept(['websocket']);
   } catch (err) {
+    if (stopping) return;
     const msg = errorToString(err);
     console.error(`Failed to start adapters: ${msg}`);
     await registry.stopAll();
     process.exit(1);
   }
+  if (stopping) return;
 
   // Phase 2: Probe for available WebSocket port, then start
   if (!portExplicitlySet) {
@@ -1782,6 +1784,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       hubBasePort,
       serveMode,
     );
+    if (stopping) return;
     if (probed === null) {
       console.error(
         `All remi ports in range ${remiConfig.daemon.base_port}-${remiConfig.daemon.base_port + DEFAULT_PORT_RANGE - 1} are in use.`,
@@ -1793,6 +1796,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     if (probed !== deps.network.PORT) {
       console.log(`Port ${deps.network.PORT} in use, using ${probed}`);
       await registry.unregister('websocket');
+      if (stopping) return;
       deps.network.PORT = probed;
       deps.startupStatus.STATUS_FILE = path.join(REMI_DIR, `status-${deps.network.PORT}.json`);
       const newWsAdapter = new WebSocketAdapter(
@@ -1834,6 +1838,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       await registry.startAdapter('websocket');
     }
   } catch (err) {
+    if (stopping) return;
     if (daemonTls) await fatalTlsStartup();
     const msg = errorToString(err);
     console.error(`Failed to start WebSocket on port ${deps.network.PORT}: ${msg}`);
@@ -1841,8 +1846,14 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     await registry.stopAll();
     process.exit(1);
   }
+  if (stopping) return;
 
-  deps.networkObservers.mdnsPublisher = await startMdnsIfNeeded(console.log);
+  const publisher = await startMdnsIfNeeded(console.log);
+  if (stopping) {
+    await publisher?.stop();
+    return;
+  }
+  deps.networkObservers.mdnsPublisher = publisher;
 
   // Notify attached clients when a new dist/remi build replaces this binary
   // on disk so they know to restart their session (#287). Shared: a hub
@@ -1876,6 +1887,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   }
 
   if (serveMode) {
+    if (stopping) return;
     // Hub mode (#542): a session-less supervisor. It binds the well-known
     // port and shares services (relay, telegram, mDNS, device tokens) but
     // spawns no session of its own -- sessions are created via
@@ -1895,6 +1907,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       auth: authenticator !== undefined,
     });
     if (relayWanted && relayIdentity) {
+      if (stopping) return;
       deps.hubRelay = new HubRelay(
         {
           relayUrl: cliSignalingUrl ?? remiConfig.network.signaling_url,
@@ -1921,6 +1934,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       registry.register(deps.hubRelay);
       await registry.startAdapter('relay');
     }
+    if (stopping) return;
 
     if (subagentHub) {
       try {
@@ -1929,6 +1943,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
         // Interactive subagents are optional; the hub serves everything else without them.
         logError(`[Subagents] the private socket is unavailable: ${errorToString(err)}`);
       }
+      if (stopping) return;
     }
 
     if (parsedArgs.headless) {

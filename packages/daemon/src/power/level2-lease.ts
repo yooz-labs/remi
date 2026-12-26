@@ -5,12 +5,16 @@
  * with `plutil`, so the values it needs (`staleSeconds`,
  * `revertBatteryPercent`) are copied in and it parses no configuration.
  *
- * Nothing writes a lease yet; the hub's controller (a later slice) will.
+ * The hub controller writes the lease before enabling and renews it while active.
  * The lease is crash safety, not a security boundary: any process of the same
  * user can delete or rewrite it.
  */
 
-import { spawnSync } from 'node:child_process';
+import {
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+  spawnSync,
+} from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { writeRestrictedJson } from '../storage/restricted-json.ts';
@@ -18,9 +22,7 @@ import { PS_PATH, keepAwakeDir, positiveIntegerOption } from './level2-commands.
 
 export const LEASE_VERSION = 1;
 
-// The defaults of the options below. Every number is an option (owner rule);
-// the configuration keys that set them arrive with the hub and command slices
-// (L2-HUB, L2-CLI).
+// Defaults for callers that do not pass the hub's `[awake]` lease settings.
 /** `readLease` `maxBytes`: a larger lease file is invalid and never parsed. */
 export const DEFAULT_LEASE_MAX_BYTES = 4096;
 /** `processStartTime` `timeoutMs`: the deadline of one `ps` run. */
@@ -257,6 +259,11 @@ export function deleteLease(remiHome: string): void {
 export function processStartTime(
   pid: number,
   options: { timeoutMs?: number | undefined } = {},
+  run: (
+    command: string,
+    args: readonly string[],
+    options: SpawnSyncOptionsWithStringEncoding,
+  ) => SpawnSyncReturns<string> = spawnSync,
 ): string | null {
   const timeoutMs = positiveIntegerOption(
     'timeoutMs',
@@ -264,7 +271,7 @@ export function processStartTime(
     DEFAULT_PROCESS_START_TIME_TIMEOUT_MS,
   );
   if (!Number.isSafeInteger(pid) || pid < 1) return null;
-  const result = spawnSync(PS_PATH, ['-o', 'lstart=', '-p', String(pid)], {
+  const result = run(PS_PATH, ['-o', 'lstart=', '-p', String(pid)], {
     encoding: 'utf8',
     env: { LC_ALL: 'C', TZ: 'UTC0' },
     stdio: ['ignore', 'pipe', 'ignore'],

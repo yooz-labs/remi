@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
@@ -343,9 +343,22 @@ if (process.platform !== 'darwin') {
       expect(processStartTime(pid ?? 0)).toBeNull();
     });
 
-    test('timeoutMs: a 1 ms deadline is shorter than any ps run, so the answer is null', () => {
-      expect(processStartTime(process.pid)).not.toBeNull();
-      expect(processStartTime(process.pid, { timeoutMs: 1 })).toBeNull();
+    test('a process start time lookup returns null when the command exceeds its deadline', () => {
+      const delayedPs: NonNullable<Parameters<typeof processStartTime>[2]> = (
+        command,
+        args,
+        options,
+      ) =>
+        spawnSync(
+          '/bin/sh',
+          ['-c', '/bin/sleep 0.2; exec "$@"', 'delayed-ps', command, ...args],
+          options,
+        );
+
+      const expected = processStartTime(process.pid);
+      expect(expected).not.toBeNull();
+      expect(processStartTime(process.pid, { timeoutMs: 25 }, delayedPs)).toBeNull();
+      expect(processStartTime(process.pid, { timeoutMs: 2000 }, delayedPs)).toBe(expected);
     });
   });
 }

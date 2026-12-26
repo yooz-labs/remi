@@ -7,6 +7,13 @@ export const LOCAL_KEEP_AWAKE_PATH = '/local-keep-awake';
 type RequestLimits = Pick<Level2Settings, 'endpoint_body_max_bytes' | 'endpoint_read_deadline_ms'>;
 
 async function readRequest(req: Request, limits: RequestLimits): Promise<unknown> {
+  const declaredLength = req.headers.get('Content-Length');
+  if (
+    declaredLength !== null &&
+    (!/^[0-9]+$/.test(declaredLength) || Number(declaredLength) > limits.endpoint_body_max_bytes)
+  ) {
+    throw new Error('Invalid Content-Length');
+  }
   if (!req.body) throw new Error('Missing body');
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -54,6 +61,14 @@ function decode(value: unknown): Command | undefined {
   if (action === 'start' || action === 'extend') return { action, hours };
 }
 
+function jsonResponse(body: object, status = 200): Response {
+  return Response.json({ v: 1, ...body }, { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+function unavailable(): Response {
+  return jsonResponse({ ok: false, error: 'unavailable' }, 503);
+}
+
 /** Called only after the listener verifies the TCP peer and the local capability. */
 export function createKeepAwakeHttp(
   controller: Level2Controller,
@@ -67,11 +82,12 @@ export function createKeepAwakeHttp(
       closing = true;
     },
     handle: async (req: Request): Promise<Response> => {
+      if (closing) return unavailable();
       const command = await readRequest(req, limits).then(decode, () => undefined);
-      if (closing) return Response.json({ v: 1, ok: false, error: 'unavailable' }, { status: 503 });
+      if (closing) return unavailable();
       if (!command) {
         log('[Awake2] local request invalid');
-        return Response.json({ v: 1, ok: false, error: 'invalid' }, { status: 400 });
+        return jsonResponse({ ok: false, error: 'invalid' }, 400);
       }
 
       const { action } = command;
@@ -83,15 +99,14 @@ export function createKeepAwakeHttp(
             : action === 'extend'
               ? await controller.extend(command.hours)
               : await controller[action]();
-      if (closing) return Response.json({ v: 1, ok: false, error: 'unavailable' }, { status: 503 });
-      const ok = action === 'status' || status.lastRefusal === null;
-      log(`[Awake2] local ${action} ${ok ? 'accepted' : 'refused'}`);
-      return Response.json(
-        { v: 1, ok, status: { ...status, warnings } },
-        {
-          headers: { 'Cache-Control': 'no-store' },
-        },
-      );
+      if (closing) return unavailable();
+      const refused = action !== 'status' && status.lastRefusal !== null;
+      // An effect can fail after the policy accepts the command.
+      const failed =
+        (action === 'start' && status.state !== 'on' && status.state !== 'starting') ||
+        (action === 'extend' && status.state !== 'on');
+      log(`[Awake2] local ${action} ${refused ? 'refused' : failed ? 'failed' : 'accepted'}`);
+      return jsonResponse({ ok: !refused && !failed, status: { ...status, warnings } });
     },
   };
 }

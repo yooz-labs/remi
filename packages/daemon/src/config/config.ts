@@ -108,7 +108,7 @@ export interface DisplayConfig {
   readonly max_bullet_length: number;
 }
 
-/** Per-session macOS idle-sleep assertion settings (#1773, level 1). */
+/** macOS keep-awake settings for per-session Level 1 and hub-owned Level 2 (#1773). */
 export interface AwakeConfig extends Level2Settings {
   readonly level1: boolean;
   readonly question_hold_minutes: number;
