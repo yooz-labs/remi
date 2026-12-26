@@ -121,7 +121,14 @@ describe('WrapperInputArbitrator', () => {
 
   test('Backspaces do not clear a draft that is more than simple typing', () => {
     const many = BACKSPACE.repeat(40);
-    for (const write of ['\x1b[200~ab\x1b[201~', 'a\t', 'ab\x1b[D', 'ab\x17', 'ab\x1bb', '👩‍💻']) {
+    for (const write of [
+      '\x1b[200~a\nb\x1b[201~',
+      'a\t',
+      'ab\x1b[D',
+      'ab\x17',
+      'ab\x1bb',
+      '👩‍💻',
+    ]) {
       expect(typed(write, many).state).toBe('draft');
     }
   });
@@ -193,9 +200,8 @@ describe('WrapperInputArbitrator', () => {
     }
     for (const [name, ...keys] of [
       ['the cursor was moved', 'leftright', '\x1b[D'],
-      ['the cursor was moved back', 'left', '\x1b[D', '\x1b[C'],
       ['another line', 'a', '\n', 'b'],
-      ['a paste', '\x1b[200~ab\x1b[201~'],
+      ['a multiline paste', '\x1b[200~a\nb\x1b[201~'],
       ['a completion', 'a\t'],
       ['an older message', '\x1b[A'],
       ['as wide as the box may be', 'x'.repeat(109)],
@@ -837,6 +843,188 @@ describe('shell-mode review regressions', () => {
       expect(input.state).toBe('clean');
     },
   );
+
+  test('a wrapped paste is matched to its Enter without consuming later typing', () => {
+    let up = true;
+    const input = new WrapperInputArbitrator(at(() => up));
+    input.observeWrite('maybe\r', 'local');
+    up = false;
+    for (const bytes of ['\x1b[200~first\n', 'second\x1b[20', '1~\r', 'x'])
+      input.observeWrite(bytes, 'local');
+    input.noteHarnessSubmit('first second');
+    expect(input.state).toBe('draft');
+    input.observeWrite(BACKSPACE, 'local');
+    expect(input.state).toBe('clean');
+  });
+
+  test('a report can skip an unreported slash command before an Enter with unknown text', () => {
+    const input = typed('/model\r', 'start\t\r', 'after');
+    input.noteHarnessSubmit('completed');
+    expect(input.state).toBe('draft');
+    input.observeWrite('\x15', 'local');
+    expect(input.state).toBe('clean');
+  });
+
+  test('a report can skip an unreported slash command before a report that contains the prompt', () => {
+    const input = typed('/model\r', 'prompt\r');
+    input.noteHarnessSubmit('prefix prompt');
+    expect(input.state).toBe('clean');
+  });
+
+  test.each(['/model gemini hello', '/custom hello'])(
+    'a slash entry with a prompt stays in FIFO order (%j)',
+    (command) => {
+      const input = typed(`${command}\r`, 'follow\t\r');
+      input.noteHarnessSubmit('hello');
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit('following');
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test.each(['/model\r', 'maybe\r'])(
+    'an empty report retires neither a known nor an unknown Enter (%j)',
+    (first) => {
+      let up = first !== '/model\r';
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.observeWrite(first, 'local');
+      up = false;
+      input.observeWrite('next\t\r', 'local');
+      input.noteHarnessSubmit('');
+      expect(input.state).toBe('draft');
+      if (first !== '/model\r') {
+        input.noteHarnessSubmit('maybe');
+        expect(input.state).toBe('draft');
+        input.noteHarnessSubmit();
+      } else {
+        input.noteHarnessSubmit('next completed');
+      }
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test('a whitespace-only Enter cannot match a report past a bare command', () => {
+    const input = typed('/model\r', '   \r');
+    input.noteHarnessSubmit('unrelated');
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('clean');
+  });
+
+  test('agy can match a stripped model prompt ahead of an identical plain Enter', () => {
+    const input = typed('/model gemini hello\r', 'hello\r');
+    input.noteHarnessSubmit('hello', true);
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit('hello', true);
+    expect(input.state).toBe('clean');
+  });
+
+  test.each([
+    ['empty', 'before', ''],
+    ['control-containing', '', 'before\x03after'],
+    ['overlong', '', 'a'.repeat(16 * 1024 + 1)],
+    ['overlong with existing text', 'b', 'a'.repeat(16 * 1024)],
+  ])('paste case %s cannot prove an exact Enter', (_name, before, pasted) => {
+    const input = typed(before, `\x1b[200~${pasted}\x1b[201~\r`);
+    expect(input.noteExactHarnessSubmit(before + pasted)).toBe(false);
+    expect(input.state).toBe('draft');
+  });
+
+  test('a certain unknown Enter is retired while an earlier unsure Enter stays pending', () => {
+    let up = true;
+    const input = new WrapperInputArbitrator(at(() => up));
+    input.observeWrite('maybe\r', 'local');
+    up = false;
+    input.observeWrite('\x1b[200~!shell\x1b[201~\r', 'local');
+    input.noteHarnessSubmit('pasted');
+    expect(input.refusalReason('message')).toBe('unsure');
+    input.noteHarnessSubmit('maybe');
+    expect(input.state).toBe('clean');
+  });
+
+  test('an exact pasted Enter retires an earlier unsure Enter', () => {
+    let up = true;
+    const input = new WrapperInputArbitrator(at(() => up));
+    input.observeWrite('maybe\r', 'local');
+    up = false;
+    input.observeWrite('\x1b[200~pasted\x1b[201~\r', 'local');
+    input.noteHarnessSubmit('pasted');
+    expect(input.state).toBe('clean');
+  });
+
+  test.each(['\x1b[D', '\x02', '\x1b[57350u'])('Left keeps Backspace local (%j)', (left) => {
+    const input = typed('ab', left, BACKSPACE);
+    expect(input.state).toBe('draft');
+    input.observeWrite('\x1b[3~', 'local');
+    expect(input.state).toBe('clean');
+  });
+
+  test('Home, insertion, Shift-Tab, Ctrl-D and Ctrl-K keep the submitted text exact', () => {
+    let up = true;
+    const input = new WrapperInputArbitrator(at(() => up));
+    input.observeWrite('maybe\r', 'local');
+    up = false;
+    input.observeWrite('bc\x01a\x1b[Z\x04\x0b\r', 'local');
+    input.noteHarnessSubmit('a');
+    expect(input.state).toBe('clean');
+  });
+
+  test.each([
+    ['insertion', 'x', '1bc', 'x1bc'],
+    ['deletion', '\x1b[3~', 'c', 'bc'],
+  ])(
+    'a choice digit is no longer optional after %s at offset zero',
+    (_edit, key, suffix, whole) => {
+      let up = true;
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.observeWrite('1', 'local');
+      up = false;
+      input.observeWrite(`bc\x1b[H${key}`, 'local');
+      up = true;
+      input.observeWrite('\r', 'local');
+      up = false;
+      input.noteHarnessSubmit(suffix);
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit(whole);
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test.each(['4', '8'])('modified End (CSI %s;5~) does not prove the cursor offset', (key) => {
+    expect(typed('ab\x1b[D', `\x1b[${key};5~`, '\x15').state).toBe('draft');
+    expect(typed('ab\x1b[D', `\x1b[${key}~`, '\x15').state).toBe('clean');
+  });
+
+  test('Ctrl-U clears a simple paste but leaves text to the right of the cursor', () => {
+    expect(typed('\x1b[200~hello\x1b[201~', '\x15').state).toBe('clean');
+    expect(typed('ab', '\x1b[D', '\x15').state).toBe('draft');
+    expect(typed('ab', '\x1b[D', '\x1b[C', '\x15').state).toBe('clean');
+  });
+
+  test('cursor edits do not prove a shell draft is empty', () => {
+    expect(typed('!ab', '\x1b[H', '\x04', '\x0b').state).toBe('draft');
+  });
+
+  test('the diagnostic identifies each blocker used by message admission', () => {
+    const cases = [
+      ['current', typed('draft')],
+      ['pending', typed('draft\r')],
+      ['elsewhere', typed('\x0f')],
+      ['key_pending', typed('\x1b[')],
+    ] as const;
+    for (const [reason, input] of cases) {
+      expect(input.refusalReason('message')).toBe(reason);
+      expect(input.mayWrite('message')).toBe(false);
+    }
+    const input = typed();
+    expect(input.refusalReason('message')).toBeNull();
+    input.setMayComeBack(true);
+    expect(input.refusalReason('message')).toBe('may_come_back');
+    input.noteUnsent('left', 'message');
+    expect(input.refusalReason('message')).toBe('unsent');
+    input.clearing = true;
+    expect(input.refusalReason('message')).toBe('clearing');
+  });
 
   test('a report of exactly what was typed ends a search and an Enter before it', () => {
     const input = typed('\x12\r', 'next\r');
