@@ -12,9 +12,12 @@ import {
 import {
   type AwakePolicyEvent,
   type AwakePolicyState,
+  type AwakeReleaseReason,
   initialAwakePolicyState,
   stepAwakePolicy,
 } from './awake-policy.ts';
+import { setLongTimeout } from './long-timeout.ts';
+import { type BatteryReading, batteryReadingOptions, readBattery } from './readings/battery.ts';
 
 type Log = (message: string) => void;
 
@@ -27,12 +30,8 @@ export interface AwakeClock {
 
 export const REAL_AWAKE_CLOCK: AwakeClock = {
   now: () => performance.now(),
-  setTimer: (callback, delayMs) => {
-    const handle = setTimeout(callback, delayMs);
-    handle.unref?.();
-    return handle;
-  },
-  clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  setTimer: (callback, delayMs) => setLongTimeout(callback, delayMs, { unref: true }),
+  clearTimer: (handle) => (handle as () => void)(),
 };
 
 /**
@@ -47,6 +46,7 @@ export interface AwakeSessionOptions {
   readonly createHolder?: (onUnexpectedExit: (detail: string) => void) => AwakeHolderBoundary;
   readonly clock?: AwakeClock;
   readonly retryDelaysMs?: readonly number[];
+  readonly readBattery?: () => Promise<BatteryReading>;
   /**
    * Called with {@link AwakeSession.isHolding} each time it changes (#1805 MH4): a holder
    * started, was lost or retried into a new one, or was released, and once with false when the
@@ -61,6 +61,7 @@ export class AwakeSession {
   private readonly clock: AwakeClock;
   private readonly retryDelaysMs: readonly number[];
   private readonly unsubscribe: () => void;
+  private readonly readBattery: () => Promise<BatteryReading>;
   private state: AwakePolicyState;
   private timer: unknown = null;
   private retryTimer: unknown = null;
@@ -88,6 +89,7 @@ export class AwakeSession {
     this.clock = options.clock ?? REAL_AWAKE_CLOCK;
     this.retryDelaysMs = options.retryDelaysMs ?? AWAKE_RETRY_DELAYS_MS;
     this.onHoldChange = options.onHoldChange;
+    this.readBattery = options.readBattery ?? (() => readBattery(batteryReadingOptions(config)));
     this.state = initialAwakePolicyState(this.clock.now());
     const onUnexpectedExit = (detail: string): void => this.holderLost(detail);
     this.holder =
@@ -149,9 +151,19 @@ export class AwakeSession {
           case 'release':
             this.cancelRetry();
             if (this.holdLogged)
-              this.log(`[Awake] Hold ended for ${this.sessionId} (${effect.reason})`);
+              this.log(
+                `[Awake] Hold ended for ${this.sessionId} (${this.describeRelease(effect.reason)})`,
+              );
             this.holdLogged = false;
             this.holder.release();
+            break;
+          case 'read-battery':
+            void this.checkBattery();
+            break;
+          case 'battery-refused':
+            this.log(
+              `[Awake] Hold refused for ${this.sessionId} (${this.describeRelease(effect.reason)})`,
+            );
             break;
           case 'warning':
             this.log(`[Awake] ${effect.reason} reached for ${this.sessionId}`);
@@ -166,6 +178,32 @@ export class AwakeSession {
       this.failClosed();
     }
     this.reportHold();
+  }
+
+  private async checkBattery(): Promise<void> {
+    // Defer delivery even for a synchronous boundary failure so we do not
+    // re-enter handle() before it has scheduled the current step's deadline.
+    await Promise.resolve();
+    if (this.disposed) return;
+    let reading: BatteryReading;
+    try {
+      reading = await this.readBattery();
+    } catch {
+      reading = { kind: 'unknown', reason: 'read failed' };
+    }
+    if (this.disposed) return;
+    this.handle({ type: 'battery', reading });
+  }
+
+  private describeRelease(reason: AwakeReleaseReason): string {
+    const battery = this.state.battery;
+    if (reason === 'battery floor' && battery?.kind === 'battery') {
+      return `battery floor: ${battery.percent}% on battery, floor ${this.config.level1_battery_floor_percent}%`;
+    }
+    if (reason === 'battery unknown' && battery?.kind === 'unknown') {
+      return `battery unknown: ${battery.reason}`;
+    }
+    return reason;
   }
 
   private async ensureHolder(): Promise<void> {

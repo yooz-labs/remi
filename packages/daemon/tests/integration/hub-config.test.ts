@@ -34,7 +34,7 @@ import {
   isActualLoopbackPeer,
   settingsRoute,
 } from '../../src/cli/handlers/config-events.ts';
-import { DEFAULT_CONFIG } from '../../src/config/config.ts';
+import { DEFAULT_CONFIG, MAX_MINUTES_AS_SAFE_MS } from '../../src/config/config.ts';
 import { SETTINGS_AUDIT_FILE } from '../../src/config/settings-audit.ts';
 import { newRevisionKey, readSettings } from '../../src/config/settings-writer.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
@@ -453,6 +453,7 @@ test('hub settings: a signed local device reads, writes only while granted at th
     'awake.idle_grace_seconds',
     'awake.stuck_busy_minutes',
     'awake.ttl_minutes',
+    'awake.level1_battery_floor_percent',
     'display.max_bullet_length',
   ]);
   expect(first.settings.every((s) => !s.writable)).toBe(true);
@@ -496,7 +497,7 @@ test('hub settings: a signed local device reads, writes only while granted at th
   const invalid = await write(
     client,
     granted.revision,
-    [{ key: 'awake.ttl_minutes', value: 121 }],
+    [{ key: 'awake.ttl_minutes', value: MAX_MINUTES_AS_SAFE_MS + 1 }],
     true,
   );
   expect(invalid).toMatchObject({

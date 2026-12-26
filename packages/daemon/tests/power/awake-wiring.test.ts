@@ -2,10 +2,11 @@
  * Keep-awake wiring (#1773): the production `AwakeWiring` (the glue `cli.ts`
  * runs) over a real `SessionRegistry` built through `registryEvents`, a real
  * `MessageAPI`, the real hook bridge behind a real `HookServer`, and the real
- * policy and `AwakeSession`. Only the caffeinate process is replaced, by a holder
+ * policy and `AwakeSession`. The caffeinate process is replaced by a holder
  * that records its starts and stops (the real one is covered by
  * `awake-holder.test.ts`), and the cases that wait out a bound drive the
- * session's clock by hand. The PTY output and Codex feeds are pinned in
+ * session's clock by hand. Battery cases supply controlled readings to the
+ * shared reader in `AwakeWiring`. The PTY output and Codex feeds are pinned in
  * `harness/claude-pty-output.test.ts` and `harness/codex/codex-session.test.ts`.
  */
 
@@ -19,12 +20,13 @@ import { MessageAPI, type SessionWorkEvent } from '../../src/api/message-api.ts'
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { setupHookBridge } from '../../src/cli/session-phases/hook-bridge-setup.ts';
-import type { AwakeConfig } from '../../src/config/config.ts';
+import { type AwakeConfig, DEFAULT_CONFIG } from '../../src/config/config.ts';
 import { HookServer } from '../../src/hooks/hook-server.ts';
 import { AwakeHolder } from '../../src/power/awake-holder.ts';
 import type { AwakeHolderBoundary, AwakeHolderResult } from '../../src/power/awake-holder.ts';
 import { type AwakeClock, AwakeSession } from '../../src/power/awake-session.ts';
 import { AwakeWiring, awakeApplies } from '../../src/power/awake-wiring.ts';
+import { type BatteryReading, parseBattery } from '../../src/power/readings/battery.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import {
@@ -115,7 +117,8 @@ class ManualClock implements AwakeClock {
 }
 
 const DEFAULTS: AwakeConfig = {
-  level1: true,
+  ...DEFAULT_CONFIG.awake,
+  level1_battery_floor_percent: 0,
   question_hold_minutes: 30,
   idle_grace_seconds: 120,
   stuck_busy_minutes: 15,
@@ -147,7 +150,11 @@ interface Fixture {
 }
 
 async function buildFixture(
-  options: { config?: AwakeConfig; clock?: AwakeClock } = {},
+  options: {
+    config?: AwakeConfig;
+    clock?: AwakeClock;
+    readBattery?: () => Promise<BatteryReading>;
+  } = {},
 ): Promise<Fixture> {
   configureLogger({ writeLog: () => {} });
   const sessionId = generateId();
@@ -166,7 +173,11 @@ async function buildFixture(
     platform: 'darwin',
     config: options.config ?? DEFAULTS,
     log: (message) => logs.push(message),
-    session: { createHolder: () => holder, ...(options.clock && { clock: options.clock }) },
+    ...(options.readBattery && { readBattery: options.readBattery }),
+    session: {
+      createHolder: () => holder,
+      ...(options.clock && { clock: options.clock }),
+    },
   });
   const registry = new SessionRegistry({ orphanTimeoutMs: 60_000 }, wiring.registryEvents({}));
   const messageApi = new MessageAPI(
@@ -260,7 +271,7 @@ const count = (events: readonly SessionWorkEvent[], type: SessionWorkEvent['type
 test('real hook HTTP and session question changes drive the awake policy; Codex status shares the funnel', async () => {
   const f = await buildFixture({
     config: {
-      level1: true,
+      ...DEFAULTS,
       question_hold_minutes: 1,
       idle_grace_seconds: 1,
       stuck_busy_minutes: 1,
@@ -364,7 +375,7 @@ test('missing caffeinate logs once and leaves the session running without a hold
     serveMode: false,
     platform: 'darwin',
     config: {
-      level1: true,
+      ...DEFAULTS,
       question_hold_minutes: 1,
       idle_grace_seconds: 1,
       stuck_busy_minutes: 1,
@@ -841,4 +852,158 @@ test('level 1 observation (#1805 MH4): level1 off and other platforms publish th
     'unsupported',
     undefined,
   ]);
+});
+
+function attachWorkingSession(wiring: AwakeWiring, sessionId: UUID): AwakeSession {
+  const api = new MessageAPI({ sessionId });
+  const awake = wiring.attach(sessionId, api);
+  if (!awake) throw new Error('keep-awake did not attach on darwin');
+  api.handleStatusChange('executing');
+  return awake;
+}
+
+test('two working sessions share one in-flight battery read', async () => {
+  const pending = Promise.withResolvers<BatteryReading>();
+  let reads = 0;
+  const wiring = new AwakeWiring({
+    serveMode: false,
+    platform: 'darwin',
+    config: DEFAULT_CONFIG.awake,
+    log: () => {},
+    readBattery: () => {
+      reads += 1;
+      return pending.promise;
+    },
+    session: { createHolder: () => new RecordingHolder(), clock: new ManualClock() },
+  });
+  try {
+    const first = attachWorkingSession(wiring, generateId());
+    const second = attachWorkingSession(wiring, generateId());
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(reads).toBe(1);
+    expect([first.isHolding, second.isHolding]).toEqual([false, false]);
+    pending.resolve({ kind: 'battery', source: 'ac', percent: 100, remainingMinutes: 0 });
+    await waitUntil(() => first.isHolding && second.isHolding);
+    expect(reads).toBe(1);
+  } finally {
+    wiring.disposeAll();
+  }
+});
+
+test('a batteryless read stays cached after the original session closes', async () => {
+  let reads = 0;
+  const wiring = new AwakeWiring({
+    serveMode: false,
+    platform: 'darwin',
+    config: DEFAULT_CONFIG.awake,
+    log: () => {},
+    readBattery: async () => {
+      reads += 1;
+      return { kind: 'none' };
+    },
+    session: { createHolder: () => new RecordingHolder(), clock: new ManualClock() },
+  });
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const sessionId = generateId();
+      const awake = attachWorkingSession(wiring, sessionId);
+      await waitUntil(() => awake.isHolding);
+      expect(reads).toBe(1);
+      wiring.close(sessionId);
+    }
+  } finally {
+    wiring.disposeAll();
+  }
+});
+
+test.each([
+  [
+    { kind: 'battery', source: 'battery', percent: 19, remainingMinutes: null },
+    'battery floor: 19% on battery, floor 20%',
+  ],
+  [{ kind: 'unknown', reason: 'timeout' }, 'battery unknown: timeout'],
+  [null, 'battery unknown: read failed'],
+] as const)('retries after refusing a hold for %s (%s)', async (reading, reason) => {
+  const clock = new ManualClock();
+  let reads = 0;
+  const fixture = await buildFixture({
+    config: { ...DEFAULT_CONFIG.awake, battery_check_seconds: 10 },
+    clock,
+    readBattery: async () => {
+      reads += 1;
+      if (reads > 1) return { kind: 'none' };
+      if (reading === null) throw new Error('private output');
+      return reading;
+    },
+  });
+  try {
+    fixture.awake.questionsChanged(1);
+    await waitUntil(() => fixture.logs.length > 0);
+    expect(fixture.awake.isHolding).toBe(false);
+    expect(reads).toBe(1);
+    expect(fixture.logs).toEqual([`[Awake] Hold refused for ${fixture.sessionId} (${reason})`]);
+
+    clock.advance(10_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(reads).toBe(2);
+    expect(fixture.awake.isHolding).toBe(true);
+  } finally {
+    await fixture.stop();
+  }
+});
+
+test('disposing a session before its queued battery check skips the read', async () => {
+  let reads = 0;
+  const fixture = await buildFixture({
+    config: DEFAULT_CONFIG.awake,
+    readBattery: async () => {
+      reads += 1;
+      return { kind: 'none' };
+    },
+  });
+  try {
+    fixture.awake.questionsChanged(1);
+    fixture.wiring.close(fixture.sessionId);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(reads).toBe(0);
+  } finally {
+    await fixture.stop();
+  }
+});
+
+test('a fixture-backed AC reading holds, and a rejected read releases at the configured tolerance', async () => {
+  const clock = new ManualClock();
+  const fixtureUrl = (name: string) => new URL(`fixtures/battery/${name}.txt`, import.meta.url);
+  const [pmset, ioreg] = await Promise.all([
+    Bun.file(fixtureUrl('pmset-batt-macbook-ac')).text(),
+    Bun.file(fixtureUrl('ioreg-battery-macbook')).text(),
+  ]);
+  let reads = 0;
+  const fixture = await buildFixture({
+    config: { ...DEFAULT_CONFIG.awake, battery_check_seconds: 10, level1_battery_unknown_reads: 1 },
+    clock,
+    readBattery: async () => {
+      reads += 1;
+      if (reads === 1) return parseBattery(pmset, ioreg);
+      throw new Error('private output');
+    },
+  });
+  try {
+    fixture.awake.questionsChanged(1);
+    await waitUntil(() => fixture.awake.isHolding);
+    clock.advance(9_999);
+    expect(reads).toBe(1);
+    clock.advance(1);
+    await waitUntil(() => !fixture.awake.isHolding);
+    expect(reads).toBe(2);
+    expect(fixture.logs).toEqual([
+      `[Awake] Hold started for ${fixture.sessionId} (question)`,
+      `[Awake] Hold ended for ${fixture.sessionId} (battery unknown: read failed)`,
+    ]);
+    clock.advance(10_000);
+    await waitUntil(() => reads === 3);
+    expect(fixture.logs).toHaveLength(2);
+  } finally {
+    await fixture.stop();
+  }
 });

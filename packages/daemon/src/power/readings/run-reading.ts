@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { setLongTimeout } from '../long-timeout.ts';
 
 /**
  * The one place a power reading spawns a process (#1773, ADR 0050).
@@ -106,6 +107,7 @@ export function spawnBounded(
     let settled = false;
     let child: ChildProcess | undefined;
     let killedFor: 'timeout' | 'oversize' | undefined;
+    let cancelKillGrace: (() => void) | undefined;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
@@ -114,7 +116,8 @@ export function spawnBounded(
     const finish = (result: SpawnBoundedResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cancelDeadline();
+      cancelKillGrace?.();
       child?.stdout?.destroy();
       child?.stderr?.destroy();
       resolve(result);
@@ -123,7 +126,7 @@ export function spawnBounded(
     // After a kill the pipes may stay open through a grandchild, so wait for the child's exit
     // (not the pipes' close) and report the reason that caused the kill.
     // The child leads its own process group, so the kill reaches a wrapper's children too.
-    // A short grace timer finishes with the same reason if 'exit' never arrives.
+    // The grace timer finishes with the same reason if 'exit' never arrives.
     const kill = (reason: 'timeout' | 'oversize'): void => {
       if (killedFor || settled || !child) return;
       killedFor = reason;
@@ -134,7 +137,7 @@ export function spawnBounded(
         return;
       }
       target.once('exit', done);
-      setTimeout(done, killGraceMs).unref();
+      cancelKillGrace = setLongTimeout(done, killGraceMs, { unref: true });
       try {
         if (target.pid === undefined) throw new Error('no pid');
         process.kill(-target.pid, 'SIGKILL');
@@ -147,7 +150,7 @@ export function spawnBounded(
       }
     };
 
-    const timer = setTimeout(() => kill('timeout'), timeoutMs);
+    const cancelDeadline = setLongTimeout(() => kill('timeout'), timeoutMs);
     spawnCount += 1;
     try {
       child = spawn(executable, [...args], {

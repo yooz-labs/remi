@@ -2,15 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  AWAKE_MAX_IDLE_GRACE_SECONDS,
-  AWAKE_MAX_QUESTION_HOLD_MINUTES,
-  AWAKE_MAX_STUCK_BUSY_MINUTES,
-  AWAKE_MAX_TTL_MINUTES,
-  DEFAULT_CONFIG,
-  generateDefaultConfig,
-  loadConfig,
-} from '../../src/config/config.ts';
+import { DEFAULT_CONFIG, generateDefaultConfig, loadConfig } from '../../src/config/config.ts';
 
 let directory: string;
 let configPath: string;
@@ -31,63 +23,67 @@ test('awake defaults are loaded and the generated config documents each option',
     idle_grace_seconds: 120,
     stuck_busy_minutes: 15,
     ttl_minutes: 20,
+    level1_battery_floor_percent: 20,
+    battery_check_seconds: 60,
+    level1_battery_unknown_reads: 3,
+    reading_deadline_ms: 2_000,
+    reading_stdout_max_bytes: 262_144,
+    reading_stderr_max_bytes: 65_536,
+    reading_kill_grace_ms: 500,
   });
   expect(DEFAULT_CONFIG.awake).toEqual(loadConfig(configPath).awake);
 
   const generated = generateDefaultConfig();
-  for (const option of [
-    'level1 = true',
-    'question_hold_minutes = 30',
-    'idle_grace_seconds = 120',
-    'stuck_busy_minutes = 15',
-    'ttl_minutes = 20',
-  ]) {
-    expect(generated).toContain(option);
+  for (const [key, value] of Object.entries(DEFAULT_CONFIG.awake)) {
+    expect(generated).toContain(`# ${key} = ${value}`);
   }
   writeFileSync(configPath, generated);
   expect(loadConfig(configPath).awake).toEqual(DEFAULT_CONFIG.awake);
 });
 
-test('every awake setting accepts a valid override', () => {
+test('every awake setting accepts a valid override, including durations above old ceilings', () => {
+  const awake = {
+    level1: false,
+    question_hold_minutes: 2_000,
+    idle_grace_seconds: 4_000,
+    stuck_busy_minutes: 2_000,
+    ttl_minutes: 600,
+    level1_battery_floor_percent: 50,
+    battery_check_seconds: 10,
+    level1_battery_unknown_reads: 1,
+    reading_deadline_ms: 3_000_000_000,
+    reading_stdout_max_bytes: 128,
+    reading_stderr_max_bytes: 64,
+    reading_kill_grace_ms: 3_000_000_000,
+  };
   writeFileSync(
     configPath,
-    '[awake]\nlevel1 = false\nquestion_hold_minutes = 45\nidle_grace_seconds = 240\nstuck_busy_minutes = 10\nttl_minutes = 25\n',
+    ['[awake]', ...Object.entries(awake).map(([key, value]) => `${key} = ${value}`)].join('\n'),
   );
-  expect(loadConfig(configPath).awake).toEqual({
-    level1: false,
-    question_hold_minutes: 45,
-    idle_grace_seconds: 240,
-    stuck_busy_minutes: 10,
-    ttl_minutes: 25,
-  });
+  expect(loadConfig(configPath).awake).toEqual(awake);
 });
 
-test('awake rejects wrong types and out-of-range numeric values', () => {
+test('awake rejects wrong types and unrepresentable numeric values', () => {
   const values = [
     ['level1', '1'],
+    ['level1_battery_floor_percent', '101'],
+    ['level1_battery_floor_percent', '-1'],
+    ['level1_battery_floor_percent', '2.5'],
     ['question_hold_minutes', '"30"'],
     ['idle_grace_seconds', 'true'],
     ['stuck_busy_minutes', '15.5'],
-    ['ttl_minutes', '"20"'],
-    ['question_hold_minutes', '0'],
-    ['question_hold_minutes', String(AWAKE_MAX_QUESTION_HOLD_MINUTES + 1)],
-    ['idle_grace_seconds', '0'],
-    ['idle_grace_seconds', String(AWAKE_MAX_IDLE_GRACE_SECONDS + 1)],
-    ['stuck_busy_minutes', '0'],
-    ['stuck_busy_minutes', String(AWAKE_MAX_STUCK_BUSY_MINUTES + 1)],
     ['ttl_minutes', '0'],
-    ['ttl_minutes', String(AWAKE_MAX_TTL_MINUTES + 1)],
+    ['battery_check_seconds', String(Math.floor(Number.MAX_SAFE_INTEGER / 1_000) + 1)],
+    ['level1_battery_unknown_reads', '0'],
+    ['reading_deadline_ms', '0'],
+    ['reading_stdout_max_bytes', '-1'],
+    ['reading_stderr_max_bytes', '1.5'],
+    ['reading_kill_grace_ms', '0'],
   ] as const;
   for (const [key, value] of values) {
     writeFileSync(configPath, `[awake]\n${key} = ${value}\n`);
     expect(() => loadConfig(configPath)).toThrow(`Invalid awake.${key}`);
   }
-});
-
-test('level1_battery_floor_percent (ADR 0050) is rejected until the guard-rails slice ships it', () => {
-  writeFileSync(configPath, '[awake]\nlevel1_battery_floor_percent = 20\n');
-  expect(() => loadConfig(configPath)).toThrow('unsupported key(s): level1_battery_floor_percent');
-  expect(generateDefaultConfig()).toContain('No battery floor yet');
 });
 
 test('awake rejects malformed tables and unknown options', () => {

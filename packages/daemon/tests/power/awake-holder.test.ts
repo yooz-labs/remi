@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../src/api/message-api.ts';
-import type { AwakeConfig } from '../../src/config/config.ts';
+import { type AwakeConfig, DEFAULT_CONFIG } from '../../src/config/config.ts';
 import { AwakeHolder, type AwakeHolderResult } from '../../src/power/awake-holder.ts';
 import { AwakeSession } from '../../src/power/awake-session.ts';
 
@@ -172,7 +172,8 @@ function spawnOwner(program: string, env: Record<string, string> = {}): OwnerPro
 }
 
 const sessionConfig: AwakeConfig = {
-  level1: true,
+  ...DEFAULT_CONFIG.awake,
+  level1_battery_floor_percent: 0,
   question_hold_minutes: 1,
   idle_grace_seconds: 1,
   stuck_busy_minutes: 1,

@@ -128,6 +128,29 @@ test('a slow child is killed at the deadline and its pid is gone', async () => {
   expect(pidExists(pid)).toBe(false);
 });
 
+test('a reading deadline and kill grace above the native timer limit do not overflow', async () => {
+  const longDelay = 2 ** 31;
+  const overflowWarnings: Error[] = [];
+  const onWarning = (warning: Error): void => {
+    if (warning.name === 'TimeoutOverflowWarning') overflowWarnings.push(warning);
+  };
+  process.on('warning', onWarning);
+  try {
+    const slow = script('long-deadline.sh', 'sleep 0.05\nprintf done');
+    const completed = await spawnBounded(slow, [], { timeoutMs: longDelay });
+    const large = script('long-grace.sh', 'printf oversize\nexec sleep 5');
+    const killed = await spawnBounded(large, [], { maxStdoutBytes: 1, killGraceMs: longDelay });
+    // The child can exit before a warning from arming the grace timer is delivered.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(completed).toEqual({ ok: true, stdout: 'done', stderr: '' });
+    expect(killed).toEqual({ ok: false, reason: 'oversize' });
+    expect(overflowWarnings).toEqual([]);
+  } finally {
+    process.off('warning', onWarning);
+  }
+});
+
 test('a timeout reaches the whole process group, a wrapper shell included', async () => {
   const grandchildFile = join(directory, 'grandchild.pid');
   const wrapper = script('wrapper.sh', `sleep 5 &\necho $! > ${grandchildFile}\nwait`);

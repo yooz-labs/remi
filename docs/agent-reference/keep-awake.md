@@ -1,6 +1,6 @@
 # Keep the Mac awake (level 1, #1773)
 
-What ships in the first slice of ADR 0050, and what does not.
+Level 1 implements the idle-sleep assertion and battery floor from ADR 0050.
 The code is under `packages/daemon/src/power/`: the pure policy (`awake-policy.ts`), the per-session driver (`awake-session.ts`), the caffeinate boundary (`awake-holder.ts`) and the daemon glue (`awake-wiring.ts`).
 
 ## What holds and when
@@ -34,11 +34,25 @@ Other hook events do not.
 
 The `[awake]` defaults are `level1 = true`, `question_hold_minutes = 30`, `idle_grace_seconds = 120`, `stuck_busy_minutes = 15` and `ttl_minutes = 20`.
 Set `level1 = false` to disable the feature.
-The other values are positive integers with the bounds written in the generated default config.
-Settings apply after a restart.
+Durations must be positive integers representable in milliseconds, and long timers use repeated native timeouts.
+Changes apply to new sessions.
 
-There is no battery floor in this slice: level 1 holds at any charge.
-ADR 0050's `level1_battery_floor_percent` (default 20) arrives with the guard-rails slice; until then it is an unsupported `[awake]` key, which config validation rejects, and that stops every `remi` command at config load.
+### Battery floor
+
+Level 1 checks `pmset -g batt` for the power source and charge and `ioreg -r -c AppleSmartBattery -d 1` for battery presence.
+The default `level1_battery_floor_percent = 20` releases or refuses a hold below 20 percent while drawing from the battery.
+AC power and a confirmed batteryless Mac can hold normally.
+The app setting accepts integers from 0 to 100. Set 0 to disable the check.
+
+The first hold needs a current successful reading.
+Checks recur every `battery_check_seconds = 60` while work wants a hold or a hold is in its idle grace.
+A confirmed batteryless reading is cached for the daemon's lifetime.
+An existing hold releases after `level1_battery_unknown_reads = 3` consecutive unreadable checks.
+A successful check resets the count.
+The daemon logs a release or refusal once per transition, including the floor or the fixed reason for an unreadable check.
+
+The cadence, unknown-read count and reader controls are config-file settings.
+The reader defaults are `reading_deadline_ms = 2000`, `reading_stdout_max_bytes = 262144`, `reading_stderr_max_bytes = 65536` and `reading_kill_grace_ms = 500`.
 
 ## What it looks like
 
@@ -50,29 +64,29 @@ The daemon log has one line when a hold starts, one when it ends and why, and on
 
 ## Readings for later slices
 
-`packages/daemon/src/power/readings/` holds three readers and their pure parsers for the guard-rails slice (#1773, ADR 0050).
-Nothing calls them yet: level 1 does not read any of them, and no setting or message mentions them.
+`packages/daemon/src/power/readings/` holds four readers and their pure parsers for the guard-rails slice (#1773, ADR 0050).
+Assertions, thermal and root-domain readings are available for later Level 2 wiring.
 
 - `readAssertions()` runs `pmset -g assertions` and returns the system-wide assertion counts and each holder (`pid`, process, type, name, and the `Created for PID` target when present).
   Any line in the owning-process block that the grammar does not know makes the whole reading `unknown`, never a skipped line; the reason names the line number, not its text, because assertion names can carry application or document names.
 - `readThermal()` runs `notifyutil -g com.apple.system.thermalpressurelevel` and maps 0 to 4 to nominal, moderate, heavy, trapping and sleeping; anything else is `unknown`.
 - `readRootDomain()` runs `ioreg -r -c IOPMrootDomain -d 1` and returns `SleepDisabled` (yes, no or unknown) and the lid (`AppleClamshellState`: open, closed, absent when the key is not listed, or unknown).
 
-All three go through `runReading` (`run-reading.ts`), which runs only the exact invocations of `isReadOnlyInvocation`: `pmset -g` with at most one of `assertions`, `batt`, `therm` or `ps`; `ioreg -r -c IOPMrootDomain -d 1` (or the same with `AppleSmartBattery`); and `notifyutil -g com.apple.system.thermalpressurelevel`.
+These readers and the battery reader go through `runReading` (`run-reading.ts`), which runs only the exact invocations of `isReadOnlyInvocation`: `pmset -g` with at most one of `assertions`, `batt`, `therm` or `ps`; `ioreg -r -c IOPMrootDomain -d 1` (or the same with `AppleSmartBattery`); and `notifyutil -g com.apple.system.thermalpressurelevel`.
 Anything else is `refused` without a spawn, and a test asserts the refusal of `pmset sleepnow`, `displaysleepnow`, `-a disablesleep`, `notifyutil -p` and `-s` on the pure predicate, never by running them.
 Those invocations only read, which is what keeps a reading from changing power state.
 `spawnBounded` under it is not guarded and runs whatever it is given, so every later entry point must go through `runReading` or the predicate.
 Each run has no shell, no stdin, an environment of `LC_ALL=C` and `PATH` only, and a failure never throws.
 Every number is an option of `spawnBounded` (and, through `SpawnBoundedOptions`, of each reader) whose default is an exported constant:
 `DEFAULT_TIMEOUT_MS` (2000, the deadline), `DEFAULT_MAX_STDOUT_BYTES` (262144), `DEFAULT_MAX_STDERR_BYTES` (65536, kept only with `captureStderr`) and `DEFAULT_KILL_GRACE_MS` (500, the wait after the kill).
-Nothing reads them from configuration yet; G2 makes them `[awake]` settings (`reading_deadline_ms`, `reading_stdout_max_bytes`, `reading_stderr_max_bytes`, `reading_kill_grace_ms`).
+The battery reader takes these values from the `[awake]` table. Stderr is drained and discarded for battery checks.
 The child leads its own process group, and a timeout or oversize kill reaches the group (a wrapper shell's children too).
 The parsers are tested against redacted captures of a Mac16,11 (`packages/daemon/tests/power/fixtures/mac16-11-macos-27.2/`, with its `SOURCE.md`).
 Both text parsers need the end of the output: the assertions reading is unknown unless the `Kernel Assertions:` header was seen, and the root-domain reading is unknown unless the property block's closing brace was.
 `absent` for the lid means the key is not listed in a complete read; it is not proof that the Mac has no lid.
 A thermal `nominal` is not proof of health: `notifyutil -g` prints 0 for a notification nobody posted, and `pmset -g therm` cannot cross-check it (a healthy Mac and a dead key both read "No thermal warning level has been recorded"; the text of a recorded warning is UNVERIFIED), so a caller treats `nominal` as "no pressure reported" and only a level above it as a signal.
 Not verified: the lid reading on a laptop (the capture is a Mac mini; the `clamshell` fixtures are edited, not captured), that every Mac prints the `Kernel Assertions:` header, and the assertions text on other macOS builds.
-Battery (`pmset -g batt`) and the password-on-wake reading are later slices.
+The password-on-wake reading is a later slice.
 
 ## Level 2 building blocks (not wired)
 
@@ -330,5 +344,7 @@ What `sudo -n -l` prints for an installed rule, whether `/etc/sudoers` reads `/e
 ## Not verified
 
 Level 1 does not implement a lid-closed mode and cannot override lid-close or emergency low-battery sleep.
-Not verified by this slice: a MacBook on battery, behavior with the lid closed, and behavior across a real system sleep.
+The battery parser tests use Mac mini and MacBook Air captures, including the MacBook Air just unplugged, discharging with an estimate, and charging.
+OG-G2 covers physical MacBook behavior on battery.
+Behavior with the lid closed and across system sleep still needs hardware verification.
 Whether `performance.now()` advances during system sleep is not checked; if it does, the first tick after wake can release a held session as the stuck bound, and the next turn or busy status holds again.

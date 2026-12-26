@@ -1,6 +1,7 @@
 import type { AgentStatus } from '@remi/shared';
 import type { SessionWorkEvent } from '../api/message-api.ts';
 import type { AwakeConfig } from '../config/config.ts';
+import type { BatteryReading } from './readings/battery.ts';
 
 /** The policy reads the `[awake]` table as loaded; a type-only import keeps it pure. */
 export type AwakePolicyConfig = AwakeConfig;
@@ -9,6 +10,7 @@ export type AwakePolicyEvent =
   | SessionWorkEvent
   | { readonly type: 'questions'; readonly count: number }
   | { readonly type: 'tick' }
+  | { readonly type: 'battery'; readonly reading: BatteryReading }
   // Terminal: only `AwakeSession.dispose()` sends it (PTY exit, registry close,
   // daemon cleanup). Claude's SessionEnd hook also fires on /clear and /resume
   // with the daemon alive, so the hook maps to a turn close instead (#1773).
@@ -20,7 +22,9 @@ export type AwakePolicyEvent =
   | { readonly type: 'holder-failed' };
 
 export type AwakeReason = 'question' | 'turn open' | 'executing' | 'waiting' | 'thinking';
+type BatteryBlock = 'battery floor' | 'battery unknown';
 export type AwakeReleaseReason =
+  | BatteryBlock
   | 'grace'
   | 'stuck bound'
   | 'question cap'
@@ -32,7 +36,9 @@ export type AwakePolicyEffect =
   | { readonly type: 'hold'; readonly reason: AwakeReason }
   | { readonly type: 'release'; readonly reason: AwakeReleaseReason }
   | { readonly type: 'warning'; readonly reason: 'stuck bound' | 'question cap' }
-  | { readonly type: 'renew' };
+  | { readonly type: 'renew' }
+  | { readonly type: 'read-battery' }
+  | { readonly type: 'battery-refused'; readonly reason: BatteryBlock };
 
 export interface AwakePolicyState {
   readonly status: AgentStatus;
@@ -47,6 +53,11 @@ export interface AwakePolicyState {
   readonly questionCapLogged: boolean;
   readonly holderStartedAt: number | null;
   readonly lastObservedAt: number;
+  readonly battery: BatteryReading | null;
+  readonly batteryReadAt: number | null;
+  readonly batteryReadPending: boolean;
+  readonly batteryUnknownReads: number;
+  readonly batteryBlocked: boolean;
 }
 
 export interface AwakePolicyResult {
@@ -78,6 +89,11 @@ export function initialAwakePolicyState(at = 0): AwakePolicyState {
     questionCapLogged: false,
     holderStartedAt: null,
     lastObservedAt: at,
+    battery: null,
+    batteryReadAt: null,
+    batteryReadPending: false,
+    batteryUnknownReads: 0,
+    batteryBlocked: false,
   };
 }
 
@@ -171,6 +187,15 @@ export function stepAwakePolicy(
     case 'holder-failed':
       next = { ...next, failed: true, holderStartedAt: null };
       break;
+    case 'battery':
+      next = {
+        ...next,
+        battery: event.reading,
+        batteryReadAt: now,
+        batteryReadPending: false,
+        batteryUnknownReads: event.reading.kind === 'unknown' ? current.batteryUnknownReads + 1 : 0,
+      };
+      break;
     case 'tick':
       break;
   }
@@ -221,6 +246,41 @@ export function stepAwakePolicy(
     if (now < idleSince + config.idle_grace_seconds * 1_000) held = true;
   }
 
+  let nextBatteryCheck: number | null = null;
+  if (config.level1_battery_floor_percent > 0 && next.battery?.kind !== 'none') {
+    const checkAt =
+      next.batteryReadAt === null ? now : next.batteryReadAt + config.battery_check_seconds * 1_000;
+    // Poll while there is work (or a hold in its idle grace), including while
+    // the battery floor prevents a hold. A slow reading never overlaps another.
+    if (held && !next.batteryReadPending) {
+      if (now >= checkAt) {
+        effects.push({ type: 'read-battery' });
+        next = { ...next, batteryReadPending: true };
+      } else {
+        nextBatteryCheck = checkAt;
+      }
+    }
+
+    const battery = next.battery;
+    const batteryBlock = batteryBlockFor(config, next);
+    if (held && batteryBlock !== null) {
+      releaseReason = batteryBlock;
+      held = false;
+      if (!next.batteryBlocked && !wasHeld && now < checkAt) {
+        effects.push({ type: 'battery-refused', reason: batteryBlock });
+      }
+      if (wasHeld || now < checkAt) next = { ...next, batteryBlocked: true };
+    } else if (!wasHeld && (battery === null || now >= checkAt)) {
+      // A new hold needs a current successful read. An existing hold can stay
+      // up while a read runs or while an unknown reading is within tolerance.
+      held = false;
+    }
+    if (battery !== null && battery.kind !== 'unknown' && batteryBlock === null) {
+      next = { ...next, batteryBlocked: false };
+    }
+    if (next.batteryBlocked && !activeReasons) nextBatteryCheck = null;
+  }
+
   next = {
     ...next,
     held,
@@ -242,7 +302,30 @@ export function stepAwakePolicy(
     if (now >= renewalAt) effects.push({ type: 'renew' });
   }
 
-  return { state: next, effects, nextDeadline: deadlineFor(config, next, now) };
+  // Work still ages out while a read is pending or the battery blocks it.
+  const workDeadline = deadlineFor(config, next, now, activeReasons);
+  const nextDeadline =
+    workDeadline === null
+      ? nextBatteryCheck
+      : Math.min(workDeadline, nextBatteryCheck ?? Number.POSITIVE_INFINITY);
+  return { state: next, effects, nextDeadline };
+}
+
+function batteryBlockFor(config: AwakePolicyConfig, state: AwakePolicyState): BatteryBlock | null {
+  const battery = state.battery;
+  if (
+    battery?.kind === 'battery' &&
+    battery.source === 'battery' &&
+    battery.percent < config.level1_battery_floor_percent
+  )
+    return 'battery floor';
+  if (
+    battery?.kind === 'unknown' &&
+    (!state.held || state.batteryUnknownReads >= config.level1_battery_unknown_reads)
+  ) {
+    return 'battery unknown';
+  }
+  return null;
 }
 
 function reasonFor(
@@ -263,8 +346,9 @@ function deadlineFor(
   config: AwakePolicyConfig,
   state: AwakePolicyState,
   now: number,
+  activeReasons: boolean,
 ): number | null {
-  if (!state.held) return null;
+  if (!state.held && (!activeReasons || !config.level1 || state.ended || state.failed)) return null;
   const deadlines: number[] = [];
   const view = assess(config, state, now);
   if ((view.statusBusy || view.turnBusy) && view.fresh && state.lastActivityAt !== null) {

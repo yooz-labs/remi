@@ -90,7 +90,7 @@ describe('read model', () => {
     put('[awake]\nttl_minutes = 25\n');
     expect(read(false).settings.every((s) => !s.writable)).toBe(true);
     expect(read(true).settings.every((s) => s.writable)).toBe(true);
-    put('[awake]\nttl_minutes = 999\n');
+    put('[awake]\nttl_minutes = 0\n');
     expect(read(true).settings.every((s) => !s.writable)).toBe(true);
     expect(setting('awake.ttl_minutes')).toMatchObject({
       setInFile: true,
@@ -130,7 +130,7 @@ describe('read model', () => {
     const cases: Array<[string, { code: ConfigFileErrorCode; key?: string }]> = [
       [`this is = not [toml ${SENTINEL}`, { code: 'CONFIG_PARSE_FAILED' }],
       [
-        `[awake]\nttl_minutes = 999\n[x]\ny = "${SENTINEL}"\n`,
+        `[awake]\nttl_minutes = 0\n[x]\ny = "${SENTINEL}"\n`,
         { code: 'CONFIG_SETTING_INVALID', key: 'awake.ttl_minutes' },
       ],
       [`[awake]\n${SENTINEL.replaceAll('-', '_')} = 1\n`, { code: 'CONFIG_UNKNOWN_SETTING' }],
@@ -268,7 +268,7 @@ describe('dry run, no-op and creation', () => {
     expect(outcome).toMatchObject({ ok: true, dryRun: true, committed: false, revision: before });
     expect(bytes()).toBe('[awake]\nttl_minutes = 25\n');
     expect(fs.statSync(configPath).mtimeMs).toBe(mtime);
-    expect(codes(write([{ key: 'awake.ttl_minutes', value: 121 }], { dryRun: true }))).toEqual([
+    expect(codes(write([{ key: 'awake.ttl_minutes', value: 0 }], { dryRun: true }))).toEqual([
       { code: 'CONFIG_VALUE_INVALID', key: 'awake.ttl_minutes' },
     ]);
   });
@@ -358,7 +358,7 @@ describe('all or none', () => {
       codes(
         write([
           { key: 'awake.question_hold_minutes', value: 45 },
-          { key: 'awake.ttl_minutes', value: 500 },
+          { key: 'awake.ttl_minutes', value: 0 },
         ]),
       ),
     ).toEqual([{ code: 'CONFIG_VALUE_INVALID', key: 'awake.ttl_minutes' }]);
@@ -697,7 +697,7 @@ describe('buildCandidate', () => {
     const change = validateChanges([{ key: 'awake.ttl_minutes', value: 30 }]);
     if (!change.ok) throw new Error('invalid');
     expect(
-      buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 999\n' }, change.changes),
+      buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 0\n' }, change.changes),
     ).toMatchObject({ ok: false, error: { code: 'CONFIG_FILE_INVALID' } });
     const reset = validateChanges([{ key: 'awake.ttl_minutes', reset: true }]);
     if (!reset.ok) throw new Error('invalid');
@@ -711,7 +711,7 @@ describe('buildCandidate', () => {
     const definition = settingDefinition('awake.ttl_minutes');
     if (!definition) throw new Error('missing registry entry');
     // Constructed directly, as if validateChanges had been bypassed: only the loader stops it.
-    const unchecked = [{ definition, change: { key: definition.key, value: 999 } }];
+    const unchecked = [{ definition, change: { key: definition.key, value: 0 } }];
     expect(
       buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 20\n' }, unchecked),
     ).toMatchObject({
