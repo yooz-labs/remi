@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { COMPACT_RESULT_CODES, type HandoffBriefResult, type ProtocolMessage, createCompactResult, createHelloAck, generateId, now } from '@remi/shared';
+import { COMPACT_RESULT_CODES, type HandoffBriefResult, type ProtocolMessage, createCompactResult, createError, createHelloAck, generateId, now } from '@remi/shared';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installMiniDom } from '../helpers/mini-dom';
@@ -215,5 +215,42 @@ test('a mounted session discards its context report across disconnect and reconn
   } finally {
     act(() => root.unmount());
     dom.restore();
+  }
+});
+
+
+test('request errors settle only the action on its original attachment', () => {
+  const view = mountActions();
+  const { scope } = view;
+  const attachment = (sessionId: string) => sessionId === scope.sessionId ? scope.attachment : undefined;
+  try {
+    view.show(scope);
+    for (const kind of ['compact', 'brief'] as const) {
+      act(() => view.actions[kind]?.());
+      const request = view.sent.at(-1)!;
+      const { id: requestId } = request;
+      const error = createError('REQUEST_REFUSED', 'Request refused', { requestId });
+      act(() => {
+        expect(view.actions.receiveError('other-socket', error, attachment)).toBe(false);
+        expect(view.actions.receiveError(scope.connectionId, error, () => ({}))).toBe(false);
+        expect(view.actions.receiveError(scope.connectionId, createError('REQUEST_REFUSED', 'Refused', {
+          requestId, sessionId: 'other-session',
+        }), attachment)).toBe(false);
+        expect(view.actions.receiveError(scope.connectionId, createError('REQUEST_REFUSED', 'Refused'), attachment)).toBe(false);
+      });
+      if (kind === 'compact') expect(view.actions.compacting).toBe(true);
+      else expect(view.actions.sheet?.status).toBe('Reading handoff brief…');
+
+      act(() => expect(view.actions.receiveError(scope.connectionId, error, attachment)).toBe(true));
+      if (kind === 'compact') {
+        expect(view.actions.compacting).toBe(false);
+        expect(view.actions.notice).toBe('The session could not compact.');
+      } else {
+        expect(view.actions.sheet?.status).toBe('The handoff brief is unavailable.');
+      }
+      expect(view.actions.receiveError(scope.connectionId, error, attachment)).toBe(false);
+    }
+  } finally {
+    view.close();
   }
 });

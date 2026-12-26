@@ -56,7 +56,7 @@ import { forgetNativeRelayPin } from '@/lib/native-push-trust';
 import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
-import { type SubagentControlAction } from '@remi/shared';
+import { type ErrorMessage, type SubagentControlAction } from '@remi/shared';
 import { useCallback, useMemo, useRef, useState } from 'react';
 
 function App() {
@@ -83,12 +83,14 @@ function App() {
 
   const { settings, unlockedIdentity } = push;
   const sessionActionResult = useRef<(id: string, result: SessionActionResult) => void>(() => {});
+  const sessionActionError = useRef<(id: string, error: ErrorMessage) => boolean>(() => false);
   const manager = useConnectionManager({
     onMessage: (id, message) => {
       if (message.type === 'compact_result' || message.type === 'handoff_brief_result') {
         sessionActionResult.current(id, message);
         return;
       }
+      if (message.type === 'error' && sessionActionError.current(id, message)) return;
       handleMessage(id, message);
     },
     onAnswerOutcome: handleRelayAnswerOutcome,
@@ -412,6 +414,8 @@ function App() {
   );
   sessionActionResult.current = (id, result) =>
     sessionActions.receive(id, result, manager.sessionActionScope(id as ConnectionId, result.sessionId));
+  sessionActionError.current = (id, error) =>
+    sessionActions.receiveError(id, error, (sessionId) => manager.sessionActionScope(id as ConnectionId, sessionId));
 
   const composerModel = useComposerModel({
     session: activeSession,

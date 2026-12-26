@@ -198,7 +198,7 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
   test('App wires the exhaustive dispatcher and the dispatcher validates nested replay messages', () => {
     expect(APP_SOURCE).toMatch(/const handleMessage = useProtocolMessageHandler\(/);
     expect(APP_SOURCE).toMatch(
-      /onMessage: \(id, message\) => \{\s*if \(message.type === 'compact_result' \|\| message.type === 'handoff_brief_result'\) \{\s*sessionActionResult.current\(id, message\);\s*return;\s*\}\s*handleMessage\(id, message\);/,
+      /onMessage: \(id, message\) => \{\s*if \(message.type === 'compact_result' \|\| message.type === 'handoff_brief_result'\) \{\s*sessionActionResult.current\(id, message\);\s*return;\s*\}\s*if \(message\.type === 'error' && sessionActionError\.current\(id, message\)\)\s*return;\s*handleMessage\(id, message\);/,
     );
     expect(DISPATCH_SWITCH).toMatch(/case 'handoff_brief_result':[\s\S]*?case 'compact_result':\s*break;/);
     expect(DISPATCH_SOURCE).toContain('switch (message.type) {');

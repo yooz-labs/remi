@@ -339,6 +339,7 @@ public struct RemiSessionInteractionBar: View {
                     if let notice = draft.modelChoiceNotice {
                         Text(verbatim: notice).font(.caption).foregroundStyle(.secondary)
                     }
+                    let showsModelChip = controls != nil || modelActions?.target != nil
                     RemiComposer(
                         text: draft.binding,
                         promptWaiting: promptWaiting,
@@ -351,11 +352,13 @@ public struct RemiSessionInteractionBar: View {
                         onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting),
                         onSend: sendDraft,
                         onInterrupt: onInterrupt,
-                        controlsBelowField: true
+                        controlsBelowField: showsModelChip
                     ) {
                         HStack(spacing: RemiTheme.Spacing.xxs) {
                             attachControl
-                            RemiComposerModelChip(controls: controls, draft: draft, actions: modelActions, usage: profileUsage)
+                            if showsModelChip {
+                                RemiComposerModelChip(controls: controls, draft: draft, actions: modelActions, usage: profileUsage)
+                            }
                         }
                     }
                     if let composer, !promptWaiting {
@@ -374,6 +377,9 @@ public struct RemiSessionInteractionBar: View {
                         )
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
+                }
+                .onChange(of: modelActions?.target, initial: true) {
+                    modelActions?.reconcile()
                 }
                 #if os(macOS)
                 .remiEscapeScope()

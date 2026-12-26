@@ -46,7 +46,7 @@ extension MachineStore {
         if endpoint.relayPin != nil {
             guard let hub = helloAcksByEndpoint[endpoint], hub.generation == connectionGenerations[endpoint],
                   hub.sessionId == nil,
-                  HubSupport.check(hub.ack, needs: ["session_actions_relay"]).isSupported else { return nil }
+                  HubSupport.check(hub.ack, needs: [.sessionActionsRelay]).isSupported else { return nil }
         }
         return SessionActionTarget(endpoint: endpoint, socket: route.controller.socket,
                                    attachment: attachment.id, binding: binding)
@@ -110,6 +110,35 @@ extension MachineStore {
         finishSessionAction(result.requestID, result: result)
     }
 
+    func receiveSessionActionError(_ error: ErrorMessage, endpoint: MachineEndpoint, socket: UUID) -> Bool {
+        guard case .string(let id)? = error.details?["requestId"],
+              let pending = sessionActionPending[id],
+              pending.target.endpoint == endpoint, pending.target.socket == socket,
+              actionTarget(pending.key, pending.kind) == pending.target else { return false }
+        if let session = error.details?["sessionId"] {
+            guard case .string(let sessionID) = session,
+                  WireGuards.same(pending.key.sessionID, sessionID) else { return false }
+        }
+        finishSessionAction(id, result: nil, refused: true)
+        return true
+    }
+
+    func forgetSessionActionState(_ key: MachineSessionKey) {
+        retireSessionActions { _, candidate in candidate == key }
+        sessionActionNotices[key] = nil
+        sessionContextReports[key] = nil
+        sessionControlsBySession[key] = nil
+        firstSessionHelloControlsBySession[key] = nil
+    }
+
+    func forgetSessionActionState(machineIDs: Set<String>) {
+        retireSessionActions { _, key in machineIDs.contains(key.machineID) }
+        sessionActionNotices = sessionActionNotices.filter { !machineIDs.contains($0.key.machineID) }
+        sessionContextReports = sessionContextReports.filter { !machineIDs.contains($0.key.machineID) }
+        sessionControlsBySession = sessionControlsBySession.filter { !machineIDs.contains($0.key.machineID) }
+        firstSessionHelloControlsBySession = firstSessionHelloControlsBySession.filter { !machineIDs.contains($0.key.machineID) }
+    }
+
     func retireSessionActions(
         showUnconfirmed: Bool = false, where retire: (SessionActionTarget, MachineSessionKey) -> Bool
     ) {
@@ -129,7 +158,7 @@ extension MachineStore {
         for key in lost { sessionActionNotices[key] = Self.compactionNotice(nil) }
     }
 
-    private func finishSessionAction(_ id: String, result: SessionActionResult?) {
+    private func finishSessionAction(_ id: String, result: SessionActionResult?, refused: Bool = false) {
         guard let pending = sessionActionPending.removeValue(forKey: id) else { return }
         pending.permit.retire()
         pending.timeout.cancel()
@@ -141,7 +170,7 @@ extension MachineStore {
             sessionActionSheets[key] = SessionActionSheet(id: id, title: "Handoff brief", text: result?.text,
                                                           status: status, omissions: result?.omissions ?? [])
         } else {
-            sessionActionNotices[key] = Self.compactionNotice(result)
+            sessionActionNotices[key] = refused ? "The session could not compact." : Self.compactionNotice(result)
             if let text = result?.text, !text.isEmpty {
                 sessionActionSheets[key] = SessionActionSheet(id: id, title: "Compaction summary",
                                                               text: text, status: nil, omissions: [])

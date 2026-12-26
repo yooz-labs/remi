@@ -216,6 +216,129 @@ import Testing
         }
     }
 
+    @Test(arguments: ["session_killed", "session_update", "retired_child", "SESSION_ENDED", "AUTH_REQUIRED", "failClosed"])
+    func teardownClearsSessionActionState(_ event: String) throws {
+        let fixture = try admittedActionStore()
+        let (store, endpoint, generation, socket, key) = fixture
+        defer { store.stop() }
+        let other = MachineSessionKey(machineID: key.machineID, sessionID: "other-session")
+        let report = try JSONDecoder().decode(SessionContextUsage.self, from: Data(
+            #"{"usedTokens":20,"windowTokens":100,"observedAt":1000}"#.utf8
+        ))
+        let controls = SessionControls(model: .init(id: "fixture"))
+        for session in [key, other] {
+            store.sessionContextReports[session] = report
+            store.sessionControlsBySession[session] = controls
+            store.firstSessionHelloControlsBySession[session] = controls
+        }
+        store.startSessionAction(.brief, machineID: key.machineID, sessionID: key.sessionID)
+        let request = try #require(store.sessionActionPending.values.first)
+        #expect(store.sessionActionSheets[key] != nil)
+        store.sessionActionNotices[key] = "Fixture notice"
+        switch event {
+        case "session_killed":
+            store.sessionByKillRequest["kill"] = key
+            let response = try JSONDecoder().decode(KillSessionResponseMessage.self,
+                from: FixtureConformanceTests.edited("kill_session_response", ["requestId": "kill", "success": true]))
+            store.receive(.killSessionResponse(response), from: endpoint, generation: generation)
+        case "session_update":
+            let update = try JSONDecoder().decode(SessionUpdateMessage.self,
+                from: FixtureConformanceTests.edited("session_update", ["session": [
+                    "id": key.sessionID, "name": "Fixture", "startedAt": "2026-07-29T11:27:08Z",
+                    "status": "idle", "isActive": false, "endedAt": "2026-07-29T11:27:09Z",
+                ]]))
+            store.receive(.sessionUpdate(update), from: endpoint, generation: generation)
+        case "retired_child":
+            store.routeBySession[key] = endpoint.sessionChild(port: 28441)
+            let response = try JSONDecoder().decode(SessionListResponse.self,
+                from: FixtureConformanceTests.edited("session_list_response", ["daemonPorts": [], "sessions": []]))
+            store.receive(.sessions(response), from: endpoint, generation: generation)
+            #expect(store.routeBySession[key] == nil)
+        case "failClosed":
+            store.failClosed(endpoint, machineIndex: 0, reason: "Fixture rejection")
+        default:
+            let error = try JSONDecoder().decode(ErrorMessage.self,
+                from: FixtureConformanceTests.edited("error", ["code": event, "details": ["requestId": request.id]]))
+            store.receive(.error(error, boardOrigin: socket), from: endpoint, generation: generation)
+        }
+        #expect(store.sessionActionPending.isEmpty)
+        #expect(request.timeout.isCancelled)
+        #expect(store.sessionActionPresentations[key] == nil)
+        #expect(store.sessionActionSheets[key] == nil)
+        #expect(store.sessionActionNotices[key] == nil)
+        #expect(store.sessionContextReports[key] == nil)
+        #expect(store.sessionControlsBySession[key] == nil)
+        #expect(store.firstSessionHelloControlsBySession[key] == nil)
+        let machineEnded = event == "AUTH_REQUIRED" || event == "failClosed"
+        #expect(store.sessionContextReports[other] == (machineEnded ? nil : report))
+        let late = try SessionActionResult.decode(FixtureConformanceTests.edited("handoff_brief_result",
+            ["requestId": request.id, "sessionId": key.sessionID]))
+        store.receive(.sessionActionResult(late, socket: socket), from: endpoint, generation: generation)
+        #expect(store.sessionActionSheets[key] == nil)
+    }
+
+    @Test(arguments: [SessionActionKind.compact, .brief])
+    func requestErrorSettlesOnlyTheCurrentAction(_ kind: SessionActionKind) throws {
+        let (store, endpoint, generation, socket, key) = try admittedActionStore()
+        defer { store.stop() }
+        store.startSessionAction(kind, machineID: key.machineID, sessionID: key.sessionID)
+        let pending = try #require(store.sessionActionPending.values.first)
+        func receive(_ details: [String: String], _ origin: UUID, _ connection: UUID) throws {
+            let error = try JSONDecoder().decode(ErrorMessage.self,
+                from: FixtureConformanceTests.edited("error", ["code": "REQUEST_REFUSED", "details": details]))
+            store.receive(.error(error, boardOrigin: origin), from: endpoint, generation: connection)
+        }
+        try receive(["requestId": pending.id], UUID(), generation)
+        try receive(["requestId": pending.id], socket, UUID())
+        try receive(["requestId": "unrelated"], socket, generation)
+        try receive(["requestId": pending.id, "sessionId": "unrelated"], socket, generation)
+        #expect(store.sessionActionPending[pending.id] != nil)
+        #expect(store.latestError?.code == "REQUEST_REFUSED")
+        store.latestError = nil
+        try receive(["requestId": pending.id], socket, generation)
+        #expect(store.sessionActionPending.isEmpty)
+        #expect(pending.timeout.isCancelled)
+        #expect(store.latestError == nil)
+        let actions = store.sessionActions(machineID: key.machineID, sessionID: key.sessionID)
+        if kind == .compact {
+            #expect(!actions.compacting)
+            #expect(actions.notice == "The session could not compact.")
+        } else {
+            #expect(actions.sheet?.status == "The handoff brief is unavailable.")
+        }
+    }
+
+    private func admittedActionStore() throws -> (MachineStore, MachineEndpoint, UUID, UUID, MachineSessionKey) {
+        let endpoint = MachineEndpoint(host: "192.0.2.52", port: 28440)
+        let store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(),
+                                 clientVersion: "test", clientId: "session-actions-test")
+        store.ownedSuppressConnectionStart = true
+        let sessionID = "fixture-session-id"
+        let hello = try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited("hello_ack_profile", [
+            "sessionId": sessionID, "attachState": "attached", "harness": "codex",
+            "harnessSessionId": "thread", "capabilities": ["session_compaction", "handoff_brief"],
+        ]))
+        store.start()
+        let generation = try #require(store.connectionGenerations[endpoint])
+        let socket = UUID()
+        let key = Data(repeating: 12, count: 32)
+        store.ownedObserveParentHello(endpoint, key: key)
+        store.receive(.hello(hello, authorityPublicKey: key), from: endpoint, generation: generation)
+        let machineID = try #require(store.machines.first?.id)
+        let session = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        store.machines[0].sessions = [DiscoverableSession(
+            sessionId: sessionID, name: "Fixture", projectPath: "/fixture", status: "idle",
+            lastActivity: nil, source: "daemon", lastMessage: nil, harness: "codex", canAttach: true,
+            wsPort: endpoint.port, claudeSessionId: nil, transcriptPath: nil, canResume: false,
+            machineId: machineID, harnessSessionId: "thread"
+        )]
+        store.routeBySession[session] = endpoint
+        store.receive(.composerAdmission(socket: socket, hub: nil), from: endpoint, generation: generation)
+        store.receive(.composerAttachment(sessionID: sessionID, ComposerAttachment(hello), socket: socket),
+                      from: endpoint, generation: generation)
+        return (store, endpoint, generation, socket, session)
+    }
+
     @Test func relayNeedsHubCapabilityAsWellAsAttachedChildCapability() throws {
         let key = Data(repeating: 12, count: 32)
         let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(key))

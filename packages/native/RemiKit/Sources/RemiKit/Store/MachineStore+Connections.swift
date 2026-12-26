@@ -1030,6 +1030,7 @@ extension MachineStore {
         machines[machineIndex].capabilities = []
         endTerminals(of: machineID)
         clearOwnImages(machineIDs: [machineID])
+        forgetSessionActionState(machineIDs: [machineID])
         composerClearStates = composerClearStates.filter { $0.key.machineID != machineID }
         retireImageAttachments(where: { $0.machineID == machineID })
         fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }

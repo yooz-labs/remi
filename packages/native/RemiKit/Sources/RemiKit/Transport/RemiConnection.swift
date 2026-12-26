@@ -281,7 +281,7 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case sessionUpdate(SessionUpdateMessage)
     case sessionRotated(SessionRotatedMessage)
     case remiStatus(RemiStatusMessage)
-    case error(ErrorMessage, chatOrigin: UUID? = nil)
+    case error(ErrorMessage, chatOrigin: UUID? = nil, boardOrigin: UUID? = nil)
     case relayReady
     case answerResult(AnswerResultMessage)
     /// `chatOrigin` is the authenticated socket that received it, the same rule as `error` (#1818).
@@ -1247,7 +1247,7 @@ public actor RemiConnection {
                   HubSupport.check(attachment.ack, needs: [kind.capability]).isSupported else { throw RelayFailure.closed }
             if configuration.relayPin != nil {
                 guard let hub = admittedHello, hub.sessionId == nil,
-                      HubSupport.check(.init(hub), needs: ["session_actions_relay"]).isSupported else {
+                      HubSupport.check(.init(hub), needs: [.sessionActionsRelay]).isSupported else {
                     throw RelayFailure.closed
                 }
             }
@@ -2440,7 +2440,14 @@ public actor RemiConnection {
             if message.session.endedAt != nil { retireAttachments(message.session.id) }
             eventHandler(.sessionUpdate(message))
         case "session_rotated":
-            let message = try decoder.decode(SessionRotatedMessage.self, from: data)
+            let message: SessionRotatedMessage
+            do {
+                message = try decoder.decode(SessionRotatedMessage.self, from: data)
+            } catch where chatMediaGate == nil {
+                // Older media-disabled clients ignored this frame. Only a valid rotation can
+                // invalidate session actions on those connections.
+                return
+            }
             eventHandler(.sessionRotated(message))
             publishComposerAttachment(message.sessionId, nil)
         case "detach_session_ack":
@@ -2470,7 +2477,8 @@ public actor RemiConnection {
             if message.code == "SESSION_ENDED", let sessionID = admittedHello?.sessionId {
                 retireAttachments(sessionID)
             }
-            eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
+            eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil,
+                                boardOrigin: boardSocketID))
         case "user_input_result":
             let result = try decoder.decode(UserInputResultMessage.self, from: data)
             guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
@@ -2591,7 +2599,7 @@ public actor RemiConnection {
             HubCapability.chatAcceptance.rawValue,
             SubagentBoard.capability,
             HubCapability.sessionControls.rawValue,
-            "session_context_usage",
+            HubCapability.sessionContextUsage.rawValue,
         ]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
         if advertiseChatMedia { capabilities.append(HubCapability.chatMedia.rawValue) }

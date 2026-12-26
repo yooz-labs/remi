@@ -43,6 +43,7 @@ import {
 import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
+import { ActionRequestIds } from '../session/action-request-ids.ts';
 import type { LiveSessionEntry, SessionRegistryFile } from '../session/session-registry-file.ts';
 import type { TerminalViewResponse } from '../terminal/relay-view.ts';
 import { closeUnanswered } from './unanswered-close.ts';
@@ -366,7 +367,7 @@ export class ChildProxy {
       ? child
       : null;
   }
-  private readonly actionIds = new Set<string>();
+  private readonly actionIds = new ActionRequestIds(512);
   private readonly actions = new Map<
     string,
     {
@@ -393,37 +394,40 @@ export class ChildProxy {
       !binding ||
       !epoch ||
       !this.waitForAuthorization ||
-      this.actionIds.size >= 512 ||
-      this.actionIds.has(id)
+      !this.actionIds.claim(id)
     )
       return false;
-    this.actionIds.add(id);
     let sent = false;
-    await this.waitForAuthorization(() => {
-      const current = this.attachedChild(sessionId, capability);
-      if (
-        current !== child ||
-        current.actionDetached ||
-        current.actionEpoch !== epoch ||
-        (current.hello?.harnessSessionId ?? current.hello?.claudeSessionId) !== binding
-      )
-        return;
-      const timer = setTimeout(() => this.actions.delete(id), 80_000);
-      this.actions.set(id, { request, ws: child.ws, binding, epoch, capability, timer });
-      try {
-        child.ws.send(serialize(request));
-        sent = true;
-      } catch {
-        this.forgetAction(id);
-      }
-    }, {});
-    return sent;
+    try {
+      await this.waitForAuthorization(() => {
+        const current = this.attachedChild(sessionId, capability);
+        if (
+          current !== child ||
+          current.actionDetached ||
+          current.actionEpoch !== epoch ||
+          (current.hello?.harnessSessionId ?? current.hello?.claudeSessionId) !== binding
+        )
+          return;
+        const timer = setTimeout(() => this.forgetAction(id), 80_000);
+        this.actions.set(id, { request, ws: child.ws, binding, epoch, capability, timer });
+        try {
+          child.ws.send(serialize(request));
+          sent = true;
+        } catch {
+          this.forgetAction(id);
+        }
+      }, {});
+      return sent;
+    } finally {
+      if (!sent) this.actionIds.settle(id);
+    }
   }
 
   private forgetAction(id: string): void {
     const action = this.actions.get(id);
     if (action) clearTimeout(action.timer);
     this.actions.delete(id);
+    this.actionIds.settle(id);
   }
 
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
@@ -910,19 +914,29 @@ export class ChildProxy {
               answer.resolve(incoming.outcome);
             return;
           }
-          if (incoming.type === 'compact_result' || incoming.type === 'handoff_brief_result') {
-            const action = this.actions.get(incoming.requestId);
+          const actionResult =
+            incoming.type === 'compact_result' || incoming.type === 'handoff_brief_result';
+          const actionErrorId =
+            incoming.type === 'error' ? incoming.details?.['requestId'] : undefined;
+          const actionId = actionResult ? incoming.requestId : actionErrorId;
+          if (typeof actionId === 'string' && (actionResult || this.actionIds.has(actionId))) {
+            const action = this.actions.get(actionId);
             if (
               !action ||
               action.ws !== ws ||
-              action.request.sessionId !== incoming.sessionId ||
-              incoming.sessionId !== sessionId ||
-              (action.request.type === 'compact_request') !== (incoming.type === 'compact_result')
+              action.request.sessionId !== sessionId ||
+              (actionResult &&
+                (incoming.sessionId !== sessionId ||
+                  (action.request.type === 'compact_request') !==
+                    (incoming.type === 'compact_result'))) ||
+              (incoming.type === 'error' &&
+                incoming.details?.['sessionId'] !== undefined &&
+                incoming.details['sessionId'] !== sessionId)
             )
               return;
             void this.waitForAuthorization?.(() => {
-              if (this.actions.get(incoming.requestId) !== action) return;
-              this.forgetAction(incoming.requestId);
+              if (this.actions.get(actionId) !== action) return;
+              this.forgetAction(actionId);
               const current = () => {
                 const child = this.attachedChild(sessionId, action.capability);
                 return (
@@ -933,7 +947,9 @@ export class ChildProxy {
                 );
               };
               if (current()) this.receive(incoming, current);
-            }, {}).catch(() => this.forgetAction(incoming.requestId));
+            }, {}).catch(() => {
+              if (this.actions.get(actionId) === action) this.forgetAction(actionId);
+            });
             return;
           }
           // Defense before forwarding: the remote relay never receives raw terminal bytes.

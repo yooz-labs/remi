@@ -651,21 +651,24 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
     }
   });
 
-  test('both Direct action ledgers refuse repeats and new requests past 256', async () => {
+  test('both Direct action ledgers keep in-flight IDs and evict the oldest settled IDs', async () => {
     const port = await reserveRange(1, 50, '127.0.0.1');
     const compact: UUID[] = [];
     const handoff: UUID[] = [];
     const errors: Error[] = [];
+    const held = Promise.withResolvers<void>();
     const adapter = new WebSocketAdapter(
       { port, host: '127.0.0.1' },
       {
         onCompactRequest: async (_connection, _session, request) => {
           compact.push(request);
-          if (compact.length === 1) throw 'compact error';
+          if (compact.length === 1) await held.promise;
+          if (compact.length === 2) throw 'compact error';
         },
         onHandoffBrief: async (_connection, request) => {
           handoff.push(request.id);
-          if (handoff.length === 1) throw new Error('handoff error');
+          if (handoff.length === 1) await held.promise;
+          if (handoff.length === 2) throw new Error('handoff error');
         },
         onError: (_connection, error) => errors.push(error),
       },
@@ -695,21 +698,20 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
         [brief, handoff],
       ] as const) {
         const first = create();
+        const oldestSettled = create();
+        const recent = create();
         const last = create();
         socket.send(serialize(first));
-        socket.send(serialize(first));
-        for (let count = 1; count < 256; count++) socket.send(serialize(create()));
+        socket.send(serialize(oldestSettled));
+        for (let count = 2; count < 255; count++) socket.send(serialize(create()));
+        socket.send(serialize(recent));
         socket.send(serialize(last));
-        await waitFor(
-          () =>
-            messages.some(
-              (message) => message.type === 'error' && message.details?.['requestId'] === last.id,
-            ),
-          'capacity refusal',
-        );
-        expect(dispatched).toHaveLength(256);
-        expect(dispatched.filter((id) => id === first.id)).toHaveLength(1);
-        for (const request of [first, last]) {
+        socket.send(serialize(first));
+        socket.send(serialize(recent));
+        socket.send(serialize(oldestSettled));
+        await waitFor(() => dispatched.length === 258, 'action dispatch after eviction');
+        for (const request of [first, recent]) {
+          expect(dispatched.filter((id) => id === request.id)).toHaveLength(1);
           expect(messages).toContainEqual(
             expect.objectContaining({
               type: 'error',
@@ -718,16 +720,19 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
             }),
           );
         }
+        expect(dispatched.filter((id) => id === oldestSettled.id)).toHaveLength(2);
+        expect(dispatched).toContain(last.id);
         expect(messages).toContainEqual(
           expect.objectContaining({
             type: first.type === 'compact_request' ? 'compact_result' : 'handoff_brief_result',
-            requestId: first.id,
+            requestId: oldestSettled.id,
             code: 'unavailable',
           }),
         );
       }
       expect(errors.map((error) => error.message)).toEqual(['compact error', 'handoff error']);
     } finally {
+      held.resolve();
       socket.close();
       await adapter.stop();
     }

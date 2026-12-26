@@ -1018,7 +1018,15 @@ Bun.serve({
               const isRoot = role === 'rootA' || role === 'rootB';
               connection.send(
                 createHelloAck('owned-decode-probe', isRoot ? null : sessionId, {
-                  ...(isRoot ? {} : { harness: 'claude', harnessSessionId: sessionId }),
+                  ...(isRoot
+                    ? {}
+                    : {
+                        attachState: 'attached',
+                        binding: {
+                          identity: { harness: 'claude', harnessSessionId: sessionId },
+                          transcriptPath: null,
+                        },
+                      }),
                   capabilities: isRoot ? ['workspaces'] : ['workspaces', 'terminal_view'],
                 }),
               );

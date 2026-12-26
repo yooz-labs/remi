@@ -251,7 +251,11 @@ struct ComposerModelSelectionTests {
                             #expect(view.shows("Model Probe A"))
                         } else {
                             #expect(chip == nil)
-                            #expect(view.elements.filter { $0.text == (state == "unreported" ? "Model unreported" : "Model Claude Sonnet") }.count >= 2)
+                            if state == "unreported" {
+                                #expect(view.elements.filter { $0.text == "Model unreported" }.count == 1)
+                            } else {
+                                #expect(view.elements.filter { $0.text == "Model Claude Sonnet" }.count >= 2)
+                            }
                         }
                     }
                     if let output = ProcessInfo.processInfo.environment["REMI_S5_NATIVE_RENDER"] {
