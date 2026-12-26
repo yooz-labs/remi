@@ -7,8 +7,8 @@
  * signal also the cursor, which it hides while it draws a dialog. The evidence is in `docs/unified-composer-characterization.md`.
  */
 
-import { AGY_ESCAPE_CLEAR } from '../../pty/clear-box.ts';
 import {
+  AGY_ESCAPE_CLEAR,
   type ManagedPtyOptions,
   ManagedPtyWrapperDriver,
   isPromptUp,

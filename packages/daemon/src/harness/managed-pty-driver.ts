@@ -36,6 +36,8 @@ import type {
   InputRefusal,
 } from './types.ts';
 
+export { AGY_ESCAPE_CLEAR } from '../pty/clear-box.ts';
+
 /** How long a submit waits for the program to report the message. */
 const CONFIRM_MS = 2_000;
 /** How long after an Escape silence counts as "the turn is over", for a person's Send only. */
