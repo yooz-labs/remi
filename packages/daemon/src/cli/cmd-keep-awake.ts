@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
 import { type IncomingMessage, request } from 'node:http';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { errorToString } from '@remi/shared';
 import { remiHome } from '../config/remi-home.ts';
 import {
   BOOT_DAEMON_PLIST,
@@ -9,6 +10,8 @@ import {
   PLUTIL_PATH,
   SUDOERS_FILE,
   WATCHDOG_LABEL,
+  keepAwakeDir,
+  matchesWatchdogJob,
   removalText,
   setupText,
   watchdogAgentPlistPath,
@@ -29,10 +32,17 @@ import { formatCommandHelp } from './help.ts';
 
 type HubCommand =
   | { action: 'status' | 'stop' | 'arm' }
-  | { action: 'start' | 'extend'; hours?: number };
-type Command = HubCommand | { action: 'setup' | 'remove' | 'install' | 'uninstall' };
+  | { action: 'start'; hours?: number }
+  | { action: 'extend'; hours: number };
+type ParsedCommand =
+  | Exclude<HubCommand, { action: 'extend' }>
+  | { action: 'extend'; hours?: number }
+  | { action: 'setup' }
+  | { action: 'remove' }
+  | { action: 'install' }
+  | { action: 'uninstall' };
 
-function parseCommand(args: readonly string[]): Command | undefined {
+function parseCommand(args: readonly string[]): ParsedCommand | undefined {
   if (!args.length) return { action: 'status' };
   const [action, option, value] = args;
   if (action === 'watchdog' && args.length === 2) {
@@ -74,7 +84,7 @@ function printLocalStatus(home: string, remiDir: string): void {
   if (presence !== 'missing') console.log(`revert-failed marker: ${presence} (${marker})`);
 }
 
-function writeFile(file: string, content: string, mode: number): void {
+function writeFile(file: string, content: string | Buffer, mode: number): void {
   fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const staging = fs.mkdtempSync(join(dirname(file), '.remi-watchdog-'));
   try {
@@ -83,21 +93,56 @@ function writeFile(file: string, content: string, mode: number): void {
     fs.chmodSync(stagedFile, mode);
     fs.renameSync(stagedFile, file);
   } finally {
-    fs.rmSync(staging, { recursive: true, force: true });
+    try {
+      fs.rmSync(staging, { recursive: true, force: true });
+    } catch (error) {
+      console.warn(`Could not clean up watchdog staging files: ${errorToString(error)}`);
+    }
+  }
+}
+
+function snapshotFile(file: string): { content: Buffer; mode: number } | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      file,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`Expected a regular watchdog file at ${file}.`);
+    return { content: fs.readFileSync(fd), mode: stat.mode & 0o777 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function hasWatchdogLease(remiDir: string): boolean {
+  const lease = basename(leasePath(remiDir));
+  try {
+    return fs
+      .readdirSync(keepAwakeDir(remiDir))
+      .some((entry) => entry === lease || entry.startsWith(`${lease}.watchdog-`));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }
 
 function launchctl(args: string[]) {
-  const { exitCode, stderr } = Bun.spawnSync([LAUNCHCTL_PATH, ...args], {
-    stdout: 'ignore',
+  const { exitCode, stdout, stderr } = Bun.spawnSync([LAUNCHCTL_PATH, ...args], {
+    stdout: 'pipe',
     stderr: 'pipe',
   });
-  return { exitCode, stderr: stderr.toString().trim() };
+  return { exitCode, stdout: stdout.toString(), stderr: stderr.toString().trim() };
 }
 
 export function updateWatchdog(
-  action: 'install' | 'uninstall',
-  settings: Level2Settings,
+  command: { action: 'install'; settings: Level2Settings } | { action: 'uninstall' },
   { home = homedir(), remiDir = remiHome(), runLaunchctl = launchctl } = {},
 ): void {
   const uid = process.getuid?.();
@@ -106,9 +151,30 @@ export function updateWatchdog(
   const service = `${domain}/${WATCHDOG_LABEL}`;
   const script = watchdogScriptPath(remiDir);
   const plist = watchdogAgentPlistPath(home);
+  const files =
+    command.action === 'install'
+      ? [
+          { path: script, text: renderLevel2Watchdog(remiDir, command.settings), mode: 0o700 },
+          {
+            path: plist,
+            text: watchdogPlist({
+              scriptPath: script,
+              intervalSeconds: command.settings.watchdog_interval_seconds,
+              logPath: watchdogLogPath(remiDir),
+            }),
+            mode: 0o644,
+          },
+        ]
+      : undefined;
+  const bootstrap = () => {
+    const result = runLaunchctl(['bootstrap', domain, plist]);
+    if (result.exitCode !== 0) {
+      throw new Error(`Could not load the watchdog LaunchAgent (${result.stderr}).`);
+    }
+  };
 
   withInterprocessFileLock(plist, () => {
-    if (filePresence(leasePath(remiDir)) !== 'missing') {
+    if (hasWatchdogLease(remiDir)) {
       throw new Error('A Level 2 lease may still be active. Run remi keep-awake stop first.');
     }
     const installedPlist = filePresence(plist);
@@ -136,30 +202,53 @@ export function updateWatchdog(
     if (loaded && installedPlist !== 'present') {
       throw new Error('A watchdog LaunchAgent is loaded without its expected plist.');
     }
-    if (action === 'install') {
-      const scriptText = renderLevel2Watchdog(remiDir, settings);
-      const plistText = watchdogPlist({
-        scriptPath: script,
-        intervalSeconds: settings.watchdog_interval_seconds,
-        logPath: watchdogLogPath(remiDir),
-      });
-      writeFile(script, scriptText, 0o700);
-      writeFile(plist, plistText, 0o644);
+    if (loaded && !matchesWatchdogJob(status.stdout, plist, script)) {
+      throw new Error(
+        'The loaded watchdog LaunchAgent does not match its expected plist and script.',
+      );
     }
+    const replacements = files?.map((file) => ({ ...file, previous: snapshotFile(file.path) }));
     if (loaded) {
       const result = runLaunchctl(['bootout', service]);
       if (result.exitCode !== 0) {
         throw new Error(`Could not unload the watchdog LaunchAgent (${result.stderr}).`);
       }
     }
-    if (action === 'uninstall') {
+    if (!replacements) {
       fs.rmSync(plist, { force: true });
       fs.rmSync(script, { force: true });
-    } else {
-      const result = runLaunchctl(['bootstrap', domain, plist]);
-      if (result.exitCode !== 0) {
-        throw new Error(`Could not load the watchdog LaunchAgent (${result.stderr}).`);
+      return;
+    }
+    const replaced: typeof replacements = [];
+    try {
+      for (const file of replacements) {
+        writeFile(file.path, file.text, file.mode);
+        replaced.push(file);
       }
+      bootstrap();
+    } catch (error) {
+      const rollbackErrors: string[] = [];
+      for (const { path, previous } of replaced.reverse()) {
+        try {
+          if (previous) writeFile(path, previous.content, previous.mode);
+          else fs.rmSync(path, { force: true });
+        } catch (rollbackError) {
+          rollbackErrors.push(errorToString(rollbackError));
+        }
+      }
+      if (loaded && rollbackErrors.length === 0) {
+        try {
+          bootstrap();
+        } catch (rollbackError) {
+          rollbackErrors.push(errorToString(rollbackError));
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        throw new Error(
+          `${errorToString(error)} Watchdog rollback failed: ${rollbackErrors.join(' ')}`,
+        );
+      }
+      throw error;
     }
   });
 }
@@ -234,22 +323,33 @@ function printWarnings(warnings: readonly unknown[]): void {
 
 export async function runKeepAwakeCommand(
   args: readonly string[],
-  settings: Level2Settings,
-  warnings: readonly string[],
+  readConfig: () => { settings: Level2Settings; warnings: readonly string[] },
+  { platform = process.platform } = {},
 ): Promise<number> {
   const command = parseCommand(args);
   if (!command) {
     console.error(formatCommandHelp('keep-awake'));
     return 2;
   }
-  if (process.platform !== 'darwin') {
+  if (platform !== 'darwin') {
     console.error('Level 2 keep-awake is available only on macOS.');
     return 1;
   }
   const remiDir = remiHome();
   const { action } = command;
-  let statusWarnings: readonly unknown[] = warnings;
+  let statusWarnings: readonly unknown[] = [];
   try {
+    if (action === 'remove') {
+      process.stdout.write(removalText({ remiHome: remiDir }));
+      return 0;
+    }
+    if (action === 'uninstall') {
+      updateWatchdog({ action });
+      console.log(`Watchdog uninstalled for ${remiDir}.`);
+      return 0;
+    }
+    const { settings, warnings } = readConfig();
+    statusWarnings = warnings;
     switch (action) {
       case 'setup':
         process.stdout.write(
@@ -260,18 +360,12 @@ export async function runKeepAwakeCommand(
           }),
         );
         return 0;
-      case 'remove':
-        process.stdout.write(removalText({ remiHome: remiDir }));
-        return 0;
       case 'install':
-      case 'uninstall':
-        updateWatchdog(action, settings);
-        console.log(
-          `Watchdog ${action === 'install' ? 'installed' : 'uninstalled'} for ${remiDir}.`,
-        );
+        updateWatchdog({ action, settings });
+        console.log(`Watchdog installed for ${remiDir}.`);
         return 0;
     }
-    let hubCommand: HubCommand = command;
+    let hubCommand: HubCommand;
     if (action === 'extend') {
       const hours = command.hours ?? settings.level2_default_hours;
       if (!Number.isSafeInteger(hours) || hours < 1) {
@@ -279,10 +373,13 @@ export async function runKeepAwakeCommand(
         return 2;
       }
       hubCommand = { action, hours };
+    } else {
+      hubCommand = command;
     }
     const hub = readLiveHub();
     if (!hub) throw new Error('No remi hub is running (start one with remi start).');
-    const target = resolveDaemonWsTarget('127.0.0.1', hub.port, {
+    const host = hub.status['bind'] === '::1' ? '::1' : '127.0.0.1';
+    const target = resolveDaemonWsTarget(host, hub.port, {
       home: remiDir,
       expectedPid: hub.pid,
     });

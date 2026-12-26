@@ -196,18 +196,15 @@ handleHelpAndVersion({
   REMI_VERSION,
 });
 
-const { remiConfig, loadedConfig } = readLaunchConfig({
-  parsedArgs,
-});
 if (parsedArgs.subcommand === 'keep-awake') {
   process.exit(
-    await runKeepAwakeCommand(
-      parsedArgs.subcommandArgs,
-      remiConfig.awake,
-      loadedConfig.level2Warnings,
-    ),
+    await runKeepAwakeCommand(parsedArgs.subcommandArgs, () => {
+      const { remiConfig, loadedConfig } = readLaunchConfig({ parsedArgs });
+      return { settings: remiConfig.awake, warnings: loadedConfig.level2Warnings };
+    }),
   );
 }
+const { remiConfig, loadedConfig } = readLaunchConfig({ parsedArgs });
 type LocalLaunch = {
   readonly harness: Harness;
   readonly prepare: () => Promise<string[]> | undefined;
