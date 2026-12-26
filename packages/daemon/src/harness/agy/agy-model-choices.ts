@@ -15,8 +15,8 @@ const PREAMBLE = 'Fetching available models...';
 function parseModels(output: string): SessionModelChoice[] | undefined {
   const lines = output.replace(/\r\n/g, '\n').split('\n');
   if (lines.pop() !== '') return undefined;
-  if (lines.shift() !== PREAMBLE || lines.length === 0 || lines.length > SESSION_CHOICE_MODELS_MAX)
-    return undefined;
+  if (lines[0] === PREAMBLE) lines.shift();
+  if (lines.length === 0 || lines.length > SESSION_CHOICE_MODELS_MAX) return undefined;
   const ids = new Set<string>();
   const models: SessionModelChoice[] = [];
   for (const line of lines) {
