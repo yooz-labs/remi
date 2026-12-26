@@ -19,9 +19,9 @@ import {
   settingNamesInTable,
   settingsRegistry,
 } from '../../src/config/settings-registry.ts';
-import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
+import { LEVEL2_SETTING_KEYS } from '../../src/power/level2-settings.ts';
 
-const LEVEL2_SETTING_KEYS = Object.keys(LEVEL2_DEFAULTS).map((name) => `awake.${name}`);
+const level2WireKeys = LEVEL2_SETTING_KEYS.map((name) => `awake.${name}`);
 
 const load = (text: string) => parseConfigText(text, 'config.toml').config;
 const loads = (text: string) => () => load(text);
@@ -175,7 +175,7 @@ describe('drift against DEFAULT_CONFIG and the loader', () => {
   });
 
   test('Level 2 settings stay outside the wire registry', () => {
-    expect(SETTING_KEYS.filter((key) => LEVEL2_SETTING_KEYS.includes(key))).toEqual([]);
+    expect(SETTING_KEYS.filter((key) => level2WireKeys.includes(key))).toEqual([]);
   });
 
   test('[display] keeps loading old files and tolerates unknown keys', () => {

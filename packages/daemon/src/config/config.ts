@@ -16,6 +16,12 @@ import {
 } from '../harness/registry.ts';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
 import {
+  LEVEL2_DEFAULTS,
+  LEVEL2_SETTING_KEYS,
+  type Level2Settings,
+  validateLevel2Settings,
+} from '../power/level2-settings.ts';
+import {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_MAX_STDERR_BYTES,
   DEFAULT_MAX_STDOUT_BYTES,
@@ -102,8 +108,8 @@ export interface DisplayConfig {
   readonly max_bullet_length: number;
 }
 
-/** Per-session macOS idle-sleep assertion settings (#1773, level 1). */
-export interface AwakeConfig {
+/** macOS keep-awake settings for per-session Level 1 and hub-owned Level 2 (#1773). */
+export interface AwakeConfig extends Level2Settings {
   readonly level1: boolean;
   readonly question_hold_minutes: number;
   readonly idle_grace_seconds: number;
@@ -131,6 +137,7 @@ const AWAKE_LOADER_KEY_LIST = [
   'reading_stdout_max_bytes',
   'reading_stderr_max_bytes',
   'reading_kill_grace_ms',
+  ...LEVEL2_SETTING_KEYS,
 ] as const satisfies readonly (keyof AwakeConfig)[];
 
 /** Names accepted by the TOML loader, independently of the hub settings registry. */
@@ -309,6 +316,7 @@ export const DEFAULT_CONFIG: RemiConfig = {
     reading_stdout_max_bytes: DEFAULT_MAX_STDOUT_BYTES,
     reading_stderr_max_bytes: DEFAULT_MAX_STDERR_BYTES,
     reading_kill_grace_ms: DEFAULT_KILL_GRACE_MS,
+    ...LEVEL2_DEFAULTS,
   },
   daemon: {
     tls: null,
@@ -456,11 +464,12 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
 }
 
 /**
- * A loaded config plus retired-setting flags that callers warn about at boot.
+ * A loaded config plus diagnostics that callers can report at boot.
  */
 export interface LoadedConfig {
   readonly config: RemiConfig;
   readonly removedRequireLocalAuth: boolean;
+  readonly level2Warnings: readonly string[];
 }
 
 /**
@@ -483,6 +492,7 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
       return {
         config: deepMerge(DEFAULT_CONFIG, {}),
         removedRequireLocalAuth: false,
+        level2Warnings: [],
       };
     }
     throw new Error(
@@ -517,13 +527,14 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
     const config = deepMerge(DEFAULT_CONFIG, parsed);
     validateAuth(config.auth, configPath);
     validateAgy(config.agy, configPath);
-    validateAwake(config.awake, configPath);
+    const level2Warnings = validateAwake(config.awake, configPath);
     validateTerminal(config.terminal, configPath);
     validateDaemon(config.daemon, configPath);
     validateNotifications(config.notifications, configPath);
     validatePrompts(config.prompts, configPath);
     return {
       config,
+      level2Warnings,
       removedRequireLocalAuth:
         typeof parsed['daemon'] === 'object' &&
         parsed['daemon'] !== null &&
@@ -557,7 +568,7 @@ function validateAwakeTable(table: unknown, configPath: string): void {
   }
 }
 
-function validateAwake(cfg: AwakeConfig, configPath: string): void {
+function validateAwake(cfg: AwakeConfig, configPath: string): readonly string[] {
   if (typeof cfg.level1 !== 'boolean') {
     throw new Error(`Invalid awake.level1 in ${configPath}: must be a boolean (true/false).`);
   }
@@ -587,6 +598,9 @@ function validateAwake(cfg: AwakeConfig, configPath: string): void {
       );
     }
   }
+  const level2 = validateLevel2Settings(cfg);
+  if (!level2.ok) throw new Error(level2.errors.join('. '));
+  return level2.warnings;
 }
 
 /** Validate before merging: scalar/array tables and unknown keys must not disappear. */
@@ -1013,6 +1027,8 @@ ${registryTemplateTable('awake')}# Battery and power-reader controls (config fil
 # reading_stdout_max_bytes = ${DEFAULT_CONFIG.awake.reading_stdout_max_bytes}
 # reading_stderr_max_bytes = ${DEFAULT_CONFIG.awake.reading_stderr_max_bytes}
 # reading_kill_grace_ms = ${DEFAULT_CONFIG.awake.reading_kill_grace_ms}
+# Level 2 is opt-in on macOS and requires the local power switch and watchdog setup.
+${LEVEL2_SETTING_KEYS.map((key) => `# ${key} = ${JSON.stringify(LEVEL2_DEFAULTS[key])}`).join('\n')}
 
 [daemon]
 # Start a hub before local interactive sessions when none is running.
@@ -1153,7 +1169,13 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push(`  permission_cards = "${config.agy.permission_cards}"`);
   lines.push('');
   lines.push('[awake]');
-  for (const key of AWAKE_LOADER_KEY_LIST) lines.push(`  ${key} = ${config.awake[key]}`);
+  for (const key of AWAKE_LOADER_KEY_LIST) {
+    const value =
+      key === 'foreign_holder_ignore'
+        ? `[${config.awake[key].length} names]`
+        : JSON.stringify(config.awake[key]);
+    lines.push(`  ${key} = ${value}`);
+  }
   lines.push('');
   lines.push('[daemon]');
   lines.push(`  hub_auto_start = ${config.daemon.hub_auto_start}`);

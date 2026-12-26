@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { loadConfig } from '../../src/config/config.ts';
+import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
 import { PROFILE_CREDENTIAL_ENV, profileEnvironment } from '../../src/profiles/profile-env.ts';
 import { resolveProfile } from '../../src/profiles/resolve-profile.ts';
@@ -16,6 +17,7 @@ const developBaseline = {
   claudeModels: [],
   awake: {
     ...capturedDevelopBaseline.awake,
+    ...LEVEL2_DEFAULTS,
     level1_battery_floor_percent: 20,
     battery_check_seconds: 60,
     level1_battery_unknown_reads: 3,

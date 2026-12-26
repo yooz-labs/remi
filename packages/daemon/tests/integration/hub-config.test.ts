@@ -34,9 +34,11 @@ import {
   isActualLoopbackPeer,
   settingsRoute,
 } from '../../src/cli/handlers/config-events.ts';
+import { LOCAL_KEEP_AWAKE_PATH } from '../../src/cli/handlers/keep-awake-http.ts';
 import { DEFAULT_CONFIG, MAX_MINUTES_AS_SAFE_MS } from '../../src/config/config.ts';
 import { SETTINGS_AUDIT_FILE } from '../../src/config/settings-audit.ts';
 import { newRevisionKey, readSettings } from '../../src/config/settings-writer.ts';
+import { LEVEL2_SETTING_KEYS } from '../../src/power/level2-settings.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { installFakeAgents, recordedArgv } from '../helpers/fake-agent-clis.ts';
 import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
@@ -259,6 +261,8 @@ function sentinelConfig(): string {
     '',
     '[awake]',
     'question_hold_minutes = 30',
+    'level2 = false',
+    `foreign_holder_ignore = ["${SENTINEL}"]`,
     '',
   ].join('\n');
 }
@@ -601,6 +605,7 @@ test('hub settings: a signed local device reads, writes only while granted at th
   ]) {
     expect(everything).not.toContain(forbidden);
   }
+  for (const key of LEVEL2_SETTING_KEYS) expect(everything).not.toContain(`awake.${key}`);
   expect(hub.output()).not.toContain(SENTINEL);
   expect(fs.readFileSync(auditPath, 'utf8')).not.toContain(SENTINEL);
 }, 120_000);
@@ -619,6 +624,21 @@ test('hub settings: an auth-off hub and a standalone session daemon never serve 
   });
 
   const daemon = await startHub({ auth: false, daemon: true });
+  const localStatus = async (target: Hub, authenticate = true) => {
+    const capability = fs
+      .readFileSync(path.join(target.directory, 'capability.key'), 'utf8')
+      .trim();
+    return fetch(`http://127.0.0.1:${target.port}${LOCAL_KEEP_AWAKE_PATH}`, {
+      method: 'POST',
+      headers: authenticate ? { [CAPABILITY_HEADER]: capability } : {},
+      body: JSON.stringify({ v: 1, action: 'status' }),
+      signal: AbortSignal.timeout(5000),
+    });
+  };
+  expect((await localStatus(open, false)).status).toBe(403);
+  expect((await localStatus(open)).status).toBe(process.platform === 'darwin' ? 200 : 503);
+  expect((await localStatus(daemon)).status).toBe(503);
+  expect(fs.existsSync(path.join(daemon.directory, 'keep-awake', 'state.json'))).toBe(false);
   const session = await connect(daemon, { mode: 'query' });
   expect(session.ack.capabilities).not.toContain('config');
   expect(await read(session)).toMatchObject({ ok: false, error: { code: 'CONFIG_UNSUPPORTED' } });

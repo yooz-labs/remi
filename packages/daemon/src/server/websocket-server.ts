@@ -24,6 +24,7 @@ import {
   RELAY_CHAT_AUTHORITY_HEADER,
   decodeRelayChatAuthority,
 } from '../auth/relay-chat-authority';
+import { LOCAL_KEEP_AWAKE_PATH } from '../cli/handlers/keep-awake-http.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import {
   type LocalDaemonEndpoint,
@@ -46,6 +47,7 @@ export interface RelayLocalControl {
 /** Server configuration */
 export interface ServerConfig {
   readonly relayControl?: RelayLocalControl;
+  readonly keepAwakeControl?: (request: Request) => Promise<Response>;
   /** Port to listen on */
   readonly port: number;
 
@@ -85,6 +87,8 @@ export interface ServerConfig {
    */
   readonly capabilityToken?: string;
 }
+
+type OptionalServerConfig = 'relayControl' | 'tls' | 'localControl' | 'keepAwakeControl';
 
 /**
  * Server events. The per-message portion (`onUserInput`, `onAnswer`, ...) is
@@ -177,8 +181,8 @@ interface WSData {
  * ```
  */
 export class WebSocketServer {
-  private readonly config: Required<Omit<ServerConfig, 'relayControl' | 'tls' | 'localControl'>> &
-    Pick<ServerConfig, 'relayControl' | 'tls' | 'localControl'>;
+  private readonly config: Required<Omit<ServerConfig, OptionalServerConfig>> &
+    Pick<ServerConfig, OptionalServerConfig>;
   private readonly events: Partial<ServerEvents>;
   private readonly connections: Map<UUID, Connection> = new Map();
 
@@ -209,6 +213,7 @@ export class WebSocketServer {
       ...(config.tls !== undefined && { tls: config.tls }),
       ...(config.localControl !== undefined && { localControl: config.localControl }),
       ...(config.relayControl && { relayControl: config.relayControl }),
+      ...(config.keepAwakeControl && { keepAwakeControl: config.keepAwakeControl }),
     };
     this.events = events;
   }
@@ -343,6 +348,24 @@ export class WebSocketServer {
         )
           return new Response('Forbidden', { status: 403 });
 
+        if (url.pathname === LOCAL_KEEP_AWAKE_PATH) {
+          if (
+            origin !== null ||
+            listenerTransport === 'public-tls' ||
+            (!localControl &&
+              !shouldSkipAuthForPeer(true, server.requestIP(req)?.address, {
+                hasCapability: capabilityTokenMatches(
+                  req.headers.get(CAPABILITY_HEADER),
+                  self.config.capabilityToken,
+                ),
+              }))
+          )
+            return new Response('Forbidden', { status: 403 });
+          if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+          return (
+            self.config.keepAwakeControl?.(req) ?? new Response('Unavailable', { status: 503 })
+          );
+        }
         if (url.pathname === '/local-secure-push') {
           const allowed = shouldSkipAuthForPeer(true, server.requestIP(req)?.address, {
             hasCapability: capabilityTokenMatches(

@@ -66,6 +66,9 @@ import { SecurePushStore } from '../notifications/secure-push-store.ts';
 import { SecurePushTransport } from '../notifications/secure-push-transport.ts';
 import type { TurnTimer } from '../notifications/turn-timer.ts';
 import type { AwakeWiring } from '../power/awake-wiring.ts';
+import { Level2Controller } from '../power/level2-controller.ts';
+import { SudoPmsetSwitch } from '../power/level2-switch.ts';
+import { batteryReadingOptions } from '../power/readings/battery.ts';
 import { currentProfilesStrict } from '../profiles/current-profiles.ts';
 import type { Profile } from '../profiles/profile-config.ts';
 import { composerCatalogOwner, createSessionChoices } from '../profiles/session-choices.ts';
@@ -82,6 +85,7 @@ import type { SessionRegistryFile } from '../session/session-registry-file.ts';
 import type { AwakeHoldObservation } from '../session/session-registry-file.ts';
 import type { SessionRegistry } from '../session/session-registry.ts';
 import type { SessionStore } from '../session/session-store.ts';
+import { withInterprocessFileLock } from '../storage/interprocess-file-lock.ts';
 import type { TerminalCaptureHost } from '../terminal/capture-host.ts';
 import { TerminalViewService } from '../terminal/view-service.ts';
 import type { TranscriptDiscovery } from '../transcript/transcript-discovery.ts';
@@ -97,6 +101,7 @@ import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from './capabilities.ts';
 import { PID_FILE, readPidFileLive } from './daemon-manager.ts';
 import { SessionComposerService } from './handlers/composer-events.ts';
 import type { InputHandlers } from './handlers/input-events.ts';
+import { createKeepAwakeHttp } from './handlers/keep-awake-http.ts';
 import type { PromptUpDeps } from './handlers/prompt-up.ts';
 import type { PtyMessageFanout } from './handlers/pty-message-fanout.ts';
 import {
@@ -313,7 +318,61 @@ export function createHookLifecycle(): HookLifecycle {
   return { HOOK_PORT: 0, hookServer: null, hookConfigManager: null };
 }
 
+export function createHubKeepAwake(
+  serveMode: boolean,
+  settings: RemiConfig['awake'],
+  warnings: readonly string[],
+  home: string,
+  registry: SessionRegistryFile,
+) {
+  if (!serveMode || process.platform !== 'darwin' || process.env['REMI_SPAWNED_CHILD'] === '1') {
+    return undefined;
+  }
+
+  const readingOptions = batteryReadingOptions(settings);
+  const controller = new Level2Controller({
+    settings,
+    remiHome: home,
+    registry,
+    readingOptions,
+    powerSwitch: new SudoPmsetSwitch(settings, undefined, readingOptions),
+    log,
+  });
+  return { controller, http: createKeepAwakeHttp(controller, settings, warnings, log) };
+}
+
+type HubKeepAwake = ReturnType<typeof createHubKeepAwake>;
+
+function removeOwnHubPid(): void {
+  try {
+    if (fs.readFileSync(PID_FILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PID_FILE);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      logError(`[Hub] Failed to clean up PID file: ${errorToString(err)}`);
+    }
+  }
+}
+
+function claimHubPid(): void {
+  let foreignPid: number | null;
+  try {
+    // Serialize stale PID recovery between competing hubs before either can touch a power lease.
+    foreignPid = withInterprocessFileLock(PID_FILE, () => {
+      const pid = readPidFileLive();
+      if (pid === null) fs.writeFileSync(PID_FILE, String(process.pid), { flag: 'wx' });
+      return pid;
+    });
+  } catch (err) {
+    throw new Error(`Failed to write hub PID file: ${errorToString(err)}`);
+  }
+  if (foreignPid !== null) {
+    throw new Error(`Hub already running (PID ${foreignPid}). Use \`remi status\`.`);
+  }
+}
+
 interface RegisterExitCleanupDeps {
+  readonly hubKeepAwake: HubKeepAwake;
+  readonly serveMode: boolean;
   readonly awakeWiring: AwakeWiring;
   readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
@@ -332,6 +391,8 @@ export function registerExitCleanup(deps: RegisterExitCleanupDeps) {
   // (issue #203). SIGKILL still leaves entries by definition; the next
   // startup's purgeStaleHooks recovers from that.
   process.on('exit', () => {
+    deps.hubKeepAwake?.controller.shutdownSync();
+    if (deps.serveMode) removeOwnHubPid();
     outerRawOutput.restore();
     awakeWiring.disposeAll();
     if (deps.hooks.hookConfigManager) {
@@ -881,6 +942,7 @@ interface RegisterNetworkAdaptersDeps {
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly localCapabilityToken: string;
   readonly localRelayControl: WebSocketAdapterConfig['relayControl'];
+  readonly hubKeepAwake: HubKeepAwake;
   readonly nativeImagesEnabled: boolean;
   readonly promptUpWiring: PromptUpDeps;
   readonly pushLeaseMs: number;
@@ -994,6 +1056,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
     capabilityToken: localCapabilityToken,
     nativeImageIngressEnabled: nativeImagesEnabled && !serveMode && authEnabled,
     ...(localRelayControl && { relayControl: localRelayControl }),
+    ...(deps.hubKeepAwake && { keepAwakeControl: deps.hubKeepAwake.http.handle }),
     ...(daemonTls && { tls: daemonTls, localControl: { home: REMI_DIR } }),
   });
   if (deps.endpoints.browserSessionHost) {
@@ -1265,6 +1328,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
 }
 
 interface CreateCleanupRunnerDeps {
+  readonly hubKeepAwake: HubKeepAwake;
   readonly awakeWiring: AwakeWiring;
   readonly cancelOrphanTimeout: () => void;
   readonly cleanupStatusFile: () => void;
@@ -1281,7 +1345,6 @@ interface CreateCleanupRunnerDeps {
   readonly registry: AdapterRegistry;
   readonly retireSecurePushRuntime: (sessionId: string) => void;
   readonly securePushRuntimes: Map<string, SecurePushRuntime>;
-  readonly serveMode: boolean;
   readonly sessionRegistry: SessionRegistry;
   readonly subagentHub: SubagentHub | null;
   readonly terminalCaptureHost: TerminalCaptureHost;
@@ -1331,7 +1394,6 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
     registry,
     retireSecurePushRuntime,
     securePushRuntimes,
-    serveMode,
     sessionRegistry,
     terminalCaptureHost,
     terminalViewService,
@@ -1360,6 +1422,15 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
   }
 
   async function performCleanup(): Promise<void> {
+    if (deps.hubKeepAwake) {
+      deps.hubKeepAwake.http.close();
+      try {
+        // Start the power revert before any other drain can consume remi stop's 5 s.
+        await deps.hubKeepAwake.controller.shutdown();
+      } catch (err) {
+        logError(`[Awake2] Shutdown failed: ${errorToString(err)}`);
+      }
+    }
     deps.endpoints.fileDownloadSessionHost?.cancelAll();
     deps.endpoints.browserSessionHost?.cancelAll();
     deps.endpoints.browserLinkService?.close();
@@ -1491,23 +1562,6 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
       liveSessionsRegistry.unregister(primary);
     }
 
-    // Remove the hub PID file (#542), but only if it still names THIS process
-    // -- a foreign hub that won the write race (or that started after a stale
-    // entry was cleaned up) must keep its own entry intact.
-    if (serveMode) {
-      try {
-        const content = fs.readFileSync(PID_FILE, 'utf-8').trim();
-        if (Number.parseInt(content, 10) === process.pid) {
-          fs.unlinkSync(PID_FILE);
-        }
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'ENOENT') {
-          logError(`[Hub] Failed to clean up PID file: ${errorToString(err)}`);
-        }
-      }
-    }
-
     // #1223: a session's last pushes (its cards' dismissals at close, a final
     // notice) are usually still in flight when the PTY exit lands here, and the
     // process exits right after this returns. The drain above waited for those;
@@ -1523,6 +1577,8 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
 }
 
 export interface HubRuntimeDeps {
+  readonly hubKeepAwake: HubKeepAwake;
+  readonly level2Warnings: readonly string[];
   readonly sessionPorts: {
     readonly probeDaemonSessionPort: typeof probeDaemonSessionPort;
     readonly startSessionPort: typeof startSessionPort;
@@ -1677,15 +1733,45 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   }
   for (const notice of stdioLogs.notices) log(`[logs] ${notice}`);
 
+  if (serveMode) {
+    try {
+      claimHubPid();
+    } catch (err) {
+      console.error(errorToString(err));
+      process.exit(1);
+    }
+    for (const warning of deps.level2Warnings) logError(`[Awake2] ${warning}`);
+  }
+
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    console.log('\nShutting down gracefully...');
+    cleanupStatusFile();
+    await cleanup();
+    process.exit(0);
+  };
+  if (serveMode) {
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  }
+
+  // A lease may outlive an earlier hub even if the current config turns Level 2 off.
+  await deps.hubKeepAwake?.controller.reconcileAtStartup();
+  if (stopping) return;
+
   // Phase 1: Start non-port-binding adapters (Relay, Telegram) once
   try {
     await registry.startAllExcept(['websocket']);
   } catch (err) {
+    if (stopping) return;
     const msg = errorToString(err);
     console.error(`Failed to start adapters: ${msg}`);
     await registry.stopAll();
     process.exit(1);
   }
+  if (stopping) return;
 
   // Phase 2: Probe for available WebSocket port, then start
   if (!portExplicitlySet) {
@@ -1698,6 +1784,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       hubBasePort,
       serveMode,
     );
+    if (stopping) return;
     if (probed === null) {
       console.error(
         `All remi ports in range ${remiConfig.daemon.base_port}-${remiConfig.daemon.base_port + DEFAULT_PORT_RANGE - 1} are in use.`,
@@ -1709,6 +1796,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     if (probed !== deps.network.PORT) {
       console.log(`Port ${deps.network.PORT} in use, using ${probed}`);
       await registry.unregister('websocket');
+      if (stopping) return;
       deps.network.PORT = probed;
       deps.startupStatus.STATUS_FILE = path.join(REMI_DIR, `status-${deps.network.PORT}.json`);
       const newWsAdapter = new WebSocketAdapter(
@@ -1750,6 +1838,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       await registry.startAdapter('websocket');
     }
   } catch (err) {
+    if (stopping) return;
     if (daemonTls) await fatalTlsStartup();
     const msg = errorToString(err);
     console.error(`Failed to start WebSocket on port ${deps.network.PORT}: ${msg}`);
@@ -1757,8 +1846,14 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     await registry.stopAll();
     process.exit(1);
   }
+  if (stopping) return;
 
-  deps.networkObservers.mdnsPublisher = await startMdnsIfNeeded(console.log);
+  const publisher = await startMdnsIfNeeded(console.log);
+  if (stopping) {
+    await publisher?.stop();
+    return;
+  }
+  deps.networkObservers.mdnsPublisher = publisher;
 
   // Notify attached clients when a new dist/remi build replaces this binary
   // on disk so they know to restart their session (#287). Shared: a hub
@@ -1792,6 +1887,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   }
 
   if (serveMode) {
+    if (stopping) return;
     // Hub mode (#542): a session-less supervisor. It binds the well-known
     // port and shares services (relay, telegram, mDNS, device tokens) but
     // spawns no session of its own -- sessions are created via
@@ -1800,62 +1896,6 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     // machinery unchanged). The hub must NEVER: spawn Claude, install
     // Claude-Code hook config for its own cwd, or register itself in
     // ~/.remi/live-sessions (it would read as a phantom session).
-
-    // Self-write the PID file so `remi stop`/`remi status` can find this hub
-    // regardless of how it was launched (a bare `remi serve`, `remi start`,
-    // or a LaunchAgent) -- closing the split-brain where only the CLI parent
-    // process (the old `startDaemon()`) ever wrote it.
-    //
-    // Explicit dir creation: without it the 'wx' open only works on a fresh
-    // $HOME because startLiveSessionsWatcher() happens to mkdir ~/.remi as a
-    // side effect earlier in boot — an ordering dependency a refactor would
-    // silently break (#740 review).
-    fs.mkdirSync(REMI_DIR, { recursive: true });
-    // Tri-state so a real I/O error (EACCES, ENOSPC) exits with its own
-    // message instead of being misdiagnosed as a lost hub-boot race (#740
-    // review); only EEXIST takes the stale-entry/race path.
-    const writeHubPidFile = (): 'ok' | 'exists' | 'error' => {
-      try {
-        const fd = fs.openSync(PID_FILE, 'wx');
-        fs.writeSync(fd, String(process.pid));
-        fs.closeSync(fd);
-        return 'ok';
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') return 'exists';
-        console.error(`Failed to write hub PID file: ${errorToString(err)}`);
-        return 'error';
-      }
-    };
-    const firstWrite = writeHubPidFile();
-    if (firstWrite === 'error') {
-      await registry.stopAll();
-      process.exit(1);
-    }
-    if (firstWrite === 'exists') {
-      const foreignPid = readPidFileLive();
-      if (foreignPid !== null) {
-        console.error(`Hub already running (PID ${foreignPid}). Use \`remi status\`.`);
-        await registry.stopAll();
-        process.exit(1);
-      }
-      // readPidFileLive() already unlinked the stale entry; retry once. If a
-      // concurrent boot wins the race in this gap, exit too — continuing
-      // would leave a live hub whose PID is recorded nowhere, invisible to
-      // `remi stop`/`status` forever (review finding on #731).
-      const retryWrite = writeHubPidFile();
-      if (retryWrite === 'error') {
-        await registry.stopAll();
-        process.exit(1);
-      }
-      if (retryWrite === 'exists') {
-        const winnerPid = readPidFileLive();
-        console.error(
-          `Another hub claimed the PID file${winnerPid !== null ? ` (PID ${winnerPid})` : ''}; exiting.`,
-        );
-        await registry.stopAll();
-        process.exit(1);
-      }
-    }
 
     updateRemiStatus({
       wsPort: deps.network.PORT,
@@ -1867,6 +1907,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       auth: authenticator !== undefined,
     });
     if (relayWanted && relayIdentity) {
+      if (stopping) return;
       deps.hubRelay = new HubRelay(
         {
           relayUrl: cliSignalingUrl ?? remiConfig.network.signaling_url,
@@ -1893,6 +1934,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       registry.register(deps.hubRelay);
       await registry.startAdapter('relay');
     }
+    if (stopping) return;
 
     if (subagentHub) {
       try {
@@ -1901,6 +1943,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
         // Interactive subagents are optional; the hub serves everything else without them.
         logError(`[Subagents] the private socket is unavailable: ${errorToString(err)}`);
       }
+      if (stopping) return;
     }
 
     if (parsedArgs.headless) {
@@ -2109,18 +2152,10 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     console.log('');
   }
 
-  process.on('SIGINT', async () => {
-    console.log('\nShutting down gracefully...');
-    cleanupStatusFile();
-    await cleanup();
-    process.exit(0);
-  });
-  process.on('SIGTERM', async () => {
-    console.log('\nShutting down gracefully...');
-    cleanupStatusFile();
-    await cleanup();
-    process.exit(0);
-  });
+  if (!serveMode) {
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  }
   // SIGUSR1: config reload signal (triggered by `remi reload`)
   // Uses SIGUSR1 to avoid collision with SIGHUP (used for terminal detach in wrapper mode)
   // Currently validates the config; hot-reload of running adapters is planned for a future release.
