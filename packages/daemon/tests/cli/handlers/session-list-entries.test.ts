@@ -153,4 +153,13 @@ describe('buildSessionList (#1274)', () => {
     expect(text).toContain('serving raw entry');
     expect(text).toContain('external exclusion may be incomplete');
   });
+
+  test('an unreadable store withholds external transcripts whose ownership cannot be checked', () => {
+    externalTranscript();
+    fs.writeFileSync(path.join(tmpDir, 'sessions.json'), '{');
+    const { list } = build(true);
+    expect(list.own.map((s) => s.sessionId)).toEqual([sessionId]);
+    expect(list.external).toEqual([]);
+    expect(logged.join('\n')).toContain('stored ownership is unavailable');
+  });
 });
