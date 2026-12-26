@@ -1,9 +1,18 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   SH_PATH,
+  WATCHDOG_LABEL,
   keepAwakeDir,
   watchdogAgentPlistPath,
   watchdogScriptPath,
@@ -11,6 +20,7 @@ import {
 import {
   Level2Controller,
   readLevel2Census,
+  remiProcessTree,
   renderLevel2Watchdog,
   verifyLevel2Watchdog,
 } from '../../src/power/level2-controller.ts';
@@ -44,6 +54,22 @@ afterEach(() => {
 });
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, 'fixtures', name), 'utf8');
+
+const capturedInterval = 432000;
+const capturedProgram = '/System/Library/PrivateFrameworks/GeoAnalytics.framework/geoanalyticsd';
+const launchctlReading = (stdout: string) => ({ ok: true, stdout, stderr: '' }) as const;
+
+function launchctlWatchdog(home: string, interval = capturedInterval): string {
+  return fixture('launchctl/gui-geoanalyticsd.txt')
+    .replace(
+      '/System/Library/LaunchAgents/com.apple.geoanalyticsd.plist',
+      watchdogAgentPlistPath(home),
+    )
+    .replace('com.apple.geoanalyticsd', WATCHDOG_LABEL)
+    .replace(`\tprogram = ${capturedProgram}`, `\tprogram = ${SH_PATH}`)
+    .replace(`\t\t${capturedProgram}`, `\t\t${SH_PATH}\n\t\t${watchdogScriptPath(home)}`)
+    .replace(`run interval = ${capturedInterval} seconds`, `run interval = ${interval} seconds`);
+}
 
 function temporaryHome(): string {
   const home = mkdtempSync(join(tmpdir(), 'remi-level2-controller-'));
@@ -85,20 +111,13 @@ function rig(overrides: Partial<Level2Settings> = {}) {
   const scriptPath = watchdogScriptPath(home);
   mkdirSync(dirname(scriptPath), { recursive: true });
   writeFileSync(scriptPath, renderLevel2Watchdog(home, settings));
-  const launchctl = [
-    `\tpath = ${watchdogAgentPlistPath(home)}`,
-    `\tprogram = ${SH_PATH}`,
-    '\targuments = {',
-    `\t\t${SH_PATH}`,
-    `\t\t${scriptPath}`,
-    '\t}',
-    '',
-  ].join('\n');
+  const launchctl = launchctlWatchdog(home, settings.watchdog_interval_seconds);
   const system = {
     flag: root('clamshell-open').sleepDisabled,
     enableResult: success as SwitchResult,
     disableResult: success as SwitchResult,
     beforeEnable: () => {},
+    afterEnableCheck: () => {},
     reads: 0,
   };
   const calls: string[] = [];
@@ -111,7 +130,7 @@ function rig(overrides: Partial<Level2Settings> = {}) {
       battery,
       foreign: { kind: 'ok', blocking },
       passwordOnWake: parsePasswordOnWake(fixture('screen-lock/macbook-air-immediate.txt')),
-      watchdog: verifyLevel2Watchdog(launchctl, home, settings, home),
+      watchdog: verifyLevel2Watchdog(launchctlReading(launchctl), home, settings, home),
     };
   };
   const disable = (name: string) => {
@@ -124,6 +143,7 @@ function rig(overrides: Partial<Level2Settings> = {}) {
       calls.push('enable');
       system.beforeEnable();
       expect(canWrite?.()).toBe(true);
+      system.afterEnableCheck();
       if (system.enableResult.ok) system.flag = root('sleepdisabled-yes').sleepDisabled;
       return system.enableResult;
     },
@@ -134,6 +154,7 @@ function rig(overrides: Partial<Level2Settings> = {}) {
   let now = 0;
   let timer: { callback: () => void; due: number } | undefined;
   const wallNow = () => wall + now / 1000;
+  const logs: string[] = [];
   const create = () =>
     new Level2Controller({
       settings,
@@ -144,6 +165,7 @@ function rig(overrides: Partial<Level2Settings> = {}) {
       readFlag: async () => system.flag,
       now: () => now,
       wallNow,
+      log: (message) => logs.push(message),
       schedule(callback, delay) {
         const scheduled = { callback, due: now + delay };
         timer = scheduled;
@@ -157,6 +179,7 @@ function rig(overrides: Partial<Level2Settings> = {}) {
     controller,
     create,
     calls,
+    logs,
     system,
     settings,
     registry,
@@ -187,6 +210,30 @@ test('the live census includes local wrappers and counts only fresh holding obse
     registry.setAwakeHold('wrapper', state, new Date(stamp));
     expect(readLevel2Census(registry, process.pid, stamp)).toMatchObject({ live: 1, working: 0 });
   }
+});
+
+test('the census stops exempting the recorded child PID when the child exits', () => {
+  const { registry } = rig();
+  const stamp = wall * 1000;
+  // The parent is alive and distinct from the wrapper, as a recycled PID could be.
+  const childPid = process.ppid;
+  registry.setClaudeChildPid('wrapper', childPid);
+  expect(readLevel2Census(registry, process.pid, stamp).pids).toEqual(
+    new Set([process.pid, childPid]),
+  );
+  registry.markClaudeChildExited('wrapper');
+  expect(readLevel2Census(registry, process.pid, stamp)).toEqual({
+    live: 1,
+    working: 1,
+    pids: new Set([process.pid]),
+  });
+});
+
+test('the process census expands descendants and rejects malformed ps rows', () => {
+  const output = '  42  41\n   91   9\n  40   1\n  41  40\n  52  50\n';
+  const roots = new Set([40, 50]);
+  expect(remiProcessTree(output, roots)).toEqual(new Set([40, 50, 41, 52, 42]));
+  expect(remiProcessTree(`${output}  92 bad-parent\n`, roots)).toBeNull();
 });
 
 test.skipIf(process.platform !== 'darwin')(
@@ -306,14 +353,31 @@ test.skipIf(process.platform !== 'darwin')(
 );
 
 test.skipIf(process.platform !== 'darwin')(
+  'extending an active run updates the recovery lease expiry and heartbeat',
+  async () => {
+    const run = rig({ heartbeat_seconds: 5 });
+    expect((await run.controller.start(1)).state).toBe('on');
+    expect(readLease(run.home)).toMatchObject({ kind: 'valid', lease: { expiresAt: wall + 3600 } });
+    await run.advance();
+    expect((await run.controller.extend(1)).state).toBe('on');
+    expect(readLease(run.home)).toMatchObject({
+      kind: 'valid',
+      lease: { expiresAt: wall + 7200, heartbeatAt: wall + 5 },
+    });
+    expect(run.calls).toEqual(['enable']);
+    await run.controller.shutdown();
+  },
+);
+
+test.skipIf(process.platform !== 'darwin')(
   'mismatched watchdog path or bytes refuse a start and loss of identity reverts an active run',
   async () => {
     const run = rig();
     const { launchctl, home, settings, scriptPath } = run;
-    expect(verifyLevel2Watchdog(launchctl, home, settings, home)).toBe('loaded');
+    expect(verifyLevel2Watchdog(launchctlReading(launchctl), home, settings, home)).toBe('loaded');
     expect(
       verifyLevel2Watchdog(
-        launchctl.replace(scriptPath, '/different/home/watchdog.sh'),
+        launchctlReading(launchctl.replace(scriptPath, '/different/home/watchdog.sh')),
         home,
         settings,
         home,
@@ -335,6 +399,46 @@ test.skipIf(process.platform !== 'darwin')(
   },
 );
 
+test('verifies interval and enabled state against the captured launchctl format', () => {
+  const { home, settings } = rig({ watchdog_interval_seconds: capturedInterval });
+  const output = launchctlWatchdog(home);
+  const verify = (stdout: string, config = settings) =>
+    verifyLevel2Watchdog(launchctlReading(stdout), home, config, home);
+  expect(verify(output)).toBe('loaded');
+  expect(verify(output, { ...settings, watchdog_interval_seconds: 60 })).toBe('mismatch');
+  expect(verify(output.replace(/^\trun interval = .*\n/m, ''))).toBe('mismatch');
+  expect(verify(output.replace('\tstate = running', '\tstate = disabled'))).toBe('mismatch');
+  expect(verify(output.replace('\tstate = running', '\tstate = running\n\tdisabled = true'))).toBe(
+    'mismatch',
+  );
+  expect(verify(output.replace('\tproperties = ', '\tproperties = disabled | '))).toBe('mismatch');
+});
+
+test('launchctl exit 113 means missing and other failures are unknown', () => {
+  const { home, settings } = rig();
+  expect(verifyLevel2Watchdog({ ok: false, reason: 'exit 113' }, home, settings, home)).toBe(
+    'missing',
+  );
+  expect(verifyLevel2Watchdog({ ok: false, reason: 'timeout' }, home, settings, home)).toBe(
+    'unknown',
+  );
+});
+
+test('a symlink to the correct watchdog script is rejected with a safe diagnostic', () => {
+  const { home, settings, scriptPath, launchctl } = rig();
+  const target = join(home, 'watchdog-copy.sh');
+  writeFileSync(target, renderLevel2Watchdog(home, settings));
+  rmSync(scriptPath);
+  symlinkSync(target, scriptPath);
+  const logs: string[] = [];
+  expect(
+    verifyLevel2Watchdog(launchctlReading(launchctl), home, settings, home, (message) =>
+      logs.push(message),
+    ),
+  ).toBe('mismatch');
+  expect(logs).toEqual(['could not read watchdog script (ELOOP)']);
+});
+
 test.skipIf(process.platform !== 'darwin')(
   'sync exit verifies the revert and persists a clean shutdown',
   async () => {
@@ -346,6 +450,32 @@ test.skipIf(process.platform !== 'darwin')(
     expect(JSON.parse(readFileSync(run.stateFile, 'utf8'))).toMatchObject({ cleanExit: true });
   },
 );
+
+test.skipIf(process.platform !== 'darwin')(
+  'sync exit during enable keeps the recovery lease after a successful synchronous revert',
+  async () => {
+    const run = rig();
+    run.system.afterEnableCheck = () => {
+      const originalLease = readLease(run.home);
+      expect(originalLease.kind).toBe('valid');
+      run.controller.shutdownSync();
+      expect(readLease(run.home)).toEqual(originalLease);
+    };
+    await run.controller.start();
+    expect(run.calls).toEqual(['enable', 'disableSync']);
+    expect(readLease(run.home).kind).toBe('valid');
+    expect(JSON.parse(readFileSync(run.stateFile, 'utf8'))).toMatchObject({ cleanExit: false });
+  },
+);
+
+test('unreadable persisted state logs a reason code without its contents', async () => {
+  const { controller, logs, stateFile } = rig();
+  writeFileSync(stateFile, 'private persisted contents');
+  await controller.reconcileAtStartup();
+  expect(logs.find((line) => line.includes('could not read state'))).toBe(
+    '[Awake2] could not read state (UNKNOWN)',
+  );
+});
 
 test.each(['unrecognized', 'dirty'])('startup stays disarmed after %s state', async (kind) => {
   const run = rig();

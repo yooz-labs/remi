@@ -40,7 +40,12 @@ import { readAssertions } from './readings/assertions.ts';
 import { readBattery } from './readings/battery.ts';
 import { readPasswordOnWake } from './readings/password-on-wake.ts';
 import { readRootDomain } from './readings/root-domain.ts';
-import { PROCESS_TREE_ARGS, type SpawnBoundedOptions, runReading } from './readings/run-reading.ts';
+import {
+  PROCESS_TREE_ARGS,
+  type SpawnBoundedOptions,
+  type SpawnBoundedResult,
+  runReading,
+} from './readings/run-reading.ts';
 import { readThermal } from './readings/thermal.ts';
 import { buildWatchdogScript } from './watchdog-script.ts';
 
@@ -70,13 +75,15 @@ export function readLevel2Census(registry: SessionRegistryFile, hubPid: number, 
   let working = 0;
   for (const entry of entries) {
     pids.add(entry.pid);
-    if (entry.claudeChildPid !== undefined) pids.add(entry.claudeChildPid);
+    if (entry.claudeChildExited !== true && entry.claudeChildPid !== undefined) {
+      pids.add(entry.claudeChildPid);
+    }
     if (readAwakeHold(entry, nowMs) === 'holding') working++;
   }
   return { live: entries.length, working, pids };
 }
 
-function remiProcessTree(output: string, roots: ReadonlySet<number>): Set<number> | null {
+export function remiProcessTree(output: string, roots: ReadonlySet<number>): Set<number> | null {
   const children = new Map<number, number[]>();
   for (const line of output.trim().split('\n')) {
     const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
@@ -128,48 +135,52 @@ function readLocalFile(file: string, maxBytes: number): Buffer {
   }
 }
 
+function safeErrno(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === 'string' && /^E[A-Z0-9_]{1,31}$/.test(code) ? code : 'UNKNOWN';
+}
+
 export function verifyLevel2Watchdog(
-  launchctlOutput: string,
+  result: SpawnBoundedResult,
   remiHome: string,
   settings: Level2Settings,
   home: string,
+  log?: (message: string) => void,
 ): Level2Readings['watchdog'] {
+  if (!result.ok) return result.reason === 'exit 113' ? 'missing' : 'unknown';
+  const launchctlOutput = result.stdout;
   const scriptPath = watchdogScriptPath(remiHome);
   // Match the loaded job's path and actual argv, including the interpreter,
   // rather than trusting a plist that may have changed since launchd loaded it.
   const paths = [...launchctlOutput.matchAll(/^\tpath = (.+)$/gm)];
   const programs = [...launchctlOutput.matchAll(/^\tprogram = (.+)$/gm)];
   const argumentsBlocks = [...launchctlOutput.matchAll(/^\targuments = \{\n([\s\S]*?)^\t\}$/gm)];
+  const intervals = [...launchctlOutput.matchAll(/^\trun interval = (.+)$/gm)];
+  const disabled = [...launchctlOutput.matchAll(/^\tdisabled = (.+)$/gm)];
+  const disabledState = /^\tstate = disabled$/m.test(launchctlOutput);
+  const properties = /^\tproperties = (.+)$/m.exec(launchctlOutput)?.[1];
   if (
     paths.length !== 1 ||
     paths[0]?.[1] !== watchdogAgentPlistPath(home) ||
     programs.length !== 1 ||
     programs[0]?.[1] !== SH_PATH ||
     argumentsBlocks.length !== 1 ||
-    argumentsBlocks[0]?.[1] !== `\t\t${SH_PATH}\n\t\t${scriptPath}\n`
+    argumentsBlocks[0]?.[1] !== `\t\t${SH_PATH}\n\t\t${scriptPath}\n` ||
+    intervals.length !== 1 ||
+    intervals[0]?.[1] !== `${settings.watchdog_interval_seconds} seconds` ||
+    disabled.some((match) => !['false', 'no'].includes(match[1] ?? '')) ||
+    disabledState ||
+    properties?.split(' | ').includes('disabled')
   ) {
     return 'mismatch';
   }
   try {
     const expected = Buffer.from(renderLevel2Watchdog(remiHome, settings));
     return readLocalFile(scriptPath, expected.length).equals(expected) ? 'loaded' : 'mismatch';
-  } catch {
+  } catch (error) {
+    log?.(`could not read watchdog script (${safeErrno(error)})`);
     return 'mismatch';
   }
-}
-
-async function readWatchdog(
-  remiHome: string,
-  settings: Level2Settings,
-  options: SpawnBoundedOptions,
-): Promise<Level2Readings['watchdog']> {
-  const result = await runReading(
-    LAUNCHCTL_PATH,
-    ['print', `gui/${process.getuid?.()}/${WATCHDOG_LABEL}`],
-    options,
-  );
-  if (!result.ok) return result.reason === 'exit 113' ? 'missing' : 'unknown';
-  return verifyLevel2Watchdog(result.stdout, remiHome, settings, homedir());
 }
 
 async function readMacLevel2(
@@ -177,6 +188,7 @@ async function readMacLevel2(
   settings: Level2Settings,
   pids: ReadonlySet<number>,
   options: SpawnBoundedOptions,
+  log: (message: string) => void,
 ): Promise<Level2Readings> {
   const [battery, thermal, root, assertions, tree, passwordOnWake, watchdog] = await Promise.all([
     readBattery(options),
@@ -185,7 +197,7 @@ async function readMacLevel2(
     readAssertions(options),
     runReading(PS_PATH, PROCESS_TREE_ARGS, options),
     readPasswordOnWake(options),
-    readWatchdog(remiHome, settings, options),
+    runReading(LAUNCHCTL_PATH, ['print', `gui/${process.getuid?.()}/${WATCHDOG_LABEL}`], options),
   ]);
   const remiPids = tree.ok ? remiProcessTree(tree.stdout, pids) : null;
   return {
@@ -205,7 +217,7 @@ async function readMacLevel2(
           }
         : { kind: 'unknown' },
     passwordOnWake,
-    watchdog,
+    watchdog: verifyLevel2Watchdog(watchdog, remiHome, settings, homedir(), log),
   };
 }
 
@@ -280,7 +292,11 @@ export class Level2Controller {
     this.registry =
       options.registry ?? new SessionRegistryFile(path.join(remiHome, 'live-sessions'));
     this.read =
-      options.read ?? ((pids) => readMacLevel2(remiHome, settings, pids, readingOptions ?? {}));
+      options.read ??
+      ((pids) =>
+        readMacLevel2(remiHome, settings, pids, readingOptions ?? {}, (message) =>
+          this.log(message),
+        ));
     this.readFlag =
       options.readFlag ?? (async () => (await readRootDomain(readingOptions)).sleepDisabled);
     this.stateFile = path.join(keepAwakeDir(remiHome), 'state.json');
@@ -327,7 +343,9 @@ export class Level2Controller {
         return value as unknown as Level2Persisted;
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      const code = safeErrno(error);
+      if (code === 'ENOENT') return null;
+      this.log(`could not read state (${code})`);
     }
     return INVALID_STATE;
   }
@@ -340,8 +358,8 @@ export class Level2Controller {
       }
       writeRestrictedJson(this.stateFile, record);
       return true;
-    } catch {
-      this.log('could not persist state');
+    } catch (error) {
+      this.log(`could not persist state (${safeErrno(error)})`);
       return false;
     }
   }
@@ -353,9 +371,9 @@ export class Level2Controller {
       deleteLease(this.remiHome);
       this.unlinkPending = false;
       return true;
-    } catch {
+    } catch (error) {
       this.unlinkPending = true;
-      this.log('could not remove lease');
+      this.log(`could not remove lease (${safeErrno(error)})`);
       return false;
     }
   }
@@ -435,7 +453,8 @@ export class Level2Controller {
         // pmset and the watchdog compare integer battery percentages.
         revertBatteryPercent: Math.floor(this.settings.level2_revert_battery_percent),
       });
-    } catch {
+    } catch (error) {
+      this.log(`could not write lease (${safeErrno(error)})`);
       this.forgetLease();
       return { type: 'enable-failed', reason: 'lease-write-failed' };
     }
@@ -449,7 +468,8 @@ export class Level2Controller {
     let result: Awaited<ReturnType<Level2Switch['enable']>>;
     try {
       result = await this.powerSwitch.enable(() => !this.closing && this.currentLease() !== null);
-    } catch {
+    } catch (error) {
+      this.log(`enable command failed (${safeErrno(error)})`);
       result = { ok: false, reason: 'spawn-failed', leaseCanBeRemoved: false };
     } finally {
       this.enabling = false;
@@ -515,7 +535,8 @@ export class Level2Controller {
       if (expiresAt <= heartbeatAt) return false;
       this.writeRunLease({ ...expected, heartbeatAt, expiresAt });
       return true;
-    } catch {
+    } catch (error) {
+      this.log(`could not renew lease (${safeErrno(error)})`);
       return false;
     }
   }
@@ -599,8 +620,8 @@ export class Level2Controller {
       (pendingCleanup ? this.now() + this.settings.heartbeat_seconds * SECOND : null);
     if (deadline !== null) {
       this.cancelTimer = this.schedule(() => {
-        void this.serialize(() => this.beat()).catch(() => {
-          this.log('heartbeat failed');
+        void this.serialize(() => this.beat()).catch((error: unknown) => {
+          this.log(`heartbeat failed (${safeErrno(error)})`);
           this.scheduleBeat();
         });
       }, deadline - this.now());

@@ -245,6 +245,33 @@ test('maxStderrBytes bounds the stderr kept, and defaults to 65536', async () =>
   expect(DEFAULT_MAX_STDERR_BYTES).toBe(65536);
 });
 
+test('rejecting stderr truncation accepts an exact byte fit and rejects one byte less', async () => {
+  const diagnostic = 'screen lock status\n';
+  const command = script('stderr-exact.sh', `printf '%s' '${diagnostic}' >&2`);
+  const options = { captureStderr: true, rejectStderrTruncation: true };
+  const bytes = Buffer.byteLength(diagnostic);
+  expect(await spawnBounded(command, [], { ...options, maxStderrBytes: bytes })).toEqual({
+    ok: true,
+    stdout: '',
+    stderr: diagnostic,
+  });
+  expect(await spawnBounded(command, [], { ...options, maxStderrBytes: bytes - 1 })).toEqual({
+    ok: false,
+    reason: 'oversize',
+  });
+});
+
+test('rejecting stderr truncation counts bytes across reads', async () => {
+  const command = script('stderr-chunks.sh', 'printf 1234 >&2\nsleep 0.1\nprintf 5678 >&2');
+  expect(
+    await spawnBounded(command, [], {
+      captureStderr: true,
+      rejectStderrTruncation: true,
+      maxStderrBytes: 7,
+    }),
+  ).toEqual({ ok: false, reason: 'oversize' });
+});
+
 test('the defaults are the documented numbers', () => {
   expect([
     DEFAULT_TIMEOUT_MS,

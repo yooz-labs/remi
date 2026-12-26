@@ -6,7 +6,11 @@ import {
   sudoListArgv,
 } from '../../src/power/level2-commands.ts';
 import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
-import { SudoPmsetSwitch, type SwitchBoundary } from '../../src/power/level2-switch.ts';
+import {
+  SudoPmsetSwitch,
+  type SwitchBoundary,
+  classifyPmsetExecution,
+} from '../../src/power/level2-switch.ts';
 
 const LIST_OFF = sudoListArgv(DISABLESLEEP_OFF);
 const LIST_ON = sudoListArgv(DISABLESLEEP_ON);
@@ -102,11 +106,38 @@ test('unknown read-back after rollback keeps the recovery lease', async () => {
   });
 });
 
-test('a timed-out enable leaves a recovery lease even if the rollback reads clear', async () => {
-  const { power, calls } = recorder(['no', 'unknown', 'no'], ['ok', 'ok', 'timeout']);
-  expect(await power.enable()).toEqual({ ok: false, reason: 'timeout', leaseCanBeRemoved: false });
-  expect(calls).toEqual([LIST_OFF, LIST_ON, 'read', ENABLE, 'read', DISABLE, 'read']);
+test.each([
+  ['missing', 'spawn-failed'],
+  ['not executable', 'spawn-failed'],
+  ['spawn EIO', 'spawn-failed'],
+  ['exit 1', 'sudo-refused'],
+  ['timeout', 'timeout'],
+  ['oversize', 'oversize'],
+  ['signal SIGTERM', 'signal'],
+] as const)('classifies the sudo subprocess outcome %s as %s', (reason, expected) => {
+  expect(classifyPmsetExecution({ ok: false, reason })).toBe(expected);
 });
+
+test.each(['timeout', 'oversize', 'signal'] as const)(
+  'an enable with %s keeps the lease even after rollback reads clear',
+  async (reason) => {
+    const { power, calls } = recorder(['no', 'unknown', 'no'], ['ok', 'ok', reason]);
+    expect(await power.enable()).toEqual({ ok: false, reason, leaseCanBeRemoved: false });
+    expect(calls).toEqual([LIST_OFF, LIST_ON, 'read', ENABLE, 'read', DISABLE, 'read']);
+  },
+);
+
+test.each(['timeout', 'oversize', 'signal'] as const)(
+  'a rollback with %s keeps the lease even when it reads clear',
+  async (reason) => {
+    const { power } = recorder(['no', 'no', 'no'], ['ok', 'ok', 'ok', reason]);
+    expect(await power.enable()).toEqual({
+      ok: false,
+      reason: 'read-back-mismatch',
+      leaseCanBeRemoved: false,
+    });
+  },
+);
 
 test('a revert with an unknown or mismatched read-back fails', async () => {
   const { power } = recorder(['yes', 'unknown']);

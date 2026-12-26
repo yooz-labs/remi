@@ -89,7 +89,6 @@ Both text parsers need the end of the output: the assertions reading is unknown 
 `absent` for the lid means the key is not listed in a complete read; it is not proof that the Mac has no lid.
 A thermal `nominal` is not proof of health: `notifyutil -g` prints 0 for a notification nobody posted, and `pmset -g therm` cannot cross-check it (a healthy Mac and a dead key both read "No thermal warning level has been recorded"; the text of a recorded warning is UNVERIFIED), so a caller treats `nominal` as "no pressure reported" and only a level above it as a signal.
 Not verified: the lid reading on a laptop (the capture is a Mac mini; the `clamshell` fixtures are edited, not captured), that every Mac prints the `Kernel Assertions:` header, and the assertions text on other macOS builds.
-The password-on-wake reading is a later slice.
 
 ## Level 2 building blocks (not wired)
 
@@ -325,7 +324,7 @@ It decides:
   Otherwise the lease stays (the next run retries) and it logs `revert REASON` and `revert failed REASON (exit S, flag F, stderr: ...)`, with the exit status (or `timed out after N s`), the flag as read afterwards and the first `revertErrorMaxChars` characters of the command's first stderr line; never lease contents.
   A failure line identical to the previous run's is logged again only after `failureLogIntervalSeconds`.
 - **Repeated failures:** after `revertFailureMarkerThreshold` consecutive failures (failed reverts or late runs) the script writes `REMIHOME/keep-awake/revert-failed`, holding the last failure line, and removes it at the next successful revert.
-  Nothing reads that file yet; the hub and `remi keep-awake status` will surface it (L2-CORE, L2-CLI).
+  L2-HUB will surface this marker in the hub, and L2-CLI will surface it in `remi keep-awake status`.
   The count and the throttle live in `REMIHOME/keep-awake/watchdog-state`.
 - It logs nothing else and always exits 0.
 

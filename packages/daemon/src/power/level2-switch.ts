@@ -10,17 +10,18 @@ import {
 import type { Level2Settings } from './level2-settings.ts';
 import { parseRootDomain, readRootDomain } from './readings/root-domain.ts';
 import {
+  DEFAULT_MAX_STDOUT_BYTES,
   DEFAULT_TIMEOUT_MS,
   type SpawnBoundedOptions,
+  type SpawnBoundedResult,
   spawnBounded,
 } from './readings/run-reading.ts';
 
 type Flag = 'yes' | 'no' | 'unknown';
+type CommandFailure = 'sudo-refused' | 'spawn-failed' | 'timeout' | 'oversize' | 'signal';
 type Failure =
+  | CommandFailure
   | 'revert-not-permitted'
-  | 'sudo-refused'
-  | 'timeout'
-  | 'spawn-failed'
   | 'lease-unavailable'
   | 'flag-not-clear'
   | 'read-back-mismatch'
@@ -41,7 +42,7 @@ export interface Level2Switch {
   disableSync(): SwitchResult;
 }
 
-type CommandResult = 'ok' | 'sudo-refused' | 'timeout' | 'spawn-failed';
+type CommandResult = 'ok' | CommandFailure;
 
 export interface SwitchBoundary {
   execute(args: readonly string[], timeoutMs: number): Promise<CommandResult>;
@@ -58,6 +59,18 @@ function syncTimeout(timeoutMs: number): number {
   return timeoutMs <= MAX_SYNC_TIMEOUT_MS ? timeoutMs : MAX_SYNC_TIMEOUT_MS;
 }
 
+export function classifyPmsetExecution(result: SpawnBoundedResult): CommandResult {
+  if (result.ok) return 'ok';
+  const { reason } = result;
+  if (reason === 'timeout' || reason === 'oversize') return reason;
+  if (reason.startsWith('signal ')) return 'signal';
+  return reason.startsWith('exit ') ? 'sudo-refused' : 'spawn-failed';
+}
+
+function inconclusive(command: CommandResult): boolean {
+  return command === 'timeout' || command === 'oversize' || command === 'signal';
+}
+
 function macBoundary(reading: SpawnBoundedOptions): SwitchBoundary {
   return {
     async execute(args, timeoutMs) {
@@ -65,9 +78,7 @@ function macBoundary(reading: SpawnBoundedOptions): SwitchBoundary {
         timeoutMs,
         ...(reading.killGraceMs === undefined ? {} : { killGraceMs: reading.killGraceMs }),
       });
-      if (result.ok) return 'ok';
-      if (result.reason === 'timeout') return 'timeout';
-      return result.reason.startsWith('exit ') ? 'sudo-refused' : 'spawn-failed';
+      return classifyPmsetExecution(result);
     },
     executeSync(args, timeoutMs) {
       const result = spawnSync(SUDO_PATH, args, {
@@ -82,6 +93,7 @@ function macBoundary(reading: SpawnBoundedOptions): SwitchBoundary {
           ? 'timeout'
           : 'spawn-failed';
       }
+      if (result.signal !== null) return 'signal';
       return result.status === 0 ? 'ok' : 'sudo-refused';
     },
     async readFlag() {
@@ -93,7 +105,7 @@ function macBoundary(reading: SpawnBoundedOptions): SwitchBoundary {
         env: EXEC_ENV,
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: syncTimeout(reading.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-        maxBuffer: reading.maxStdoutBytes,
+        maxBuffer: reading.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
         killSignal: 'SIGKILL',
       });
       return result.status === 0 && !result.error && typeof result.stdout === 'string'
@@ -108,7 +120,7 @@ function failure(reason: Failure, leaseCanBeRemoved: boolean): SwitchResult {
 }
 
 function writeResult(command: CommandResult, observed: Flag, wanted: 'yes' | 'no'): SwitchResult {
-  if (command !== 'ok') return failure(command, observed === 'no');
+  if (command !== 'ok') return failure(command, !inconclusive(command) && observed === 'no');
   if (observed === wanted) return SUCCESS;
   return failure(
     observed === 'unknown' ? 'read-back-unknown' : 'read-back-mismatch',
@@ -146,12 +158,12 @@ export class SudoPmsetSwitch implements Level2Switch {
     const result = writeResult(command, await readFlag(), 'yes');
     if (result.ok) return result;
 
-    // An inconclusive enable can have changed the flag. Roll back once and
-    // retain the lease if the rollback is also uncertain.
+    // A pmset write may still take effect after an inconclusive command.
+    // Roll back once and keep the lease if either command is inconclusive.
     const rollback = await this.disable();
     return failure(
       result.reason,
-      command !== 'timeout' && (rollback.ok || rollback.leaseCanBeRemoved),
+      !inconclusive(command) && (rollback.ok || rollback.leaseCanBeRemoved),
     );
   }
 
