@@ -113,6 +113,93 @@ test('session lists use sidecar ownership for profile labels and hidden entries'
   }
 });
 
+test('#1989 hides recorded sessions in shared projects, including mixed ownership', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-projects-'));
+  const registry = new SessionRegistry({ orphanTimeoutMs: 1000 });
+  try {
+    const visible = path.join(root, 'visible');
+    const hidden = path.join(root, 'hidden');
+    const projects = path.join(visible, 'projects');
+    const project = path.join(projects, '-project');
+    fs.mkdirSync(project, { recursive: true });
+    fs.mkdirSync(hidden);
+    fs.symlinkSync(projects, path.join(hidden, 'projects'), 'dir');
+    const profiles = parseProfiles({
+      work: { label: 'Work', claude: { expects: 'subscription', dir: visible } },
+      secret: {
+        label: 'Secret',
+        remote_visible: false,
+        claude: { expects: 'subscription', dir: hidden },
+      },
+    });
+    if ('error' in profiles) throw new Error(profiles.error);
+    const builtinProjects = path.join(root, 'default');
+    const discovery = new TranscriptDiscovery({
+      projectsDir: builtinProjects,
+      profileRoots: () => visibleProfileRoots(profiles, profiles, builtinProjects),
+    });
+    const store = new SessionStore(path.join(root, 'sessions.json'));
+    const list = () =>
+      buildSessionList(
+        {
+          profiles: () => profiles,
+          sidecar: () => readProfileSidecar(new SessionProfilesFile(root)),
+          profileOfSession: (id) => store.findByRemiSessionId(id),
+          withholdTranscriptPaths: false,
+          sessionRegistry: registry,
+          bindingStore: new SessionBindingStore(store),
+          transcriptDiscovery: discovery,
+          harness: new ClaudeHarness(discovery),
+        },
+        true,
+      ).external;
+    const recordlessId = crypto.randomUUID();
+    const recordedId = crypto.randomUUID();
+    for (const id of [recordlessId, recordedId]) {
+      const entry = {
+        type: 'user',
+        timestamp: new Date().toISOString(),
+        message: { role: 'user', content: 'hello' },
+      };
+      fs.writeFileSync(path.join(project, `${id}.jsonl`), `${JSON.stringify(entry)}\n`);
+    }
+    expect(
+      list()
+        .map((entry) => entry.sessionId)
+        .sort(),
+    ).toEqual([recordlessId, recordedId].sort());
+
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const record = {
+      remiSessionId: crypto.randomUUID(),
+      claudeSessionId: recordedId,
+      projectPath: root,
+      port: 19200,
+      pid: null,
+      startedAt: old,
+      exitedAt: old,
+      exitCode: 0,
+    };
+    // A legacy writer may strip the profile fields. The sidecar still owns the row.
+    store.save(record, { profile: 'secret', revision: 'old' });
+    const expectRecordlessOnly = () =>
+      expect(list()).toMatchObject([{ sessionId: recordlessId, profile: { id: 'work' } }]);
+    expectRecordlessOnly();
+
+    // A single-record lookup would prefer this active, visible row.
+    store.save({
+      ...record,
+      remiSessionId: crypto.randomUUID(),
+      startedAt: new Date().toISOString(),
+      exitedAt: null,
+    });
+    expectRecordlessOnly();
+  } finally {
+    await registry.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('hidden transcript roots are excluded before the discovery cap', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'p2b-roots-'));
   const registry = new SessionRegistry({ orphanTimeoutMs: 1000 });

@@ -54,7 +54,7 @@ export interface SessionListDeps {
       ) => import('@remi/shared').ProfileLimitWait | undefined)
     | undefined;
   readonly sessionRegistry: Pick<SessionRegistry, 'listSessions' | 'getActiveSessionIds'>;
-  readonly bindingStore: Pick<SessionBindingStore, 'getIdentity' | 'get'>;
+  readonly bindingStore: Pick<SessionBindingStore, 'getIdentity' | 'get' | 'listClaudeRecords'>;
   /**
    * Finds Claude transcripts on disk, leaving out the ids given. Typed by shape, so this
    * harness-neutral module imports nothing from `transcript/` (harness-boundary test).
@@ -333,21 +333,36 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
   const visibleOwn = deps.withholdTranscriptPaths ? own.map(stripPath) : own;
   if (!includeExternal) return { own: visibleOwn, external: [] };
 
-  const managedIds = new Set<string>(sessionRegistry.getActiveSessionIds());
+  const excludedIds = new Set<string>(sessionRegistry.getActiveSessionIds());
   // Also exclude by Claude session ID (JSONL filename UUID is a different namespace from remi IDs).
   // Per-entry try/catch (as above): a disk hiccup on one lookup must not throw out of the list and
   // hang a request; degrade to a possibly-incomplete exclude set.
-  for (const remiId of [...managedIds]) {
+  for (const remiId of [...excludedIds]) {
     try {
       const binding = bindingStore.get(remiId as UUID);
-      if (binding?.claudeSessionId) managedIds.add(binding.claudeSessionId);
+      if (binding?.claudeSessionId) excludedIds.add(binding.claudeSessionId);
     } catch (err) {
       logError(
         `[SessionList] binding lookup failed for ${remiId.slice(0, 8)}; external exclusion may be incomplete: ${errorToString(err)}`,
       );
     }
   }
-  const discovered = transcriptDiscovery.discoverProfiledSessions(managedIds);
+  // A visible root can share its projects directory with a hidden profile (#1989).
+  // Exclude a transcript before discovery's cap if any stored row makes it hidden.
+  try {
+    for (const record of bindingStore.listClaudeRecords()) {
+      if (
+        record.claudeSessionId !== null &&
+        sessionProfileOwner(record, sidecar, profiles).owner === 'hidden'
+      ) {
+        excludedIds.add(record.claudeSessionId);
+      }
+    }
+  } catch {
+    logError('[SessionList] Skipping external transcripts because stored ownership is unavailable');
+    return { own: visibleOwn, external: [] };
+  }
+  const discovered = transcriptDiscovery.discoverProfiledSessions(excludedIds);
   const external = discovered.flatMap(({ session: entry, profile: transcriptProfile }) => {
     const owner = sessionProfileOwner({ transcriptProfile }, sidecar, profiles);
     if (owner.owner === 'hidden') return [];

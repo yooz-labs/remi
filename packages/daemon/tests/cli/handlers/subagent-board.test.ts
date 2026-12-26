@@ -316,7 +316,7 @@ const listOf = (r: Awaited<ReturnType<typeof rig>>) =>
   buildSessionList(
     {
       sessionRegistry: r.registry,
-      bindingStore: { getIdentity: () => null, get: () => null },
+      bindingStore: { getIdentity: () => null, get: () => null, listClaudeRecords: () => [] },
       transcriptDiscovery: { discoverProfiledSessions: () => [] },
       harness: { transcriptPath: () => null },
       profiles: () => ({ entries: {} }) as never,
