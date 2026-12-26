@@ -393,7 +393,7 @@ struct SessionScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if #available(iOS 27.0, *) {
-                ToolbarItem(placement: .topBarTrailing) { viewSwitch }
+                viewSwitchItem
                     .visibilityPriority(.high)
                 if width.usesWords, canSearch {
                     ToolbarItem(placement: .topBarTrailing) { searchButton }
@@ -403,7 +403,7 @@ struct SessionScreen: View {
                         .visibilityPriority(.low)
                 }
             } else {
-                ToolbarItem(placement: .topBarTrailing) { viewSwitch }
+                viewSwitchItem
                 if width.usesWords, canSearch {
                     ToolbarItem(placement: .topBarTrailing) { searchButton }
                 }
@@ -485,6 +485,12 @@ struct SessionScreen: View {
             isLoading: selectedTranscriptIsLoading,
             hasEntries: !visibleTranscript.isEmpty || !visibleQuestions.isEmpty
         )
+    }
+
+    private var viewSwitchItem: some ToolbarContent {
+        // The segmented picker draws its own background. Give it a separate toolbar group.
+        ToolbarItem(placement: .topBarTrailing) { viewSwitch }
+            .sharedBackgroundVisibility(.hidden)
     }
 
     private var viewSwitch: some View {
