@@ -54,13 +54,15 @@ test.skipIf(process.platform !== 'darwin').each([false, true])(
   },
 );
 
-test.each([
-  'inode swap',
-  'directory symlink',
-  'wrong directory mode',
-  'ledger mismatch',
-  'legacy ledger',
-] as const)('device drift refuses %s', (change) => {
+test
+  .skipIf(process.platform !== 'darwin')
+  .each([
+    'inode swap',
+    'directory symlink',
+    'wrong directory mode',
+    'ledger mismatch',
+    'legacy ledger',
+  ] as const)('device drift refuses %s', (change) => {
   withDeviceDrift((home, directory, ledger) => {
     if (change === 'inode swap' || change === 'directory symlink') {
       const original = join(home, 'old-terminal-view');
@@ -81,6 +83,12 @@ test.each([
           : { ...value, namespace: '0:0' };
       fs.writeFileSync(ledger, JSON.stringify(invalid));
     }
+    expect(() => TerminalReservations.open(home)).toThrow('terminal reservation unavailable');
+  });
+});
+
+test.skipIf(process.platform === 'darwin')('device drift refuses recovery outside macOS', () => {
+  withDeviceDrift((home) => {
     expect(() => TerminalReservations.open(home)).toThrow('terminal reservation unavailable');
   });
 });
