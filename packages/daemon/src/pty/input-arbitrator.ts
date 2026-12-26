@@ -71,7 +71,7 @@ const MAX_SEQUENCE = 256;
 const MAX_TEXT = 16 * 1024;
 /** Bare commands that can precede a turn report of a later Enter. */
 const NON_REPORTING_COMMANDS = new Set(['/clear', '/compact', '/help', '/model', '/status']);
-/** So many Enters before a clearing Ctrl-C are remembered. */
+/** So many Enters before a clear are remembered. */
 const MAX_OVERTAKEN = 32;
 /** The message box is so much narrower than the terminal, at most. */
 const BOX_MARGIN = 12;
@@ -221,7 +221,7 @@ export class WrapperInputArbitrator {
   private uncountedAt = 0;
   /** Enters that may have sent the box and wait for no report. */
   private uncounted = 0;
-  /** What Enters before the last clearing Ctrl-C had sent, oldest first. Their reports can be late. */
+  /** What Enters before a clear had sent, oldest first. Their reports can be late. */
   private overtaken: Sent[] = [];
   /** The Ctrl-C presses in a row, and how many it takes. */
   private presses = 0;
@@ -232,7 +232,7 @@ export class WrapperInputArbitrator {
   /** A message may be coming back into the box; the driver is finding out. */
   private mayComeBack = false;
   private humanBytes = 0;
-  private lastCtrlC = Number.NEGATIVE_INFINITY;
+  private lastClearAttempt = Number.NEGATIVE_INFINITY;
   clearing = false;
   lastEnterAt = Number.NEGATIVE_INFINITY;
   private lastEscapeAt = -1;
@@ -247,43 +247,58 @@ export class WrapperInputArbitrator {
 
   constructor(private readonly program: ProgramSignals = {}) {}
 
-  /** The phone can clear only when one press can reach and empty the box. */
-  clearRefusal(atRest: boolean): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
+  /** Remote Clear requires rest observed after the last Enter. */
+  clearRefusal(
+    atRest: boolean,
+    retireStaleEnters = false,
+  ): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
     if (this.isPromptUp()) return 'prompt_up';
-    if (this.now() - this.lastCtrlC < CLEAR_COOLDOWN_MS) return 'too_soon';
+    if (this.now() - this.lastClearAttempt < CLEAR_COOLDOWN_MS) return 'too_soon';
+    if (this.clearInputBlocked(retireStaleEnters)) return 'busy';
     if (this.mayWrite('message')) return 'not_needed';
-    if (
-      !atRest ||
-      !this.boxLive() ||
-      this.elsewhere ||
-      this.mayComeBack ||
-      this.pendingEnters.length > 0 ||
-      this.uncounted > 0 ||
-      Object.values(this.parsers).some((parser) => parser.state !== 'ground')
-    )
-      return 'busy';
+    if (!atRest || !this.boxLive() || this.mayComeBack || this.keyPending) return 'busy';
     return null;
   }
 
-  /** Record an attempted Ctrl-C before it can reach the PTY, even if the write fails. */
+  private clearInputBlocked(retireStaleEnters: boolean): boolean {
+    return (
+      this.elsewhere > 0 ||
+      this.uncounted > 0 ||
+      (!retireStaleEnters && this.pendingEnters.length > 0)
+    );
+  }
+
+  /** Record an attempted remote clear or Ctrl-C, even if the write fails. */
   noteClearAttempt(): void {
-    this.lastCtrlC = this.now();
+    this.lastClearAttempt = this.now();
   }
 
   /**
-   * With no intervening signal, the phone's key ended every draft, including Remi's, and an open `/` or
-   * `@` list. Shell mode outlives it: `shell` stays, and the next message resets it (`beforeText`).
+   * With no intervening signal, the clear emptied the draft. A policy that admits stale Enters
+   * retires them here so their late reports cannot confirm newer Enters. Keep the shell reset.
    */
-  finishClear(unchanged: boolean): boolean {
-    if (!unchanged) {
+  finishClear(unchanged: boolean, retireStaleEnters = false): boolean {
+    if (!unchanged || this.clearInputBlocked(retireStaleEnters)) {
       this.markDraft(false);
       return false;
     }
     this.current = emptyBox();
     this.unsent = [];
+    if (retireStaleEnters) this.overtakeEnters();
     this.lastWasInterrupt = false;
     this.clears += 1;
     return true;
+  }
+
+  private overtakeEnters(): void {
+    // Keep just the tail even if a long-running session accumulated many Enters.
+    const uncounted = Math.min(this.uncounted, MAX_OVERTAKEN);
+    this.overtaken.push(...this.pendingEnters.slice(-MAX_OVERTAKEN));
+    for (let at = 0; at < uncounted; at++) this.overtaken.push({ text: null, choice: false });
+    this.overtaken = this.overtaken.slice(-MAX_OVERTAKEN);
+    this.pendingEnters = [];
+    this.uncounted = 0;
+    this.elsewhere = 0;
   }
 
   private now(): number {
@@ -529,21 +544,39 @@ export class WrapperInputArbitrator {
    * report of the first was late. The report of the first then counts for the second.
    */
   noteExactHarnessSubmit(reported: string | undefined, stripsModelPrefix = false): boolean {
+    return (
+      !this.takeOvertaken(reported, stripsModelPrefix) &&
+      this.takeExactEnter(reported, stripsModelPrefix)
+    );
+  }
+
+  private takeExactEnter(reported: string | undefined, stripsModelPrefix: boolean): boolean {
     const seen = comparable(reported ?? '');
     if (seen === '') return false;
-    const at = this.pendingEnters.findIndex(({ unsure, text }) => {
-      if (unsure || text === null) return false;
-      if (comparable(text) === seen) return true;
-      // agy reports the prompt of `/model <id> <prompt>` without the command prefix.
-      const prompt = stripsModelPrefix ? /^\/model +\S+ +([\s\S]+)$/.exec(text)?.[1] : undefined;
-      return prompt !== undefined && comparable(prompt) === seen;
-    });
+    const at = this.pendingEnters.findIndex(
+      ({ unsure, text }) =>
+        !unsure && text !== null && matchesSubmittedText(text, seen, stripsModelPrefix),
+    );
     const enter = this.pendingEnters[at];
     if (enter === undefined) return false;
     this.pendingEnters.splice(0, at + 1);
     if (this.elsewhere <= enter.at) this.elsewhere = 0;
     if (this.uncountedAt <= enter.at) this.uncounted = 0;
     this.unsent = this.unsent.filter((each) => each.number > enter.after);
+    return true;
+  }
+
+  private takeOvertaken(reported: string | undefined, stripsModelPrefix: boolean): boolean {
+    const seen = comparable(reported ?? '');
+    if (seen === '') return false;
+    const index = this.overtaken.findIndex(
+      ({ text, choice }) =>
+        text === null ||
+        matchesSubmittedText(text, seen, stripsModelPrefix) ||
+        (choice && comparable(text.slice(1)) === seen),
+    );
+    if (index === -1) return false;
+    this.overtaken.splice(0, index + 1);
     return true;
   }
 
@@ -555,15 +588,11 @@ export class WrapperInputArbitrator {
     this.isPromptUp();
     const seen = reported === undefined ? undefined : comparable(reported);
     if (seen === '') return undefined;
-    const overtaken =
-      reported === undefined
-        ? -1
-        : this.overtaken.findIndex((each) => each.text === null || isReportOf(each, reported));
-    if (overtaken >= 0) {
-      this.overtaken.splice(0, overtaken + 1);
+    if (
+      this.takeOvertaken(reported, stripsModelPrefix) ||
+      this.takeExactEnter(reported, stripsModelPrefix)
+    )
       return undefined;
-    }
-    if (this.noteExactHarnessSubmit(reported, stripsModelPrefix)) return undefined;
     // A number alone chose an option, or was a message of its own. Only then was it reported.
     const first = enters.findIndex(
       (each) => !each.unsure || !isChoiceOnly(each) || isReportOf(each, reported),
@@ -1018,13 +1047,7 @@ export class WrapperInputArbitrator {
       ) {
         this.unsent = this.unsent.map((each) => ({ ...each, cleared: true }));
         this.current = emptyBox();
-        this.overtaken.push(...this.pendingEnters);
-        for (let at = 0; at < this.uncounted; at++)
-          this.overtaken.push({ text: null, choice: false });
-        this.overtaken = this.overtaken.slice(-MAX_OVERTAKEN);
-        this.pendingEnters = [];
-        this.elsewhere = 0;
-        this.uncounted = 0;
+        this.overtakeEnters();
         this.clears += 1;
         return;
       }
@@ -1196,6 +1219,7 @@ export class WrapperInputArbitrator {
   }
 
   private noteUncounted(): void {
+    this.lastEnterAt = this.now();
     this.uncounted += 1;
     this.uncountedAt = this.humanBytes + this.lastUnsent;
   }
@@ -1213,6 +1237,13 @@ export class WrapperInputArbitrator {
 /** Harnesses change tabs and line ends in what they report, so white space is not compared. */
 function comparable(text: string): string {
   return text.replace(/\s+/gu, ' ').trim();
+}
+
+function matchesSubmittedText(text: string, seen: string, stripsModelPrefix: boolean): boolean {
+  if (comparable(text) === seen) return true;
+  // agy reports the prompt of `/model <id> <prompt>` without the command prefix.
+  const prompt = stripsModelPrefix ? /^\/model +\S+ +([\s\S]+)$/.exec(text)?.[1] : undefined;
+  return prompt !== undefined && comparable(prompt) === seen;
 }
 
 type Sent = Pick<PendingEnter, 'text' | 'choice'>;

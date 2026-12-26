@@ -10,7 +10,12 @@ import type { AgentStatus, ComposerClearOutcome, Timestamp, UUID } from '@remi/s
 import { AGENT_STATE_QUERY_REPLY, AgentStateObserver } from './agent-state-observer.ts';
 import type { AgentStateReport } from './agent-state-observer.ts';
 import { withoutRemiSecrets } from './child-env.ts';
-import { CLEAR_OBSERVATION_MS, beginBoxClear } from './clear-box.ts';
+import {
+  type BoxClearPolicy,
+  CLEAR_OBSERVATION_MS,
+  CTRL_C_CLEAR,
+  beginBoxClear,
+} from './clear-box.ts';
 import { WrapperInputArbitrator } from './input-arbitrator.ts';
 import type { TerminalInputOrigin } from './input-arbitrator.ts';
 import { ptyCapture } from './pty-capture.ts';
@@ -481,12 +486,13 @@ export class PTYSession {
     if (this.process?.terminal?.write(data) !== bytes) throw new Error('Incomplete PTY write');
   }
 
-  /** The only remote clear byte. Authority and the box are checked at the serialized write. */
+  /** Write the adapter's clear sequence once, after checking authority and the box. */
   async clearBox(
     commit: (effect: () => void) => boolean,
     observed: () => object,
     available: () => boolean,
     atRest: () => boolean,
+    policy: BoxClearPolicy = CTRL_C_CLEAR,
   ): Promise<ComposerClearOutcome> {
     if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
     this.clearPending = true;
@@ -497,11 +503,15 @@ export class PTYSession {
           {
             observed,
             atRest,
-            activity: () => this.writes + this.agentState.generation,
+            activity: () => this.writes + this.agentState.generation + this.modes.generation,
             available: () => this.state === 'running' && !!this.process?.terminal && available(),
           },
+          policy,
           commit,
-          () => this.termWrite('\x03'),
+          (bytes) => {
+            this.input.noteClearAttempt();
+            this.termWrite(bytes);
+          },
         );
         if (typeof result !== 'function') return result;
         try {
