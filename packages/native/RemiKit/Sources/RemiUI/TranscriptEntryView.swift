@@ -374,6 +374,7 @@ public struct RemiToolGroupHeader: View {
 /// identity, search highlight and context menu.
 public struct RemiTranscriptRowsView<EntryContent: View>: View {
     private let rows: [RemiTranscriptRow]
+    private let displayRows: [RemiTranscriptDisplayRow]?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.remiChatMedia) private var media
     @Binding private var expandedEntryIDs: Set<String>
@@ -381,23 +382,25 @@ public struct RemiTranscriptRowsView<EntryContent: View>: View {
 
     public init(
         rows: [RemiTranscriptRow],
+        displayRows: [RemiTranscriptDisplayRow]? = nil,
         expandedEntryIDs: Binding<Set<String>>,
         @ViewBuilder entry: @escaping (RemiTranscriptEntry) -> EntryContent
     ) {
         self.rows = rows
+        self.displayRows = displayRows
         _expandedEntryIDs = expandedEntryIDs
         self.entry = entry
     }
 
     public var body: some View {
-        let displayed = RemiTranscriptGrouping.displayRows(for: rows, expanded: expandedEntryIDs)
+        let displayed = displayRows ?? RemiTranscriptGrouping.displayRows(for: rows, expanded: expandedEntryIDs)
         let placed = media.map { place($0, rows: displayed) } ?? .empty
 
         if let media {
             if placed.olderAnchor == .beforeAll { RemiChatMediaOlder(context: media) }
             ForEach(placed.beforeAll) { RemiChatMediaStrip(strip: $0, context: media) }
         }
-        ForEach(Array(displayed.enumerated()), id: \.element.id) { index, row in
+        ForEach(displayed.enumerated(), id: \.element.id) { index, row in
             VStack(alignment: .leading, spacing: 0) {
                 if let media, placed.olderAnchor == .userEntry(row.id) {
                     RemiChatMediaOlder(context: media)

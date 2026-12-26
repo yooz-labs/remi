@@ -3,6 +3,8 @@ import RemiUI
 import SwiftUI
 import UIKit
 
+typealias PhoneTranscriptInput = RemiTranscriptInput
+
 struct SessionScreen: View {
     let session: RemiSessionSummary
     let chatMediaStore: MachineStore?
@@ -13,6 +15,8 @@ struct SessionScreen: View {
     /// Whether the transcript of a conversation (the session id or a subagent id) is still arriving.
     let isLoadingTranscript: (String) -> Bool
     let transcriptForView: (String) -> [RemiTranscriptEntry]
+    let transcriptInput: PhoneTranscriptInput?
+    let transcriptInputForView: (String) -> PhoneTranscriptInput?
     let onSelectView: (String) -> Void
     let onAnswer: (String, String) -> Void
     let onSubmit: (String, [RemiQuestionStepSelection]) -> Void
@@ -62,7 +66,8 @@ struct SessionScreen: View {
     @State private var visibleEntryID: String?
     @State private var lastVisibleEntryID: String?
     @State private var expandedEntryIDs: Set<String> = []
-    @State private var transcriptRows: [RemiTranscriptRow] = []
+    @State private var presentation = RemiTranscriptPresentation()
+    @State private var pendingRestoreEntryID: String?
     @State private var followsLatest: Bool
     @State private var atLatest = true
     @State private var latestScrollRequest = 0
@@ -72,7 +77,8 @@ struct SessionScreen: View {
     init(
         session: RemiSessionSummary,
         chatMediaStore: MachineStore? = nil,
-        transcript: [RemiTranscriptEntry],
+        transcript: [RemiTranscriptEntry] = [],
+        transcriptInput: PhoneTranscriptInput? = nil,
         questions: [RemiQuestionCardModel],
         views: [SessionViewMeta] = [],
         viewsLoaded: Bool = true,
@@ -80,6 +86,7 @@ struct SessionScreen: View {
         initialConversationID: String? = nil,
         initialQuestionID: String? = nil,
         transcriptForView: @escaping (String) -> [RemiTranscriptEntry] = { _ in [] },
+        transcriptInputForView: @escaping (String) -> PhoneTranscriptInput? = { _ in nil },
         onSelectView: @escaping (String) -> Void = { _ in },
         onAnswer: @escaping (String, String) -> Void = { _, _ in },
         onSubmit: @escaping (String, [RemiQuestionStepSelection]) -> Void = { _, _ in },
@@ -113,6 +120,8 @@ struct SessionScreen: View {
         self.session = session
         self.chatMediaStore = chatMediaStore
         self.transcript = transcript
+        self.transcriptInput = transcriptInput
+        self.transcriptInputForView = transcriptInputForView
         self.questions = questions
         self.views = views
         self.viewsLoaded = viewsLoaded
@@ -121,12 +130,7 @@ struct SessionScreen: View {
         _selectedViewID = State(initialValue: initialConversationID ?? restoredState.selectedViewID)
         sessionDraft = draft
         self.onPutBackOutgoing = onPutBackOutgoing
-        // A saved position inside a tool run that starts collapsed points at its group.
-        let openViewID = initialConversationID ?? restoredState.selectedViewID
-        _visibleEntryID = State(initialValue: RemiTranscriptGrouping.restoredRowID(
-            restoredState.visibleEntryID,
-            entries: openViewID.isEmpty ? transcript : transcriptForView(openViewID)
-        ))
+        _pendingRestoreEntryID = State(initialValue: restoredState.visibleEntryID)
         _followsLatest = State(initialValue: restoredState.followsLatest)
         _focusState = State(initialValue: PhoneQuestionFocusState(
             initial: initialQuestionID,
@@ -161,7 +165,7 @@ struct SessionScreen: View {
     private var viewState: RemiSessionViewState {
         RemiSessionViewState(
             selectedViewID: selectedViewID,
-            visibleEntryID: visibleEntryID,
+            visibleEntryID: pendingRestoreEntryID ?? visibleEntryID,
             followsLatest: followsLatest
         )
     }
@@ -251,7 +255,8 @@ struct SessionScreen: View {
 
                             let matchingEntryIDs = Set(reviewState.matchingEntryIDs)
                             RemiTranscriptRowsView(
-                                rows: transcriptRows,
+                                rows: presentation.rows,
+                                displayRows: presentation.displayRows(expanded: expandedEntryIDs),
                                 expandedEntryIDs: $expandedEntryIDs
                             ) { entry in
                                 RemiTranscriptEntryView(
@@ -333,15 +338,7 @@ struct SessionScreen: View {
                     .onChange(of: reviewState.selectedEntryID) { _, entryID in
                         scrollToSearchResult(entryID, using: proxy)
                     }
-                    .onChange(of: visibleTranscript) { previous, entries in
-                        reviewState.refresh(entries: entries)
-                        if previous.last?.id != entries.last?.id { scrollToLatest(using: proxy) }
-                    }
                     .onChange(of: latestScrollRequest) { _, _ in scheduleScrollToLatest(using: proxy) }
-                    .onChange(of: groupingInput, initial: true) { _, input in
-                        transcriptRows = input.rows
-                        scheduleScrollToLatest(using: proxy)
-                    }
                 }
             }
 
@@ -428,15 +425,24 @@ struct SessionScreen: View {
         .onChange(of: selectedViewID) { oldValue, newValue in
             focusState.clear()
             accessibilityQuestionID = nil
-            guard reviewSessionID == session.id else {
+            if reviewSessionID == session.id {
+                preserveReview(for: conversationID(viewID: oldValue))
+            } else {
                 reviewSessionID = session.id
-                restoreReview(for: conversationID(viewID: newValue))
-                onSelectView(newValue.isEmpty ? session.id : newValue)
-                return
             }
-            preserveReview(for: conversationID(viewID: oldValue))
             restoreReview(for: conversationID(viewID: newValue))
-            onSelectView(newValue.isEmpty ? session.id : newValue)
+            onSelectView(conversationID(viewID: newValue))
+            synchronizePresentation(selectedTranscriptInput)
+        }
+        .onChange(of: selectedTranscriptInput, initial: true) { previous, input in
+            guard previous.conversationID == input.conversationID else { return }
+            synchronizePresentation(input)
+        }
+        .onChange(of: selectedTranscriptIsLoading) { _, loading in
+            if !loading, needsInitialRestore { synchronizePresentation(selectedTranscriptInput) }
+        }
+        .onChange(of: reviewState.matchingEntryIDs) { _, _ in
+            synchronizePins()
         }
         .onChange(of: session.id) { _, _ in
             reviewMemory.reset()
@@ -447,6 +453,7 @@ struct SessionScreen: View {
             latestScrollRequest += 1
             if selectedViewID.isEmpty {
                 reviewSessionID = session.id
+                synchronizePresentation(selectedTranscriptInput)
             } else {
                 selectedViewID = ""
             }
@@ -474,7 +481,7 @@ struct SessionScreen: View {
     /// What stands in for the entries: loading, empty, or nothing. Open questions count as content.
     private var conversationPlaceholder: RemiConversationPlaceholder {
         RemiConversationPlaceholder.resolve(
-            isLoading: isLoadingTranscript(selectedViewID.isEmpty ? session.id : selectedViewID),
+            isLoading: selectedTranscriptIsLoading,
             hasEntries: !visibleTranscript.isEmpty || !visibleQuestions.isEmpty
         )
     }
@@ -527,8 +534,8 @@ struct SessionScreen: View {
     }
 
     private var latestActivityID: String? {
-        RemiTranscriptNavigation.latestActivityID(entryIDs: visibleTranscript.map(\.id),
-            questionIDs: visibleQuestions.map(\.questionID))
+        RemiTranscriptNavigation.latestActivityID(lastEntryID: visibleTranscript.last?.id,
+            lastQuestionID: visibleQuestions.last?.questionID)
     }
 
     private func jumpToLatestActivity() {
@@ -539,21 +546,42 @@ struct SessionScreen: View {
         latestScrollRequest += 1
     }
 
-    /// The entries the transcript groups and the ones it must keep visible (search matches).
-    private var groupingInput: RemiTranscriptGroupingInput {
-        RemiTranscriptGroupingInput(
-            entries: visibleTranscript,
-            pinnedEntryIDs: Set(reviewState.matchingEntryIDs)
-        )
-    }
-
     /// The id of the row showing `entryID`: the entry, or the collapsed tool group hiding it.
     private func displayRowID(_ entryID: String) -> String {
-        RemiTranscriptGrouping.rowID(for: entryID, in: transcriptRows, expanded: expandedEntryIDs) ?? entryID
+        RemiTranscriptGrouping.rowID(for: entryID, in: presentation.rows, expanded: expandedEntryIDs) ?? entryID
     }
 
-    private var visibleTranscript: [RemiTranscriptEntry] {
-        selectedViewID.isEmpty ? transcript : transcriptForView(selectedViewID)
+    private var visibleTranscript: [RemiTranscriptEntry] { presentation.entries }
+
+    private var selectedTranscriptIsLoading: Bool {
+        isLoadingTranscript(conversationID(viewID: selectedViewID))
+    }
+
+    private var selectedTranscriptInput: PhoneTranscriptInput {
+        let input = selectedViewID.isEmpty ? transcriptInput : transcriptInputForView(selectedViewID)
+        if let input { return input }
+        // Preview entries already have display models and can use the same grouping path.
+        return PhoneTranscriptInput(conversationID: conversationID(viewID: selectedViewID), source: nil,
+            pending: selectedViewID.isEmpty ? transcript : transcriptForView(selectedViewID))
+    }
+
+    private func synchronizePresentation(_ input: PhoneTranscriptInput) {
+        let pins = Set(reviewState.matchingEntryIDs)
+        presentation.synchronize(source: input.source, pending: input.pending, pinnedEntryIDs: pins)
+        reviewState.refresh(entries: visibleTranscript)
+        let refreshedPins = Set(reviewState.matchingEntryIDs)
+        if refreshedPins != pins {
+            presentation.synchronize(source: input.source, pending: input.pending, pinnedEntryIDs: refreshedPins)
+        }
+        finishInitialRestore()
+        latestScrollRequest += 1
+    }
+
+    private func synchronizePins() {
+        let input = selectedTranscriptInput
+        presentation.synchronize(source: input.source, pending: input.pending,
+            pinnedEntryIDs: Set(reviewState.matchingEntryIDs))
+        latestScrollRequest += 1
     }
 
     private var interactionState: RemiSessionInteractionState {
@@ -645,6 +673,7 @@ struct SessionScreen: View {
         guard let focusedQuestionID,
               questions.contains(where: { $0.questionID == focusedQuestionID })
         else { return }
+        pendingRestoreEntryID = nil
         stopFollowing()
         withAnimation(.easeInOut(duration: 0.25)) {
             proxy.scrollTo(focusedQuestionID, anchor: .center)
@@ -667,6 +696,7 @@ struct SessionScreen: View {
     }
 
     private func resetReview() {
+        pendingRestoreEntryID = nil
         isSearchPresented = false
         reviewState.reset()
     }
@@ -696,34 +726,41 @@ struct SessionScreen: View {
         followsLatest = false
     }
 
-    private var orderedScrollTargetIDs: [String] {
-        focusedQuestions.map(\.questionID)
-            + RemiTranscriptGrouping.displayRows(for: transcriptRows, expanded: expandedEntryIDs).map(\.id)
-            + remainingQuestions.map(\.questionID)
+    private var orderedScrollTargetIDs: some Sequence<String> {
+        [
+            focusedQuestions.map(\.questionID),
+            presentation.displayRowIDs(expanded: expandedEntryIDs),
+            remainingQuestions.map(\.questionID),
+        ].joined()
     }
 
     private func preserveReview(for conversationID: String) {
         RemiScrollPositionPolicy.saveReview(in: &reviewMemory, for: conversationID,
-            reviewState: reviewState, visibleEntryID: visibleEntryID,
+            reviewState: reviewState, visibleEntryID: pendingRestoreEntryID ?? visibleEntryID,
             followsLatest: followsLatest, isSearchPresented: isSearchPresented)
     }
 
     private func restoreReview(for conversationID: String) {
         let snapshot = reviewMemory.snapshot(for: conversationID)
         reviewState = snapshot.reviewState
-        // Map through the new conversation's own rows: a saved position inside a tool run
-        // that is collapsed now points at its group.
-        let restoredRows = RemiTranscriptGroupingInput(
-            entries: visibleTranscript,
-            pinnedEntryIDs: Set(snapshot.reviewState.matchingEntryIDs)
-        ).rows
-        visibleEntryID = snapshot.visibleEntryID.map {
-            RemiTranscriptGrouping.rowID(for: $0, in: restoredRows, expanded: expandedEntryIDs) ?? $0
-        }
-        lastVisibleEntryID = visibleEntryID
+        pendingRestoreEntryID = snapshot.visibleEntryID
+        visibleEntryID = nil
+        lastVisibleEntryID = nil
         isSearchPresented = snapshot.isSearchPresented
         followsLatest = snapshot.visibleEntryID == nil && !snapshot.isSearchPresented
-        if followsLatest { latestScrollRequest += 1 }
+    }
+
+    private var needsInitialRestore: Bool { pendingRestoreEntryID != nil }
+
+    private func finishInitialRestore() {
+        // A later chunk can change the saved entry's group or bring the entry into view.
+        guard needsInitialRestore, !selectedTranscriptIsLoading,
+              !presentation.rows.isEmpty || !visibleQuestions.isEmpty,
+              let entryID = pendingRestoreEntryID else { return }
+        let restoredID = displayRowID(entryID)
+        visibleEntryID = restoredID
+        lastVisibleEntryID = restoredID
+        pendingRestoreEntryID = nil
     }
 
     private func scheduleScrollToLatest(using proxy: ScrollViewProxy) {

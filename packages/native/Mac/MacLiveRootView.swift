@@ -207,13 +207,13 @@ struct MacLiveRootView: View {
                         MacSessionDetail(
                             session: session,
                             chatMediaStore: store,
-                            transcript: transcript(machineID: session.machineID, sessionID: session.id),
+                            transcriptInput: transcriptInput(machineID: session.machineID, sessionID: session.id),
                             questions: questions(for: session.id),
                             views: store.sessionViewsBySession[viewsKey] ?? [],
                             viewsLoaded: store.sessionViewsBySession[viewsKey] != nil,
                             initialConversationID: notificationDestination?.agentID,
                             initialQuestionID: notificationDestination?.questionID,
-                            transcriptForView: { transcript(machineID: session.machineID, sessionID: $0) },
+                            transcriptInputForView: { transcriptInput(machineID: session.machineID, sessionID: $0) },
                             isLoadingTranscript: { store.isLoadingTranscript(machineID: session.machineID, sessionID: $0) },
                             onSelectView: { store.ensureTranscript(machineID: session.machineID, sessionId: $0) },
                             onAnswer: { questionId, value in
@@ -1404,17 +1404,10 @@ struct MacLiveRootView: View {
             )
     }
 
-    private func transcript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
-        let confirmed = confirmedTranscript(machineID: machineID, sessionID: sessionID)
-        // Pending entries follow every confirmed entry, so an agent reply that arrives before
-        // the echo of an earlier message shows above that message.
-        return confirmed + pendingEntries(machineID: machineID, sessionID: sessionID)
-    }
-
-    private func confirmedTranscript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
+    private func transcriptInput(machineID: String, sessionID: String) -> RemiTranscriptInput {
         let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
-        return (store.transcriptsBySession[key]?.entries ?? [])
-            .compactMap(transcriptEntry)
+        return RemiTranscriptInput(conversationID: sessionID, source: store.transcriptsBySession[key],
+            pending: pendingEntries(machineID: machineID, sessionID: sessionID))
     }
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
@@ -1423,17 +1416,11 @@ struct MacLiveRootView: View {
         }
     }
 
-    /// The latest of a session's conversation, for its tile on the board.
+    /// The latest 60 confirmed entries, followed by any pending messages.
     private func boardEntries(_ session: RemiSessionSummary) -> [RemiTranscriptEntry] {
         let key = store.sessionKey(machineID: session.machineID, sessionID: session.id)
-        let confirmed = (store.transcriptsBySession[key]?.suffix(60) ?? [])
-            .compactMap(transcriptEntry)
-        return confirmed + pendingEntries(machineID: session.machineID, sessionID: session.id)
-    }
-
-    /// The shared display model (M2 sender attribution included), the same one the iPhone uses.
-    private func transcriptEntry(_ message: TranscriptContentMessage) -> RemiTranscriptEntry? {
-        RemiTranscriptEntry(transcript: message)
+        return (store.transcriptsBySession[key]?.compactMappedSuffix(60, RemiTranscriptEntry.init(transcript:)) ?? [])
+            + pendingEntries(machineID: session.machineID, sessionID: session.id)
     }
 
     /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
