@@ -42,7 +42,7 @@ import {
   strictDestination,
   strictSnapshot,
 } from '../profiles/config-edit.ts';
-import { generateDefaultConfig, parseConfigText } from './config.ts';
+import { UnsupportedAwakeKeyError, generateDefaultConfig, parseConfigText } from './config.ts';
 import {
   type SettingDefinition,
   formatSettingValue,
@@ -149,17 +149,13 @@ function diagnose(text: string): ConfigProblem<ConfigFileErrorCode> | undefined 
         return fileProblem('CONFIG_SETTING_INVALID', definition.key);
     }
   }
-  const awake = rawTable(raw, 'awake');
-  if (awake) {
-    const known = new Set(settingNamesInTable('awake'));
-    if (Object.keys(awake).some((name) => !known.has(name)))
-      return fileProblem('CONFIG_UNKNOWN_SETTING');
-  }
   try {
     parseConfigText(text, 'config.toml');
     return undefined;
-  } catch {
-    return fileProblem('CONFIG_INVALID');
+  } catch (error) {
+    return fileProblem(
+      error instanceof UnsupportedAwakeKeyError ? 'CONFIG_UNKNOWN_SETTING' : 'CONFIG_INVALID',
+    );
   }
 }
 

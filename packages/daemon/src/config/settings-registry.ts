@@ -1,7 +1,7 @@
 /**
  * The settings registry (#1805, ADR 0052): the one list of `config.toml` keys a device may see
- * through the hub's `config` capability, and the source of the `[awake]` and `[display]` template
- * tables.
+ * through the hub's `config` capability. It also renders those keys in the generated template.
+ * The config loader owns the full set of accepted `[awake]` names.
  *
  * It is an allowlist. A key outside it is never served or written, and every entry must name its
  * `access`, so a new key cannot become device-writable by default (the #1063 lesson: fail closed
