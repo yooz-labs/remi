@@ -344,5 +344,7 @@ What `sudo -n -l` prints for an installed rule, whether `/etc/sudoers` reads `/e
 ## Not verified
 
 Level 1 does not implement a lid-closed mode and cannot override lid-close or emergency low-battery sleep.
-The Mac mini and MacBook Air on AC supplied battery parser fixtures. The discharging, no-estimate and charging parser tests use synthetic input pending OG-CAP captures. OG-G2 covers physical MacBook behavior on battery. Behavior with the lid closed and across system sleep still needs hardware verification.
+The battery parser tests use Mac mini and MacBook Air captures, including the MacBook Air just unplugged, discharging with an estimate, and charging.
+OG-G2 covers physical MacBook behavior on battery.
+Behavior with the lid closed and across system sleep still needs hardware verification.
 Whether `performance.now()` advances during system sleep is not checked; if it does, the first tick after wake can release a held session as the stuck bound, and the next turn or busy status holds again.

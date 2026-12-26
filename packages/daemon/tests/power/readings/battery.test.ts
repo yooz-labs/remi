@@ -26,24 +26,33 @@ test('captured Mac mini and MacBook Air AC readings distinguish battery presence
   });
 });
 
-// Status-line variants exercised against the captured battery-presence reading.
 test.each([
-  ['Battery Power', '62%; discharging; 1:40 remaining', 'battery', 62, 100],
-  ['Battery Power', '19%; discharging; (no estimate)', 'battery', 19, null],
-  ['AC Power', '5%; charging; 0:42 remaining', 'ac', 5, 42],
-  ['AC Power', '80%; AC attached; not charging', 'ac', 80, null],
-] as const)(
-  'synthetic %s reading parses %s',
-  (source, status, expectedSource, percent, remainingMinutes) => {
-    const pmset = `Now drawing from '${source}'\n -InternalBattery-0 (id=0)\t${status} present: true\n`;
-    expect(parseBattery(pmset, macBookIoreg)).toEqual({
-      kind: 'battery',
-      source: expectedSource,
-      percent,
-      remainingMinutes,
-    });
-  },
-);
+  ['battery-just-unplugged', 'battery', 100, null],
+  ['battery-idle', 'battery', 97, 578],
+  ['charging', 'ac', 88, 51],
+] as const)('captured MacBook Air %s reading', async (state, source, percent, remainingMinutes) => {
+  const [pmset, ioreg] = await Promise.all([
+    fixture(`pmset-batt-macbook-${state}`),
+    fixture(`ioreg-battery-macbook-${state}`),
+  ]);
+  expect(parseBattery(pmset, ioreg)).toEqual({
+    kind: 'battery',
+    source,
+    percent,
+    remainingMinutes,
+  });
+});
+
+test('synthetic AC attached; not charging reading has no estimate', () => {
+  const pmset =
+    "Now drawing from 'AC Power'\n -InternalBattery-0 (id=0)\t80%; AC attached; not charging present: true\n";
+  expect(parseBattery(pmset, macBookIoreg)).toEqual({
+    kind: 'battery',
+    source: 'ac',
+    percent: 80,
+    remainingMinutes: null,
+  });
+});
 
 test.each([
   [miniPmset, macBookIoreg, 'battery presence'],
