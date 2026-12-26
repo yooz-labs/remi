@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import type { Question } from '@remi/shared';
 import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
+import { __resetLoggerForTests, configureLogger } from '../../../src/cli/logger.ts';
 import { AGY_INSTANCE_ID_ENV } from '../../../src/harness/agy/agy-hook-bridge.ts';
 import type { AgyPermissionCardsSetting } from '../../../src/harness/agy/agy-hooks.ts';
 import { AgyHarness } from '../../../src/harness/agy/agy.ts';
@@ -23,15 +24,18 @@ import { SessionStore } from '../../../src/session/session-store.ts';
 
 const CONVERSATION = '019abcde-1111-7222-8333-444455556666';
 
-/** Says which instance it is, then prints the content of `print` once it appears. */
+/** Says which instance it is, then prints each file as it appears. */
 const INERT_AGY = [
   '#!/bin/sh',
   'stty raw -echo',
   `printf '%s' "$${AGY_INSTANCE_ID_ENV}" > "$FAKE_AGY_DIR/instance.new"`,
   'mv "$FAKE_AGY_DIR/instance.new" "$FAKE_AGY_DIR/instance"',
-  'while [ ! -f "$FAKE_AGY_DIR/print" ]; do sleep 0.02; done',
-  'cat "$FAKE_AGY_DIR/print"',
-  'exec sleep 60',
+  'i=1',
+  'while :; do',
+  '  while [ ! -f "$FAKE_AGY_DIR/print.$i" ]; do sleep 0.02; done',
+  '  cat "$FAKE_AGY_DIR/print.$i"',
+  '  i=$((i + 1))',
+  'done',
   '',
 ].join('\n');
 
@@ -151,6 +155,7 @@ async function launch(options: { cards?: AgyPermissionCardsSetting } = {}) {
     toolCall: { id, name, args: { CommandLine: 'ls' } },
   });
 
+  let prints = 0;
   return {
     session,
     decisions: session.decisions,
@@ -162,12 +167,12 @@ async function launch(options: { cards?: AgyPermissionCardsSetting } = {}) {
     },
     postToolUse: (name: string, id: string) =>
       run(spec.PostToolUse[0]?.hooks[0]?.command, call(name, id)),
-    preInvocation: (invocationNum: number) =>
-      run(spec.PreInvocation[0]?.command, { invocationNum }),
+    preInvocation: (invocationNum: number, lastUserInput?: string) =>
+      run(spec.PreInvocation[0]?.command, { invocationNum, lastUserInput }),
     stop: () => run(spec.Stop[0]?.command, { executionNum: 0, terminationReason: 'NONE' }),
     print: (text: string) => {
       fs.writeFileSync(path.join(fake, 'print.new'), text);
-      fs.renameSync(path.join(fake, 'print.new'), path.join(fake, 'print'));
+      fs.renameSync(path.join(fake, 'print.new'), path.join(fake, `print.${++prints}`));
     },
   };
 }
@@ -198,6 +203,18 @@ describe('an observed agy call, in the local auto policy', () => {
     expect(agy.decisions.hasOpenHookPrompt()).toBe(false);
     expect(await agy.preToolUse('run_command', 'two')).toEqual({ decision: 'ask' });
     expect(agy.decisions.hasOpenHookPrompt()).toBe(false);
+  });
+
+  test('only the matching PostToolUse clears a terminal digit choice', async () => {
+    const agy = await launch();
+    const { pty } = agy.session;
+    await agy.preToolUse('run_command', 'one');
+    await pty.write('1', undefined, 'local');
+    expect(pty.input.state).toBe('draft');
+    await agy.postToolUse('run_command', 'unrelated');
+    expect(pty.input.state).toBe('draft');
+    await agy.postToolUse('run_command', 'one');
+    expect(pty.input.state).toBe('clean');
   });
 
   type Launched = Awaited<ReturnType<typeof launch>>;
@@ -282,8 +299,12 @@ describe('a held agy call', () => {
     expect(agy.decisions.hasOpenHookPrompt()).toBe(true);
     // The card is settled as before, so nothing says `waiting` any more.
     expect(agy.statuses.at(-1)).toBe('executing');
+    const { pty } = agy.session;
+    await pty.write('1', undefined, 'local');
+    expect(pty.input.state).toBe('draft');
     await agy.postToolUse('run_command', 'one');
     expect(agy.decisions.hasOpenHookPrompt()).toBe(false);
+    expect(pty.input.state).toBe('draft');
   });
 
   test('after a phone No is over', async () => {
@@ -304,4 +325,47 @@ test('the first PreInvocation of a turn takes the draft; a later one keeps a new
   await pty.write('next', undefined, 'local');
   await agy.preInvocation(1);
   expect(pty.input.state).toBe('draft');
+});
+
+test('OSC idle after Escape lets the next invocation retire a submitted draft without Stop', async () => {
+  const agy = await launch();
+  const { pty } = agy.session;
+  await agy.preInvocation(0);
+  agy.print('\x1b]7501;state=working:app=antigravity\x1b\\');
+  await until(() => pty.agentState.state === 'working', 'the working report');
+  await pty.write('\x1b', undefined, 'local');
+  agy.print('\x1b]7501;state=idle:app=antigravity\x1b\\');
+  await until(() => pty.agentState.state === 'idle', 'the idle report');
+  await pty.write('next\r', undefined, 'local');
+  expect(pty.input.state).toBe('draft');
+  await agy.preInvocation(1, 'next');
+  expect(pty.input.state).toBe('clean');
+});
+
+test('a refused send logs only the fixed draft reason', async () => {
+  const agy = await launch();
+  const { pty, input } = agy.session;
+  if (!input) throw new Error('The session has no composer driver');
+  const logs: string[] = [];
+  configureLogger({ writeLog: (line) => logs.push(line) });
+  try {
+    // Enable bracketed paste and send an idle report through the real terminal parser.
+    agy.print('\x1b[?2004h\x1b]7501;state=idle:app=antigravity\x1b\\');
+    await until(() => pty.agentState.state === 'idle', 'the idle report');
+    await pty.write('private draft', undefined, 'local');
+    const outcome = await input.submit(
+      { id: 'send', text: 'private message' },
+      {
+        current: () => true,
+        commit: (write) => {
+          write();
+          return true;
+        },
+      },
+    );
+    expect(outcome).toEqual({ outcome: 'refused', code: 'tui_busy' });
+    expect(logs).toEqual(['[composer] tui_busy: current']);
+  } finally {
+    __resetLoggerForTests();
+  }
 });

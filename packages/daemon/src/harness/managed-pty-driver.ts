@@ -23,6 +23,7 @@ import {
   validComposerText,
 } from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
+import { log } from '../cli/logger.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
   DecisionChannel,
@@ -392,6 +393,10 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (current === null) return 'unavailable';
     if (current !== context) return 'binding_changed';
     const blocked = this.condition(phase);
+    if (blocked === 'tui_busy') {
+      const reason = this.options.pty.input.refusalReason('message');
+      if (reason !== null) log(`[composer] tui_busy: ${reason}`);
+    }
     if (blocked !== null) return blocked;
     return phase === 'text' && !this.takesText(idleOnly) ? 'busy' : null;
   }

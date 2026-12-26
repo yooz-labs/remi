@@ -44,7 +44,12 @@ import { isPromptUp } from '../managed-pty-driver.ts';
 import { applyModelSelection, isModelArg } from '../model-args.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
-import { AgyDecisions } from './agy-decisions.ts';
+import {
+  AgyDecisions,
+  type AgyDecisionsDeps,
+  type AgyPreToolDecision,
+  type AgyPreToolUseInput,
+} from './agy-decisions.ts';
 import { AGY_INSTANCE_ID_ENV } from './agy-hook-bridge.ts';
 import {
   type AgyHookPayload,
@@ -211,6 +216,39 @@ export function checkAgyLaunch(
   };
 }
 
+/** A phone Yes stays observed until PostToolUse, but cannot prove a terminal key chose it. */
+class AgyComposerDecisions extends AgyDecisions {
+  private readonly phoneAnswered = new Set<string>();
+
+  constructor(
+    deps: AgyDecisionsDeps,
+    private readonly noteChosen: () => void,
+  ) {
+    super(deps);
+  }
+
+  override async holdPreToolUse(
+    input: AgyPreToolUseInput,
+    attachAbort: (onAbort: () => void) => void,
+  ): Promise<AgyPreToolDecision> {
+    const result = await super.holdPreToolUse(input, attachAbort);
+    if (result.decision === 'allow' && input.toolCallId) this.phoneAnswered.add(input.toolCallId);
+    return result;
+  }
+
+  override handlePostToolUse(toolCallId: string): void {
+    const fromPhone = this.phoneAnswered.delete(toolCallId);
+    const hadPrompt = this.hasOpenHookPrompt();
+    super.handlePostToolUse(toolCallId);
+    if (!fromPhone && hadPrompt && !this.hasOpenHookPrompt()) this.noteChosen();
+  }
+
+  override endObserved(): void {
+    super.endObserved();
+    this.phoneAnswered.clear();
+  }
+}
+
 export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext): HarnessSession {
   const { sessionId, workingDirectory, messageApi } = ctx;
   const log = (message: string): void => deps.log(`[Agy] ${message}`);
@@ -245,6 +283,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   let hookSeen = false;
   let boundConversationId: string | null = normalizeConversationId(checked.resumeConversationId);
   let turnStartedAtMs: number | null = null;
+  let idleTurnStartedAtMs: number | null = null;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
   let reportedStatus: AgentStatus | null = null;
@@ -282,24 +321,27 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     }
   };
 
-  const decisions = new AgyDecisions({
-    sessionId,
-    sessionRegistry: deps.sessionRegistry,
-    holdMsForTool: (toolName) => deps.holdMsForTool(ctx.passThrough, toolName),
-    ...(deps.terminalPromptTtlMs !== undefined
-      ? { terminalPromptTtlMs: deps.terminalPromptTtlMs() }
-      : {}),
-    present: (question, opts) => messageApi.handleQuestion(question, opts),
-    onQuestionResolved: deps.onQuestionResolved,
-    onPromptStateChange: (status) => {
-      promptStatusOverride = status;
-      publishStatus();
+  const decisions = new AgyComposerDecisions(
+    {
+      sessionId,
+      sessionRegistry: deps.sessionRegistry,
+      holdMsForTool: (toolName) => deps.holdMsForTool(ctx.passThrough, toolName),
+      ...(deps.terminalPromptTtlMs !== undefined
+        ? { terminalPromptTtlMs: deps.terminalPromptTtlMs() }
+        : {}),
+      present: (question, opts) => messageApi.handleQuestion(question, opts),
+      onQuestionResolved: deps.onQuestionResolved,
+      onPromptStateChange: (status) => {
+        promptStatusOverride = status;
+        publishStatus();
+      },
+      onDecisionApplied: (decision) => {
+        baseStatus = decision.decision === 'allow' ? 'executing' : 'thinking';
+      },
+      log: deps.log,
     },
-    onDecisionApplied: (decision) => {
-      baseStatus = decision.decision === 'allow' ? 'executing' : 'thinking';
-    },
-    log: deps.log,
-  });
+    () => pty.input.noteChosen(),
+  );
 
   deps.sessionRegistry.setQuestionEvictionGuard(sessionId, (id) => decisions.isHeld(id));
 
@@ -409,6 +451,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
         input.turnContinued();
       }
       if (turnStartedAtMs === null) {
+        idleTurnStartedAtMs = null;
         turnStartedAtMs = Date.now();
       }
       baseStatus = 'thinking';
@@ -442,10 +485,11 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       input.turnEnded();
     }
 
-    const elapsedMs =
-      turnStartedAtMs === null ? undefined : Math.max(0, Date.now() - turnStartedAtMs);
+    const startedAt = turnStartedAtMs ?? idleTurnStartedAtMs;
+    const elapsedMs = startedAt === null ? undefined : Math.max(0, Date.now() - startedAt);
     if (!reentry) {
       turnStartedAtMs = null;
+      idleTurnStartedAtMs = null;
     }
 
     baseStatus = reentry ? 'thinking' : 'idle';
@@ -564,7 +608,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   // (`docs/unified-composer-characterization.md`, E7).
   pty.input.onBareEscape(() => decisions.endObserved());
   pty.onAgentState((report) => {
-    if (report.state === 'idle') decisions.endObserved();
+    if (report.state !== 'idle') return;
+    decisions.endObserved();
+    // The driver's listener runs first and decides whether this report ended its turn.
+    if (input.turn() === 'idle' && turnStartedAtMs !== null) {
+      // Stop can still follow a normal OSC idle report and needs the old turn's elapsed time.
+      idleTurnStartedAtMs = turnStartedAtMs;
+      turnStartedAtMs = null;
+    }
   });
 
   const dispose = (): void => {

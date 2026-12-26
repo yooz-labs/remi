@@ -80,6 +80,8 @@ const MAX_STRING = 64 * 1024;
 
 /** One Backspace deletes one of these. An emoji or a combining mark may differ, so it is left out. */
 const SIMPLE_CHARACTER = /^[\x20-\x7e]$|^\p{L}$|^\p{N}$/u;
+const isSimpleCharacter = (character: string): boolean =>
+  character.length === 1 && SIMPLE_CHARACTER.test(character);
 
 /** Kitty keyboard protocol modifiers, without Caps Lock (64) and Num Lock (128). */
 const LOCK_MODIFIERS = 64 | 128;
@@ -116,6 +118,8 @@ interface InputParser {
   count: number;
   /** The introducer that ended a write, until what follows says whether it was a reply or a key. */
   introducer: string | null;
+  /** Bounded paste body and closing marker, or null when its contents cannot be tracked. */
+  paste: string | null;
   /** Bytes since that introducer. They count as typed if it was no reply. */
   undecided: number;
   readonly decoder: TextDecoder;
@@ -124,12 +128,13 @@ interface InputParser {
 
 interface Box {
   draft: boolean;
-  /** Only simple characters were typed, so as many Backspaces empty the box. */
+  /** UTF-16 offset in known text. */
+  cursor: number;
+  /** Each character takes one cursor step, and the draft has no explicit line breaks. */
   simple: boolean;
-  characters: number;
   /**
    * What the box holds if every character that was typed reached it, or null once that cannot be told:
-   * a paste, a cursor key, a completion. It is only ever compared with a report.
+   * an unknown paste, an unsupported edit, a completion. It is only ever compared with a report.
    */
   text: string | null;
   /** The first character is a number key that was the first key at a prompt. */
@@ -166,8 +171,8 @@ interface PendingEnter {
 
 const emptyBox = (): Box => ({
   draft: false,
+  cursor: 0,
   simple: true,
-  characters: 0,
   text: '',
   choice: false,
 });
@@ -178,6 +183,7 @@ const newParser = (origin: TerminalInputOrigin): InputParser => ({
   sequence: '',
   count: 0,
   introducer: null,
+  paste: null,
   undecided: 0,
   decoder: new TextDecoder('utf-8', { fatal: false }),
 });
@@ -284,14 +290,39 @@ export class WrapperInputArbitrator {
 
   /** The one question before the first byte of a text and its Enter, inside the queued write. */
   mayWrite(writer: BoxWriter): boolean {
-    if (this.clearing) return false;
     // Added to a draft in shell mode, the text would run as a command.
     if (writer === 'appended')
       return (
-        this.unsentKind !== 'message' && !this.keyPending && !(this.shell && this.beforeText === '')
+        !this.clearing &&
+        this.unsentKind !== 'message' &&
+        !this.keyPending &&
+        !(this.shell && this.beforeText === '')
       );
-    if (this.state === 'draft' || this.mayComeBack) return false;
+    if (this.refusalReason('message') !== null) return false;
     return writer === 'message' || this.unsent.length === 0;
+  }
+
+  /** The first active blocker for a message, without exposing the contents of the box. */
+  refusalReason(
+    _writer: 'message',
+  ):
+    | 'clearing'
+    | 'current'
+    | 'pending'
+    | 'unsure'
+    | 'elsewhere'
+    | 'unsent'
+    | 'key_pending'
+    | 'may_come_back'
+    | null {
+    if (this.clearing) return 'clearing';
+    if (this.keyPending) return 'key_pending';
+    if (this.elsewhere) return 'elsewhere';
+    if (this.unsentKind !== null) return 'unsent';
+    if (this.current.draft) return 'current';
+    if (this.pendingEnters.some((enter) => enter.draft && !enter.unsure)) return 'pending';
+    if (this.pendingEnters.some((enter) => enter.draft)) return 'unsure';
+    return this.mayComeBack ? 'may_come_back' : null;
   }
 
   /**
@@ -321,9 +352,7 @@ export class WrapperInputArbitrator {
   }
 
   private get keyPending(): boolean {
-    return Object.values(this.parsers).some(
-      (parser) => parser.state !== 'ground' && parser.state !== 'paste',
-    );
+    return Object.values(this.parsers).some((parser) => parser.state !== 'ground');
   }
 
   /** What Remi left in the box and nobody cleared since. */
@@ -366,6 +395,13 @@ export class WrapperInputArbitrator {
     const parser = this.parsers[origin];
     const text = typeof data === 'string' ? data : parser.decoder.decode(data, { stream: true });
     if (text === '') return;
+    const other = this.parsers[origin === 'local' ? 'attach' : 'local'];
+    if (other.state === 'paste') {
+      // Bytes reached the same PTY during another origin's open paste.
+      other.paste = null;
+      this.markDraft();
+    }
+    if (parser.state === 'paste' && !this.canEdit()) parser.paste = null;
     if (parser.introducer !== null && parser.undecided === 0) this.resumeIntroducer(parser, text);
     const between = parser.state === 'ground' || parser.state === 'escape';
     if (parser.state === 'escape' && !/^[[O\]P_^X]/.test(text)) {
@@ -523,12 +559,26 @@ export class WrapperInputArbitrator {
     );
     const oldest = enters[first];
     if (oldest === undefined) return undefined;
-    if (!oldest.unsure || isReportOf(oldest, reported)) return enters.splice(0, first + 1).at(-1);
+    if (!oldest.unsure) {
+      if (reported !== undefined) {
+        const seen = comparable(reported);
+        for (let at = first; at < enters.length; at++) {
+          const entry = enters[at];
+          if (!entry || entry.unsure) break;
+          if (at > first && (entry.text === null || seen.includes(comparable(entry.text))))
+            return enters.splice(0, at + 1).at(-1);
+          // Only skip known slash commands. A mismatching ordinary message can have a late report.
+          if (!entry.text?.startsWith('/') || seen.includes(comparable(entry.text))) break;
+        }
+      }
+      return enters.splice(0, first + 1).at(-1);
+    }
+    if (isReportOf(oldest, reported)) return enters.splice(0, first + 1).at(-1);
     const certain = enters.findIndex(({ unsure }) => !unsure);
     const later = enters[certain];
     if (later === undefined) return undefined;
     // Its own work is done, and what an unsure one before it left is still not known.
-    if (reported === undefined) return enters.splice(certain, 1)[0];
+    if (reported === undefined || later.text === null) return enters.splice(certain, 1)[0];
     const all = enters.slice(first, certain + 1).map(({ text }) => text);
     const joined = all.includes(null) ? null : all.join('');
     if (
@@ -644,7 +694,14 @@ export class WrapperInputArbitrator {
       case 'paste':
         this.human(character);
         parser.sequence = (parser.sequence + character).slice(-PASTE_END.length);
-        if (parser.sequence === PASTE_END) parser.state = 'ground';
+        if (parser.paste !== null) {
+          parser.paste += character;
+          if (parser.paste.length > MAX_TEXT + PASTE_END.length) parser.paste = null;
+        }
+        if (parser.sequence === PASTE_END) {
+          parser.state = 'ground';
+          this.finishPaste(parser);
+        }
         return;
       case 'mouse':
         parser.count -= 1;
@@ -717,7 +774,9 @@ export class WrapperInputArbitrator {
     if (isPaste) {
       parser.state = 'paste';
       parser.sequence = '';
-      this.markDraft();
+      parser.paste = this.canEdit() && !this.shell && this.current.text !== null ? '' : null;
+      this.current.draft = true;
+      if (parser.paste === null) this.markDraft();
       return;
     }
     if (character === 'u') {
@@ -761,14 +820,39 @@ export class WrapperInputArbitrator {
     // xterm's form of the same: CSI 27 ; modifiers ; key ~
     const xterm = character === '~' ? /^27;(\d+);(\d+)$/.exec(parameters) : null;
     if (xterm) this.codedKey(Number(xterm[2]), Number(xterm[1]));
-    else
-      this.navigationKey(character === '~' && /^(?:4|8)(?:;|$)/.test(parameters) ? 'F' : character);
+    else if (character === '~') {
+      if (parameters === '3') this.editBox('delete');
+      else if (parameters === '1' || parameters === '7') this.navigationKey('H');
+      else if (/^(?:4|8)(?:;|$)/.test(parameters)) this.navigationKey('F');
+      else this.editingKey();
+    } else if (parameters === '' || parameters === '1') this.navigationKey(character);
+    else if (character === 'A' || character === 'C' || character === 'F') this.markDraft();
+    else this.editingKey();
   }
 
   private navigationKey(key: string): void {
-    if (key === 'A') this.recallKey();
-    else if ((key === 'C' || key === 'F') && !this.current.draft) this.markDraft();
-    else this.editingKey();
+    switch (key) {
+      case 'A':
+        this.recallKey();
+        return;
+      case 'C':
+        this.editBox('right');
+        return;
+      case 'D':
+        this.editBox('left');
+        return;
+      case 'F':
+        this.editBox('end');
+        return;
+      case 'H':
+        this.editBox('home');
+        return;
+      case 'Z':
+        if (!this.canEdit() || this.shell) this.editingKey();
+        return;
+      default:
+        this.editingKey();
+    }
   }
 
   /** A key sent as its code point and modifiers (kitty keyboard protocol). */
@@ -788,8 +872,12 @@ export class WrapperInputArbitrator {
       this.backspace();
       return;
     }
-    if (modifiers === 0 && (code === 57351 || code === 57357)) {
-      this.navigationKey('C'); // Kitty Right and End.
+    if ((modifiers === 0 && code === 57349) || (code === 57426 && modifiers === 0)) {
+      this.editBox('delete');
+      return;
+    }
+    if (modifiers === 0 && code >= 57350 && code <= 57357) {
+      this.navigationKey(['D', 'C', 'A', 'B', '5', '6', 'H', 'F'][code - 57350] ?? '');
       return;
     }
     if (modifiers === CTRL && code >= 97 && code <= 122) {
@@ -833,12 +921,26 @@ export class WrapperInputArbitrator {
       case '\x03':
         this.interrupt();
         return;
+      case '\x01':
+        this.editBox('home');
+        return;
+      case '\x02':
+        this.editBox('left');
+        return;
+      case '\x04':
+        this.editBox('delete');
+        return;
       case '\x05':
+        this.editBox('end');
+        return;
       case '\x06':
-        this.navigationKey('F');
+        this.editBox('right');
+        return;
+      case '\x0b':
+        this.editBox('kill-end');
         return;
       case '\x15':
-        this.deleteToLineStart();
+        this.editBox('kill-start');
         return;
       case '\x16': // Ctrl-V pastes, also an image
       case '\x19': // Ctrl-Y puts deleted text back
@@ -855,11 +957,33 @@ export class WrapperInputArbitrator {
       box.choice = true;
       this.chosenAt = this.humanBytes;
     }
-    box.draft = true;
     if (character === '!') this.shell = true;
-    box.characters += 1;
-    if (!SIMPLE_CHARACTER.test(character)) box.simple = false;
-    if (box.text !== null) box.text = box.text.length < MAX_TEXT ? box.text + character : null;
+    this.insertText(character, isSimpleCharacter(character));
+  }
+
+  private insertText(inserted: string, editable: boolean): void {
+    const box = this.current;
+    box.draft = true;
+    if (box.text === null) return;
+    if (box.text.length + inserted.length > MAX_TEXT) {
+      this.editingKey();
+      return;
+    }
+    const at = box.cursor;
+    box.text = box.text.slice(0, at) + inserted + box.text.slice(at);
+    box.cursor += inserted.length;
+    box.simple &&= editable;
+  }
+
+  private finishPaste(parser: InputParser): void {
+    const text = parser.paste?.slice(0, -PASTE_END.length);
+    parser.paste = null;
+    // An empty paste can deliver an image. Controls besides line breaks can be interpreted.
+    if (!text || !this.canEdit() || /[!\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(text)) {
+      this.markDraft();
+      return;
+    }
+    this.insertText(text, [...text].every(isSimpleCharacter));
   }
 
   /** Count an interrupt for every turn or overlay that could still consume it. */
@@ -904,20 +1028,71 @@ export class WrapperInputArbitrator {
     if (unseen || this.uncounted > 0 || enters.some(({ draft }) => draft)) this.markDraft();
   }
 
-  /** Ctrl-U. It leaves what is behind the cursor and on other lines, also of a line that is wrapped. */
-  private deleteToLineStart(): void {
-    const { draft, simple, text } = this.current;
-    if (!draft) return;
+  private canEdit(): boolean {
+    return !this.toPrompt && !this.elsewhere && this.boxLive();
+  }
+
+  private editBox(
+    key: 'left' | 'right' | 'home' | 'end' | 'backspace' | 'delete' | 'kill-start' | 'kill-end',
+  ): void {
+    const box = this.current;
+    const { text, cursor } = box;
+    const forward = key === 'right' || key === 'end';
+    // A forward key at the end can accept a suggestion. Shell mode consumes the leading bang,
+    // so cursor moves there do not prove where the cursor is.
+    if (forward && (text === null || !box.simple || cursor === text.length)) {
+      this.markDraft();
+      return;
+    }
+    if (!box.draft) return;
+    const lineEdit = key === 'home' || key === 'end' || key.startsWith('kill-');
+    const shellEdit = key === 'backspace' || key === 'kill-start';
     if (
-      !this.toPrompt &&
-      !this.elsewhere &&
-      this.boxLive() &&
-      simple &&
-      text !== null &&
-      this.fitsOneLine(text)
-    )
-      this.current = emptyBox();
-    else this.editingKey();
+      !this.canEdit() ||
+      text === null ||
+      !box.simple ||
+      (this.shell && !shellEdit) ||
+      (lineEdit && !this.fitsOneLine(text))
+    ) {
+      this.editingKey();
+      return;
+    }
+    switch (key) {
+      case 'left':
+        box.cursor = Math.max(0, cursor - 1);
+        return;
+      case 'right':
+        box.cursor = cursor + 1;
+        return;
+      case 'home':
+        box.cursor = 0;
+        return;
+      case 'end':
+        box.cursor = text.length;
+        return;
+      case 'backspace':
+        this.deleteText(Math.max(0, cursor - 1), cursor);
+        return;
+      case 'delete':
+        this.deleteText(cursor, cursor + 1);
+        return;
+      case 'kill-start':
+        this.deleteText(0, cursor);
+        return;
+      case 'kill-end':
+        this.deleteText(cursor, text.length);
+    }
+  }
+
+  private deleteText(start: number, end: number): void {
+    const box = this.current;
+    const text = box.text ?? '';
+    const remaining = text.slice(0, start) + text.slice(end);
+    if (remaining === '') this.current = emptyBox();
+    else {
+      box.text = remaining;
+      box.cursor = start;
+    }
   }
 
   private fitsOneLine(text: string): boolean {
@@ -959,20 +1134,23 @@ export class WrapperInputArbitrator {
   }
 
   private backspace(): void {
+    if (this.canEdit() && this.mayWrite('message')) this.shell = false;
     const box = this.current;
-    if (!this.boxLive()) {
-      this.editingKey();
+    if (
+      this.toPrompt &&
+      this.boxLive() &&
+      box.simple &&
+      box.text !== null &&
+      box.cursor > 0 &&
+      box.cursor === box.text.length
+    ) {
+      // A stale prompt signal may cover ordinary typing. Keep its candidate text for an exact
+      // submit report, but the key alone proves nothing left the box.
+      box.text = box.text.slice(0, --box.cursor);
+      if (box.cursor === 0) box.choice = false;
       return;
     }
-    if (!this.toPrompt && this.mayWrite('message')) this.shell = false;
-    if (!box.draft) return;
-    // One of these can delete more, or less, than one character of the text.
-    if (!box.simple) box.text = null;
-    if (box.text !== null) box.text = box.text.slice(0, -1);
-    if (box.text === '') box.choice = false;
-    if (this.toPrompt || !box.simple) return;
-    box.characters -= 1;
-    if (box.characters === 0) this.current = emptyBox();
+    this.editBox('backspace');
   }
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
@@ -986,7 +1164,7 @@ export class WrapperInputArbitrator {
     if (!this.toPrompt) {
       this.noteEnter();
     } else if (this.unsentKind !== null) {
-      this.current.text = null;
+      this.editingKey();
       this.noteUncounted();
     } else {
       const { text, choice } = this.current;

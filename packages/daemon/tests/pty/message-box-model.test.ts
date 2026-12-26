@@ -722,6 +722,7 @@ interface Outcome {
   /** The box is empty at the end, and nothing is up. */
   readonly ready: boolean;
   readonly refused: boolean;
+  readonly idle: boolean;
   readonly last: string;
   readonly recovered: boolean;
 }
@@ -737,6 +738,7 @@ function run(steps: readonly string[], program: ProgramName): Outcome {
     gap,
     ready: false,
     refused: false,
+    idle: false,
     last,
     recovered: false,
     ...rest,
@@ -759,7 +761,12 @@ function run(steps: readonly string[], program: ProgramName): Outcome {
   if (!ready) return done();
   const refused = !remi.input.mayWrite('message');
   // The first one can follow a text that nobody knows. Then the second is known completely.
-  return done({ ready, refused, recovered: remi.tryPlainMessage() || remi.tryPlainMessage() });
+  return done({
+    ready,
+    refused,
+    idle: !remi.program.running,
+    recovered: remi.tryPlainMessage() || remi.tryPlainMessage(),
+  });
 }
 
 const BAG = Object.entries(STEPS).flatMap(([name, often]) => Array<string>(often).fill(name));
@@ -800,7 +807,16 @@ function shrinkRecovery(steps: readonly string[], program: ProgramName): string[
 }
 
 function explore(program: ProgramName, from: number, to: number, until = Number.POSITIVE_INFINITY) {
-  const result = { sequences: 0, blind: 0, prompt: 0, box: 0, stillRefused: 0 };
+  const result = {
+    sequences: 0,
+    blind: 0,
+    prompt: 0,
+    box: 0,
+    stillRefused: 0,
+    idle: 0,
+    idleRefused: 0,
+    breaches: 0,
+  };
   const recoveryExamples: string[] = [];
   /** By the last key: how often the box was empty at the end, and how often still refused. */
   const ends = new Map<string, { ready: number; refused: number }>();
@@ -813,6 +829,10 @@ function explore(program: ProgramName, from: number, to: number, until = Number.
     result.prompt += outcome.gap.prompt;
     result.box += outcome.gap.box;
     if (outcome.ready) {
+      if (outcome.idle) {
+        result.idle += 1;
+        result.idleRefused += Number(outcome.refused);
+      }
       if (!outcome.recovered) {
         result.stillRefused += 1;
         if (recoveryExamples.length < 3)
@@ -822,7 +842,9 @@ function explore(program: ProgramName, from: number, to: number, until = Number.
       const refused = end.refused + Number(outcome.refused);
       ends.set(outcome.last, { ready: end.ready + 1, refused });
     }
-    if (outcome.breach === null || found.size >= 12) continue;
+    if (outcome.breach === null) continue;
+    result.breaches += 1;
+    if (found.size >= 12) continue;
     const small = shrink(steps, program);
     const now = run(small, program).breach;
     found.set(small.join(' '), { seed, steps: small, what: `${now?.rule}: ${now?.what}` });
@@ -896,6 +918,8 @@ const FOUND = [
 const ORDINARY = [
   'a b enter hooks end hooks',
   'a b backspace backspace',
+  'paste enter hooks end hooks',
+  'paste left right backspace backspace',
   'ab ctrl-u',
   'ab ctrl-c',
   'send hooks end hooks',
@@ -938,12 +962,19 @@ describe.each(modelPrograms)('the %s message box against an independent model', 
     const byHand = process.env['MODEL_SEEDS'] !== undefined;
     const started = performance.now();
     const until = byHand ? undefined : started + 4_000;
-    const { found, sequences, blind, prompt, box, ends, stillRefused, recoveryExamples } = explore(
-      modelProgram,
-      from,
-      to,
-      until,
-    );
+    const {
+      found,
+      sequences,
+      blind,
+      prompt,
+      box,
+      ends,
+      stillRefused,
+      recoveryExamples,
+      idle,
+      idleRefused,
+      breaches,
+    } = explore(modelProgram, from, to, until);
     const all = [...ends.values()];
     const sum = (of: 'ready' | 'refused') => all.reduce((before, each) => before + each[of], 0);
     const byKey = [...ends]
@@ -954,6 +985,7 @@ describe.each(modelPrograms)('the %s message box against an independent model', 
         `[model] ${modelProgram} seeds ${from} to ${from + sequences - 1}, ${((performance.now() - started) / 1000).toFixed(1)} s`,
         `[model] known gap: ${blind} sequences met a prompt that no signal announced; then a prompt was open to a writer ${prompt} times, and a box with text ${box} times`,
         `[model] empty box at the end: ${sum('ready')}, and a message still refused: ${sum('refused')}`,
+        `[model] ${modelProgram} idle-and-empty refusals: ${idleRefused}/${idle} (${idle === 0 ? 0 : ((idleRefused / idle) * 100).toFixed(2)}%), breaches: ${breaches}`,
         `[model] refused, by the last key: ${byKey.join(', ')}`,
         `[model] after two plain messages at the terminal still refused: ${stillRefused}`,
         ...recoveryExamples.map((steps) => `[model] recovery remains refused: ${steps}`),
