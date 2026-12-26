@@ -248,12 +248,24 @@ export class WrapperInputArbitrator {
   constructor(private readonly program: ProgramSignals = {}) {}
 
   /** Remote Clear requires rest observed after the last Enter. */
-  clearRefusal(atRest: boolean): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
+  clearRefusal(
+    atRest: boolean,
+    retireStaleEnters = false,
+  ): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
     if (this.isPromptUp()) return 'prompt_up';
     if (this.now() - this.lastClearAttempt < CLEAR_COOLDOWN_MS) return 'too_soon';
+    if (this.clearInputBlocked(retireStaleEnters)) return 'busy';
     if (this.mayWrite('message')) return 'not_needed';
     if (!atRest || !this.boxLive() || this.mayComeBack || this.keyPending) return 'busy';
     return null;
+  }
+
+  private clearInputBlocked(retireStaleEnters: boolean): boolean {
+    return (
+      this.elsewhere > 0 ||
+      this.uncounted > 0 ||
+      (!retireStaleEnters && this.pendingEnters.length > 0)
+    );
   }
 
   /** Record an attempted remote clear or Ctrl-C, even if the write fails. */
@@ -262,17 +274,17 @@ export class WrapperInputArbitrator {
   }
 
   /**
-   * With no intervening signal, the clear ended every draft and overlay. Earlier Enters no longer
-   * block the box, but a late report can still belong to one. Keep the shell reset for the next paste.
+   * With no intervening signal, the clear emptied the draft. A policy that admits stale Enters
+   * retires them here so their late reports cannot confirm newer Enters. Keep the shell reset.
    */
-  finishClear(unchanged: boolean): boolean {
-    if (!unchanged) {
+  finishClear(unchanged: boolean, retireStaleEnters = false): boolean {
+    if (!unchanged || this.clearInputBlocked(retireStaleEnters)) {
       this.markDraft(false);
       return false;
     }
     this.current = emptyBox();
     this.unsent = [];
-    this.overtakeEnters();
+    if (retireStaleEnters) this.overtakeEnters();
     this.lastWasInterrupt = false;
     this.clears += 1;
     return true;
@@ -532,19 +544,19 @@ export class WrapperInputArbitrator {
    * report of the first was late. The report of the first then counts for the second.
    */
   noteExactHarnessSubmit(reported: string | undefined, stripsModelPrefix = false): boolean {
-    return !this.takeOvertaken(reported) && this.takeExactEnter(reported, stripsModelPrefix);
+    return (
+      !this.takeOvertaken(reported, stripsModelPrefix) &&
+      this.takeExactEnter(reported, stripsModelPrefix)
+    );
   }
 
   private takeExactEnter(reported: string | undefined, stripsModelPrefix: boolean): boolean {
     const seen = comparable(reported ?? '');
     if (seen === '') return false;
-    const at = this.pendingEnters.findIndex(({ unsure, text }) => {
-      if (unsure || text === null) return false;
-      if (comparable(text) === seen) return true;
-      // agy reports the prompt of `/model <id> <prompt>` without the command prefix.
-      const prompt = stripsModelPrefix ? /^\/model +\S+ +([\s\S]+)$/.exec(text)?.[1] : undefined;
-      return prompt !== undefined && comparable(prompt) === seen;
-    });
+    const at = this.pendingEnters.findIndex(
+      ({ unsure, text }) =>
+        !unsure && text !== null && matchesSubmittedText(text, seen, stripsModelPrefix),
+    );
     const enter = this.pendingEnters[at];
     if (enter === undefined) return false;
     this.pendingEnters.splice(0, at + 1);
@@ -554,10 +566,14 @@ export class WrapperInputArbitrator {
     return true;
   }
 
-  private takeOvertaken(reported: string | undefined): boolean {
-    if (reported === undefined || comparable(reported) === '') return false;
+  private takeOvertaken(reported: string | undefined, stripsModelPrefix: boolean): boolean {
+    const seen = comparable(reported ?? '');
+    if (seen === '') return false;
     const index = this.overtaken.findIndex(
-      (each) => each.text === null || isReportOf(each, reported),
+      ({ text, choice }) =>
+        text === null ||
+        matchesSubmittedText(text, seen, stripsModelPrefix) ||
+        (choice && comparable(text.slice(1)) === seen),
     );
     if (index === -1) return false;
     this.overtaken.splice(0, index + 1);
@@ -572,7 +588,10 @@ export class WrapperInputArbitrator {
     this.isPromptUp();
     const seen = reported === undefined ? undefined : comparable(reported);
     if (seen === '') return undefined;
-    if (this.takeOvertaken(reported) || this.takeExactEnter(reported, stripsModelPrefix))
+    if (
+      this.takeOvertaken(reported, stripsModelPrefix) ||
+      this.takeExactEnter(reported, stripsModelPrefix)
+    )
       return undefined;
     // A number alone chose an option, or was a message of its own. Only then was it reported.
     const first = enters.findIndex(
@@ -1200,6 +1219,7 @@ export class WrapperInputArbitrator {
   }
 
   private noteUncounted(): void {
+    this.lastEnterAt = this.now();
     this.uncounted += 1;
     this.uncountedAt = this.humanBytes + this.lastUnsent;
   }
@@ -1217,6 +1237,13 @@ export class WrapperInputArbitrator {
 /** Harnesses change tabs and line ends in what they report, so white space is not compared. */
 function comparable(text: string): string {
   return text.replace(/\s+/gu, ' ').trim();
+}
+
+function matchesSubmittedText(text: string, seen: string, stripsModelPrefix: boolean): boolean {
+  if (comparable(text) === seen) return true;
+  // agy reports the prompt of `/model <id> <prompt>` without the command prefix.
+  const prompt = stripsModelPrefix ? /^\/model +\S+ +([\s\S]+)$/.exec(text)?.[1] : undefined;
+  return prompt !== undefined && comparable(prompt) === seen;
 }
 
 type Sent = Pick<PendingEnter, 'text' | 'choice'>;

@@ -24,6 +24,7 @@ import {
 } from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
 import { log } from '../cli/logger.ts';
+import type { BoxClearPolicy } from '../pty/clear-box.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
   DecisionChannel,
@@ -82,7 +83,7 @@ export interface ManagedPtyOptions {
   readonly clearSignals?: {
     readonly atRest: () => boolean;
     readonly observed: () => object;
-    readonly clearBytes?: string;
+    readonly policy: BoxClearPolicy;
   };
 }
 
@@ -139,7 +140,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           signals.observed,
           () => this.context() === context && options.started() && this.takesPaste(),
           () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
-          signals.clearBytes,
+          signals.policy,
         );
     }
     this.removers = [

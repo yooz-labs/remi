@@ -155,7 +155,12 @@ One press also clears a `/` or `@` list with its text (Claude Code 2.1.358). It 
 Before Claude has turned on bracketed paste its box is not live, and Ctrl-C could end the program, so clear is refused.
 A clear can discard the terminal draft and let Stop type `/exit` again.
 The web draft stays available for the next deliberate Send.
-Antigravity has no clear driver, and Codex sends directly to its thread.
+Antigravity 1.6.4 uses one write of three CSI-u Escapes.
+It requires rest observed after the last Enter and work hook, a visible cursor, and the normal screen.
+A witnessed clear can retire pending Enters from before the rest report and keeps a bounded record of their text to recognize late reports.
+Both Claude Code and Antigravity refuse clear when a key could have opened an overlay or an Enter may have arrived without a reliable record.
+Claude Code also refuses while any Enter awaits a report.
+Codex sends directly to its thread.
 
 ## Consequences
 

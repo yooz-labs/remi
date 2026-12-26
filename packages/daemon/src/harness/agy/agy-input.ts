@@ -7,6 +7,7 @@
  * signal also the cursor, which it hides while it draws a dialog. The evidence is in `docs/unified-composer-characterization.md`.
  */
 
+import { AGY_ESCAPE_CLEAR } from '../../pty/clear-box.ts';
 import {
   type ManagedPtyOptions,
   ManagedPtyWrapperDriver,
@@ -16,9 +17,6 @@ import { isModelArg } from '../model-args.ts';
 
 /** Makes agy report its state although no terminal answered its query. */
 export const AGY_STATE_REPORTS_ENV = { AGY_CLI_OSC7501: 'on' } as const;
-
-// Three CSI-u Escapes in one write, verified on agy 1.6.4 (composer characterization, E6).
-const AGY_CLEAR_BYTES = '\x1b[27u'.repeat(3);
 
 export function createAgyInput(
   options: Pick<ManagedPtyOptions, 'pty' | 'decisions' | 'conversation'> & {
@@ -50,7 +48,7 @@ export function createAgyInput(
     // The trust dialog is drawn on the alternate screen (E2), where an `idle` does not count.
     started: () => idleReported && !pty.modes.alternateScreen,
     clearSignals: {
-      clearBytes: AGY_CLEAR_BYTES,
+      policy: AGY_ESCAPE_CLEAR,
       observed: clearObservation,
       atRest: () => {
         const { lastWorkAt, lastStopAt } = clearObservation();

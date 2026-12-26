@@ -435,12 +435,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onPostInvocation: () => {
+      clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       transcript.flushNow();
       deps.turnEvents?.turnSucceeded(sessionId);
       baseStatus = 'thinking';
       publishStatus();
     },
     onPostToolUse: () => {
+      clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       transcript.flushNow();
       deps.turnEvents?.turnSucceeded(sessionId);
       baseStatus = 'thinking';

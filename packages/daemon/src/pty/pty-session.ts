@@ -10,7 +10,12 @@ import type { AgentStatus, ComposerClearOutcome, Timestamp, UUID } from '@remi/s
 import { AGENT_STATE_QUERY_REPLY, AgentStateObserver } from './agent-state-observer.ts';
 import type { AgentStateReport } from './agent-state-observer.ts';
 import { withoutRemiSecrets } from './child-env.ts';
-import { CLEAR_OBSERVATION_MS, beginBoxClear } from './clear-box.ts';
+import {
+  type BoxClearPolicy,
+  CLEAR_OBSERVATION_MS,
+  CTRL_C_CLEAR,
+  beginBoxClear,
+} from './clear-box.ts';
 import { WrapperInputArbitrator } from './input-arbitrator.ts';
 import type { TerminalInputOrigin } from './input-arbitrator.ts';
 import { ptyCapture } from './pty-capture.ts';
@@ -487,7 +492,7 @@ export class PTYSession {
     observed: () => object,
     available: () => boolean,
     atRest: () => boolean,
-    clearBytes = '\x03',
+    policy: BoxClearPolicy = CTRL_C_CLEAR,
   ): Promise<ComposerClearOutcome> {
     if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
     this.clearPending = true;
@@ -501,10 +506,11 @@ export class PTYSession {
             activity: () => this.writes + this.agentState.generation + this.modes.generation,
             available: () => this.state === 'running' && !!this.process?.terminal && available(),
           },
+          policy,
           commit,
-          () => {
+          (bytes) => {
             this.input.noteClearAttempt();
-            this.termWrite(clearBytes);
+            this.termWrite(bytes);
           },
         );
         if (typeof result !== 'function') return result;

@@ -8,6 +8,7 @@
 import * as fs from 'node:fs';
 
 import type { HookInput } from '../hooks/index.ts';
+import { CTRL_C_CLEAR } from '../pty/clear-box.ts';
 import type { PTYSession } from '../pty/index.ts';
 import { ManagedPtyWrapperDriver } from './managed-pty-driver.ts';
 import type { DecisionChannel, HarnessInputDriver } from './types.ts';
@@ -51,6 +52,7 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
   const now = deps.now ?? (() => performance.now());
 
   const clearSignals = {
+    policy: CTRL_C_CLEAR,
     atRest: () =>
       deps.pty.agentState.restingAfter(
         Math.max(lastWorkAt, deps.pty.input.lastEnterAt),

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { AgentStateObserver } from '../../src/pty/agent-state-observer.ts';
 import { type ProgramSignals, WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
 
 /** Most of these are about typing into the message box, with no prompt over it. */
@@ -1028,26 +1029,48 @@ describe('shell-mode review regressions', () => {
 
   test('remote clear waits for rest and for both input parsers to finish', () => {
     const input = typed('old draft\r');
-    expect(input.clearRefusal(false)).toBe('busy');
+    expect(input.clearRefusal(false, true)).toBe('busy');
     input.observeWrite('\x1b[', 'attach');
-    expect(input.clearRefusal(true)).toBe('busy');
+    expect(input.clearRefusal(true, true)).toBe('busy');
     input.observeWrite('12;40R', 'attach');
-    expect(input.clearRefusal(true)).toBeNull();
+    expect(input.clearRefusal(true, true)).toBeNull();
   });
 
-  test('confirmed remote clear retires pending and uncounted Enters ahead of newer drafts', () => {
-    const input = typed('same text\r', '\x0f');
+  test('an uncertain Enter requires a new idle report', () => {
+    let time = 0;
+    const now = () => time;
+    const reports = new AgentStateObserver({ now });
+    const input = new WrapperInputArbitrator({ ...noPrompt, now });
+    const atRest = () => reports.restingAfter(input.lastEnterAt, Number.NEGATIVE_INFINITY);
+    const idle = Buffer.from('\x1b]7501;state=idle\x1b\\');
+    reports.observe(idle);
+    time += 1_000;
+    expect(atRest()).toBe(true);
     input.noteUnsent('possibly entered', 'message', true);
-    expect(input.clearRefusal(true)).toBeNull();
-    expect(input.finishClear(true)).toBe(true);
-    expect(may(input)).toEqual([true, true, true]);
-    input.observeWrite('same text\r', 'local');
-    expect(input.noteExactHarnessSubmit('same text')).toBe(false);
-    input.noteHarnessSubmit('possibly entered');
-    expect(input.refusalReason('message')).toBe('pending');
-    expect(input.noteExactHarnessSubmit('same text')).toBe(true);
-    expect(input.mayWrite('message')).toBe(true);
+    expect(input.lastEnterAt).toBe(time);
+    expect(atRest()).toBe(false);
+    time += 1;
+    reports.observe(idle);
+    time += 1_000;
+    expect(atRest()).toBe(true);
+    expect(input.clearRefusal(atRest(), true)).toBe('busy');
   });
+
+  test.each(['exact', 'normal'] as const)(
+    'a late agy model prompt report through the %s path leaves the newer Enter pending',
+    (path) => {
+      const input = typed('/model gemini-3-pro same text\r');
+      expect(input.clearRefusal(true, true)).toBeNull();
+      expect(input.finishClear(true, true)).toBe(true);
+      expect(may(input)).toEqual([true, true, true]);
+      input.observeWrite('same text\r', 'local');
+      if (path === 'exact') expect(input.noteExactHarnessSubmit('same text', true)).toBe(false);
+      else input.noteHarnessSubmit('same text', true);
+      expect(input.refusalReason('message')).toBe('pending');
+      expect(input.noteExactHarnessSubmit('same text', true)).toBe(true);
+      expect(input.mayWrite('message')).toBe(true);
+    },
+  );
 
   test('a report of exactly what was typed ends a search and an Enter before it', () => {
     const input = typed('\x12\r', 'next\r');
