@@ -168,6 +168,42 @@ describe('one constant for each root-boundary command', () => {
       expect({ literal, holders }).toEqual({ literal, holders: ['power/level2-commands.ts'] });
     }
   });
+
+  test('only the switch and watchdog use the sudo constant, and tests inject the switch boundary', () => {
+    const sourceUsers: string[] = [];
+    const realTestSwitches: string[] = [];
+    const tests = join(SRC, '..', 'tests', 'power');
+    for (const dir of [SRC, tests]) {
+      for (const file of sourceFiles(dir)) {
+        const source = ts.createSourceFile(
+          file,
+          readFileSync(file, 'utf8'),
+          ts.ScriptTarget.Latest,
+        );
+        const visit = (node: ts.Node): void => {
+          if (dir === SRC && ts.isIdentifier(node) && node.text === 'SUDO_PATH') {
+            sourceUsers.push(relative(SRC, file));
+          }
+          if (
+            dir === tests &&
+            ts.isNewExpression(node) &&
+            node.expression.getText(source) === 'SudoPmsetSwitch' &&
+            (!node.arguments?.[1] || node.arguments[1].getText(source) === 'undefined')
+          ) {
+            realTestSwitches.push(relative(tests, file));
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(source);
+      }
+    }
+    expect([...new Set(sourceUsers)].sort()).toEqual([
+      'power/level2-commands.ts',
+      'power/level2-switch.ts',
+      'power/watchdog-script.ts',
+    ]);
+    expect(realTestSwitches).toEqual([]);
+  });
 });
 
 describe('the sudoers user name', () => {

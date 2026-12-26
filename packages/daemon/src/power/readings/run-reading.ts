@@ -1,11 +1,13 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { LAUNCHCTL_PATH, PS_PATH, WATCHDOG_LABEL } from '../level2-commands.ts';
 import { setLongTimeout } from '../long-timeout.ts';
 
 /**
  * The one place a power reading spawns a process (#1773, ADR 0050).
  * `runReading` runs only the exact invocations `isReadOnlyInvocation` allows: `pmset -g
  * [assertions|batt|therm|ps]`, `ioreg -r -c <IOPMrootDomain|AppleSmartBattery> -d 1` and
- * `notifyutil -g com.apple.system.thermalpressurelevel`.
+ * `notifyutil -g com.apple.system.thermalpressurelevel`, screen-lock status, the
+ * process tree and this user's keep-awake watchdog.
  * `spawnBounded` is NOT guarded: it runs whatever it is given, so every later entry point that
  * reaches it must go through `runReading` (or take its command from `level2-commands.ts`).
  */
@@ -15,7 +17,14 @@ export const READING_EXECUTABLES = [
   '/usr/bin/pmset',
   '/usr/sbin/ioreg',
   '/usr/bin/notifyutil',
+  '/usr/sbin/sysadminctl',
+  PS_PATH,
+  LAUNCHCTL_PATH,
 ] as const;
+
+export const SYSADMINCTL_PATH = '/usr/sbin/sysadminctl';
+export const SCREEN_LOCK_STATUS_ARGS = ['-screenLock', 'status'] as const;
+export const PROCESS_TREE_ARGS = ['-A', '-o', 'pid=,ppid='] as const;
 
 /**
  * The only second arguments `pmset -g` may carry.
@@ -46,6 +55,8 @@ export interface SpawnBoundedOptions {
   readonly captureStderr?: boolean;
   /** Stderr size kept when `captureStderr` is set (default 65536). */
   readonly maxStderrBytes?: number;
+  /** Refuse instead of returning a prefix when stderr supplies the reading. */
+  readonly rejectStderrTruncation?: boolean;
   /** Wait after the kill before finishing even if the child's exit has not arrived (default 500). */
   readonly killGraceMs?: number;
 }
@@ -179,8 +190,13 @@ export function spawnBounded(
     });
     // stderr is always drained so a chatty tool cannot block on a full pipe.
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (!captureStderr || stderrBytes >= maxStderrBytes) return;
+      if (!captureStderr || killedFor || settled) return;
       const room = maxStderrBytes - stderrBytes;
+      if (options.rejectStderrTruncation && chunk.length > room) {
+        kill('oversize');
+        return;
+      }
+      if (room <= 0) return;
       const kept = chunk.length > room ? chunk.subarray(0, room) : chunk;
       stderrBytes += kept.length;
       stderrChunks.push(kept);
@@ -228,6 +244,23 @@ export function isReadOnlyInvocation(executable: string, args: readonly string[]
       );
     case '/usr/bin/notifyutil':
       return args.length === 2 && args[0] === '-g' && args[1] === THERMAL_KEY;
+    case SYSADMINCTL_PATH:
+      return (
+        args.length === SCREEN_LOCK_STATUS_ARGS.length &&
+        SCREEN_LOCK_STATUS_ARGS.every((arg, index) => args[index] === arg)
+      );
+    case PS_PATH:
+      return (
+        args.length === PROCESS_TREE_ARGS.length &&
+        PROCESS_TREE_ARGS.every((arg, index) => args[index] === arg)
+      );
+    case LAUNCHCTL_PATH:
+      return (
+        args.length === 2 &&
+        args[0] === 'print' &&
+        typeof process.getuid === 'function' &&
+        args[1] === `gui/${process.getuid()}/${WATCHDOG_LABEL}`
+      );
     default:
       return false;
   }

@@ -64,18 +64,21 @@ The daemon log has one line when a hold starts, one when it ends and why, and on
 
 ## Readings for later slices
 
-`packages/daemon/src/power/readings/` holds four readers and their pure parsers for the guard-rails slice (#1773, ADR 0050).
-Assertions, thermal and root-domain readings are available for later Level 2 wiring.
+`packages/daemon/src/power/readings/` holds the read-only macOS power readers and their parsers (#1773, ADR 0050).
 
 - `readAssertions()` runs `pmset -g assertions` and returns the system-wide assertion counts and each holder (`pid`, process, type, name, and the `Created for PID` target when present).
   Any line in the owning-process block that the grammar does not know makes the whole reading `unknown`, never a skipped line; the reason names the line number, not its text, because assertion names can carry application or document names.
 - `readThermal()` runs `notifyutil -g com.apple.system.thermalpressurelevel` and maps 0 to 4 to nominal, moderate, heavy, trapping and sleeping; anything else is `unknown`.
 - `readRootDomain()` runs `ioreg -r -c IOPMrootDomain -d 1` and returns `SleepDisabled` (yes, no or unknown) and the lid (`AppleClamshellState`: open, closed, absent when the key is not listed, or unknown).
+- `readPasswordOnWake()` runs `sysadminctl -screenLock status` and recognizes the single immediate-lock diagnostic on stderr captured on the MacBook Air.
+  Other output, a failed command or a truncated diagnostic reads as unknown, which blocks Level 2 when `require_password_on_wake` is true.
 
-These readers and the battery reader go through `runReading` (`run-reading.ts`), which runs only the exact invocations of `isReadOnlyInvocation`: `pmset -g` with at most one of `assertions`, `batt`, `therm` or `ps`; `ioreg -r -c IOPMrootDomain -d 1` (or the same with `AppleSmartBattery`); and `notifyutil -g com.apple.system.thermalpressurelevel`.
+These readers and the battery reader go through `runReading` (`run-reading.ts`).
+It accepts the invocations above, `pmset -g` with at most one of `assertions`, `batt`, `therm` or `ps`, the battery's `ioreg` read of `AppleSmartBattery`, `ps -A -o pid=,ppid=` and `launchctl print` for the current user's keep-awake watchdog label.
 Anything else is `refused` without a spawn, and a test asserts the refusal of `pmset sleepnow`, `displaysleepnow`, `-a disablesleep`, `notifyutil -p` and `-s` on the pure predicate, never by running them.
 Those invocations only read, which is what keeps a reading from changing power state.
-`spawnBounded` under it is not guarded and runs whatever it is given, so every later entry point must go through `runReading` or the predicate.
+`runReading` checks the allowlist before calling `spawnBounded`.
+The privileged switch calls `spawnBounded` with the argument builders from `level2-commands.ts`.
 Each run has no shell, no stdin, an environment of `LC_ALL=C` and `PATH` only, and a failure never throws.
 Every number is an option of `spawnBounded` (and, through `SpawnBoundedOptions`, of each reader) whose default is an exported constant:
 `DEFAULT_TIMEOUT_MS` (2000, the deadline), `DEFAULT_MAX_STDOUT_BYTES` (262144), `DEFAULT_MAX_STDERR_BYTES` (65536, kept only with `captureStderr`) and `DEFAULT_KILL_GRACE_MS` (500, the wait after the kill).
@@ -185,7 +188,10 @@ Other refusals: `hours-invalid`, `not-on`, `already-on`, `reverting` and `exitin
 
 **Clocks and the state file.**
 Timers use the monotonic clock, clamped to the last observed value; the window counters use the wall clock, and a recorded time more than `clock_skew_tolerance_seconds` in the future counts as now, so a backward clock step keeps a counted resume or failure for at least a full window.
-Every transition emits `persist` with `{ armed, disarmReason, cleanExit, resumes, failures, runs }`, and so does every beat while `starting`, `on` or `reverting`; the controller (L2-CORE, not written yet) is to write it to `REMIHOME/keep-awake/state.json`.
+Every transition emits `persist` with `{ armed, disarmReason, cleanExit, resumes, failures, runs }`, and so does every beat while `starting`, `on` or `reverting`.
+The controller writes these fields and `version: 1` atomically to `REMIHOME/keep-awake/state.json` (0600).
+The controller applies the `status_file_max_bytes` limit to this file.
+It writes `cleanExit: false` at startup and records a clean exit only after any required revert is confirmed.
 `runs` includes the run in progress up to the last beat, so a crash loses at most one heartbeat of on-time.
 A step's effects come in this order: `persist`, then `log`, then the actions (`enable`, `disable`, `forget`, ...), so a counted resume reaches the state file before the switch is called.
 An automatic start is counted when its `enable` is emitted, so an attempt that fails also counts.
@@ -202,13 +208,22 @@ The result carries process names only, never an assertion's name.
 
 ### The root boundary, the lease and the watchdog
 
-ADR 0050's level 2 (lid-closed mode, option A) has three modules under `packages/daemon/src/power/`, and **nothing runs, prints or installs any of them yet**: no code calls them, remi runs no `sudo`, changes no power setting, writes no lease, and installs no sudoers file, LaunchDaemon, LaunchAgent or watchdog script.
-Later slices wire them (the hub's controller, then the `remi keep-awake` command, which does not exist yet).
+ADR 0050's level 2 (lid-closed mode, option A) has its controller and switch under `packages/daemon/src/power/`.
+L2-HUB connects the controller to the hub lifecycle. L2-CLI adds the `remi keep-awake` command and watchdog installation.
 
 - `level2-commands.ts`, the root boundary: the absolute paths (`/usr/bin/sudo`, `/usr/bin/pmset`, `/usr/sbin/ioreg`, `/usr/bin/plutil`, `/bin/ps`, `/bin/date`, `/bin/launchctl`), the `pmset` arguments that set and clear the flag, the `sudo -n` and `sudo -n -l` argument builders, the sudoers line, the boot LaunchDaemon and watchdog LaunchAgent property lists, and the owner's setup and removal texts.
   It is the only file under `packages/daemon/src` with a string literal that names `/usr/bin/sudo` or the `pmset` keyword for the flag (a test that reads the literals with the TypeScript compiler; comments do not count, and `readings/root-domain.ts` mentions the keyword in one), and the printed texts are built from the same constants as the commands remi will run.
 - `level2-lease.ts`, the lease at `REMIHOME/keep-awake/lease.json`.
 - `watchdog-script.ts`, the generated POSIX `sh` watchdog.
+- `level2-switch.ts` checks the exact revert and enable permissions and rechecks that the flag is clear before enabling.
+  It reads the flag back after each write, attempts a revert on an uncertain enable, and exposes a synchronous revert for process exit.
+- `level2-controller.ts` serializes policy events and switch calls. It counts work via `listLive({ includeAwakeOnly: true })` and `readAwakeHold`.
+  Only a fresh `holding` observation counts as work, including from wrappers without a listener. Unknown and stale observations count as idle.
+  The foreign-holder classifier receives the hub and session process trees from one `ps` snapshot.
+  The watchdog check compares the loaded job's path, interpreter and arguments with this home's watchdog, then compares the script bytes with the generated script.
+  The controller writes the lease before enabling, refreshes it while the flag is held and leaves it for retry after a failed revert.
+  Startup reconciles any earlier lease even when Level 2 is disabled. A clear flag lets it remove the old lease without a privileged write.
+  Startup with an earlier lease never resumes Level 2 by itself.
 
 ### Every number is an option
 
