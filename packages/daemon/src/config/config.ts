@@ -103,14 +103,16 @@ export interface AwakeConfig {
   readonly ttl_minutes: number;
 }
 
-/** Names accepted by the TOML loader, independently of the hub settings registry. */
-export const AWAKE_LOADER_KEYS: ReadonlySet<string> = new Set([
+const AWAKE_LOADER_KEY_LIST = [
   'level1',
   'question_hold_minutes',
   'idle_grace_seconds',
   'stuck_busy_minutes',
   'ttl_minutes',
-]);
+] as const satisfies readonly (keyof AwakeConfig)[];
+
+/** Names accepted by the TOML loader, independently of the hub settings registry. */
+export const AWAKE_LOADER_KEYS: ReadonlySet<string> = new Set(AWAKE_LOADER_KEY_LIST);
 
 export const AWAKE_MAX_QUESTION_HOLD_MINUTES = 24 * 60;
 export const AWAKE_MAX_IDLE_GRACE_SECONDS = 60 * 60;

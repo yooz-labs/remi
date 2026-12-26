@@ -142,6 +142,10 @@ describe('drift against DEFAULT_CONFIG and the loader', () => {
     expect(isValidSettingValue(d, 'true')).toBe(false);
   });
 
+  test('the loader accepts exactly the [awake] names in DEFAULT_CONFIG', () => {
+    expect(AWAKE_LOADER_KEYS).toEqual(new Set(Object.keys(DEFAULT_CONFIG.awake)));
+  });
+
   test('the loader accepts every registry [awake] name', () => {
     expect(settingNamesInTable('awake').filter((name) => !AWAKE_LOADER_KEYS.has(name))).toEqual([]);
     for (const name of settingNamesInTable('awake')) {
