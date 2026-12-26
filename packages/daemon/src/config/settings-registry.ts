@@ -16,13 +16,7 @@
  * bindings while it loads (only inside functions), so either may load first.
  */
 
-import {
-  AWAKE_MAX_IDLE_GRACE_SECONDS,
-  AWAKE_MAX_QUESTION_HOLD_MINUTES,
-  AWAKE_MAX_STUCK_BUSY_MINUTES,
-  AWAKE_MAX_TTL_MINUTES,
-  DEFAULT_CONFIG,
-} from './config.ts';
+import { DEFAULT_CONFIG } from './config.ts';
 
 /** The two tables the registry covers. */
 export type SettingTable = 'awake' | 'display';
@@ -33,7 +27,7 @@ export type SettingTable = 'awake' | 'display';
  */
 export type SettingAccess = 'app' | 'app-after-gate' | 'terminal' | 'hidden';
 export type SettingType = 'boolean' | 'integer';
-export type SettingUnit = 'seconds' | 'minutes' | 'characters';
+export type SettingUnit = 'seconds' | 'minutes' | 'characters' | 'percent';
 /** When a change takes effect. Every current entry is read when a session starts. */
 export type SettingAppliesAt = 'new-session' | 'hub-restart' | 'install';
 export type SettingPlatform = 'macos' | 'all';
@@ -70,6 +64,7 @@ export type SettingKey =
   | 'awake.idle_grace_seconds'
   | 'awake.stuck_busy_minutes'
   | 'awake.ttl_minutes'
+  | 'awake.level1_battery_floor_percent'
   | 'display.max_bullet_length';
 
 export const SETTING_KEYS: readonly SettingKey[] = [
@@ -78,6 +73,7 @@ export const SETTING_KEYS: readonly SettingKey[] = [
   'awake.idle_grace_seconds',
   'awake.stuck_busy_minutes',
   'awake.ttl_minutes',
+  'awake.level1_battery_floor_percent',
   'display.max_bullet_length',
 ];
 
@@ -120,7 +116,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.question_hold_minutes,
       min: 1,
-      max: AWAKE_MAX_QUESTION_HOLD_MINUTES,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
       unit: 'minutes',
       appliesAt: 'new-session',
       access: 'app',
@@ -137,7 +133,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.idle_grace_seconds,
       min: 1,
-      max: AWAKE_MAX_IDLE_GRACE_SECONDS,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 1_000),
       unit: 'seconds',
       appliesAt: 'new-session',
       access: 'app',
@@ -154,7 +150,7 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.stuck_busy_minutes,
       min: 1,
-      max: AWAKE_MAX_STUCK_BUSY_MINUTES,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
       unit: 'minutes',
       appliesAt: 'new-session',
       access: 'app',
@@ -171,8 +167,26 @@ function buildRegistry(): SettingDefinition[] {
       type: 'integer',
       default: awake.ttl_minutes,
       min: 1,
-      max: AWAKE_MAX_TTL_MINUTES,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
       unit: 'minutes',
+      appliesAt: 'new-session',
+      access: 'app',
+      platform: 'macos',
+    }),
+    entry({
+      key: 'awake.level1_battery_floor_percent',
+      table: 'awake',
+      name: 'level1_battery_floor_percent',
+      title: 'Battery floor',
+      description:
+        'Releases the idle-sleep hold below this charge on battery power. Set 0 to disable.',
+      group: keepAwake,
+      order: 6,
+      type: 'integer',
+      default: awake.level1_battery_floor_percent,
+      min: 0,
+      max: 100,
+      unit: 'percent',
       appliesAt: 'new-session',
       access: 'app',
       platform: 'macos',
@@ -248,7 +262,12 @@ function wrapComment(text: string): string[] {
 
 function rangeText(definition: SettingDefinition): string {
   if (definition.type !== 'integer' || definition.min === undefined) return '';
-  if (definition.max === undefined || definition.max === Number.MAX_SAFE_INTEGER) {
+  if (
+    definition.max === undefined ||
+    definition.max === Number.MAX_SAFE_INTEGER ||
+    (definition.table === 'awake' &&
+      (definition.unit === 'seconds' || definition.unit === 'minutes'))
+  ) {
     return ` (${definition.min} or more ${definition.unit ?? ''})`.replace(' )', ')');
   }
   return ` (${definition.min} to ${definition.max} ${definition.unit ?? ''})`.replace(' )', ')');
@@ -267,8 +286,6 @@ export function registryTemplateTable(table: SettingTable): string {
     lines.push(
       '# Hold only against idle system sleep while a session has real work; macOS only.',
       '# Session daemons and plain wrapper sessions hold; the hub (remi serve) does not.',
-      '# No battery floor yet: level 1 holds at any charge. level1_battery_floor_percent',
-      '# arrives with a later slice and is rejected as an unknown key until then.',
       '# Each line below shows the default; remove the # to change it. Changes apply to',
       '# sessions started afterwards.',
     );

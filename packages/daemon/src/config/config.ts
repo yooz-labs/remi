@@ -16,6 +16,12 @@ import {
 } from '../harness/registry.ts';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
 import {
+  DEFAULT_KILL_GRACE_MS,
+  DEFAULT_MAX_STDERR_BYTES,
+  DEFAULT_MAX_STDOUT_BYTES,
+  DEFAULT_TIMEOUT_MS,
+} from '../power/readings/run-reading.ts';
+import {
   type Profiles,
   parseProfiles,
   profileCheckIntervalSeconds,
@@ -101,6 +107,13 @@ export interface AwakeConfig {
   readonly idle_grace_seconds: number;
   readonly stuck_busy_minutes: number;
   readonly ttl_minutes: number;
+  readonly level1_battery_floor_percent: number;
+  readonly battery_check_seconds: number;
+  readonly level1_battery_unknown_reads: number;
+  readonly reading_deadline_ms: number;
+  readonly reading_stdout_max_bytes: number;
+  readonly reading_stderr_max_bytes: number;
+  readonly reading_kill_grace_ms: number;
 }
 
 const AWAKE_LOADER_KEY_LIST = [
@@ -109,15 +122,17 @@ const AWAKE_LOADER_KEY_LIST = [
   'idle_grace_seconds',
   'stuck_busy_minutes',
   'ttl_minutes',
+  'level1_battery_floor_percent',
+  'battery_check_seconds',
+  'level1_battery_unknown_reads',
+  'reading_deadline_ms',
+  'reading_stdout_max_bytes',
+  'reading_stderr_max_bytes',
+  'reading_kill_grace_ms',
 ] as const satisfies readonly (keyof AwakeConfig)[];
 
 /** Names accepted by the TOML loader, independently of the hub settings registry. */
 export const AWAKE_LOADER_KEYS: ReadonlySet<string> = new Set(AWAKE_LOADER_KEY_LIST);
-
-export const AWAKE_MAX_QUESTION_HOLD_MINUTES = 24 * 60;
-export const AWAKE_MAX_IDLE_GRACE_SECONDS = 60 * 60;
-export const AWAKE_MAX_STUCK_BUSY_MINUTES = 24 * 60;
-export const AWAKE_MAX_TTL_MINUTES = 120;
 
 /**
  * Turn-complete notification settings (#914). `Stop.last_assistant_message`
@@ -285,6 +300,13 @@ export const DEFAULT_CONFIG: RemiConfig = {
     idle_grace_seconds: 120,
     stuck_busy_minutes: 15,
     ttl_minutes: 20,
+    level1_battery_floor_percent: 20,
+    battery_check_seconds: 60,
+    level1_battery_unknown_reads: 3,
+    reading_deadline_ms: DEFAULT_TIMEOUT_MS,
+    reading_stdout_max_bytes: DEFAULT_MAX_STDOUT_BYTES,
+    reading_stderr_max_bytes: DEFAULT_MAX_STDERR_BYTES,
+    reading_kill_grace_ms: DEFAULT_KILL_GRACE_MS,
   },
   daemon: {
     tls: null,
@@ -537,17 +559,30 @@ function validateAwake(cfg: AwakeConfig, configPath: string): void {
   if (typeof cfg.level1 !== 'boolean') {
     throw new Error(`Invalid awake.level1 in ${configPath}: must be a boolean (true/false).`);
   }
-  const ranges: ReadonlyArray<readonly [keyof AwakeConfig, number, string]> = [
-    ['question_hold_minutes', AWAKE_MAX_QUESTION_HOLD_MINUTES, 'minutes'],
-    ['idle_grace_seconds', AWAKE_MAX_IDLE_GRACE_SECONDS, 'seconds'],
-    ['stuck_busy_minutes', AWAKE_MAX_STUCK_BUSY_MINUTES, 'minutes'],
-    ['ttl_minutes', AWAKE_MAX_TTL_MINUTES, 'minutes'],
-  ];
-  for (const [key, max, unit] of ranges) {
-    const value: unknown = cfg[key];
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
+  const floor = cfg.level1_battery_floor_percent;
+  if (!Number.isInteger(floor) || floor < 0 || floor > 100) {
+    throw new Error(
+      `Invalid awake.level1_battery_floor_percent in ${configPath}: must be an integer from 0 to 100.`,
+    );
+  }
+  const scales = {
+    question_hold_minutes: 60_000,
+    idle_grace_seconds: 1_000,
+    stuck_busy_minutes: 60_000,
+    ttl_minutes: 60_000,
+    battery_check_seconds: 1_000,
+    level1_battery_unknown_reads: 1,
+    reading_deadline_ms: 1,
+    reading_stdout_max_bytes: 1,
+    reading_stderr_max_bytes: 1,
+    reading_kill_grace_ms: 1,
+  } as const;
+  for (const [key, scale] of Object.entries(scales) as [keyof typeof scales, number][]) {
+    const value = cfg[key];
+    const max = Math.floor(Number.MAX_SAFE_INTEGER / scale);
+    if (!Number.isSafeInteger(value) || value < 1 || value > max) {
       throw new Error(
-        `Invalid awake.${key} in ${configPath}: must be a positive integer from 1 to ${max} ${unit}.`,
+        `Invalid awake.${key} in ${configPath}: must be a positive integer up to ${max}.`,
       );
     }
   }
@@ -970,7 +1005,14 @@ default = "${DEFAULT_CONFIG.harness.default}"
 # and holds write/command tools in headless sessions or explicit --mode plan / default.
 permission_cards = "${DEFAULT_CONFIG.agy.permission_cards}"
 
-${registryTemplateTable('awake')}
+${registryTemplateTable('awake')}# Battery and power-reader controls (config file only).
+# battery_check_seconds = ${DEFAULT_CONFIG.awake.battery_check_seconds}
+# level1_battery_unknown_reads = ${DEFAULT_CONFIG.awake.level1_battery_unknown_reads}
+# reading_deadline_ms = ${DEFAULT_CONFIG.awake.reading_deadline_ms}
+# reading_stdout_max_bytes = ${DEFAULT_CONFIG.awake.reading_stdout_max_bytes}
+# reading_stderr_max_bytes = ${DEFAULT_CONFIG.awake.reading_stderr_max_bytes}
+# reading_kill_grace_ms = ${DEFAULT_CONFIG.awake.reading_kill_grace_ms}
+
 [daemon]
 # Start a hub before local interactive sessions when none is running.
 hub_auto_start = ${DEFAULT_CONFIG.daemon.hub_auto_start}
@@ -1110,11 +1152,7 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push(`  permission_cards = "${config.agy.permission_cards}"`);
   lines.push('');
   lines.push('[awake]');
-  lines.push(`  level1 = ${config.awake.level1}`);
-  lines.push(`  question_hold_minutes = ${config.awake.question_hold_minutes}`);
-  lines.push(`  idle_grace_seconds = ${config.awake.idle_grace_seconds}`);
-  lines.push(`  stuck_busy_minutes = ${config.awake.stuck_busy_minutes}`);
-  lines.push(`  ttl_minutes = ${config.awake.ttl_minutes}`);
+  for (const key of AWAKE_LOADER_KEY_LIST) lines.push(`  ${key} = ${config.awake[key]}`);
   lines.push('');
   lines.push('[daemon]');
   lines.push(`  hub_auto_start = ${config.daemon.hub_auto_start}`);

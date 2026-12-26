@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { DEFAULT_CONFIG } from '../../src/config/config.ts';
 import {
   type AwakePolicyConfig,
   type AwakePolicyEvent,
@@ -8,7 +9,8 @@ import {
 } from '../../src/power/awake-policy.ts';
 
 const config: AwakePolicyConfig = {
-  level1: true,
+  ...DEFAULT_CONFIG.awake,
+  level1_battery_floor_percent: 0,
   question_hold_minutes: 30,
   idle_grace_seconds: 120,
   stuck_busy_minutes: 15,
@@ -325,5 +327,92 @@ describe('awake level-1 policy', () => {
     result = step(result.state, { type: 'tick' }, 960_000);
     expect(result.state.held).toBe(true);
     expect(result.effects).toEqual([{ type: 'renew' }]);
+  });
+});
+
+describe('level 1 battery floor', () => {
+  const batteryConfig = { ...DEFAULT_CONFIG.awake, battery_check_seconds: 10 };
+  const batteryStep = (current: AwakePolicyResult['state'], event: AwakePolicyEvent, now: number) =>
+    stepAwakePolicy(batteryConfig, current, event, now);
+  const battery = (percent: number, source: 'battery' | 'ac' = 'battery'): AwakePolicyEvent => ({
+    type: 'battery',
+    reading: { kind: 'battery', source, percent, remainingMinutes: null },
+  });
+  const unknown = { type: 'battery', reading: { kind: 'unknown', reason: 'timeout' } } as const;
+  const start = () => batteryStep(initialAwakePolicyState(), { type: 'turn-open' }, 0);
+
+  test('reads on demand, refuses below the floor once and starts at the floor', () => {
+    const idle = batteryStep(initialAwakePolicyState(), { type: 'tick' }, 0);
+    expect(idle.effects).toEqual([]);
+    let result = start();
+    expect(result.effects).toEqual([{ type: 'read-battery' }]);
+    result = batteryStep(result.state, { type: 'activity' }, 5);
+    expect(result.effects).toEqual([]);
+    result = batteryStep(result.state, battery(19), 10);
+    expect(result.effects).toEqual([{ type: 'battery-refused', reason: 'battery floor' }]);
+    expect(result.state.held).toBe(false);
+    expect(result.nextDeadline).toBe(10_010);
+    result = batteryStep(result.state, { type: 'tick' }, 10_009);
+    expect(result.effects).toEqual([]);
+    result = batteryStep(result.state, { type: 'tick' }, 10_010);
+    expect(result.effects).toEqual([{ type: 'read-battery' }]);
+    result = batteryStep(result.state, battery(19), 10_020);
+    expect(result.effects).toEqual([]);
+    result = batteryStep(result.state, { type: 'tick' }, 20_020);
+    result = batteryStep(result.state, battery(20), 20_021);
+    expect(result.effects).toEqual([{ type: 'hold', reason: 'turn open' }]);
+  });
+
+  test('a reading below the floor releases a live hold immediately, including during idle grace', () => {
+    let result = batteryStep(start().state, battery(20), 0);
+    expect(result.state.held).toBe(true);
+    result = batteryStep(result.state, { type: 'turn-close' }, 1);
+    expect(result.state.held).toBe(true);
+    result = batteryStep(result.state, { type: 'tick' }, 10_000);
+    expect(result.effects).toEqual([{ type: 'read-battery' }]);
+    result = batteryStep(result.state, battery(19), 10_001);
+    expect(result.effects).toEqual([{ type: 'release', reason: 'battery floor' }]);
+    expect(result.nextDeadline).toBeNull();
+  });
+
+  test('AC power ignores the floor and a confirmed batteryless Mac stops polling', () => {
+    let result = batteryStep(start().state, battery(5, 'ac'), 1);
+    expect(result.state.held).toBe(true);
+    expect(result.nextDeadline).toBe(10_001);
+    result = batteryStep(start().state, { type: 'battery', reading: { kind: 'none' } }, 1);
+    expect(result.state.held).toBe(true);
+    expect(result.nextDeadline).toBe(900_000);
+    expect(batteryStep(result.state, { type: 'tick' }, 60_001).effects).toEqual([]);
+  });
+
+  test('unknown blocks a new hold and three consecutive unknown reads release a hold', () => {
+    const refused = batteryStep(start().state, unknown, 1);
+    expect(refused.state.held).toBe(false);
+    expect(refused.effects).toEqual([{ type: 'battery-refused', reason: 'battery unknown' }]);
+
+    let result = batteryStep(start().state, battery(50), 0);
+    for (const [index, reading] of [
+      unknown,
+      unknown,
+      battery(50),
+      unknown,
+      unknown,
+      unknown,
+    ].entries()) {
+      const at = (index + 1) * 10_000;
+      result = batteryStep(result.state, { type: 'tick' }, at);
+      result = batteryStep(result.state, reading, at);
+      expect(result.state.held).toBe(index < 5);
+    }
+    expect(result.effects).toEqual([{ type: 'release', reason: 'battery unknown' }]);
+  });
+
+  test('a cached battery level must be fresh before a new hold starts', () => {
+    let result = batteryStep(start().state, battery(50), 0);
+    result = batteryStep(result.state, { type: 'tick' }, 900_000);
+    expect(result.state.held).toBe(false);
+    result = batteryStep(result.state, { type: 'turn-open' }, 901_000);
+    expect(result.effects).toEqual([{ type: 'read-battery' }]);
+    expect(result.state.held).toBe(false);
   });
 });

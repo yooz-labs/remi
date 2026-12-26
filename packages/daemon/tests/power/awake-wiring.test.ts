@@ -19,12 +19,13 @@ import { MessageAPI, type SessionWorkEvent } from '../../src/api/message-api.ts'
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { setupHookBridge } from '../../src/cli/session-phases/hook-bridge-setup.ts';
-import type { AwakeConfig } from '../../src/config/config.ts';
+import { type AwakeConfig, DEFAULT_CONFIG } from '../../src/config/config.ts';
 import { HookServer } from '../../src/hooks/hook-server.ts';
 import { AwakeHolder } from '../../src/power/awake-holder.ts';
 import type { AwakeHolderBoundary, AwakeHolderResult } from '../../src/power/awake-holder.ts';
 import { type AwakeClock, AwakeSession } from '../../src/power/awake-session.ts';
 import { AwakeWiring, awakeApplies } from '../../src/power/awake-wiring.ts';
+import { type BatteryReading, parseBattery } from '../../src/power/readings/battery.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import {
@@ -115,7 +116,8 @@ class ManualClock implements AwakeClock {
 }
 
 const DEFAULTS: AwakeConfig = {
-  level1: true,
+  ...DEFAULT_CONFIG.awake,
+  level1_battery_floor_percent: 0,
   question_hold_minutes: 30,
   idle_grace_seconds: 120,
   stuck_busy_minutes: 15,
@@ -147,7 +149,11 @@ interface Fixture {
 }
 
 async function buildFixture(
-  options: { config?: AwakeConfig; clock?: AwakeClock } = {},
+  options: {
+    config?: AwakeConfig;
+    clock?: AwakeClock;
+    readBattery?: () => Promise<BatteryReading>;
+  } = {},
 ): Promise<Fixture> {
   configureLogger({ writeLog: () => {} });
   const sessionId = generateId();
@@ -166,7 +172,11 @@ async function buildFixture(
     platform: 'darwin',
     config: options.config ?? DEFAULTS,
     log: (message) => logs.push(message),
-    session: { createHolder: () => holder, ...(options.clock && { clock: options.clock }) },
+    session: {
+      createHolder: () => holder,
+      ...(options.clock && { clock: options.clock }),
+      ...(options.readBattery && { readBattery: options.readBattery }),
+    },
   });
   const registry = new SessionRegistry({ orphanTimeoutMs: 60_000 }, wiring.registryEvents({}));
   const messageApi = new MessageAPI(
@@ -260,7 +270,7 @@ const count = (events: readonly SessionWorkEvent[], type: SessionWorkEvent['type
 test('real hook HTTP and session question changes drive the awake policy; Codex status shares the funnel', async () => {
   const f = await buildFixture({
     config: {
-      level1: true,
+      ...DEFAULTS,
       question_hold_minutes: 1,
       idle_grace_seconds: 1,
       stuck_busy_minutes: 1,
@@ -364,7 +374,7 @@ test('missing caffeinate logs once and leaves the session running without a hold
     serveMode: false,
     platform: 'darwin',
     config: {
-      level1: true,
+      ...DEFAULTS,
       question_hold_minutes: 1,
       idle_grace_seconds: 1,
       stuck_busy_minutes: 1,
@@ -841,4 +851,41 @@ test('level 1 observation (#1805 MH4): level1 off and other platforms publish th
     'unsupported',
     undefined,
   ]);
+});
+
+test('a fixture-backed AC reading holds, and a rejected read releases at the configured tolerance', async () => {
+  const clock = new ManualClock();
+  const fixtureUrl = (name: string) => new URL(`fixtures/battery/${name}.txt`, import.meta.url);
+  const [pmset, ioreg] = await Promise.all([
+    Bun.file(fixtureUrl('pmset-batt-macbook-ac')).text(),
+    Bun.file(fixtureUrl('ioreg-battery-macbook')).text(),
+  ]);
+  let reads = 0;
+  const fixture = await buildFixture({
+    config: { ...DEFAULT_CONFIG.awake, battery_check_seconds: 10, level1_battery_unknown_reads: 1 },
+    clock,
+    readBattery: async () => {
+      reads += 1;
+      if (reads === 1) return parseBattery(pmset, ioreg);
+      throw new Error('private output');
+    },
+  });
+  try {
+    fixture.awake.questionsChanged(1);
+    await waitUntil(() => fixture.awake.isHolding);
+    clock.advance(9_999);
+    expect(reads).toBe(1);
+    clock.advance(1);
+    await waitUntil(() => !fixture.awake.isHolding);
+    expect(reads).toBe(2);
+    expect(fixture.logs).toEqual([
+      `[Awake] Hold started for ${fixture.sessionId} (question)`,
+      `[Awake] Hold ended for ${fixture.sessionId} (battery unknown: read failed)`,
+    ]);
+    clock.advance(10_000);
+    await waitUntil(() => reads === 3);
+    expect(fixture.logs).toHaveLength(2);
+  } finally {
+    await fixture.stop();
+  }
 });

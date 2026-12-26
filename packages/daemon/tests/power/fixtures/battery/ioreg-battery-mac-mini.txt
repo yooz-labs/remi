@@ -1,0 +1,4 @@
++-o AppleSmartBattery  <class AppleSmartBattery, id 0x0, registered, matched, active, busy 0 (11 ms), retain 7>
+    {
+      "BatteryInstalled" = No
+    }
