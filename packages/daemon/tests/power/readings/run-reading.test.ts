@@ -3,12 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LAUNCHCTL_PATH, PS_PATH, WATCHDOG_LABEL } from '../../../src/power/level2-commands.ts';
 import {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_MAX_STDERR_BYTES,
   DEFAULT_MAX_STDOUT_BYTES,
   DEFAULT_TIMEOUT_MS,
   READING_EXECUTABLES,
+  SYSADMINCTL_PATH,
   isReadOnlyInvocation,
   readingSpawnCount,
   runReading,
@@ -36,11 +38,16 @@ function pidExists(pid: number): boolean {
   return spawnSync('ps', ['-p', String(pid)], { stdio: 'ignore' }).status === 0;
 }
 
-test('the guard allows exactly the three reading tools', () => {
+const WATCHDOG_SERVICE = `gui/${process.getuid?.()}/${WATCHDOG_LABEL}`;
+
+test('the guard allows exactly the declared reading tools', () => {
   expect([...READING_EXECUTABLES]).toEqual([
     '/usr/bin/pmset',
     '/usr/sbin/ioreg',
     '/usr/bin/notifyutil',
+    SYSADMINCTL_PATH,
+    PS_PATH,
+    LAUNCHCTL_PATH,
   ]);
 });
 
@@ -67,6 +74,15 @@ const DANGEROUS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['/usr/sbin/ioreg', ['-c', 'IOPMrootDomain', '-r', '-d', '1']],
   ['/bin/ls', []],
   ['pmset', ['-g', 'assertions']],
+  [SYSADMINCTL_PATH, ['-screenLock', 'off']],
+  [SYSADMINCTL_PATH, ['-screenLock', 'status', 'extra']],
+  [LAUNCHCTL_PATH, ['bootstrap', WATCHDOG_SERVICE]],
+  [LAUNCHCTL_PATH, ['bootout', WATCHDOG_SERVICE]],
+  [LAUNCHCTL_PATH, ['load', WATCHDOG_SERVICE]],
+  [LAUNCHCTL_PATH, ['unload', WATCHDOG_SERVICE]],
+  [LAUNCHCTL_PATH, ['kickstart', WATCHDOG_SERVICE]],
+  [LAUNCHCTL_PATH, ['print', 'system']],
+  [PS_PATH, ['-A', '-o', 'command=']],
 ];
 
 const ALLOWED: ReadonlyArray<readonly [string, readonly string[]]> = [
@@ -78,6 +94,9 @@ const ALLOWED: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['/usr/sbin/ioreg', ['-r', '-c', 'IOPMrootDomain', '-d', '1']],
   ['/usr/sbin/ioreg', ['-r', '-c', 'AppleSmartBattery', '-d', '1']],
   ['/usr/bin/notifyutil', ['-g', 'com.apple.system.thermalpressurelevel']],
+  [SYSADMINCTL_PATH, ['-screenLock', 'status']],
+  [PS_PATH, ['-A', '-o', 'pid=,ppid=']],
+  [LAUNCHCTL_PATH, ['print', WATCHDOG_SERVICE]],
 ];
 
 test('the predicate refuses every power-changing or unlisted command, without spawning', () => {
@@ -224,6 +243,33 @@ test('maxStderrBytes bounds the stderr kept, and defaults to 65536', async () =>
   if (!whole.ok) throw new Error(`flood failed: ${whole.reason}`);
   expect(whole.stderr.length).toBe(1000);
   expect(DEFAULT_MAX_STDERR_BYTES).toBe(65536);
+});
+
+test('rejecting stderr truncation accepts an exact byte fit and rejects one byte less', async () => {
+  const diagnostic = 'screen lock status\n';
+  const command = script('stderr-exact.sh', `printf '%s' '${diagnostic}' >&2`);
+  const options = { captureStderr: true, rejectStderrTruncation: true };
+  const bytes = Buffer.byteLength(diagnostic);
+  expect(await spawnBounded(command, [], { ...options, maxStderrBytes: bytes })).toEqual({
+    ok: true,
+    stdout: '',
+    stderr: diagnostic,
+  });
+  expect(await spawnBounded(command, [], { ...options, maxStderrBytes: bytes - 1 })).toEqual({
+    ok: false,
+    reason: 'oversize',
+  });
+});
+
+test('rejecting stderr truncation counts bytes across reads', async () => {
+  const command = script('stderr-chunks.sh', 'printf 1234 >&2\nsleep 0.1\nprintf 5678 >&2');
+  expect(
+    await spawnBounded(command, [], {
+      captureStderr: true,
+      rejectStderrTruncation: true,
+      maxStderrBytes: 7,
+    }),
+  ).toEqual({ ok: false, reason: 'oversize' });
 });
 
 test('the defaults are the documented numbers', () => {
