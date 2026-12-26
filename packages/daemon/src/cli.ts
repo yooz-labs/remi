@@ -18,6 +18,7 @@ import {
 import { AdapterRegistry, WebSocketAdapter } from './adapters/index.ts';
 import { type ParsedArgs, parseArgs } from './cli/arg-parser.ts';
 import { HUB_ROUTE_CAPABILITIES } from './cli/capabilities.ts';
+import { runKeepAwakeCommand } from './cli/cmd-keep-awake.ts';
 import { createDelegationRuntime, createSubagentHub } from './cli/delegation-runtime.ts';
 import {
   type InputHandlers,
@@ -198,6 +199,15 @@ handleHelpAndVersion({
 const { remiConfig, loadedConfig } = readLaunchConfig({
   parsedArgs,
 });
+if (parsedArgs.subcommand === 'keep-awake') {
+  process.exit(
+    await runKeepAwakeCommand(
+      parsedArgs.subcommandArgs,
+      remiConfig.awake,
+      loadedConfig.level2Warnings,
+    ),
+  );
+}
 type LocalLaunch = {
   readonly harness: Harness;
   readonly prepare: () => Promise<string[]> | undefined;
