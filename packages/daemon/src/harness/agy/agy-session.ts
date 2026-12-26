@@ -44,12 +44,7 @@ import { isPromptUp } from '../managed-pty-driver.ts';
 import { applyModelSelection, isModelArg } from '../model-args.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
-import {
-  AgyDecisions,
-  type AgyDecisionsDeps,
-  type AgyPreToolDecision,
-  type AgyPreToolUseInput,
-} from './agy-decisions.ts';
+import { AgyDecisions } from './agy-decisions.ts';
 import { AGY_INSTANCE_ID_ENV } from './agy-hook-bridge.ts';
 import {
   type AgyHookPayload,
@@ -216,39 +211,6 @@ export function checkAgyLaunch(
   };
 }
 
-/** A phone Yes stays observed until PostToolUse, but cannot prove a terminal key chose it. */
-class AgyComposerDecisions extends AgyDecisions {
-  private readonly phoneAnswered = new Set<string>();
-
-  constructor(
-    deps: AgyDecisionsDeps,
-    private readonly noteChosen: () => void,
-  ) {
-    super(deps);
-  }
-
-  override async holdPreToolUse(
-    input: AgyPreToolUseInput,
-    attachAbort: (onAbort: () => void) => void,
-  ): Promise<AgyPreToolDecision> {
-    const result = await super.holdPreToolUse(input, attachAbort);
-    if (result.decision === 'allow' && input.toolCallId) this.phoneAnswered.add(input.toolCallId);
-    return result;
-  }
-
-  override handlePostToolUse(toolCallId: string): void {
-    const fromPhone = this.phoneAnswered.delete(toolCallId);
-    const hadPrompt = this.hasOpenHookPrompt();
-    super.handlePostToolUse(toolCallId);
-    if (!fromPhone && hadPrompt && !this.hasOpenHookPrompt()) this.noteChosen();
-  }
-
-  override endObserved(): void {
-    super.endObserved();
-    this.phoneAnswered.clear();
-  }
-}
-
 export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext): HarnessSession {
   const { sessionId, workingDirectory, messageApi } = ctx;
   const log = (message: string): void => deps.log(`[Agy] ${message}`);
@@ -258,6 +220,11 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   if (deps.selection?.effort !== undefined)
     throw new AgyLaunchRefusal('Antigravity model choices include any effort in the model id.', 2);
   const launchArgs = applyModelSelection(checked.args, deps.selection);
+  const separator = launchArgs.indexOf('--');
+  const options = separator === -1 ? launchArgs : launchArgs.slice(0, separator);
+  const slashCommands = !options.some(
+    (arg) => arg === '--disable-slash-commands' || arg.startsWith('--disable-slash-commands='),
+  );
 
   try {
     deps.bindingStore.preAssign({
@@ -284,6 +251,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   let boundConversationId: string | null = normalizeConversationId(checked.resumeConversationId);
   let turnStartedAtMs: number | null = null;
   let idleTurnStartedAtMs: number | null = null;
+  let idleReported = false;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
   let reportedStatus: AgentStatus | null = null;
@@ -321,27 +289,25 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     }
   };
 
-  const decisions = new AgyComposerDecisions(
-    {
-      sessionId,
-      sessionRegistry: deps.sessionRegistry,
-      holdMsForTool: (toolName) => deps.holdMsForTool(ctx.passThrough, toolName),
-      ...(deps.terminalPromptTtlMs !== undefined
-        ? { terminalPromptTtlMs: deps.terminalPromptTtlMs() }
-        : {}),
-      present: (question, opts) => messageApi.handleQuestion(question, opts),
-      onQuestionResolved: deps.onQuestionResolved,
-      onPromptStateChange: (status) => {
-        promptStatusOverride = status;
-        publishStatus();
-      },
-      onDecisionApplied: (decision) => {
-        baseStatus = decision.decision === 'allow' ? 'executing' : 'thinking';
-      },
-      log: deps.log,
+  const decisions = new AgyDecisions({
+    sessionId,
+    sessionRegistry: deps.sessionRegistry,
+    holdMsForTool: (toolName) => deps.holdMsForTool(ctx.passThrough, toolName),
+    ...(deps.terminalPromptTtlMs !== undefined
+      ? { terminalPromptTtlMs: deps.terminalPromptTtlMs() }
+      : {}),
+    present: (question, opts) => messageApi.handleQuestion(question, opts),
+    onQuestionResolved: deps.onQuestionResolved,
+    onPromptStateChange: (status) => {
+      promptStatusOverride = status;
+      publishStatus();
     },
-    () => pty.input.noteChosen(),
-  );
+    onDecisionApplied: (decision) => {
+      baseStatus = decision.decision === 'allow' ? 'executing' : 'thinking';
+    },
+    onTerminalChoice: () => pty.input.noteChosen(),
+    log: deps.log,
+  });
 
   deps.sessionRegistry.setQuestionEvictionGuard(sessionId, (id) => decisions.isHeld(id));
 
@@ -439,10 +405,15 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
         normalizeConversationId(payload.rootConversationId) === boundConversationId;
       if (root && isModelArg(payload.modelName))
         deps.onControlsChanged?.(sessionId, { model: { id: payload.modelName } });
-      // agy fires this before every model call. Only the first one of a turn (number 0, seen on
-      // 1.6.3) means that it took a message; a later one says nothing about a new draft.
+      // agy fires this before every model call. After OSC idle, a nonzero invocation may be late
+      // or from a new turn. Only a matching Enter proves that it took a new message.
       if (payload.invocationNum === 0 || turnStartedAtMs === null) {
-        pty.input.noteHarnessSubmit(payload.lastUserInput);
+        if (idleReported && payload.invocationNum !== 0) {
+          if (!pty.input.noteExactHarnessSubmit(payload.lastUserInput, slashCommands)) return;
+        } else {
+          pty.input.noteHarnessSubmit(payload.lastUserInput, slashCommands);
+        }
+        idleReported = false;
         input.turnStarted(
           payload.lastUserInput,
           root && payload.invocationNum === 0 ? { id: payload.modelName } : undefined,
@@ -548,8 +519,12 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     }
   }
 
+  let cursorWasVisible = true;
   const outputSink: PtyOutputSink = {
     process: () => {
+      const { cursorVisible } = pty.modes;
+      if (cursorWasVisible && !cursorVisible) decisions.noteObservedDialog();
+      cursorWasVisible = cursorVisible;
       messageApi.noteWorkEvent({ type: 'activity' });
     },
     flush: () => {},
@@ -595,25 +570,23 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   // It reports a dialog that no hook announced, and hides its cursor while it draws one.
   decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
-  const separator = launchArgs.indexOf('--');
-  const options = separator === -1 ? launchArgs : launchArgs.slice(0, separator);
   const input = createAgyInput(
     { pty, decisions, conversation: () => boundConversationId },
-    !options.some(
-      (arg) => arg === '--disable-slash-commands' || arg.startsWith('--disable-slash-commands='),
-    ),
+    slashCommands,
   );
 
   // agy fires no hook when Escape ends a turn; these two are what remains
   // (`docs/unified-composer-characterization.md`, E7).
   pty.input.onBareEscape(() => decisions.endObserved());
   pty.onAgentState((report) => {
+    if (report.state === 'blocked') decisions.noteObservedDialog();
     if (report.state !== 'idle') return;
     decisions.endObserved();
     // The driver's listener runs first and decides whether this report ended its turn.
-    if (input.turn() === 'idle' && turnStartedAtMs !== null) {
+    if (input.turn() === 'idle') {
+      idleReported = true;
       // Stop can still follow a normal OSC idle report and needs the old turn's elapsed time.
-      idleTurnStartedAtMs = turnStartedAtMs;
+      idleTurnStartedAtMs = turnStartedAtMs ?? idleTurnStartedAtMs;
       turnStartedAtMs = null;
     }
   });

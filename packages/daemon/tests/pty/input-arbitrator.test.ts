@@ -871,6 +871,65 @@ describe('shell-mode review regressions', () => {
     expect(input.state).toBe('clean');
   });
 
+  test.each(['/model gemini hello', '/custom hello'])(
+    'a slash entry with a prompt stays in FIFO order (%j)',
+    (command) => {
+      const input = typed(`${command}\r`, 'follow\t\r');
+      input.noteHarnessSubmit('hello');
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit('following');
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test.each(['/model\r', 'maybe\r'])(
+    'an empty report retires neither a known nor an unknown Enter (%j)',
+    (first) => {
+      let up = first !== '/model\r';
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.observeWrite(first, 'local');
+      up = false;
+      input.observeWrite('next\t\r', 'local');
+      input.noteHarnessSubmit('');
+      expect(input.state).toBe('draft');
+      if (first !== '/model\r') {
+        input.noteHarnessSubmit('maybe');
+        expect(input.state).toBe('draft');
+        input.noteHarnessSubmit();
+      } else {
+        input.noteHarnessSubmit('next completed');
+      }
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test('a whitespace-only Enter cannot match a report past a bare command', () => {
+    const input = typed('/model\r', '   \r');
+    input.noteHarnessSubmit('unrelated');
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('clean');
+  });
+
+  test('agy can match a stripped model prompt ahead of an identical plain Enter', () => {
+    const input = typed('/model gemini hello\r', 'hello\r');
+    input.noteHarnessSubmit('hello', true);
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit('hello', true);
+    expect(input.state).toBe('clean');
+  });
+
+  test.each([
+    ['empty', 'before', ''],
+    ['control-containing', '', 'before\x03after'],
+    ['overlong', '', 'a'.repeat(16 * 1024 + 1)],
+    ['overlong with existing text', 'b', 'a'.repeat(16 * 1024)],
+  ])('paste case %s cannot prove an exact Enter', (_name, before, pasted) => {
+    const input = typed(before, `\x1b[200~${pasted}\x1b[201~\r`);
+    expect(input.noteExactHarnessSubmit(before + pasted)).toBe(false);
+    expect(input.state).toBe('draft');
+  });
+
   test('a certain unknown Enter is retired while an earlier unsure Enter stays pending', () => {
     let up = true;
     const input = new WrapperInputArbitrator(at(() => up));
@@ -908,6 +967,32 @@ describe('shell-mode review regressions', () => {
     input.observeWrite('bc\x01a\x1b[Z\x04\x0b\r', 'local');
     input.noteHarnessSubmit('a');
     expect(input.state).toBe('clean');
+  });
+
+  test.each([
+    ['insertion', 'x', '1bc', 'x1bc'],
+    ['deletion', '\x1b[3~', 'c', 'bc'],
+  ])(
+    'a choice digit is no longer optional after %s at offset zero',
+    (_edit, key, suffix, whole) => {
+      let up = true;
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.observeWrite('1', 'local');
+      up = false;
+      input.observeWrite(`bc\x1b[H${key}`, 'local');
+      up = true;
+      input.observeWrite('\r', 'local');
+      up = false;
+      input.noteHarnessSubmit(suffix);
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit(whole);
+      expect(input.state).toBe('clean');
+    },
+  );
+
+  test.each(['4', '8'])('modified End (CSI %s;5~) does not prove the cursor offset', (key) => {
+    expect(typed('ab\x1b[D', `\x1b[${key};5~`, '\x15').state).toBe('draft');
+    expect(typed('ab\x1b[D', `\x1b[${key}~`, '\x15').state).toBe('clean');
   });
 
   test('Ctrl-U clears a simple paste but leaves text to the right of the cursor', () => {

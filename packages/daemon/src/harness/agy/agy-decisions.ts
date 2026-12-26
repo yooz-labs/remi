@@ -59,6 +59,7 @@ export interface AgyDecisionsDeps {
   ) => void;
   readonly onPromptStateChange: (status: AgentStatus | null) => void;
   readonly onDecisionApplied?: (decision: AgyPreToolDecision) => void;
+  readonly onTerminalChoice?: () => void;
   readonly log: (message: string) => void;
 }
 
@@ -91,7 +92,7 @@ export class AgyDecisions implements DecisionChannel {
   private readonly terminalPrompts = new Map<string, TerminalPromptEntry>();
   private readonly terminalQuestionToKey = new Map<UUID, string>();
   /** Calls whose dialog, if agy shows one, Remi has no card for. By tool call id. */
-  private readonly observed = new Set<string>();
+  private readonly observed = new Map<string, 'pending' | 'dialog' | 'phone_allowed'>();
   private readonly closedIds = new Set<UUID>();
   private disposed = false;
   /** Set once the terminal exists. */
@@ -259,12 +260,16 @@ export class AgyDecisions implements DecisionChannel {
       return 'refused';
     }
 
-    const committed = applyAnswerCommit(() => this.settleHold(hold, mapped), commit);
+    const committed = applyAnswerCommit(() => {
+      const settled = this.settleHold(hold, mapped);
+      if (settled && mapped.decision === 'allow')
+        this.trackObserved(hold.toolCallId, 'phone_allowed');
+      return settled;
+    }, commit);
     if (committed.kind === 'refused') {
       return 'authority-refused';
     }
 
-    if (mapped.decision === 'allow') this.trackObserved(hold.toolCallId);
     this.deps.onDecisionApplied?.(mapped);
     this.syncWaitingState();
     return 'resolved';
@@ -311,6 +316,14 @@ export class AgyDecisions implements DecisionChannel {
     return this.liveHolds.size > 0 || this.terminalPrompts.size > 0;
   }
 
+  /** The terminal cannot name the tool call. Attribute evidence only to an unambiguous call. */
+  noteObservedDialog(): void {
+    if (this.observed.size !== 1 || this.hasWaitingPrompt()) return;
+    for (const [id, state] of this.observed) {
+      if (state === 'pending') this.observed.set(id, 'dialog');
+    }
+  }
+
   /** The turn moved on or ended, so no observed call can still have a dialog open. */
   endObserved(): void {
     this.observed.clear();
@@ -341,12 +354,21 @@ export class AgyDecisions implements DecisionChannel {
 
   handlePostToolUse(toolCallId: string): void {
     if (!toolCallId) return;
+    const observed = this.observed.get(toolCallId);
     this.observed.delete(toolCallId);
     const entry = this.terminalPrompts.get(toolCallId);
-    if (entry === undefined) return;
-    this.terminalPrompts.delete(toolCallId);
-    this.cleanupTerminalEntry(entry, 'answered', 'terminal', 'post_tool_use');
-    this.syncWaitingState();
+    if (entry !== undefined) {
+      this.terminalPrompts.delete(toolCallId);
+      this.cleanupTerminalEntry(entry, 'answered', 'terminal', 'post_tool_use');
+      this.syncWaitingState();
+    }
+    if (
+      observed !== 'phone_allowed' &&
+      (entry !== undefined || observed === 'dialog') &&
+      !this.hasOpenHookPrompt()
+    ) {
+      this.deps.onTerminalChoice?.();
+    }
   }
 
   handleStop(): void {
@@ -369,8 +391,8 @@ export class AgyDecisions implements DecisionChannel {
   }
 
   /** Without an id only the end of the turn can close it. */
-  private trackObserved(toolCallId: string): void {
-    this.observed.add(toolCallId || `observed:${generateId()}`);
+  private trackObserved(toolCallId: string, state: 'pending' | 'phone_allowed' = 'pending'): void {
+    this.observed.set(toolCallId || `observed:${generateId()}`, state);
   }
 
   private settleHold(hold: LiveHold, decision: AgyPreToolDecision): boolean {

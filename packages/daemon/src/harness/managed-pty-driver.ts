@@ -303,10 +303,12 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
       let ran = false;
       let wrote = false;
       let kept = false;
+      let reason: ReturnType<typeof this.options.pty.input.refusalReason> = null;
       try {
         kept = admission.commit(() => {
           ran = true;
           send.refusal = this.refusalAt(phase, context, idleOnly);
+          if (send.refusal === 'tui_busy') reason = this.options.pty.input.refusalReason('message');
           if (send.refusal === null && phase === 'text' && images?.retire() === false) {
             send.refusal = 'attachment_unavailable';
           }
@@ -332,6 +334,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
         send.broken = true;
         throw error;
       }
+      if (reason !== null) log(`[composer] tui_busy: ${reason}`);
       if (ran) {
         send.broken = wrote && !kept;
         return wrote;
@@ -393,10 +396,6 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (current === null) return 'unavailable';
     if (current !== context) return 'binding_changed';
     const blocked = this.condition(phase);
-    if (blocked === 'tui_busy') {
-      const reason = this.options.pty.input.refusalReason('message');
-      if (reason !== null) log(`[composer] tui_busy: ${reason}`);
-    }
     if (blocked !== null) return blocked;
     return phase === 'text' && !this.takesText(idleOnly) ? 'busy' : null;
   }

@@ -17,6 +17,7 @@ import { AGY_INSTANCE_ID_ENV } from '../../../src/harness/agy/agy-hook-bridge.ts
 import type { AgyPermissionCardsSetting } from '../../../src/harness/agy/agy-hooks.ts';
 import { AgyHarness } from '../../../src/harness/agy/agy.ts';
 import type { HarnessSession } from '../../../src/harness/types.ts';
+import type { TurnCompletedEvent } from '../../../src/notifications/turn-events.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
@@ -86,6 +87,7 @@ async function launch(options: { cards?: AgyPermissionCardsSetting } = {}) {
   const sessionId = generateId();
   const statuses: string[] = [];
   const cards: Question[] = [];
+  const completed: TurnCompletedEvent[] = [];
   const store = new SessionStore(path.join(directory, 'sessions.json'));
   const messageApi = new MessageAPI(
     { sessionId },
@@ -114,6 +116,11 @@ async function launch(options: { cards?: AgyPermissionCardsSetting } = {}) {
     holdMsForTool: () => 5000,
     maxBulletLength: () => 200,
     onQuestionResolved: () => {},
+    turnEvents: {
+      turnCompleted: (event) => completed.push(event),
+      turnFailed: () => {},
+      turnSucceeded: () => {},
+    },
     log: () => {},
     trustNoticeDelayMs: 60_000,
   }).createSession({
@@ -161,6 +168,7 @@ async function launch(options: { cards?: AgyPermissionCardsSetting } = {}) {
     decisions: session.decisions,
     statuses,
     cards,
+    completed,
     preToolUse: (name: string, id: string) => {
       const group = spec.PreToolUse.find((each) => each.matcher.split('|').includes(name));
       return run(group?.hooks[0]?.command, call(name, id));
@@ -205,12 +213,37 @@ describe('an observed agy call, in the local auto policy', () => {
     expect(agy.decisions.hasOpenHookPrompt()).toBe(false);
   });
 
-  test('only the matching PostToolUse clears a terminal digit choice', async () => {
+  test('an auto-mode call without a dialog leaves a typed digit as a draft', async () => {
     const agy = await launch();
     const { pty } = agy.session;
     await agy.preToolUse('run_command', 'one');
     await pty.write('1', undefined, 'local');
     expect(pty.input.state).toBe('draft');
+    await agy.postToolUse('run_command', 'unrelated');
+    expect(pty.input.state).toBe('draft');
+    await agy.postToolUse('run_command', 'one');
+    expect(pty.input.state).toBe('draft');
+  });
+
+  test.each([
+    [
+      'OSC blocked',
+      '\x1b]7501;state=blocked:kind=permission:app=antigravity\x1b\\',
+      '\x1b]7501;state=working:app=antigravity\x1b\\',
+    ],
+    ['hidden cursor', '\x1b[?25l', '\x1b[?25h'],
+  ])('only the matching PostToolUse clears a digit after %s', async (signal, opened, closed) => {
+    const agy = await launch();
+    const { pty } = agy.session;
+    await agy.preToolUse('run_command', 'one');
+    const dialog = () =>
+      signal === 'OSC blocked' ? pty.agentState.state === 'blocked' : !pty.modes.cursorVisible;
+    agy.print(opened);
+    await until(dialog, 'the dialog');
+    await pty.write('1', undefined, 'local');
+    expect(pty.input.state).toBe('draft');
+    agy.print(closed);
+    await until(() => !dialog(), 'the dialog to close');
     await agy.postToolUse('run_command', 'unrelated');
     expect(pty.input.state).toBe('draft');
     await agy.postToolUse('run_command', 'one');
@@ -288,7 +321,14 @@ describe('a held agy call', () => {
     expect(agy.statuses.at(-1)).toBe('waiting');
     const option = card.options.find((candidate) => candidate[choice]);
     if (!option) throw new Error(`The card has no ${choice} option`);
-    expect(agy.decisions.answerHeld(card.id, { kind: 'option', option })).toBe('resolved');
+    expect(
+      agy.decisions.answerHeld(card.id, { kind: 'option', option }, (effect) => {
+        const value = effect();
+        expect(agy.decisions.hasMainHold()).toBe(false);
+        expect(agy.decisions.hasOpenHookPrompt()).toBe(choice === 'isYes');
+        return { kind: 'committed', value };
+      }),
+    ).toBe('resolved');
     return { agy, decision: await held };
   };
 
@@ -300,6 +340,8 @@ describe('a held agy call', () => {
     // The card is settled as before, so nothing says `waiting` any more.
     expect(agy.statuses.at(-1)).toBe('executing');
     const { pty } = agy.session;
+    agy.print('\x1b]7501;state=blocked:kind=permission:app=antigravity\x1b\\');
+    await until(() => pty.agentState.state === 'blocked', 'the blocked report');
     await pty.write('1', undefined, 'local');
     expect(pty.input.state).toBe('draft');
     await agy.postToolUse('run_command', 'one');
@@ -338,8 +380,30 @@ test('OSC idle after Escape lets the next invocation retire a submitted draft wi
   await until(() => pty.agentState.state === 'idle', 'the idle report');
   await pty.write('next\r', undefined, 'local');
   expect(pty.input.state).toBe('draft');
+  await agy.preInvocation(1);
+  expect(pty.input.state).toBe('draft');
+  expect(agy.session.input?.turn?.()).toBe('idle');
+  await agy.preInvocation(1, 'previous next');
+  expect(pty.input.state).toBe('draft');
+  expect(agy.session.input?.turn?.()).toBe('idle');
   await agy.preInvocation(1, 'next');
   expect(pty.input.state).toBe('clean');
+  expect(agy.session.input?.turn?.()).toBe('running');
+});
+
+test('a stale invocation after OSC idle preserves the original elapsed time for Stop', async () => {
+  const agy = await launch();
+  const { pty } = agy.session;
+  await agy.preInvocation(0, 'previous');
+  agy.print('\x1b]7501;state=working:app=antigravity\x1b\\');
+  await until(() => pty.agentState.state === 'working', 'the working report');
+  await Bun.sleep(400);
+  agy.print('\x1b]7501;state=idle:app=antigravity\x1b\\');
+  await until(() => pty.agentState.state === 'idle', 'the idle report');
+  await agy.preInvocation(1, 'previous');
+  await agy.stop();
+  expect(agy.completed).toHaveLength(1);
+  expect(agy.completed[0]?.elapsedMs).toBeGreaterThanOrEqual(400);
 });
 
 test('a refused send logs only the fixed draft reason', async () => {
@@ -347,7 +411,9 @@ test('a refused send logs only the fixed draft reason', async () => {
   const { pty, input } = agy.session;
   if (!input) throw new Error('The session has no composer driver');
   const logs: string[] = [];
-  configureLogger({ writeLog: (line) => logs.push(line) });
+  let inCommit = false;
+  const loggedInCommit: string[] = [];
+  configureLogger({ writeLog: (line) => (inCommit ? loggedInCommit : logs).push(line) });
   try {
     // Enable bracketed paste and send an idle report through the real terminal parser.
     agy.print('\x1b[?2004h\x1b]7501;state=idle:app=antigravity\x1b\\');
@@ -358,13 +424,19 @@ test('a refused send logs only the fixed draft reason', async () => {
       {
         current: () => true,
         commit: (write) => {
-          write();
+          inCommit = true;
+          try {
+            write();
+          } finally {
+            inCommit = false;
+          }
           return true;
         },
       },
     );
     expect(outcome).toEqual({ outcome: 'refused', code: 'tui_busy' });
     expect(logs).toEqual(['[composer] tui_busy: current']);
+    expect(loggedInCommit).toEqual([]);
   } finally {
     __resetLoggerForTests();
   }

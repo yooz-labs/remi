@@ -8,7 +8,7 @@
  *
  * **What ends a draft.** Only these, and only for what they prove:
  * - A report of the agent that it took a message, for the oldest Enter that waits for one. If it is
- *   exactly what was typed for an Enter, everything before that Enter is gone too (`takeExactEnter`).
+ *   exactly what was typed for an Enter, everything before that Enter is gone too.
  * - Ctrl-C with no prompt up. Claude's documentation says that it "interrupts a running operation"
  *   and "if nothing is running, the first press clears the prompt input". So it counts at the first
  *   press only when the agent is known to rest and no Enter waits, and otherwise at a later one of the
@@ -69,6 +69,8 @@ const PASTE_END = '\x1b[201~';
 const MAX_SEQUENCE = 256;
 /** Of a longer draft the text is not kept. */
 const MAX_TEXT = 16 * 1024;
+/** Bare commands that can precede a turn report of a later Enter. */
+const NON_REPORTING_COMMANDS = new Set(['/clear', '/compact', '/help', '/model', '/status']);
 /** So many Enters before a clearing Ctrl-C are remembered. */
 const MAX_OVERTAKEN = 32;
 /** The message box is so much narrower than the terminal, at most. */
@@ -497,8 +499,8 @@ export class WrapperInputArbitrator {
    * Use the oldest Enter that could start that turn, after any known non-reporting commands.
    * A late report or an earlier uncertain Enter cannot prove that a later draft was sent.
    */
-  noteHarnessSubmit(reported?: string): void {
-    const enter = this.takeEnter(reported);
+  noteHarnessSubmit(reported?: string, stripsModelPrefix = false): void {
+    const enter = this.takeEnter(reported, stripsModelPrefix);
     if (enter === undefined || reported === undefined || enter.after === 0) return;
     const before = this.unsent.filter((each) => each.number <= enter.after);
     const texts = [enter.message, ...before.map((each) => each.text)].map(comparable);
@@ -526,12 +528,16 @@ export class WrapperInputArbitrator {
    * Known limit: two messages of the same text, where something swallowed the second Enter while the
    * report of the first was late. The report of the first then counts for the second.
    */
-  private takeExactEnter(reported: string | undefined): boolean {
+  noteExactHarnessSubmit(reported: string | undefined, stripsModelPrefix = false): boolean {
     const seen = comparable(reported ?? '');
     if (seen === '') return false;
-    const at = this.pendingEnters.findIndex(
-      ({ unsure, text }) => !unsure && text !== null && comparable(text) === seen,
-    );
+    const at = this.pendingEnters.findIndex(({ unsure, text }) => {
+      if (unsure || text === null) return false;
+      if (comparable(text) === seen) return true;
+      // agy reports the prompt of `/model <id> <prompt>` without the command prefix.
+      const prompt = stripsModelPrefix ? /^\/model +\S+ +([\s\S]+)$/.exec(text)?.[1] : undefined;
+      return prompt !== undefined && comparable(prompt) === seen;
+    });
     const enter = this.pendingEnters[at];
     if (enter === undefined) return false;
     this.pendingEnters.splice(0, at + 1);
@@ -541,9 +547,14 @@ export class WrapperInputArbitrator {
     return true;
   }
 
-  private takeEnter(reported: string | undefined): PendingEnter | undefined {
+  private takeEnter(
+    reported: string | undefined,
+    stripsModelPrefix: boolean,
+  ): PendingEnter | undefined {
     const enters = this.pendingEnters;
     this.isPromptUp();
+    const seen = reported === undefined ? undefined : comparable(reported);
+    if (seen === '') return undefined;
     const overtaken =
       reported === undefined
         ? -1
@@ -552,7 +563,7 @@ export class WrapperInputArbitrator {
       this.overtaken.splice(0, overtaken + 1);
       return undefined;
     }
-    if (this.takeExactEnter(reported)) return undefined;
+    if (this.noteExactHarnessSubmit(reported, stripsModelPrefix)) return undefined;
     // A number alone chose an option, or was a message of its own. Only then was it reported.
     const first = enters.findIndex(
       (each) => !each.unsure || !isChoiceOnly(each) || isReportOf(each, reported),
@@ -560,15 +571,15 @@ export class WrapperInputArbitrator {
     const oldest = enters[first];
     if (oldest === undefined) return undefined;
     if (!oldest.unsure) {
-      if (reported !== undefined) {
-        const seen = comparable(reported);
+      if (seen !== undefined) {
         for (let at = first; at < enters.length; at++) {
           const entry = enters[at];
           if (!entry || entry.unsure) break;
-          if (at > first && (entry.text === null || seen.includes(comparable(entry.text))))
-            return enters.splice(0, at + 1).at(-1);
+          const typed = entry.text === null ? null : comparable(entry.text);
+          const matches = typed !== null && typed !== '' && seen.includes(typed);
+          if (at > first && (typed === null || matches)) return enters.splice(0, at + 1).at(-1);
           // Only skip known slash commands. A mismatching ordinary message can have a late report.
-          if (!entry.text?.startsWith('/') || seen.includes(comparable(entry.text))) break;
+          if (typed === null || matches || !NON_REPORTING_COMMANDS.has(typed)) break;
         }
       }
       return enters.splice(0, first + 1).at(-1);
@@ -823,7 +834,7 @@ export class WrapperInputArbitrator {
     else if (character === '~') {
       if (parameters === '3') this.editBox('delete');
       else if (parameters === '1' || parameters === '7') this.navigationKey('H');
-      else if (/^(?:4|8)(?:;|$)/.test(parameters)) this.navigationKey('F');
+      else if (parameters === '4' || parameters === '8') this.navigationKey('F');
       else this.editingKey();
     } else if (parameters === '' || parameters === '1') this.navigationKey(character);
     else if (character === 'A' || character === 'C' || character === 'F') this.markDraft();
@@ -953,12 +964,13 @@ export class WrapperInputArbitrator {
       return;
     }
     const box = this.current;
-    if (alone && this.firstAtPrompt && !box.draft && /^\d$/.test(character)) {
+    const choice = alone && this.firstAtPrompt && !box.draft && /^\d$/.test(character);
+    if (character === '!') this.shell = true;
+    this.insertText(character, isSimpleCharacter(character));
+    if (choice) {
       box.choice = true;
       this.chosenAt = this.humanBytes;
     }
-    if (character === '!') this.shell = true;
-    this.insertText(character, isSimpleCharacter(character));
   }
 
   private insertText(inserted: string, editable: boolean): void {
@@ -970,6 +982,7 @@ export class WrapperInputArbitrator {
       return;
     }
     const at = box.cursor;
+    if (at === 0) box.choice = false;
     box.text = box.text.slice(0, at) + inserted + box.text.slice(at);
     box.cursor += inserted.length;
     box.simple &&= editable;
@@ -1092,6 +1105,7 @@ export class WrapperInputArbitrator {
     else {
       box.text = remaining;
       box.cursor = start;
+      if (start === 0) box.choice = false;
     }
   }
 
