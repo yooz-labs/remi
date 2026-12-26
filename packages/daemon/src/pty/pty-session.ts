@@ -180,6 +180,7 @@ export class PTYSession {
   readonly createdAt: Timestamp;
 
   private state: SessionState = 'created';
+  private closingPromise: Promise<void> | null = null;
   private readonly config: Required<
     Omit<PTYSessionConfig, 'promptUp' | 'atRest' | 'interruptClears'>
   >;
@@ -845,37 +846,38 @@ export class PTYSession {
    * Close the session gracefully.
    * Sends SIGTERM, waits for exit, then SIGKILL if needed.
    */
-  async close(timeoutMs = 5000): Promise<void> {
+  close(timeoutMs = 5000): Promise<void> {
+    if (this.closingPromise) return this.closingPromise;
     if (this.state !== 'running' || !this.process) {
       if (this.state === 'created') {
         this.observeRead((observer) => observer.unavailable());
         this.readObserver = undefined;
       }
-      return; // Already closed or never started
+      return Promise.resolve();
     }
 
     this.state = 'closing';
-    // Try graceful shutdown first
-    this.process.kill('SIGTERM');
-
-    // Wait for exit with timeout
-    const exitPromise = this.process.exited;
-    const timeoutPromise = new Promise<null>((resolve) =>
-      setTimeout(() => resolve(null), timeoutMs),
-    );
-
-    const result = await Promise.race([exitPromise, timeoutPromise]);
-
-    // If not exited, force kill
-    if (result === null && this.state === 'closing') {
-      this.process.kill('SIGKILL');
-      await this.process.exited;
-    }
-
-    // Cleanup terminal
-    if (this.process.terminal) {
-      this.process.terminal.close();
-    }
+    const child = this.process;
+    this.closingPromise = Promise.resolve()
+      .then(async () => {
+        try {
+          child.kill('SIGTERM');
+          const result = await Promise.race([
+            child.exited,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+          ]);
+          if (result === null && this.state === 'closing') {
+            child.kill('SIGKILL');
+            await child.exited;
+          }
+        } finally {
+          child.terminal?.close();
+        }
+      })
+      .finally(() => {
+        this.closingPromise = null;
+      });
+    return this.closingPromise;
   }
 
   /** Text decoder with streaming mode to handle multi-byte UTF-8 across chunks */

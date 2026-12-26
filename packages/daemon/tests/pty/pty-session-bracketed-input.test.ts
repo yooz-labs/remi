@@ -102,7 +102,7 @@ async function settled(session: PTYSession): Promise<string> {
   return received().slice(0, -'<END>'.length);
 }
 
-describe('submitBracketedInput', () => {
+describe('PTYSession.close', () => {
   test('close refuses a queued write while the child ignores SIGTERM', async () => {
     const session = await open({
       config: {
@@ -116,10 +116,112 @@ describe('submitBracketedInput', () => {
     expect(session.sessionState).toBe('closing');
     await expect(queued).rejects.toThrow('Cannot write');
     expect(() => session.write('new input')).toThrow('Cannot write');
-    await closing;
+    const second = session.close(100);
+    let finished = false;
+    void second.then(() => {
+      finished = true;
+    });
+    await Bun.sleep(20);
+    expect(finished).toBe(false);
+    await Promise.all([closing, second]);
+    expect(session.sessionState).toBe('exited');
     expect(received()).toBe('');
   });
 
+  test('queued input is refused and clear is unavailable', async () => {
+    const session = await open();
+    const inserted = session.insertText('insert', () => true);
+    const submitted = session.submitInput('submit');
+    const bracketed = session.submitBracketedInput('paste', always);
+    const closing = session.close();
+    await expect(inserted).rejects.toThrow('Cannot write');
+    await expect(submitted).rejects.toThrow('Cannot write');
+    expect(await bracketed).toBe('refused');
+    const observation = {};
+    expect(
+      (
+        await session.clearBox(
+          (effect) => {
+            effect();
+            return true;
+          },
+          () => observation,
+          () => true,
+          () => true,
+        )
+      ).outcome,
+    ).toBe('refused');
+    await closing;
+    expect(session.sessionState).toBe('exited');
+    expect(received()).toBe('');
+  });
+
+  test.each(['typed', 'bracketed'] as const)(
+    'close during %s submit delay sends no Enter',
+    async (route) => {
+      let release!: () => void;
+      let entered!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const session = await open({
+        submitDelay: () => {
+          entered();
+          return new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        },
+      });
+      const submission =
+        route === 'typed'
+          ? session.submitInput('hello')
+          : session.submitBracketedInput('hello', always);
+      await waiting;
+      await until(() => received().includes('hello'), 'text before close');
+      const closing = session.close();
+      release();
+      if (route === 'typed') await expect(submission).rejects.toThrow('Cannot write');
+      else expect(await submission).toBe('partial');
+      await closing;
+      expect(session.sessionState).toBe('exited');
+      expect(returns()).toBe(0);
+    },
+  );
+
+  test('close during clear observation makes the result uncertain', async () => {
+    const session = await open();
+    await session.write('draft', undefined, 'local');
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    Reflect.set(session, 'clearDelay', () => {
+      entered();
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    const observation = {};
+    const clear = session.clearBox(
+      (effect) => {
+        effect();
+        return true;
+      },
+      () => observation,
+      () => true,
+      () => true,
+    );
+    await waiting;
+    const closing = session.close();
+    release();
+    expect((await clear).outcome).toBe('uncertain');
+    await closing;
+    expect(session.sessionState).toBe('exited');
+  });
+});
+
+describe('submitBracketedInput', () => {
   test('a three-line message arrives as one paste and then one carriage return', async () => {
     let atEnter = '';
     const session = await open({
