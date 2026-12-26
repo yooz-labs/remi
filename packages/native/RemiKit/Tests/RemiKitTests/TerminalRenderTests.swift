@@ -135,6 +135,21 @@ struct TerminalRenderTests {
 
     // MARK: The switch
 
+    @Test func iPhoneToolbarKeepsTheSegmentedSwitchOutOfSharedGlass() throws {
+        let nativeRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let phone = try String(
+            contentsOf: nativeRoot.appendingPathComponent("iPhone/SessionScreen.swift"),
+            encoding: .utf8
+        )
+        // The offscreen Mac harness cannot draw iOS toolbar glass. Check the production item wiring.
+        let switchItem = #/ToolbarItem\(placement: \.topBarTrailing\)\s*\{\s*viewSwitch\s*\}\s*\.sharedBackgroundVisibility\(\.hidden\)/#
+        #expect(phone.contains(switchItem))
+    }
+
     @Test(arguments: Device.allCases, Look.allCases)
     func eachViewOnEachDevice(_ device: Device, _ look: Look) async throws {
         for chosen in RemiSessionView.allCases where chosen != .both || device == .mac {
