@@ -8,9 +8,9 @@
  * flag (a source-scan test keeps it that way). The printed texts and what remi
  * runs are built from the same constants, so they cannot drift apart.
  *
- * Nothing calls this module yet: no code runs `sudo`, installs a file, or
- * prints these texts. remi never installs the sudoers rule or the boot
- * LaunchDaemon; the owner does, from `setupText`.
+ * The Level 2 switch uses these commands. The CLI prints the setup and removal
+ * instructions and manages the user watchdog. The owner installs and removes
+ * the sudoers rule and boot LaunchDaemon.
  */
 
 import * as path from 'node:path';
@@ -215,6 +215,21 @@ export function watchdogPlist(options: {
     ['StandardOutPath', logPath],
     ['StandardErrorPath', logPath],
   ]);
+}
+
+/** Match launchd's loaded job, independent of the current on-disk plist. */
+export function matchesWatchdogJob(output: string, plist: string, script: string): boolean {
+  const paths = [...output.matchAll(/^\tpath = (.+)$/gm)];
+  const programs = [...output.matchAll(/^\tprogram = (.+)$/gm)];
+  const args = [...output.matchAll(/^\targuments = \{\n([\s\S]*?)^\t\}$/gm)];
+  return (
+    paths.length === 1 &&
+    paths[0]?.[1] === plist &&
+    programs.length === 1 &&
+    programs[0]?.[1] === SH_PATH &&
+    args.length === 1 &&
+    args[0]?.[1] === `\t\t${SH_PATH}\n\t\t${script}\n`
+  );
 }
 
 const SUDOERS_STAGED = path.basename(SUDOERS_FILE);

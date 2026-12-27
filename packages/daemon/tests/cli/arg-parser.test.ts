@@ -1,6 +1,32 @@
 import { describe, expect, test } from 'bun:test';
 import { looseArgs, parseArgs, parseHostPath } from '../../src/cli/arg-parser.ts';
 
+test('keep-awake owns its verb and options, including invalid ones', () => {
+  for (const operands of [
+    [],
+    ['setup'],
+    ['remove'],
+    ['status'],
+    ['arm'],
+    ['stop'],
+    ['watchdog', 'install'],
+    ['watchdog', 'uninstall'],
+    ['start', '--hours', '2'],
+    ['extend', '--hours', '-1'],
+    ['--unexpected', 'stop'],
+  ]) {
+    expect(parseArgs(['keep-awake', ...operands])).toMatchObject({
+      subcommand: 'keep-awake',
+      subcommandArgs: operands,
+      passthroughArgs: [],
+    });
+  }
+  expect(parseArgs(['keep-awake', 'start', '--help'])).toMatchObject({
+    subcommand: 'keep-awake',
+    showHelp: true,
+  });
+});
+
 describe('explicit Claude alias (#1473)', () => {
   test('later command names are Claude arguments, including the other alias', () => {
     for (const word of ['status', 'config', 'new', 'logs', 'stop', 'claude', 'codex']) {

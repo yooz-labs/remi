@@ -92,6 +92,30 @@ Not verified: the lid reading on a laptop (the capture is a Mac mini; the `clams
 
 ## Level 2 lid-closed mode
 
+Level 2 is experimental pending the MacBook hardware checks in owner gate OG-L2.
+
+### Using Level 2 from the macOS CLI
+
+1. Run `remi keep-awake setup` to print the steps for installing the boot LaunchDaemon and the narrowly scoped sudoers rule.
+   The owner runs the printed commands by hand.
+2. Run `remi keep-awake watchdog install` as the logged-in user.
+   It generates the watchdog under `REMI_HOME/keep-awake` and loads the LaunchAgent from `~/Library/LaunchAgents`.
+   One watchdog serves one `REMI_HOME` per user.
+3. Set `level2 = true` in `[awake]` and restart the hub.
+   An armed hub can hold automatically when it has work and its guards pass.
+
+`remi keep-awake status` shows the hub state, config warnings, installed file presence, and any `revert-failed` marker.
+File presence alone cannot confirm that launchd loaded the watchdog or that the sudoers rule grants the required permissions.
+`remi keep-awake start [--hours N]` requests an immediate hold, and `remi keep-awake extend [--hours N]` adds time to the current hold within its limits.
+Explicit hours are positive whole numbers.
+With no flag, both use `level2_default_hours`. If that setting is fractional, `extend` needs an explicit `--hours` because the hub requires a whole number on that request.
+The local CLI uses the hub's loopback route and the configured `cli_request_timeout_ms`.
+
+Use `remi keep-awake stop` to end the hold and disarm, and `remi keep-awake arm` to allow automatic holds again.
+To change `watchdog_interval_seconds`, stop Level 2 and rerun `remi keep-awake watchdog install`.
+`remi keep-awake watchdog uninstall` unloads the user agent and removes its plist and script once the lease is gone.
+`remi keep-awake remove` prints the full manual removal steps for the owner.
+
 ### The policy, its settings and the foreign-holder rule
 
 The macOS hub owns the Level 2 controller.
@@ -213,7 +237,6 @@ The hub claims its PID file and waits for startup reconciliation before starting
 On graceful shutdown it initiates and awaits the power revert before stopping adapters.
 The default `shutdown_budget_ms` is 3000 ms and `remi stop` waits 5 seconds before SIGKILL.
 The synchronous exit hook retries a pending revert. The independent watchdog handles recovery if the process is killed or a revert remains unconfirmed.
-The `remi keep-awake` command and watchdog installation are tracked in L2-CLI.
 
 - `level2-commands.ts`, the root boundary: the absolute paths (`/usr/bin/sudo`, `/usr/bin/pmset`, `/usr/sbin/ioreg`, `/usr/bin/plutil`, `/bin/ps`, `/bin/date`, `/bin/launchctl`), the `pmset` arguments that set and clear the flag, the `sudo -n` and `sudo -n -l` argument builders, the sudoers line, the boot LaunchDaemon and watchdog LaunchAgent property lists, and the owner's setup and removal texts.
   It is the only file under `packages/daemon/src` with a string literal that names `/usr/bin/sudo` or the `pmset` keyword for the flag (a test that reads the literals with the TypeScript compiler; comments do not count, and `readings/root-domain.ts` mentions the keyword in one), and the printed texts are built from the same constants as the commands remi will run.
@@ -242,7 +265,7 @@ Any same-user process, including an agent, can read the local capability file. T
 ### Every number is an option
 
 The modules below take numeric options with exported defaults.
-The hub uses the settings above for its controller, and L2-CLI will use the setup and watchdog options.
+The hub uses these settings for its controller. The CLI uses the setup and watchdog options when it generates the owner instructions and the user agent.
 Each must be a positive integer and none has a maximum.
 
 | Option | Default constant | Default | Where |
@@ -340,7 +363,7 @@ It decides:
   Otherwise the lease stays (the next run retries) and it logs `revert REASON` and `revert failed REASON (exit S, flag F, stderr: ...)`, with the exit status (or `timed out after N s`), the flag as read afterwards and the first `revertErrorMaxChars` characters of the command's first stderr line; never lease contents.
   A failure line identical to the previous run's is logged again only after `failureLogIntervalSeconds`.
 - **Repeated failures:** after `revertFailureMarkerThreshold` consecutive failures (failed reverts or late runs) the script writes `REMIHOME/keep-awake/revert-failed`, holding the last failure line, and removes it at the next successful revert.
-  L2-HUB will surface this marker in the hub, and L2-CLI will surface it in `remi keep-awake status`.
+  `remi keep-awake status` reports the marker when it exists.
   The count and the throttle live in `REMIHOME/keep-awake/watchdog-state`.
 - It logs nothing else and always exits 0.
 

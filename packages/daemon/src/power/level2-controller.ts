@@ -6,9 +6,9 @@ import { writeRestrictedJson } from '../storage/restricted-json.ts';
 import {
   LAUNCHCTL_PATH,
   PS_PATH,
-  SH_PATH,
   WATCHDOG_LABEL,
   keepAwakeDir,
+  matchesWatchdogJob,
   watchdogAgentPlistPath,
   watchdogScriptPath,
 } from './level2-commands.ts';
@@ -150,22 +150,12 @@ export function verifyLevel2Watchdog(
   if (!result.ok) return result.reason === 'exit 113' ? 'missing' : 'unknown';
   const launchctlOutput = result.stdout;
   const scriptPath = watchdogScriptPath(remiHome);
-  // Match the loaded job's path and actual argv, including the interpreter,
-  // rather than trusting a plist that may have changed since launchd loaded it.
-  const paths = [...launchctlOutput.matchAll(/^\tpath = (.+)$/gm)];
-  const programs = [...launchctlOutput.matchAll(/^\tprogram = (.+)$/gm)];
-  const argumentsBlocks = [...launchctlOutput.matchAll(/^\targuments = \{\n([\s\S]*?)^\t\}$/gm)];
   const intervals = [...launchctlOutput.matchAll(/^\trun interval = (.+)$/gm)];
   const disabled = [...launchctlOutput.matchAll(/^\tdisabled = (.+)$/gm)];
   const disabledState = /^\tstate = disabled$/m.test(launchctlOutput);
   const properties = /^\tproperties = (.+)$/m.exec(launchctlOutput)?.[1];
   if (
-    paths.length !== 1 ||
-    paths[0]?.[1] !== watchdogAgentPlistPath(home) ||
-    programs.length !== 1 ||
-    programs[0]?.[1] !== SH_PATH ||
-    argumentsBlocks.length !== 1 ||
-    argumentsBlocks[0]?.[1] !== `\t\t${SH_PATH}\n\t\t${scriptPath}\n` ||
+    !matchesWatchdogJob(launchctlOutput, watchdogAgentPlistPath(home), scriptPath) ||
     intervals.length !== 1 ||
     intervals[0]?.[1] !== `${settings.watchdog_interval_seconds} seconds` ||
     disabled.some((match) => !['false', 'no'].includes(match[1] ?? '')) ||

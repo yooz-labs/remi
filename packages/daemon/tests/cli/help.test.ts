@@ -2,6 +2,25 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { formatCommandHelp, formatHelp } from '../../src/cli/help.ts';
 import { HARNESS_LAUNCH } from '../../src/harness/registry.ts';
 
+test('keep-awake help marks Level 2 experimental and lists each verb', () => {
+  const help = formatCommandHelp('keep-awake');
+  expect(formatHelp('0.0.0')).toContain('remi keep-awake --help');
+  expect(help).toContain('experimental Level 2');
+  for (const verb of [
+    '[status]',
+    'setup',
+    'remove',
+    'start [--hours N]',
+    'extend [--hours N]',
+    'stop',
+    'arm',
+    'watchdog install',
+    'watchdog uninstall',
+  ]) {
+    expect(help).toContain(`remi keep-awake ${verb}`);
+  }
+});
+
 test('help generates a page for a harness alias named constructor', () => {
   const row = { ...HARNESS_LAUNCH[1], subcommand: 'constructor' };
   expect(formatCommandHelp('constructor', [...HARNESS_LAUNCH, row])).toContain(

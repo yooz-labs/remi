@@ -218,6 +218,12 @@ describe('one constant for each root-boundary command', () => {
     expect(realTestSwitches).toEqual([]);
   });
 
+  test('keep-awake CLI never names a privilege escalation executable', () => {
+    const file = join(SRC, 'cli', 'cmd-keep-awake.ts');
+    const literals = stringLiterals(file, readFileSync(file, 'utf8'));
+    expect(literals.filter((literal) => /(^|[\s/])sudo(?=\s|$)/.test(literal))).toEqual([]);
+  });
+
   test.each([
     ['SudoPmsetSwitch(settings)', true],
     ['mod.SudoPmsetSwitch(settings, undefined)', true],
