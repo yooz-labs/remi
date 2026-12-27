@@ -10,6 +10,52 @@ import { Fixtures, type Launched, paste, refused, report, uncertain, until } fro
 
 conformance('agy');
 
+describe('agy: the default composer queue', () => {
+  let fixtures: Fixtures;
+  let it: Launched;
+  beforeEach(async () => {
+    fixtures = new Fixtures();
+    it = await fixtures.launch('agy');
+    await it.start();
+  });
+  afterEach(() => fixtures.close());
+
+  test('queues text on a working report alone and releases it on idle', async () => {
+    await it.print(report('working'));
+    expect(it.driver.turn?.()).toBe('idle');
+    expect(it.driver.readiness()).toBe('busy');
+    const waiting = await it.send('hello');
+    if (waiting.outcome !== 'queued') throw new Error(`Not queued: ${JSON.stringify(waiting)}`);
+    expect(await written(it)).toEqual([]);
+
+    await it.print(report('idle'));
+    await until(() => it.bytes().endsWith('\r'), 'the queued Enter');
+    await it.took('hello');
+    expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+  });
+
+  test('refuses a model selection while idle with text still queued', async () => {
+    await it.took('from the terminal');
+    const waiting = await it.send('first');
+    if (waiting.outcome !== 'queued') throw new Error(`Not queued: ${JSON.stringify(waiting)}`);
+    await it.print('\x1b[?25l'); // Keep the queued message waiting after the turn ends.
+    await it.ended();
+    expect(it.driver.turn?.()).toBe('idle');
+    expect(it.driver.readiness()).toBe('prompt_up');
+    expect(
+      await it.send('second', undefined, { modelSelection: { model: 'gpt-probe-b' } }),
+    ).toEqual(refused('busy'));
+    expect(await written(it)).toEqual([]);
+
+    await it.print('\x1b[?25h');
+    await until(() => it.bytes().endsWith('\r'), 'the queued Enter');
+    await it.took('first');
+    expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('first')}\r`]);
+  });
+});
+
 describe('agy: a message only while it waits for one', () => {
   let fixtures: Fixtures;
   let it: Launched;

@@ -87,6 +87,38 @@ describe('5. the turn queue', () => {
     expect(await first.final).toMatchObject({ outcome: 'accepted' });
   });
 
+  test('a Claude image send is refused before it can overtake queued text', async () => {
+    const waiting = await queue('first');
+    expect(it.driver.readiness()).toBe('ready');
+    const image = path.join(it.directory, 'staged.png');
+    fs.copyFileSync(
+      path.resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging/fixture.png'),
+      image,
+    );
+    const outcome = await composer.send({
+      id: generateId(),
+      text: 'look',
+      context: it.driver.context() ?? {},
+      admission: open(),
+      attachments: {
+        paths: [image],
+        retire: () => {
+          fs.renameSync(image, path.join(it.directory, 'retired.png'));
+          return true;
+        },
+      },
+    });
+    expect(outcome).toEqual(refused('busy'));
+    expect(fs.existsSync(image)).toBe(true);
+    expect(await written(it)).toEqual([]);
+
+    await it.ended();
+    await until(() => enters() === 1, 'the queued Enter');
+    await it.took('first');
+    expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('first')}\r`]);
+  });
+
   test('a draft delays it', async () => {
     const waiting = await queue('hello');
     await it.type('mine');
@@ -429,6 +461,13 @@ describe('13. what production does with it', () => {
     expect(naming(/queueWhenBusy/)).toEqual(['composer/session-composer.ts']);
     expect(naming(/new SessionComposer\(/)).toEqual(['composer/session-composer.ts']);
     expect(composerOf(it.session)).toBe(it.composer);
+  });
+
+  test('composerOf reuses a driver only when its inbox policy agrees', () => {
+    const { driver } = it;
+    expect(composerOf({ input: driver, hasInbox: false })).toBe(it.composer);
+    expect(composerOf({ input: driver })).toBe(it.composer);
+    expect(() => composerOf({ input: driver, hasInbox: true })).toThrow(/hasInbox/);
   });
 
   test('a session without a driver refuses every send', async () => {
