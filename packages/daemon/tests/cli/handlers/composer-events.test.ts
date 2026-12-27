@@ -35,7 +35,7 @@ afterEach(async () => {
 async function start(
   mode: ComposerMode,
   harness: ComposerHarness,
-  more: { devices?: number } = {},
+  more: { devices?: number; hasInbox?: boolean } = {},
 ) {
   const devices: UnlockedIdentity[] = [];
   for (let i = 0; i < (more.devices ?? 1); i++) devices.push(await newDevice());
@@ -43,6 +43,7 @@ async function start(
     mode,
     harnesses: [harness],
     devices: devices.map(({ publicKeyRaw }) => publicKeyRaw),
+    hasInbox: more.hasInbox,
   });
   fixture = running;
   const child = running.child(harness);
@@ -120,27 +121,77 @@ describe('1. one message and one result', () => {
 });
 
 describe('what the session is doing', () => {
+  for (const harness of ['claude', 'agy'] as const) {
+    test(
+      `${harness} queues text by default and submits it once the turn ends`,
+      async () => {
+        const { child, client } = await start('direct', harness);
+        await child.command('busy');
+        const request = client.request('next turn', { binding: child.binding() });
+        expect(await client.submit(request)).toMatchObject({
+          outcome: 'accepted',
+          delivery: 'queued',
+        });
+        expect(await written(child)).toEqual([]);
+        await child.command('idle');
+        await client.until(() => child.launched.bytes().endsWith('\r'), 'the queued Enter');
+        await child.launched.took(request.content);
+        expect(await client.result(request, 1)).toMatchObject({
+          outcome: 'accepted',
+          delivery: 'started',
+        });
+        expect(await written(child)).toEqual([`${paste('next turn')}\r`]);
+        expect(client.results(request)).toHaveLength(2);
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
-    'Claude takes a message into its running turn, and none while a prompt is up',
+    'a delegated Claude worker refuses with busy during a turn',
     async () => {
-      const { child, client } = await start('direct', 'claude');
+      const { child, client } = await start('direct', 'claude', { hasInbox: true });
       await child.command('busy');
-      expect(await client.submit(client.request('more'))).toMatchObject({
-        outcome: 'accepted',
-        delivery: 'pty_submitted',
-      });
-      await child.launched.print(report('blocked:kind=permission'));
-      expect(await client.submit(client.request('no'))).toMatchObject(outcome('prompt_up'));
-      await child.launched.print(report('working'));
-      await child.command('hold');
-      expect(await client.submit(client.request('no'))).toMatchObject(outcome('prompt_up'));
-      expect(await written(child)).toEqual([`${paste('more', false)}\r`]);
+      expect(await client.submit(client.request('later'))).toMatchObject(outcome('busy'));
+      await child.command('idle');
+      expect(await written(child)).toEqual([]);
     },
     TIMEOUT,
   );
 
   test(
-    'agy takes one only while it waits, and the first gives it its conversation id',
+    'Codex steers its running turn through the default composer',
+    async () => {
+      const { child, client } = await start('direct', 'codex');
+      await child.command('busy');
+      const request = client.request('more');
+      expect(await client.submit(request)).toMatchObject({
+        outcome: 'accepted',
+        delivery: 'steered',
+      });
+      expect(await written(child)).toEqual([turn('turn/steer', 'more')]);
+      expect(client.results(request)).toHaveLength(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'Claude refuses while a prompt is up',
+    async () => {
+      const { child, client } = await start('direct', 'claude');
+      await child.command('busy');
+      await child.launched.print(report('blocked:kind=permission'));
+      expect(await client.submit(client.request('no'))).toMatchObject(outcome('prompt_up'));
+      await child.launched.print(report('working'));
+      await child.command('hold');
+      expect(await client.submit(client.request('no'))).toMatchObject(outcome('prompt_up'));
+      expect(await written(child)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'agy refuses a stale unbound send once the first turn gives it a conversation id',
     async () => {
       const { child, client } = await start('direct', 'agy');
       await child.command('busy');
@@ -150,14 +201,28 @@ describe('what the session is doing', () => {
       expect(await client.submit(unbound)).toMatchObject(outcome('binding_changed'));
       const bound = { binding: child.binding() };
       expect(bound.binding.harnessSessionId).not.toBeNull();
-      expect(await client.submit(client.request('while busy', bound))).toMatchObject(
-        outcome('busy'),
-      );
       await child.command('idle');
       expect(await deliver(client, client.request('now', bound))).toMatchObject({
         delivery: 'started',
       });
       expect(await written(child)).toEqual([`${paste('now')}\r`]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'Claude submits images on the existing path instead of queueing them',
+    async () => {
+      const { child, client } = await start('direct', 'claude');
+      const { artifactId } = await client.upload(PNG);
+      await child.command('busy');
+      const request = client.request('look', { attachments: [artifactId] });
+      expect(await client.submit(request)).toMatchObject({
+        outcome: 'accepted',
+        delivery: 'pty_submitted',
+      });
+      expect(await child.written()).toContain('.png');
+      expect(client.results(request)).toHaveLength(1);
     },
     TIMEOUT,
   );

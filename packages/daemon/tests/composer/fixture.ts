@@ -148,7 +148,7 @@ export interface Launched {
       modelSelection?: ComposerModelSelection;
     },
   ): ReturnType<SessionComposer['send']>;
-  /** A composer of its own over the same driver, for an option that no shipped session has. */
+  /** A composer of its own over the same driver, with explicit options. */
   composerWith(options: SessionComposerOptions): SessionComposer;
   /** Claude only: one hook of this session, over HTTP. */
   hook(event: string, fields?: Record<string, unknown>): Promise<void>;
@@ -164,6 +164,8 @@ export interface Launched {
 }
 
 interface LaunchOptions {
+  readonly hasInbox?: boolean | undefined;
+  readonly composerOptions?: SessionComposerOptions;
   readonly profileMetadata?: Pick<
     import('../../src/session/session-store.ts').StoredSession,
     'profile' | 'profileSnapshot'
@@ -345,7 +347,7 @@ export class Fixtures {
           : this.agy(context, common, directory, inert, options.profileMetadata);
     const { session } = parts;
     this.sessions.push(session);
-    const launch = normalizeHarnessSession(session);
+    const launch = normalizeHarnessSession({ ...session, hasInbox: options.hasInbox ?? false });
     registry.registerSession(sessionId, work, launch, messageApi, true, false);
     await session.start();
     await until(() => fs.existsSync(path.join(inert, 'ready')), 'the program to start');
@@ -417,7 +419,9 @@ export class Fixtures {
       ),
     });
     closed = stops.resolveStopOnClose;
-    const composer = composerOf(launch);
+    const composer = options.composerOptions
+      ? new SessionComposer(driver, options.composerOptions)
+      : composerOf(launch);
     if (name !== 'codex') await print(PASTE_ON);
 
     return {

@@ -383,6 +383,8 @@ export interface HarnessSession {
   readonly structuredChat?: Pick<HarnessStructuredChat, 'context'> | undefined;
   /** How the composer sends a message. Absent: the composer refuses every send as `unavailable`. */
   readonly input?: HarnessInputDriver | undefined;
+  /** The session was launched as a delegated worker. Its inbox owns turn order. */
+  readonly hasInbox?: boolean;
   /**
    * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
    * on an idle thread and refuses `busy` while one runs, never steering it.

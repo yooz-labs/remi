@@ -4,7 +4,7 @@
  * The services, composers, drivers, harness classes, stores, hub, child proxy and Worker are the
  * product's own. The programs in the terminals are inert (`tests/composer/fixture.ts`). The
  * `opencode` session is the Claude one under another name: only its identity is a test value, no
- * registry offers it, and its composer is the only one that queues.
+ * registry offers it. Its composer can queue attachments to exercise client recovery.
  *
  * As a program: `bun composer-fixture.ts MODE DEVICE_PUBLIC_KEY [native-images]` prints one JSON line
  * when it is ready, and then one for each line it reads, `[HARNESS] COMMAND`. It ends with `stop` or
@@ -119,8 +119,9 @@ export interface ComposerFixtureOptions {
   readonly liveHistory?: boolean;
   /** The images of Claude's history, as the daemon wires them (ADR 0054). */
   readonly chatMedia?: boolean;
-  /** Test seam: let another harness's composer queue as well. */
-  readonly queues?: (harness: ComposerHarness) => boolean;
+  /** Exercise the recovery of queued images on a harness other than opencode. */
+  readonly queueAttachments?: boolean;
+  readonly hasInbox?: boolean | undefined;
   readonly beforeClear?: () => Promise<void>;
   readonly modelChoices?: boolean;
   readonly profiles?: typeof noProfiles;
@@ -171,9 +172,14 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
           },
           onMedia: (...news) => media?.live(...news),
           agyCatalog: options.modelChoices,
+          hasInbox: options.hasInbox,
           ...(profileMetadata && { profileMetadata }),
         }
-      : { agyCatalog: options.modelChoices, ...(profileMetadata && { profileMetadata }) },
+      : {
+          agyCatalog: options.modelChoices,
+          hasInbox: options.hasInbox,
+          ...(profileMetadata && { profileMetadata }),
+        },
   );
   await launched.start();
   if (options.modelChoices && harness === 'agy' && !options.unboundAgy)
@@ -200,10 +206,11 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       exitCode: null,
     });
   }
-  const queues = options.queues?.(harness) ?? harness === 'opencode';
-  const composer: SessionComposer = queues
-    ? launched.composerWith({ queueWhenBusy: true })
-    : composerOf(session);
+  const queueAttachments = options.queueAttachments ?? harness === 'opencode';
+  const composer: SessionComposer =
+    queueAttachments && session.input
+      ? launched.composerWith({ queueWhenBusy: true, queueAttachments: true })
+      : composerOf(session);
 
   const adapterOf = () => adapter;
   const harnessFor = (id: UUID) => (id === sessionId ? session : undefined);
@@ -287,7 +294,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     authEnabled,
     images: () => images,
     mayUpload,
-    composerFor: () => composer,
+    ...(queueAttachments && { composerFor: () => composer }),
     ...(options.beforeClear && {
       humanChat: async (effect) => {
         await options.beforeClear?.();

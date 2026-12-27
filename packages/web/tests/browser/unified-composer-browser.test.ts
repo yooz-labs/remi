@@ -119,7 +119,7 @@ for (const viewport of SIZES)
         await box.text.and(page.locator(':enabled')).waitFor();
         // That text is still in the terminal's own box.
         await box.write('Run the tests.');
-        await alert('There may be unsent text in the terminal. Clear it there, or send a short message there.');
+        await page.getByRole('button', { name: 'Clear it...' }).waitFor();
         expect(await box.text.inputValue()).toBe('Run the tests.');
         await claude.shoot('tui-busy');
         expect(child.requests).toMatchObject({ typed: 0, structured: 0, inserts: 0 });
@@ -169,27 +169,18 @@ for (const viewport of SIZES)
           for (const { id } of agy.child.adapter.directConnections())
             agy.child.adapter.sendRaw(id, createSessionUpdate(agy.child.sessionId as UUID, value));
         };
-        const again = agy.page.getByRole('button', { name: 'Send again', exact: true });
         status('thinking');
         await agy.page.getByText('Working', { exact: true }).first().waitFor();
         await agy.box.write('Summarize the changes.');
-        await agy.page
-          .getByRole('alert')
-          .filter({ hasText: 'The agent is working. Your message was not sent.' })
-          .waitFor();
-        expect(await agy.box.text.inputValue()).toBe('Summarize the changes.');
+        await agy.page.getByText('Queued. It will be sent when this turn ends.').waitFor();
+        expect(await agy.box.text.inputValue()).toBe('');
         expect(await agy.page.getByRole('button', { name: 'Add image' }).count()).toBe(0);
-        expect(await again.count()).toBe(0);
-        await agy.shoot('busy');
+        expect(await agy.child.written()).toBe('');
+        await agy.shoot('agy-queued');
         await agy.child.command('idle');
         status('idle');
-        await again.waitFor();
-        await agy.page.waitForTimeout(400);
-        expect(await agy.child.written()).toBe('');
-        // The notice offers it now, and only the person's tap sends it.
-        await again.click();
         await agy.page.getByText('Typed into Antigravity').waitFor();
-        expect(agy.child.requests.composer).toBe(2);
+        expect(agy.child.requests.composer).toBe(1);
         expect(await agy.box.text.inputValue()).toBe('');
         await agy.close();
 

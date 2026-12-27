@@ -33,10 +33,10 @@ beforeEach(async () => {
 });
 afterEach(() => fixtures.close());
 
-describe('5. a queue, which no shipped session has', () => {
+describe('5. the turn queue', () => {
   let composer: SessionComposer;
   beforeEach(async () => {
-    composer = it.composerWith({ queueWhenBusy: true });
+    composer = it.composer;
     await it.took('from the terminal');
   });
 
@@ -85,6 +85,38 @@ describe('5. a queue, which no shipped session has', () => {
     await until(() => enters() === 1, 'the first message');
     await it.took('first');
     expect(await first.final).toMatchObject({ outcome: 'accepted' });
+  });
+
+  test('a Claude image send is refused before it can overtake queued text', async () => {
+    const waiting = await queue('first');
+    expect(it.driver.readiness()).toBe('ready');
+    const image = path.join(it.directory, 'staged.png');
+    fs.copyFileSync(
+      path.resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging/fixture.png'),
+      image,
+    );
+    const outcome = await composer.send({
+      id: generateId(),
+      text: 'look',
+      context: it.driver.context() ?? {},
+      admission: open(),
+      attachments: {
+        paths: [image],
+        retire: () => {
+          fs.renameSync(image, path.join(it.directory, 'retired.png'));
+          return true;
+        },
+      },
+    });
+    expect(outcome).toEqual(refused('busy'));
+    expect(fs.existsSync(image)).toBe(true);
+    expect(await written(it)).toEqual([]);
+
+    await it.ended();
+    await until(() => enters() === 1, 'the queued Enter');
+    await it.took('first');
+    expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('first')}\r`]);
   });
 
   test('a draft delays it', async () => {
@@ -311,6 +343,8 @@ describe('5. a queue, which no shipped session has', () => {
 });
 
 test('7. a delegated worker: its inbox keeps the order, and both see each other', async () => {
+  it = await fixtures.launch('claude', { hasInbox: true });
+  await it.start();
   const writer = new ClaudeInboxWriter({
     sessionId: it.sessionId,
     pty: () => it.pty,
@@ -387,19 +421,23 @@ describe('an older client beside the composer', () => {
     await it.took('pasted');
     await it.took('typed');
     const other = it.legacy('typed again');
-    expect(await it.send('pasted again')).toEqual({
-      outcome: 'accepted',
-      delivery: 'pty_submitted',
-    });
+    const next = await it.send('pasted again');
+    if (next.outcome !== 'queued') throw new Error(JSON.stringify(next));
     await other;
+    expect(await written(it)).toEqual([`${paste('pasted')}\rtyped\rtyped again\r`]);
+    await it.took('typed again');
+    await it.ended();
+    await until(() => it.bytes().endsWith(`${paste('pasted again')}\r`), 'the queued Enter');
+    await it.took('pasted again');
+    expect(await next.final).toMatchObject({ outcome: 'accepted', delivery: 'started' });
     expect(await written(it)).toEqual([
-      `${paste('pasted')}\rtyped\rtyped again\r${paste('pasted again', false)}\r`,
+      `${paste('pasted')}\rtyped\rtyped again\r${paste('pasted again')}\r`,
     ]);
   });
 
   test('its Enter claims the turn, and text left without one is a draft', async () => {
     await it.legacy('hello');
-    expect(await it.send('next')).toEqual(refused('busy'));
+    expect(it.driver.turn?.()).toBe('running');
     await it.took('hello');
     await it.ended();
     it.beforeEnter(() => it.prompt());
@@ -423,10 +461,13 @@ describe('13. what production does with it', () => {
     expect(naming(/queueWhenBusy/)).toEqual(['composer/session-composer.ts']);
     expect(naming(/new SessionComposer\(/)).toEqual(['composer/session-composer.ts']);
     expect(composerOf(it.session)).toBe(it.composer);
-    await it.took('from the terminal');
-    await it.ended();
-    await it.send('hello');
-    expect(await it.send('again')).toEqual(refused('busy'));
+  });
+
+  test('composerOf reuses a driver only when its inbox policy agrees', () => {
+    const { driver } = it;
+    expect(composerOf({ input: driver, hasInbox: false })).toBe(it.composer);
+    expect(composerOf({ input: driver })).toBe(it.composer);
+    expect(() => composerOf({ input: driver, hasInbox: true })).toThrow(/hasInbox/);
   });
 
   test('a session without a driver refuses every send', async () => {

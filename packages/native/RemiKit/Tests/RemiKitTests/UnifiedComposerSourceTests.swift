@@ -13,8 +13,8 @@ import AppKit
 /// The production store against the daemon's own composer service, over real sockets: plain and signed
 /// WSS direct connections, a daemon without authentication, and the encrypted relay with its Worker.
 ///
-/// The programs in the terminals are inert. `opencode` is the fixture's test-only session, the only one
-/// that queues. Every test body takes the harness as a value and never asks which one it is.
+/// The programs in the terminals are inert. The test-only `opencode` session also queues attachments
+/// to exercise recovery. Every test body takes the harness as a value.
 @MainActor @Suite(.serialized)
 struct UnifiedComposerSourceTests {
     enum Failure: Error { case deadline(String), command(String) }
@@ -269,27 +269,31 @@ struct UnifiedComposerSourceTests {
         #expect(fixture.rows(harness).count == before, "The draft holds the text, so no row repeats it")
     }
 
-    @Test func refusedTextStaysAndNothingIsSentWhenTheTurnEnds() async throws {
+    @Test func interactiveTextQueuesAndSendsWhenTheTurnEnds() async throws {
         try await exercise("direct") { fixture in
-            // A turn that Claude reported takes a message at once (Q6).
             try await ready(fixture, "claude")
             try await fixture.run("claude", "busy")
-            #expect(await fixture.send("into the running turn", to: "claude"))
-            #expect(fixture.rows("claude").last?.delivery == .composer(.accepted(.ptySubmitted, turnID: nil)))
-            // The message above is a turn that nothing has confirmed yet, and agy takes none in a turn.
+            #expect(await fixture.send("after the running turn", to: "claude"))
+            #expect(fixture.rows("claude").last?.delivery == .composer(.accepted(.queued, turnID: nil)))
             try await ready(fixture, "agy")
             try await fixture.run("agy", "busy")
             // Its conversation began at the terminal. The refusal asks the list for it, and says so once.
             await refused(.bindingChanged, "during the turn", fixture, "agy")
             try await until("the conversation") { fixture.row("agy")?.harnessSessionId != nil }
-            await refused(.busy, "during the turn", fixture, "agy")
-            let before = try await fixture.run("agy", "stats")
-            try await fixture.run("agy", "idle")
-            try await Task.sleep(for: .milliseconds(400))
-            let after = try await fixture.run("agy", "stats")
-            #expect(after["bytes"] as? String == before["bytes"] as? String)
-            #expect(after["composer"] as? Int == before["composer"] as? Int)
-            #expect(await fixture.send("during the turn", to: "agy"), "The same text goes out with another tap")
+            #expect(await fixture.send("during the turn", to: "agy"))
+            #expect(fixture.rows("agy").last?.delivery == .composer(.accepted(.queued, turnID: nil)))
+
+            for harness in ["agy", "claude"] {
+                let before = try await fixture.run(harness, "stats")
+                #expect(before["bytes"] as? String == "")
+                try await fixture.run(harness, "idle")
+                try await until("the queued message to start") {
+                    fixture.rows(harness).last?.delivery.isAccepted == true
+                }
+                let after = try await fixture.run(harness, "stats")
+                #expect(after["bytes"] as? String != "")
+                #expect(after["composer"] as? Int == before["composer"] as? Int)
+            }
 
             try await fixture.run("claude", "idle")
             try await fixture.run("claude", "hold")

@@ -107,9 +107,9 @@ A third is an allowlist for `harness/codex/` (`CODEX_MAY_IMPORT` in the test): i
 **One message box for every harness ([ADR 0053](.context/decisions/0053-unified-composer.md)).**
 Web, Mac and iPhone choose `composer_submit_request` when the session's `hello_ack`, and on the relay also the hub's, lists `unified_composer`; that picks the protocol and gives no permission to send.
 `SessionComposerService` checks who sends, `SessionComposer` (`packages/daemon/src/composer/`) decides whether and when, and the harness's `HarnessInputDriver` (`HarnessSession.input`) writes: a structured turn for Codex, one bracketed paste and one Enter for Claude and agy.
-agy takes text only while it waits, and no images.
+The agy driver accepts only text and writes it only while agy waits for a message.
 What a session takes is `composer: {input, attachments}` on its ack; a client never decides that from the harness's name, and a guard test in each client fails if it does.
-Every send ends as accepted, refused (nothing written) or uncertain, and nothing is sent again by itself. No shipped session queues.
+The composer queues text during a turn for interactive Claude Code and agy sessions and submits it when the driver observes idle. Delegated workers use their inbox and Codex steers. A queued result is provisional. Every send ends as accepted, refused (nothing written) or uncertain, and nothing is replayed by itself.
 The three paths below are the older ones, kept for a client, daemon or hub without the capability.
 Structured remote chat (#1207, ADR 0043) uses a separate strict submit/result pair and HarnessSession.structuredChat without typing text or Enter.
 The signed direct service checks the original grant, attachment, binding and runtime and holds the grant lock through the app-server send.
