@@ -126,6 +126,9 @@ describe('what shows that the text is gone', () => {
   });
 
   test('not a report of an Enter from before it, although that holds the same words', async () => {
+    // Exercise two immediate writes within one turn to put the earlier Enter ahead of the draft.
+    it = await fixtures.launch('claude', { composerOptions: { queueWhenBusy: false } });
+    await it.start();
     await it.took('from the terminal');
     await it.send('please delete it');
     await leave('delete it', undefined, false);
