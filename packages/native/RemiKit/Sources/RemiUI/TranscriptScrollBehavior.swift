@@ -26,6 +26,33 @@ struct RemiTranscriptFollowPolicy {
 
 /// Shared choice for the scroll position and its lifecycle across both native clients.
 public enum RemiScrollPositionPolicy {
+    public static func canJumpToLatest(hasActivity: Bool, atLatest: Bool, followsLatest: Bool) -> Bool {
+        hasActivity && (!atLatest || !followsLatest)
+    }
+
+    @MainActor
+    public static func messageExpansion(
+        for entryID: String, expandedIDs: Binding<Set<String>>,
+        followsLatest: Binding<Bool>, visibleEntryID: Binding<String?>, pendingRestoreEntryID: Binding<String?>,
+        onCollapse: @escaping (@escaping @MainActor () -> Void) -> Void
+    ) -> Binding<Bool> {
+        Binding {
+            expandedIDs.wrappedValue.contains(entryID)
+        } set: { expanded in
+            guard expanded != expandedIDs.wrappedValue.contains(entryID) else { return }
+            // Resizing a row is a reading action. Anchor to that row before the height
+            // changes so neither the size-change anchor nor the geometry callback follows the tail.
+            pendingRestoreEntryID.wrappedValue = nil
+            followsLatest.wrappedValue = false
+            visibleEntryID.wrappedValue = entryID
+            if expanded {
+                expandedIDs.wrappedValue.insert(entryID)
+            } else {
+                onCollapse { expandedIDs.wrappedValue.remove(entryID) }
+            }
+        }
+    }
+
     public static func effectiveBinding<Value>(followsLatest: Bool, following: Value, review: Value) -> Value {
         followsLatest ? following : review
     }

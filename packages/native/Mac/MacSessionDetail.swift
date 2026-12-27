@@ -59,7 +59,9 @@ struct MacSessionDetail: View {
     @State private var expandedEntryIDs: Set<String> = []
     @State private var presentation = RemiTranscriptPresentation()
     @State private var pendingRestoreEntryID: String?
+    @State private var conversationGeneration = 0
     @State private var followsLatest = true
+    @State private var expandedMessageIDs: Set<String> = []
     @State private var atLatest = true
     @State private var latestScrollRequest = 0
     @State private var reviewSessionID: String
@@ -171,7 +173,7 @@ struct MacSessionDetail: View {
                 onResume: onResume,
                 onTerminate: { confirmingTermination = true },
                 canJumpToFirst: showsConversation && firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
-                canJumpToLatest: showsConversation && latestActivityID != nil && !atLatest,
+                canJumpToLatest: canJumpToLatest,
                 onJumpToFirst: jumpToFirstActivity,
                 onJumpToLatest: jumpToLatestActivity
             )
@@ -197,7 +199,7 @@ struct MacSessionDetail: View {
                         clearComputerDraft: clearComputerDraft,
                         structuredChat: session.structuredChat,
                         onReconnect: onComposerReconnect,
-                        atLatest: atLatest || !showsConversation,
+                        atLatest: !canJumpToLatest,
                         onJumpToLatest: jumpToLatestActivity,
                         imageAttachment: imageAttachmentActions,
                         controls: session.controls,
@@ -256,7 +258,9 @@ struct MacSessionDetail: View {
             if !loading, needsInitialRestore { synchronizePresentation(selectedTranscriptInput) }
         }
         .onChange(of: session.id) { _, _ in
+            conversationGeneration += 1
             reviewMemory.reset()
+            expandedMessageIDs.removeAll()
             resetReview()
             visibleEntryID = nil
             lastVisibleEntryID = nil
@@ -405,9 +409,21 @@ struct MacSessionDetail: View {
                                 onDismissOutgoing: onDismissOutgoing,
                                 onPutBackOutgoing: onPutBackOutgoing,
                                 isSearchMatch: matchingEntryIDs.contains(entry.id),
-                                isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
+                                isSelectedSearchMatch: reviewState.selectedEntryID == entry.id,
+                                messageExpansion: RemiScrollPositionPolicy.messageExpansion(for: entry.id,
+                                    expandedIDs: $expandedMessageIDs, followsLatest: $followsLatest, visibleEntryID: $visibleEntryID,
+                                    pendingRestoreEntryID: $pendingRestoreEntryID,
+                                    onCollapse: { collapse in
+                                        let generation = conversationGeneration
+                                        proxy.scrollTo(entry.id, anchor: .top)
+                                        Task { @MainActor in
+                                            // Let the scroll render while the expanded row still has its full height.
+                                            try await Task.sleep(for: .milliseconds(34))
+                                            guard generation == conversationGeneration else { return }
+                                            collapse()
+                                        }
+                                    })
                             )
-                            .id(entry.id)
                             .contextMenu {
                                 Button("Copy", systemImage: "doc.on.doc") {
                                     copyToPasteboard(entry.copyText)
@@ -632,6 +648,11 @@ struct MacSessionDetail: View {
             lastQuestionID: visibleQuestions.last?.questionID)
     }
 
+    private var canJumpToLatest: Bool {
+        showsConversation && RemiScrollPositionPolicy.canJumpToLatest(
+            hasActivity: latestActivityID != nil, atLatest: atLatest, followsLatest: followsLatest)
+    }
+
     private var firstActivityID: String? {
         visibleTranscript.first?.id ?? visibleQuestions.first?.questionID
     }
@@ -764,6 +785,8 @@ struct MacSessionDetail: View {
     }
 
     private func restoreReview(for conversationID: String) {
+        conversationGeneration += 1
+        expandedMessageIDs.removeAll()
         let snapshot = reviewMemory.snapshot(for: conversationID)
         reviewState = snapshot.reviewState
         pendingRestoreEntryID = snapshot.visibleEntryID
