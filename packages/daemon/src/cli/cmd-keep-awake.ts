@@ -398,8 +398,13 @@ export async function runKeepAwakeCommand(
     console.log(JSON.stringify(details, null, 2));
     if (action === 'status' && Array.isArray(hubWarnings))
       statusWarnings = [...warnings, ...hubWarnings];
-    if (!ok) console.error(`The hub refused or could not complete keep-awake ${action}.`);
-    return ok ? 0 : 1;
+    if (ok) return 0;
+    if (action === 'stop' && state === 'reverting') {
+      console.error('Keep-awake stop failed. The hub is still reverting Level 2.');
+    } else {
+      console.error(`The hub refused or could not complete keep-awake ${action}.`);
+    }
+    return 1;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;

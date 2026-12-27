@@ -45,7 +45,11 @@ function setup(overrides: Partial<Level2Settings> = {}) {
   });
   registry.setAwakeHold('wrapper', 'holding', stamp);
   let flag: Level2Readings['sleepDisabled'] = 'no';
-  const boundary = { enable: async (): Promise<SwitchResult> => switched, enableCalls: 0 };
+  const boundary = {
+    enable: async (): Promise<SwitchResult> => switched,
+    disable: async (): Promise<SwitchResult> => switched,
+    enableCalls: 0,
+  };
   const disable = () => {
     flag = 'no';
     return switched;
@@ -57,7 +61,11 @@ function setup(overrides: Partial<Level2Settings> = {}) {
       if (result.ok) flag = 'yes';
       return result;
     },
-    disable: async () => disable(),
+    async disable() {
+      const result = await boundary.disable();
+      if (result.ok) flag = 'no';
+      return result;
+    },
     disableSync: disable,
   };
   const controller = new Level2Controller({
@@ -171,6 +179,27 @@ test('reports an extend that cannot renew its lease as failed and reverts', asyn
     status: { state: 'paused', lastRevert: 'heartbeat-failed', lastRefusal: null },
   });
   expect(logs.at(-1)).toBe('[Awake2] local extend failed');
+});
+
+test('reports a failed stop and keeps the lease until a retry clears the flag', async () => {
+  const { boundary, command, home, logs } = setup();
+  expect(await responseBody(await command('start'), 200)).toMatchObject({ ok: true });
+  boundary.disable = async () => ({ ok: false, reason: 'sudo-refused', leaseCanBeRemoved: false });
+
+  expect(await responseBody(await command('stop'), 200)).toMatchObject({
+    v: 1,
+    ok: false,
+    status: { state: 'reverting', reason: 'stopped', sleepDisabled: 'yes', lastRefusal: null },
+  });
+  expect(logs.at(-1)).toBe('[Awake2] local stop failed');
+  expect(readLease(home)).toMatchObject({ kind: 'valid' });
+
+  boundary.disable = async () => switched;
+  expect(await responseBody(await command('stop'), 200)).toMatchObject({
+    ok: true,
+    status: { state: 'disarmed', sleepDisabled: 'no' },
+  });
+  expect(readLease(home)).toEqual({ kind: 'none' });
 });
 
 test('reports a duplicate start as refused even though the original run is on', async () => {
