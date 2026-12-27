@@ -326,7 +326,7 @@ macTest('plain IPv6 hub receives stop and arm and exercises CLI HTTP failures', 
     authorized: boolean;
     body: string;
   }[] = [];
-  let reply: 'ok' | 'unavailable' | 'invalid' | 'slow' = 'ok';
+  let reply: 'ok' | 'reverting' | 'unavailable' | 'invalid' | 'slow' = 'ok';
   const server = createServer(async (req, res) => {
     req.setEncoding('utf8');
     let body = '';
@@ -339,6 +339,9 @@ macTest('plain IPv6 hub receives stop and arm and exercises CLI HTTP failures', 
     });
     const ok = () => res.end(JSON.stringify({ v: 1, ok: true, status: { state: 'idle' } }));
     switch (reply) {
+      case 'reverting':
+        res.end(JSON.stringify({ v: 1, ok: false, status: { state: 'reverting' } }));
+        break;
       case 'unavailable':
         res.writeHead(503).end();
         break;
@@ -394,6 +397,14 @@ macTest('plain IPv6 hub receives stop and arm and exercises CLI HTTP failures', 
       // Parse the actual HTTP body independently of the sender's field order.
       expect(received && JSON.parse(received.body)).toEqual({ v: 1, action });
     }
+    reply = 'reverting';
+    expect(await run('stop')).toEqual({
+      code: 1,
+      out: 'level2: reverting\n{}\n',
+      err: 'Keep-awake stop failed. The hub is still reverting Level 2.\n',
+    });
+    const stopped = requests.shift();
+    expect(stopped && JSON.parse(stopped.body)).toEqual({ v: 1, action: 'stop' });
     reply = 'unavailable';
     expect(await run('status')).toMatchObject({
       code: 1,
