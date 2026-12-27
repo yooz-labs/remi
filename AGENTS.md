@@ -109,7 +109,7 @@ Web, Mac and iPhone choose `composer_submit_request` when the session's `hello_a
 `SessionComposerService` checks who sends, `SessionComposer` (`packages/daemon/src/composer/`) decides whether and when, and the harness's `HarnessInputDriver` (`HarnessSession.input`) writes: a structured turn for Codex, one bracketed paste and one Enter for Claude and agy.
 agy takes text only while it waits, and no images.
 What a session takes is `composer: {input, attachments}` on its ack; a client never decides that from the harness's name, and a guard test in each client fails if it does.
-Every send ends as accepted, refused (nothing written) or uncertain, and nothing is sent again by itself. No shipped session queues.
+Interactive Claude Code and agy sessions queue text during a turn and submit it when the driver observes idle. Delegated workers use their inbox and Codex steers. A queued result is provisional. Every send ends as accepted, refused (nothing written) or uncertain, and nothing is replayed by itself.
 The three paths below are the older ones, kept for a client, daemon or hub without the capability.
 Structured remote chat (#1207, ADR 0043) uses a separate strict submit/result pair and HarnessSession.structuredChat without typing text or Enter.
 The signed direct service checks the original grant, attachment, binding and runtime and holds the grant lock through the app-server send.

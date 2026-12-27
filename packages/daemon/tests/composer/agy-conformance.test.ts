@@ -15,7 +15,7 @@ describe('agy: a message only while it waits for one', () => {
   let it: Launched;
   beforeEach(async () => {
     fixtures = new Fixtures();
-    it = await fixtures.launch('agy');
+    it = await fixtures.launch('agy', { composerOptions: { queueWhenBusy: false } });
   });
   afterEach(() => fixtures.close());
 

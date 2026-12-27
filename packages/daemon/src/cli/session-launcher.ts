@@ -210,6 +210,7 @@ export function createSessionLauncher(deps: CreateSessionLauncherDeps) {
     reservedRows = 0,
     hostArgs?: readonly string[],
     observeOutput?: (text: string) => void,
+    hasInbox = false,
   ): Promise<TerminalHandle | undefined> {
     const runtime = securePushContexts.begin(sessionId);
     securePushRuntimes.set(sessionId, runtime);
@@ -280,7 +281,7 @@ export function createSessionLauncher(deps: CreateSessionLauncherDeps) {
         ...(hostArgs !== undefined && hostArgs.length > 0 && { hostArgs }),
         ...(observeOutput !== undefined && { observeOutput }),
       });
-      const session = normalizeHarnessSession(produced);
+      const session = normalizeHarnessSession({ ...produced, hasInbox });
       deps.endpoints.browserSessionHost?.bindSession(sessionId, session);
       harnessSessions.set(sessionId, session);
       deps.startUsageRefreshTick(sessionId, session, runtime.instance);

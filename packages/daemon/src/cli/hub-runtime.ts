@@ -1600,6 +1600,7 @@ export interface HubRuntimeDeps {
     reservedRows?: number,
     hostArgs?: readonly string[] | undefined,
     observeOutput?: ((text: string) => void) | undefined,
+    hasInbox?: boolean,
   ) => Promise<PTYSession | undefined>;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly delegatedMessageFanout: (sessionId: string, message: ProtocolMessage) => void;
@@ -2114,6 +2115,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
         deps.delegation.delegatedInputView === null
           ? undefined
           : (text) => deps.delegation.delegatedInputView?.note(text),
+        delegatedLaunch?.role === 'child',
       );
     } catch (err) {
       const msg = errorToString(err);

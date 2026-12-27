@@ -4,6 +4,7 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Send during a turn.** Interactive Claude Code and Antigravity sessions queue text-only messages by default and send them when the current turn ends and the terminal is ready.
 - **Incremental transcript presentation on Mac, iPhone and iPad (#1820, #2042):** Session views update cached transcript rows from a bounded change history and rebuild the rows when a replay changes their order or the cache falls behind.
 - **macOS Level 1 battery floor (#2046).** `[awake].level1_battery_floor_percent` defaults to 20 and releases or refuses the idle-sleep hold below that level on battery power.
 - **Experimental macOS Keep-Awake Level 2 (#2045, #2052, #2055, #2056).** The hub integrates the lid-closed hold and recovery policy, with local controls under `remi keep-awake`. Level 2 is off by default. MacBook hardware verification is pending (`OG-L2`).

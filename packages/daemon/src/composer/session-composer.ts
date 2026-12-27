@@ -43,8 +43,10 @@ export interface ComposerSend {
 }
 
 export interface SessionComposerOptions {
-  /** Let a send during a turn wait for its end. No shipped session does (D8). */
+  /** Let a text send during a turn wait for its end (ADR 0053). */
   readonly queueWhenBusy?: boolean;
+  /** Test seam for exercising cancellation and recovery with staged attachments. */
+  readonly queueAttachments?: boolean;
   /** The session is a delegated worker whose inbox owns the order, so nothing queues here. */
   readonly hasInbox?: () => boolean;
   /** Test seam: how long a message may wait. */
@@ -140,21 +142,21 @@ export class SessionComposer {
       if (lost !== null) return refused(lost);
       const readiness = driver.readiness();
       if (readiness !== 'ready' && readiness !== 'busy') return refused(readiness);
+      const running = driver.turn?.() === 'running';
+      const hasInbox = this.options.hasInbox?.() === true;
+      if (running && hasInbox && !driver.steers) return refused('busy');
       if (
         !selected &&
-        this.mayQueue(driver) &&
-        (this.queue.size > 0 || driver.turn?.() === 'running')
+        (send.attachments === undefined || this.options.queueAttachments === true) &&
+        this.options.queueWhenBusy === true &&
+        !driver.steers &&
+        !hasInbox &&
+        (this.queue.size > 0 || running)
       ) {
         return this.queue.add(send, Buffer.byteLength(send.text)) ?? refused('queue_full');
       }
       return readiness === 'busy' ? refused('busy') : this.write(send, selected, () => false);
     });
-  }
-
-  private mayQueue(driver: HarnessInputDriver): boolean {
-    return (
-      this.options.queueWhenBusy === true && !driver.steers && this.options.hasInbox?.() !== true
-    );
   }
 
   private contextRefusal(send: ComposerSend): InputRefusal | null {
@@ -230,13 +232,16 @@ export class SessionComposer {
 
 const composers = new WeakMap<HarnessInputDriver, SessionComposer>();
 
-/** The one composer of a launched session. It never queues. */
-export function composerOf(session: Pick<HarnessSession, 'input'>): SessionComposer {
+/** The one composer of a launched session. Interactive PTY drivers can queue text. */
+export function composerOf(session: Pick<HarnessSession, 'input' | 'hasInbox'>): SessionComposer {
   const { input } = session;
   if (input === undefined) return new SessionComposer(undefined);
   let composer = composers.get(input);
   if (composer === undefined) {
-    composer = new SessionComposer(input);
+    composer = new SessionComposer(input, {
+      queueWhenBusy: true,
+      hasInbox: () => session.hasInbox === true,
+    });
     composers.set(input, composer);
   }
   return composer;

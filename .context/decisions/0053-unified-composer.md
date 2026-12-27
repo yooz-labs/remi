@@ -31,9 +31,11 @@ The codes are closed for this capability: a new code needs a new capability.
 **`queued` is provisional.**
 On the connection that sent it, exactly one later result with the same request id and sequence settles it.
 After the connection has closed there is no result on any connection.
-**No shipped session queues.**
-A message during Claude's reported turn is typed into that turn at once (Q6), and agy takes one only while it waits (Q5).
-The codes and rules exist, and are tested, because a client must know them before a harness queues.
+
+**Interactive Claude Code and Antigravity sessions queue text by default (P0-4).**
+Text submitted during a running turn waits in `TurnQueue` and is sent once the driver positively observes idle and the terminal is ready.
+Delegated workers keep their inbox ordering and do not queue in the composer. Codex still uses `turn/steer` during a running turn.
+An explicit next-message model selection requires idle, and sends with staged images use the immediate submission path.
 
 ### 2. What a client is told
 
@@ -83,7 +85,6 @@ A local sender on a daemon without authentication has no grant and no lock: its 
 | On a closed connection | Signed Direct | Relay child | Local |
 | --- | --- | --- | --- |
 | A queued message | sent once, if it is text only and the device was attached to the end (Q2) | dropped, zero bytes | dropped, zero bytes |
-| A queued message with images | dropped | dropped | has none |
 | Its result | nobody gets one | nobody; the machine channel ends | nobody gets one |
 
 A connection that closes before it could hear `queued` is treated the same way.
