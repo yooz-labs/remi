@@ -73,6 +73,7 @@ const THERMAL = ['thermal_refuse_level', 'thermal_revert_level'];
 
 describe('level 2 settings: defaults and keys', () => {
   test('LEVEL2_DEFAULTS validates with no warning', () => {
+    expect(LEVEL2_DEFAULTS.cli_request_timeout_ms).toBe(30_000);
     const result = validateLevel2Settings(LEVEL2_DEFAULTS);
     expect(result).toEqual({ ok: true, settings: LEVEL2_DEFAULTS, warnings: [] });
   });
@@ -112,7 +113,7 @@ describe('level 2 settings: defaults and keys', () => {
       lease_start_time_max_length: 80,
       endpoint_body_max_bytes: 8192,
       endpoint_read_deadline_ms: 1500,
-      cli_request_timeout_ms: 9000,
+      cli_request_timeout_ms: 35_000,
       watchdog_command_deadline_seconds: 20,
       lease_integer_max_digits: 12,
       sudoers_user_max_length: 40,
@@ -429,6 +430,12 @@ const WARNINGS: WarningRow[] = [
     quiet: { shutdown_budget_ms: 7999 },
     stopWaitMs: 8000,
     text: 'awake.shutdown_budget_ms is at or above the 8000 ms that remi stop waits',
+  },
+  {
+    key: 'CLI timeout below twice the configured switch deadline',
+    trigger: { cli_request_timeout_ms: 13_999, switch_deadline_ms: 7000 },
+    quiet: { cli_request_timeout_ms: 14_000, switch_deadline_ms: 7000 },
+    text: 'awake.cli_request_timeout_ms is below twice awake.switch_deadline_ms',
   },
   {
     key: 'watchdog deadline at or above its interval',

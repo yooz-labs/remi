@@ -89,7 +89,7 @@ export const LEVEL2_DEFAULTS: Readonly<Level2Settings> = Object.freeze({
   lease_start_time_max_length: 64,
   endpoint_body_max_bytes: 4096,
   endpoint_read_deadline_ms: 2000,
-  cli_request_timeout_ms: 5000,
+  cli_request_timeout_ms: 30_000,
   watchdog_command_deadline_seconds: 10,
   lease_integer_max_digits: 16,
   sudoers_user_max_length: 32,
@@ -433,6 +433,11 @@ function warningsFor(settings: Level2Settings, stopWaitMs: number, wallNow: numb
   if (s.shutdown_budget_ms >= stopWaitMs) {
     warnings.push(
       `awake.shutdown_budget_ms is at or above the ${stopWaitMs} ms that remi stop waits before SIGKILL: a stop can kill the hub before its revert, and sleep stays disabled until the watchdog acts`,
+    );
+  }
+  if (s.cli_request_timeout_ms < 2 * s.switch_deadline_ms) {
+    warnings.push(
+      'awake.cli_request_timeout_ms is below twice awake.switch_deadline_ms: the CLI may time out before the hub finishes applying or reverting level 2',
     );
   }
   if (s.watchdog_command_deadline_seconds >= s.watchdog_interval_seconds) {

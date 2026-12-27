@@ -5,6 +5,15 @@ All notable changes to Remi are documented here.
 ## [Unreleased]
 
 - **Incremental transcript presentation on Mac, iPhone and iPad (#1820, #2042):** Session views update cached transcript rows from a bounded change history and rebuild the rows when a replay changes their order or the cache falls behind.
+- **macOS Level 1 battery floor (#2046).** `[awake].level1_battery_floor_percent` defaults to 20 and releases or refuses the idle-sleep hold below that level on battery power.
+- **Experimental macOS Keep-Awake Level 2 (#2045, #2052, #2055, #2056).** The hub integrates the lid-closed hold and recovery policy, with local controls under `remi keep-awake`. Level 2 is off by default. MacBook hardware verification is pending (`OG-L2`).
+- **Composer fixes (#2051, #2054).** Empty terminal message boxes no longer trigger the false `tui_busy` refusals. Remote Clear can discard an Antigravity terminal draft with the three CSI-u Escapes probed on agy 1.6.4 when the daemon observes that the terminal is ready.
+- **Antigravity model picker (#2053).** Available models are parsed when `agy models` prints its preamble on stderr.
+- **PTY shutdown (#2044).** Remi refuses terminal input once PTY shutdown begins.
+- **Live transcript watching (#2047).** The watcher resumes reading after a transcript is truncated and stops delivering entries when a callback stops it.
+- **iPhone Chat/Terminal switcher (#2048).** The switcher sits in its own toolbar group on iOS 26.
+- **Terminal reservations on macOS (#2049).** Existing reservations survive APFS device-number changes on reboot when the namespace and ledger still match.
+- **Hidden Claude profiles (#2050).** The remote session list omits transcripts recorded under hidden profiles even when their projects directory is shared with a visible profile.
 
 ## [0.9.9] - 2026-12-25
 

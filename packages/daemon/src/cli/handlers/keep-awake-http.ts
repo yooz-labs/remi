@@ -104,7 +104,8 @@ export function createKeepAwakeHttp(
       // An effect can fail after the policy accepts the command.
       const failed =
         (action === 'start' && status.state !== 'on' && status.state !== 'starting') ||
-        (action === 'extend' && status.state !== 'on');
+        (action === 'extend' && status.state !== 'on') ||
+        (action === 'stop' && status.state !== 'disarmed');
       log(`[Awake2] local ${action} ${refused ? 'refused' : failed ? 'failed' : 'accepted'}`);
       return jsonResponse({ ok: !refused && !failed, status: { ...status, warnings } });
     },
