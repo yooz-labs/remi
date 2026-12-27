@@ -237,13 +237,12 @@ private struct TranscriptMessage: View {
 
     private var messageText: some View {
         let source = showsFullText ? text : collapse.preview + "…"
-        let chunks = RemiTranscriptMarkup.chunks(for: source, accessibilitySize: dynamicTypeSize.isAccessibilitySize)
+        let chunks = RemiTranscriptMarkup.displayChunks(
+            RemiTranscriptMarkup.chunks(for: source, dynamicTypeSize: dynamicTypeSize)
+        )
         return VStack(alignment: .leading, spacing: 0) {
-            ForEach(chunks.enumerated(), id: \.offset) { index, chunk in
-                // The stack already starts a new line between views.
-                let line = index < chunks.count - 1 && chunk.characters.last?.isNewline == true
-                    ? AttributedString(chunk[..<chunk.characters.index(before: chunk.endIndex)]) : chunk
-                Text(line.characters.isEmpty ? AttributedString("\u{200B}") : line)
+            ForEach(chunks.enumerated(), id: \.offset) { _, chunk in
+                Text(chunk.characters.isEmpty ? AttributedString("\u{200B}") : chunk)
             }
         }
     }

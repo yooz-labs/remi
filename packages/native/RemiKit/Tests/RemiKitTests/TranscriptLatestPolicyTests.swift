@@ -107,18 +107,22 @@ import Testing
         var expanded: Set<String> = ["other"]
         var following = true
         var visibleRow: String? = "previous"
+        var pendingRestoreRow: String? = "saved"
         var collapseRequests = 0
         func expansion() -> Binding<Bool> {
             RemiScrollPositionPolicy.messageExpansion(for: "message",
                 expandedIDs: Binding(get: { expanded }, set: {
                     #expect(!following)
                     #expect(visibleRow == "message")
+                    #expect(pendingRestoreRow == nil)
                     expanded = $0
                 }),
                 followsLatest: Binding(get: { following }, set: { following = $0 }),
                 visibleEntryID: Binding(get: { visibleRow }, set: { visibleRow = $0 }),
+                pendingRestoreEntryID: Binding(get: { pendingRestoreRow }, set: { pendingRestoreRow = $0 }),
                 onCollapse: { collapse in
                     #expect(expanded.contains("message"))
+                    #expect(pendingRestoreRow == nil)
                     collapseRequests += 1
                     collapse()
                 })
@@ -132,6 +136,7 @@ import Testing
         #expect(!RemiTranscriptFollowPolicy.shouldFollow(followsLatest: following, isReviewing: false))
 
         visibleRow = "later"
+        pendingRestoreRow = "older"
         expansion().wrappedValue = false
         #expect(!expansion().wrappedValue)
         #expect(expanded == ["other"])
@@ -141,5 +146,16 @@ import Testing
         #expect(RemiScrollPositionPolicy.canJumpToLatest(hasActivity: true, atLatest: true, followsLatest: following))
         #expect(!RemiScrollPositionPolicy.canJumpToLatest(hasActivity: true, atLatest: true, followsLatest: true))
         #expect(!RemiScrollPositionPolicy.canJumpToLatest(hasActivity: false, atLatest: true, followsLatest: following))
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func settingTheCurrentExpansionDoesNotChangeReviewState(isExpanded: Bool) {
+        let expansion = RemiScrollPositionPolicy.messageExpansion(for: "message",
+            expandedIDs: Binding(get: { isExpanded ? ["message"] : [] }, set: { _ in Issue.record("Changed expansion") }),
+            followsLatest: Binding(get: { true }, set: { _ in Issue.record("Changed follow state") }),
+            visibleEntryID: Binding(get: { "visible" }, set: { _ in Issue.record("Changed visible row") }),
+            pendingRestoreEntryID: Binding(get: { "saved" }, set: { _ in Issue.record("Changed saved row") }),
+            onCollapse: { _ in Issue.record("Requested collapse") })
+        expansion.wrappedValue = isExpanded
     }
 }

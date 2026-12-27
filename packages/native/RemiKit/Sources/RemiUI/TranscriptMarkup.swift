@@ -1,15 +1,12 @@
 import Foundation
+import SwiftUI
 
 enum RemiTranscriptMarkup {
-    static let characterLimit = 1_200
-    static let accessibilityCharacterLimit = 160
-    static let lineLimit = 16
-
-    static func chunks(for source: String, accessibilitySize: Bool = false) -> [AttributedString] {
+    static func chunks(for source: String, dynamicTypeSize: DynamicTypeSize = .large) -> [AttributedString] {
         // Parse before splitting so an emphasis span, link or fence can cross a Text boundary.
         let value = attributed(source)
         let characters = value.characters
-        let limit = accessibilitySize ? accessibilityCharacterLimit : characterLimit
+        let (limit, lineLimit) = chunkLimits(for: dynamicTypeSize)
         var result: [AttributedString] = []
         var start = characters.startIndex
         while start < characters.endIndex {
@@ -37,6 +34,31 @@ enum RemiTranscriptMarkup {
             start = end
         }
         return result
+    }
+
+    private static func chunkLimits(for size: DynamicTypeSize) -> (characters: Int, lines: Int) {
+        if size.isAccessibilitySize { return (160, 8) }
+        if size >= .xLarge { return (600, 20) }
+        return (1_500, 40)
+    }
+
+    static func displayChunks(_ chunks: [AttributedString]) -> [AttributedString] {
+        chunks.enumerated().compactMap { index, chunk in
+            let characters = chunk.characters
+            var start = characters.startIndex
+            var end = characters.endIndex
+            // The stack supplies one line break between views, including when the split
+            // fell just before a newline instead of just after it.
+            if index > 0, chunks[index - 1].characters.last?.isNewline != true,
+               characters.first?.isNewline == true {
+                characters.formIndex(after: &start)
+                if start == end { return nil }
+            }
+            if index < chunks.count - 1, characters.last?.isNewline == true {
+                characters.formIndex(before: &end)
+            }
+            return AttributedString(chunk[start..<end])
+        }
     }
 
     static func attributed(_ source: String) -> AttributedString {

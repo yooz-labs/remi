@@ -33,7 +33,7 @@ public enum RemiScrollPositionPolicy {
     @MainActor
     public static func messageExpansion(
         for entryID: String, expandedIDs: Binding<Set<String>>,
-        followsLatest: Binding<Bool>, visibleEntryID: Binding<String?>,
+        followsLatest: Binding<Bool>, visibleEntryID: Binding<String?>, pendingRestoreEntryID: Binding<String?>,
         onCollapse: @escaping (@escaping @MainActor () -> Void) -> Void
     ) -> Binding<Bool> {
         Binding {
@@ -42,6 +42,7 @@ public enum RemiScrollPositionPolicy {
             guard expanded != expandedIDs.wrappedValue.contains(entryID) else { return }
             // Resizing a row is a reading action. Anchor to that row before the height
             // changes so neither the size-change anchor nor the geometry callback follows the tail.
+            pendingRestoreEntryID.wrappedValue = nil
             followsLatest.wrappedValue = false
             visibleEntryID.wrappedValue = entryID
             if expanded {

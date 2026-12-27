@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import RemiUI
 
@@ -27,31 +28,66 @@ import Testing
         #expect(!value.characters.isEmpty)
     }
 
-    @Test(arguments: [false, true])
-    func boundsLongUnbrokenAndMultilineMessages(accessibilitySize: Bool) {
-        let limit = accessibilitySize ? RemiTranscriptMarkup.accessibilityCharacterLimit : RemiTranscriptMarkup.characterLimit
+    @Test(arguments: [
+        (DynamicTypeSize.large, 1_500, 40),
+        (.xLarge, 600, 20),
+        (.xxLarge, 600, 20),
+        (.xxxLarge, 600, 20),
+        (.accessibility5, 160, 8),
+    ])
+    func boundsLongUnbrokenAndMultilineMessages(size: DynamicTypeSize, characterLimit: Int, lineLimit: Int) {
         for source in [
-            String(repeating: "👩🏽‍💻x", count: 10_100),
+            String(repeating: "界👩🏽‍💻", count: 10_100),
             String(repeating: "Short line\n\n", count: 2_000),
             String(repeating: "words with spaces ", count: 1_200)
         ] {
-            let chunks = RemiTranscriptMarkup.chunks(for: source, accessibilitySize: accessibilitySize)
+            let chunks = RemiTranscriptMarkup.chunks(for: source, dynamicTypeSize: size)
             let strings = chunks.map { String($0.characters) }
             #expect(chunks.count > 1)
-            #expect(strings.allSatisfy { !$0.isEmpty && $0.count <= limit })
-            #expect(strings.allSatisfy { $0.count(where: \.isNewline) <= RemiTranscriptMarkup.lineLimit })
+            #expect(strings.allSatisfy { !$0.isEmpty && $0.count <= characterLimit })
+            #expect(strings.allSatisfy { $0.count(where: \.isNewline) <= lineLimit })
             #expect(strings.joined() == source)
         }
     }
 
     @Test func prefersNewlineNearTheCharacterLimit() {
-        let paragraph = String(repeating: "x", count: 1_100) + "\n\n"
+        let paragraph = String(repeating: "x", count: 1_400) + "\n\n"
         let chunks = RemiTranscriptMarkup.chunks(for: paragraph + String(repeating: "y", count: 900))
         #expect(chunks.first.map { String($0.characters) } == paragraph)
     }
 
+    @Test func emptySourceHasNoChunks() {
+        #expect(RemiTranscriptMarkup.chunks(for: "").isEmpty)
+    }
+
+    @Test func aShortMultilineReplyStaysInOneSelectableChunk() {
+        let source = String(repeating: "A line of content\n", count: 16) + "Final reply."
+        #expect(source.count == 300)
+        let chunks = RemiTranscriptMarkup.chunks(for: source, dynamicTypeSize: .large)
+        #expect(chunks.map { String($0.characters) } == [source])
+    }
+
+    @Test func displayChunksSupplyOneLineBreakAtEachBoundary() {
+        let limit = 1_500
+        let prefix = String(repeating: "a", count: limit)
+        for (suffix, expected) in [
+            ("\nnext", [prefix, "next"]),
+            ("\n\nnext", [prefix, "\nnext"]),
+            ("\n", [prefix]),
+        ] {
+            let source = prefix + suffix
+            let chunks = RemiTranscriptMarkup.chunks(for: source)
+            #expect(chunks.map { String($0.characters) } == [prefix, suffix])
+            #expect(RemiTranscriptMarkup.displayChunks(chunks).map { String($0.characters) } == expected)
+        }
+
+        let chunks = ["previous\r\n", "\nnext\n", "last\n"].map { AttributedString($0) }
+        #expect(RemiTranscriptMarkup.displayChunks(chunks).map { String($0.characters) } ==
+            ["previous", "\nnext", "last\n"])
+    }
+
     @Test func keepsFormattingAcrossChunks() {
-        let label = String(repeating: "formatted ", count: 140) + "end"
+        let label = String(repeating: "formatted ", count: 160) + "end"
         let chunks = RemiTranscriptMarkup.chunks(for: "**[\(label)](https://example.com)**")
         #expect(chunks.count > 1)
         #expect(chunks.map { String($0.characters) }.joined() == label)
@@ -84,5 +120,19 @@ import Testing
         let value = RemiTranscriptMarkup.attributed(preview)
         #expect(String(value.characters) == preview)
         #expect(value.runs.first?.inlinePresentationIntent?.contains(.code) == true)
+    }
+
+    @Test(arguments: ["Inline ```foo```", "```foo```", "    ```swift", "```swift`info"])
+    func invalidFenceOpenersLeaveTheNextLineAsProse(opening: String) {
+        let value = RemiTranscriptMarkup.attributed(opening + "\n\n**prose**")
+        #expect(value.runs.last?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+    }
+
+    @Test func aClosingFenceWithTrailingTextKeepsTheFenceOpen() {
+        let code = "```swift\ncode\n``` trailing text\n**literal**\n``` \t\n"
+        let value = RemiTranscriptMarkup.attributed(code + "**prose**")
+        #expect(String(value.characters) == code + "prose")
+        #expect(value.runs.first?.inlinePresentationIntent?.contains(.code) == true)
+        #expect(value.runs.last?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
     }
 }

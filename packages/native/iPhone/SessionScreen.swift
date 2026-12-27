@@ -68,6 +68,7 @@ struct SessionScreen: View {
     @State private var expandedEntryIDs: Set<String> = []
     @State private var presentation = RemiTranscriptPresentation()
     @State private var pendingRestoreEntryID: String?
+    @State private var conversationGeneration = 0
     @State private var followsLatest: Bool
     @State private var expandedMessageIDs: Set<String> = []
     @State private var atLatest = true
@@ -273,10 +274,16 @@ struct SessionScreen: View {
                                     isSelectedSearchMatch: reviewState.selectedEntryID == entry.id,
                                     messageExpansion: RemiScrollPositionPolicy.messageExpansion(for: entry.id,
                                         expandedIDs: $expandedMessageIDs, followsLatest: $followsLatest, visibleEntryID: $visibleEntryID,
+                                        pendingRestoreEntryID: $pendingRestoreEntryID,
                                         onCollapse: { collapse in
-                                            // Move out of the part of the expanded row that is about to disappear.
+                                            let generation = conversationGeneration
                                             proxy.scrollTo(entry.id, anchor: .top)
-                                            DispatchQueue.main.async { collapse() }
+                                            Task { @MainActor in
+                                                // Let the scroll render while the expanded row still has its full height.
+                                                try await Task.sleep(for: .milliseconds(34))
+                                                guard generation == conversationGeneration else { return }
+                                                collapse()
+                                            }
                                         })
                                 )
                                 .contextMenu {
@@ -455,6 +462,7 @@ struct SessionScreen: View {
             if !loading, needsInitialRestore { synchronizePresentation(selectedTranscriptInput) }
         }
         .onChange(of: session.id) { _, _ in
+            conversationGeneration += 1
             reviewMemory.reset()
             expandedMessageIDs.removeAll()
             resetReview()
@@ -763,6 +771,7 @@ struct SessionScreen: View {
     }
 
     private func restoreReview(for conversationID: String) {
+        conversationGeneration += 1
         expandedMessageIDs.removeAll()
         let snapshot = reviewMemory.snapshot(for: conversationID)
         reviewState = snapshot.reviewState
