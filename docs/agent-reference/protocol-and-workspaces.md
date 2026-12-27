@@ -52,7 +52,7 @@ Antigravity offers `"message"` with the effort embedded in the model ID.
 - `unified_composer` means that the daemon speaks the contract. It is listed also by a hub and for a session that takes no message.
 - `composer: {input, attachments}` says what a session takes, on each session row and each session-bearing `hello_ack`. On the ack it is also about that connection.
 - A client chooses the path with `composerPath(route, hub, session)`. On the relay both the hub's own ack and the session's must list the capability, because an older hub ends the channel at a message type that it does not know.
-- `queued` is provisional: one later result with the same request id and sequence settles it. No shipped session queues.
+- `queued` is provisional. One later result with the same request id and sequence settles it. Interactive Claude Code and Antigravity sessions queue text during a turn.
 - A code that is not in the lists needs a new capability.
 
 #### Clear the terminal draft (#2008)

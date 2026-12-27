@@ -13,8 +13,8 @@ import AppKit
 /// The production store against the daemon's own composer service, over real sockets: plain and signed
 /// WSS direct connections, a daemon without authentication, and the encrypted relay with its Worker.
 ///
-/// The programs in the terminals are inert. `opencode` is the fixture's test-only session, the only one
-/// that queues. Every test body takes the harness as a value and never asks which one it is.
+/// The programs in the terminals are inert. The test-only `opencode` session also queues attachments
+/// to exercise recovery. Every test body takes the harness as a value.
 @MainActor @Suite(.serialized)
 struct UnifiedComposerSourceTests {
     enum Failure: Error { case deadline(String), command(String) }
