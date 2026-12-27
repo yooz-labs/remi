@@ -69,6 +69,7 @@ struct SessionScreen: View {
     @State private var presentation = RemiTranscriptPresentation()
     @State private var pendingRestoreEntryID: String?
     @State private var followsLatest: Bool
+    @State private var expandedMessageIDs: Set<String> = []
     @State private var atLatest = true
     @State private var latestScrollRequest = 0
     @State private var reviewSessionID: String
@@ -269,9 +270,15 @@ struct SessionScreen: View {
                                     onDismissOutgoing: onDismissOutgoing,
                                     onPutBackOutgoing: onPutBackOutgoing,
                                     isSearchMatch: matchingEntryIDs.contains(entry.id),
-                                    isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
+                                    isSelectedSearchMatch: reviewState.selectedEntryID == entry.id,
+                                    messageExpansion: RemiScrollPositionPolicy.messageExpansion(for: entry.id,
+                                        expandedIDs: $expandedMessageIDs, followsLatest: $followsLatest, visibleEntryID: $visibleEntryID,
+                                        onCollapse: { collapse in
+                                            // Move out of the part of the expanded row that is about to disappear.
+                                            proxy.scrollTo(entry.id, anchor: .top)
+                                            DispatchQueue.main.async { collapse() }
+                                        })
                                 )
-                                .id(entry.id)
                                 .contextMenu {
                                     Button("Copy", systemImage: "doc.on.doc") {
                                         UIPasteboard.general.string = entry.copyText
@@ -362,7 +369,8 @@ struct SessionScreen: View {
                     clearComputerDraft: clearComputerDraft,
                     structuredChat: session.structuredChat,
                     onReconnect: onComposerReconnect,
-                    atLatest: atLatest || shown == .terminal,
+                    atLatest: shown == .terminal || !RemiScrollPositionPolicy.canJumpToLatest(
+                        hasActivity: latestActivityID != nil, atLatest: atLatest, followsLatest: followsLatest),
                     onJumpToLatest: jumpToLatestActivity,
                     imageAttachment: imageAttachmentActions,
                     controls: session.controls,
@@ -448,6 +456,7 @@ struct SessionScreen: View {
         }
         .onChange(of: session.id) { _, _ in
             reviewMemory.reset()
+            expandedMessageIDs.removeAll()
             resetReview()
             visibleEntryID = nil
             lastVisibleEntryID = nil
@@ -754,6 +763,7 @@ struct SessionScreen: View {
     }
 
     private func restoreReview(for conversationID: String) {
+        expandedMessageIDs.removeAll()
         let snapshot = reviewMemory.snapshot(for: conversationID)
         reviewState = snapshot.reviewState
         pendingRestoreEntryID = snapshot.visibleEntryID

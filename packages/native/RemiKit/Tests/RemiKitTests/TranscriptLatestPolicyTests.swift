@@ -1,4 +1,5 @@
 import CoreGraphics
+import SwiftUI
 import Testing
 @testable import RemiUI
 
@@ -100,5 +101,45 @@ import Testing
         #expect(!RemiTranscriptFollowPolicy.shouldFollow(followsLatest: false, isReviewing: false))
         #expect(RemiTranscriptFollowPolicy.shouldFollow(followsLatest: true, isReviewing: false))
         #expect(!RemiTranscriptFollowPolicy.shouldFollow(followsLatest: true, isReviewing: true))
+    }
+
+    @MainActor @Test func togglingAMessageAnchorsItsRowAndPausesFollowBeforeResizing() {
+        var expanded: Set<String> = ["other"]
+        var following = true
+        var visibleRow: String? = "previous"
+        var collapseRequests = 0
+        func expansion() -> Binding<Bool> {
+            RemiScrollPositionPolicy.messageExpansion(for: "message",
+                expandedIDs: Binding(get: { expanded }, set: {
+                    #expect(!following)
+                    #expect(visibleRow == "message")
+                    expanded = $0
+                }),
+                followsLatest: Binding(get: { following }, set: { following = $0 }),
+                visibleEntryID: Binding(get: { visibleRow }, set: { visibleRow = $0 }),
+                onCollapse: { collapse in
+                    #expect(expanded.contains("message"))
+                    collapseRequests += 1
+                    collapse()
+                })
+        }
+
+        #expect(!expansion().wrappedValue)
+        expansion().wrappedValue = true
+        #expect(expansion().wrappedValue)
+        #expect(expanded == ["message", "other"])
+        #expect(collapseRequests == 0)
+        #expect(!RemiTranscriptFollowPolicy.shouldFollow(followsLatest: following, isReviewing: false))
+
+        visibleRow = "later"
+        expansion().wrappedValue = false
+        #expect(!expansion().wrappedValue)
+        #expect(expanded == ["other"])
+        #expect(collapseRequests == 1)
+        #expect(visibleRow == "message")
+        #expect(!following)
+        #expect(RemiScrollPositionPolicy.canJumpToLatest(hasActivity: true, atLatest: true, followsLatest: following))
+        #expect(!RemiScrollPositionPolicy.canJumpToLatest(hasActivity: true, atLatest: true, followsLatest: true))
+        #expect(!RemiScrollPositionPolicy.canJumpToLatest(hasActivity: false, atLatest: true, followsLatest: following))
     }
 }
