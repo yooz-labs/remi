@@ -13,6 +13,8 @@ private extension EnvironmentValues {
 
 public struct RemiTranscriptEntryView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var locallyExpanded = false
+    private let messageExpansion: Binding<Bool>?
     private let copyPayload: String?
     private let dismissOutgoing: ((String) -> Void)?
     private let putBackOutgoing: ((String) -> Void)?
@@ -26,7 +28,8 @@ public struct RemiTranscriptEntryView: View {
         onDismissOutgoing: ((String) -> Void)? = nil,
         onPutBackOutgoing: ((String) -> Void)? = nil,
         isSearchMatch: Bool = false,
-        isSelectedSearchMatch: Bool = false
+        isSelectedSearchMatch: Bool = false,
+        messageExpansion: Binding<Bool>? = nil
     ) {
         self.entry = entry
         self.copyPayload = copyText
@@ -34,15 +37,20 @@ public struct RemiTranscriptEntryView: View {
         self.putBackOutgoing = onPutBackOutgoing
         self.isSearchMatch = isSearchMatch
         self.isSelectedSearchMatch = isSelectedSearchMatch
+        self.messageExpansion = messageExpansion
     }
+
+    private var expansion: Binding<Bool> { messageExpansion ?? $locallyExpanded }
 
     public var body: some View {
         Group {
             switch entry {
-            case .user(let id, let text): TranscriptMessage(entryID: id, text: text, role: .user, forceExpanded: isSearchMatch)
+            case .user(let id, let text):
+                TranscriptMessage(entryID: id, text: text, role: .user, isExpanded: expansion, forceExpanded: isSearchMatch)
             case .pending(let id, let text, let state):
                 VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xs) {
-                    TranscriptMessage(entryID: id, text: text, role: .user, forceExpanded: isSearchMatch, pending: state)
+                    TranscriptMessage(entryID: id, text: text, role: .user, isExpanded: expansion,
+                        forceExpanded: isSearchMatch, pending: state)
                     RemiPutBackControl(state: state, onPutBack: putBackOutgoing.map { putBack in { putBack(id) } })
                     outcomeActionsLayout {
                         Button("Copy message", systemImage: "doc.on.doc") { copy(copyPayload ?? text) }
@@ -58,9 +66,11 @@ public struct RemiTranscriptEntryView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
-            case .agent(_, let text): TranscriptMessage(text: text, role: .agent, forceExpanded: isSearchMatch)
+            case .agent(_, let text):
+                TranscriptMessage(text: text, role: .agent, isExpanded: expansion, forceExpanded: isSearchMatch)
             case .delegated(_, let text, let attribution):
-                TranscriptMessage(text: text, role: .user, forceExpanded: isSearchMatch, attribution: attribution)
+                TranscriptMessage(text: text, role: .user, isExpanded: expansion,
+                    forceExpanded: isSearchMatch, attribution: attribution)
             case .tool(_, let name, let summary): TranscriptToolEntry(name: name, summary: summary)
             case .error(_, let text): TranscriptErrorEntry(text: text)
             }
@@ -115,7 +125,7 @@ private struct TranscriptMessage: View {
     enum Role { case user, agent }
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var isExpanded = false
+    @Binding var isExpanded: Bool
     @Environment(\.remiChatMedia) private var media
     @Environment(\.remiPersonalMedia) private var personalMedia
     let entryID: String?
@@ -130,12 +140,13 @@ private struct TranscriptMessage: View {
     private let collapse: RemiMessageCollapse
 
     init(
-        entryID: String? = nil, text: String, role: Role, forceExpanded: Bool = false,
+        entryID: String? = nil, text: String, role: Role, isExpanded: Binding<Bool>, forceExpanded: Bool = false,
         pending: RemiOutgoingState? = nil, attribution: RemiInputAttribution? = nil
     ) {
         self.entryID = entryID
         self.text = text
         self.role = role
+        _isExpanded = isExpanded
         self.forceExpanded = forceExpanded
         self.pending = pending
         self.attribution = attribution
@@ -168,7 +179,7 @@ private struct TranscriptMessage: View {
                 RemiOwnImageStrip(state: ownImage, context: media)
             }
             if showsTextBubble {
-                Text(RemiTranscriptMarkup.attributed(showsFullText ? text : collapse.preview + "…"))
+                messageText
                     .font(.body)
                     .textSelection(.enabled)
                     .padding(.horizontal, role == .user ? RemiTheme.Spacing.s : 0)
@@ -222,6 +233,18 @@ private struct TranscriptMessage: View {
         if let attribution { return attribution.accessibilityLabel }
         guard role == .user else { return "Agent response" }
         return pending == nil ? "Your message" : "Your message, not confirmed yet"
+    }
+
+    private var messageText: some View {
+        let source = showsFullText ? text : collapse.preview + "…"
+        let chunks = RemiTranscriptMarkup.displayChunks(
+            RemiTranscriptMarkup.chunks(for: source, dynamicTypeSize: dynamicTypeSize)
+        )
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(chunks.enumerated(), id: \.offset) { _, chunk in
+                Text(chunk.characters.isEmpty ? AttributedString("\u{200B}") : chunk)
+            }
+        }
     }
 
     private var expandButton: some View {
@@ -296,26 +319,6 @@ private struct TranscriptErrorEntry: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Error: \(text)")
     }
-}
-
-enum RemiTranscriptMarkup {
-    static func attributed(_ source: String) -> AttributedString {
-        var value = (try? AttributedString(
-            markdown: source,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(source)
-
-        let unsafeLinkRanges = value.runs.compactMap { run -> Range<AttributedString.Index>? in
-            guard let link = run.link, !allowedLinkSchemes.contains(link.scheme?.lowercased() ?? "") else {
-                return nil
-            }
-            return run.range
-        }
-        for range in unsafeLinkRanges { value[range].link = nil }
-        return value
-    }
-
-    private static let allowedLinkSchemes: Set<String> = ["http", "https", "mailto"]
 }
 
 /// The collapsed or expanded header of a run of tool calls (#1647). The screen owns
@@ -424,6 +427,7 @@ public struct RemiTranscriptRowsView<EntryContent: View>: View {
                     ForEach(placed.afterRow[index] ?? []) { RemiChatMediaStrip(strip: $0, context: media) }
                 }
             }
+            .id(row.id)
         }
     }
 
