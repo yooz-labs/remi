@@ -587,6 +587,14 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
         // In daemon mode, server sends a preliminary hello_ack with empty sessionId
         // before session creation. Wait for the real one with a valid session ID.
         if (!msg.sessionId) return;
+        // Session daemons push refreshed hello_ack frames live when harness bindings,
+        // session controls, or readiness update. Update attachedSessionId without
+        // re-initializing stdin/resize listeners, DetachScanner, or clearing the screen
+        // (which would register duplicate stdin listeners and double every keystroke).
+        if (attachedSessionId !== null) {
+          attachedSessionId = msg.sessionId;
+          return;
+        }
         clearTimeout(connectionTimer);
         attachedSessionId = msg.sessionId;
         const shortId = msg.sessionId.slice(0, 8);
