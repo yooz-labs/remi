@@ -5,6 +5,7 @@ import type {
   TerminalPictureRow,
   TerminalUnavailable,
 } from '@remi/shared';
+import { logError } from '../cli/logger.ts';
 import type { PTYObservation, PTYSession } from '../pty/pty-session.ts';
 import { TerminalReservationError, TerminalReservations } from './reservations.ts';
 import { BoundedScreen, type HistoryPage, SCREEN_LIMITS, type ScreenSnapshot } from './screen.ts';
@@ -399,6 +400,11 @@ export class TerminalCaptureHost {
         failure ??
         (capture.screen?.reason === 'unsupported_screen' ? 'unsupported_screen' : 'not_captured');
       this.missing.set(capture.sessionId, reason);
+      if (reason === 'unsupported_screen') {
+        const detail = capture.screen?.unsupportedDetail ?? 'no diagnostic';
+        // Retirement can start in a PTY callback. Keep log I/O off that callback.
+        queueMicrotask(() => logError(`[terminal] unsupported_screen: ${detail}`));
+      }
       if (reason !== 'not_captured') capture.onUnavailable?.();
     }
     capture.observation?.dispose();
