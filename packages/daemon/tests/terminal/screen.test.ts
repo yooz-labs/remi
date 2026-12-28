@@ -2,6 +2,7 @@ import { fullGC, heapStats } from 'bun:jsc';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
+import type { Terminal } from '@xterm/headless';
 import { bundledPackages } from '../../../../scripts/third-party-notices';
 import { BoundedScreen, SCREEN_LIMITS } from '../../src/terminal/screen';
 
@@ -97,6 +98,96 @@ describe('bounded read-only terminal screen (#1608)', () => {
     }
   });
 
+  test('strips split Antigravity OSC 7501 reports before xterm', async () => {
+    const model = new BoundedScreen(40, 4);
+    const terminal = Reflect.get(model, 'terminal') as Terminal;
+    let delivered = 0;
+    terminal.parser.registerOscHandler(7501, () => {
+      delivered++;
+      return true;
+    });
+    try {
+      await write(model, 'left\x1b]75');
+      expect(model.snapshot()).toBeNull();
+      await write(model, '01;private state\x07\x1b]7501;more private state\x1b');
+      expect(model.snapshot()).toBeNull();
+      await write(model, '\\right');
+      expect(model.snapshot()?.lines[0]).toBe('leftright');
+      expect(delivered).toBe(0);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test.each([
+    ['Kitty push', '>1', 'u'],
+    ['Kitty push with disambiguation and alternate keys', '>5', 'u'],
+    ['Kitty pop', '<', 'u'],
+    ['Kitty pop one level', '<1', 'u'],
+    ['Kitty query', '?', 'u'],
+    ['Kitty set flags', '=5', 'u'],
+    ['Kitty set flags with mode', '=5;2', 'u'],
+    ['modifyOtherKeys query', '>4', 'm'],
+    ['modifyOtherKeys reset', '>4;0', 'm'],
+    ['modifyOtherKeys enable', '>4;2', 'm'],
+    ['synchronized-output query', '?2026$', 'p'],
+    ['grapheme mode query', '?2027$', 'p'],
+    ['alternate scroll query', '?1007$', 'p'],
+    ['ANSI mode query', '8$', 'p'],
+    ['default tab stops', '?5', 'W'],
+    ['alternate scroll off', '?1007', 'l'],
+    ['alternate scroll on', '?1007', 'h'],
+    ['color scheme notifications on', '?2031', 'h'],
+  ])('strips %s before xterm can process or reply', async (_, parameters, final) => {
+    const model = new BoundedScreen(40, 4);
+    const terminal = Reflect.get(model, 'terminal') as Terminal;
+    let delivered = 0;
+    let replies = 0;
+    const prefix = /^[?<=>]/u.test(parameters) ? parameters[0] : undefined;
+    const intermediates = parameters.endsWith('$') ? '$' : undefined;
+    terminal.parser.registerCsiHandler(
+      { ...(prefix && { prefix }), ...(intermediates && { intermediates }), final },
+      () => {
+        delivered++;
+        return false;
+      },
+    );
+    terminal.onData(() => replies++);
+    try {
+      await write(model, `x\x1b[${parameters}`);
+      expect(model.snapshot()).toBeNull();
+      await write(model, `${final}\tx`);
+      expect(model.snapshot()?.lines[0]).toBe('x       x');
+      expect(delivered).toBe(0);
+      expect(replies).toBe(0);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('keeps display modes in a list with input-only private modes', async () => {
+    const model = new BoundedScreen(40, 4);
+    try {
+      await write(model, 'normal\x1b[?1007;1049;2031;25l\x1b[?2031;1049h\x1b[Halt');
+      expect(model.snapshot()?.lines[0]).toBe('alt');
+      expect(model.snapshot()?.cursor).toBeNull();
+      await write(model, '\x1b[?1007;1049l\x1b[?2031;25h');
+      expect(model.snapshot()?.lines[0]).toBe('normal');
+      expect(model.snapshot()?.cursor).not.toBeNull();
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('reports the rejection without including PTY text or OSC payloads', async () => {
+    const model = new BoundedScreen(40, 4);
+    await write(model, 'private screen text\x1b]7501;private state\x1b[2J');
+    expect(model.reason).toBe('unsupported_screen');
+    expect(model.unsupportedDetail).toBe('invalid OSC terminator');
+    model.retire();
+    expect(model.unsupportedDetail).toBe('invalid OSC terminator');
+  });
+
   test.each([
     ['concealed content', '\x1b[8mhidden'],
     ['ambiguous color that enables concealment', '\x1b[38;2;0:0;8mhidden'],
@@ -105,6 +196,17 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['OSC graphics', '\x1b]1337;File=owned\x07'],
     ['cancelled OSC', '\x1b]0;title\x18visible'],
     ['malformed OSC terminator', '\x1b]0;title\x1b[Hvisible'],
+    ['bare C1 terminator in an Antigravity report', '\x1b]7501;payload\u009cvisible\x07'],
+    ['invalid Antigravity report selector', '\x1b]7502;payload\x07'],
+    ['oversized Antigravity report', `\x1b]7501;${'a'.repeat(SCREEN_LIMITS.ignoredOscBytes)}\x07`],
+    ['oversized Kitty control', `\x1b[>${'1'.repeat(128)}u`],
+    ['invalid Kitty operation', '\x1b[=5;8u'],
+    ['unrecognized SGR prefix', '\x1b[>4;8mhidden'],
+    ['invalid mode query syntax', '\x1b[?2026;8$p'],
+    ['unsupported display mode', '\x1b[?2027h'],
+    ['unsupported mode mixed with input-only modes', '\x1b[?2031;69h'],
+    ['tab reset after custom stop', '\x1b[5G\x1bH\x1b[?5W'],
+    ['tab reset after clearing stops', '\x1b[3g\x1b[?5W'],
     ['oversized control', `\x1b[${'1;'.repeat(80)}H`],
     ['oversized repeat parameter', '\x1b[241b'],
     ['repeated alternate-mode work', `\x1b[?${'1049;'.repeat(8)}1049h`],
@@ -114,6 +216,7 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['cumulative joining input', 'e\u0301'.repeat(SCREEN_LIMITS.combiningBytes / 2 + 1)],
     ['visible text quota', '\ue000'.repeat(12000)],
     ['misleading display control', '\u202eowned'],
+    ['zero-width joiner', '👩\u200d💻'],
   ])('retires the observer for %s without returning a partial screen', async (_name, text) => {
     const model = new BoundedScreen(240, 60);
     model.observe(encode(text));
