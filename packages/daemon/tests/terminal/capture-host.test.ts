@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { endLogFileSession, startLogFileSession, writeToLog } from '../../src/cli/log-file.ts';
+import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import type { PTYReadObserver, TerminalSize } from '../../src/pty/pty-session.ts';
 import {
@@ -269,21 +271,36 @@ test('unsupported initial geometry remains unavailable after later local resize'
 
 test('unsupported output retires capture while original PTY output continues', async () => {
   await fixture(async (f) => {
-    expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
-    await f.pty.start();
-    await f.ready();
-    (await take(f, 'FIRST')).release();
-    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
-    await f.command('output', '\x1bPqowned unsupported\x1b\\AFTER');
-    await until(() => f.host.contextFor(f.sessionId) === null);
-    expect(f.host.whyMissing(f.sessionId)).toBe('unsupported_screen');
-    f.host.retireSession(f.sessionId);
-    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
-    await until(() => f.output.join('').includes('AFTER'));
-    await until(() => ledgerRows(f.home).length === 0);
-    await f.pty.close(1000);
-    expect(f.inputReceipt().inputBytes).toBe(0);
-  });
+    const logPath = join(f.home, 'remi.log');
+    expect(startLogFileSession(logPath).fd).not.toBeNull();
+    configureLogger({ writeLog: writeToLog });
+    try {
+      expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
+      await f.pty.start();
+      await f.ready();
+      (await take(f, 'FIRST')).release();
+      expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
+      expect(ledgerRows(f.home)).toHaveLength(1);
+      await f.command('output', '\x1bPqowned unsupported\x1b\\AFTER');
+      await until(() => f.host.contextFor(f.sessionId) === null);
+      expect(f.host.whyMissing(f.sessionId)).toBe('unsupported_screen');
+      f.host.retireSession(f.sessionId);
+      expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
+      await until(() => f.output.join('').includes('AFTER'));
+      await until(() => ledgerRows(f.home).length === 0);
+      await f.pty.close(1000);
+      expect(f.inputReceipt().inputBytes).toBe(0);
+      const log = fs.readFileSync(logPath, 'utf8');
+      expect(log.split('\n').filter((line) => line.includes('unsupported_screen'))).toEqual([
+        '[error] [terminal] unsupported_screen: unrecognized ESC final 0x50',
+      ]);
+      expect(log).not.toContain('private state');
+      expect(log).not.toContain('owned unsupported');
+    } finally {
+      __resetLoggerForTests();
+      endLogFileSession();
+    }
+  }, '\x1b[>5u\x1b]7501;private state\x07FIRST');
 });
 
 test('full home budget disables optional capture and preserves agent output', async () => {

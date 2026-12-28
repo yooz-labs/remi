@@ -59,13 +59,24 @@ const safeOsc = new Set([
   '133',
   '633',
   '777',
+  '7501',
 ]);
 // Covers the pinned Unicode-6 zero-width table, including Hangul V/T jamo.
 // Charge cumulatively: overwritten combined strings may remain in private line maps.
 const joining = /[\p{Mark}\p{Cf}\u06de\u1160-\u11ff]/u;
 const misleading = /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
 
-function safeAttributes(parameters: string): string | null {
+function ignoredNegotiation(final: string, parameters: string): boolean {
+  if (final === 'u') {
+    // Kitty query, push, pop and set. Unprefixed CSI u still restores the cursor.
+    return /^(?:\?|[<>][0-9]{0,9}|=[0-9]{1,9}(?:;[123])?)$/u.test(parameters);
+  }
+  // xterm modifyOtherKeys and ANSI/DEC mode status queries have no display effect.
+  if (final === 'm') return /^>4(?:;[012])?$/u.test(parameters);
+  return final === 'p' && /^\??[0-9]{1,9}\$$/u.test(parameters);
+}
+
+function safeAttributes(parameters: string): string | null | false {
   if (!/^[0-9;]*$/u.test(parameters)) return null;
   const fields = parameters.split(';');
   // The pinned parser accepts at most 32 parameters. Keep the same interpretation
@@ -74,7 +85,7 @@ function safeAttributes(parameters: string): string | null {
   const retained: string[] = [];
   for (let index = 0; index < fields.length; index++) {
     const code = Number(fields[index]);
-    if (code === 8) return null;
+    if (code === 8) return false;
     if ([38, 48, 58].includes(code)) {
       const mode = fields[index + 1];
       const inputs = mode === '5' ? 1 : mode === '2' ? 3 : 0;
@@ -115,8 +126,10 @@ export class BoundedScreen {
   private oscBytes = 0;
   private combiningBytes = 0;
   private cursorVisible = true;
+  private defaultTabStops = true;
   private synchronizedOutput = false;
   private refusal: string | undefined;
+  private detail: string | undefined;
   private cachedSnapshot: ScreenSnapshot | undefined;
   private historyRefused = false;
   private historyMarker: IMarker | undefined;
@@ -127,7 +140,7 @@ export class BoundedScreen {
 
   constructor(columns: number, rows: number) {
     if (!this.validSize(columns, rows)) {
-      this.refusal = 'unsupported_screen';
+      this.unsupported('initial geometry outside limits');
       return;
     }
     this.terminal = new Terminal({
@@ -162,7 +175,7 @@ export class BoundedScreen {
       if (params[0] === 3) this.resetHistory(this.terminal?.buffer.active.type === 'alternate');
       return false;
     });
-    if (this.terminal.unicode.activeVersion !== '6') this.retire('unsupported_screen');
+    if (this.terminal.unicode.activeVersion !== '6') this.unsupported('unexpected Unicode version');
     // Deliberately no onData/onBinary/title/link/clipboard sink or process reference.
   }
 
@@ -172,6 +185,11 @@ export class BoundedScreen {
 
   get reason(): string | undefined {
     return this.refusal;
+  }
+
+  /** Bounded protocol identifiers and failure descriptions only, never terminal content. */
+  get unsupportedDetail(): string | undefined {
+    return this.detail;
   }
 
   get pending(): Readonly<{ bytes: number; operations: number }> {
@@ -199,8 +217,12 @@ export class BoundedScreen {
   /** Geometry comes from the existing local PTY owner; this never resizes a PTY. */
   resize(columns: number, rows: number): boolean {
     if (!this.terminal) return false;
-    if (!this.validSize(columns, rows) || this.queuedOperations >= SCREEN_LIMITS.queuedOperations) {
-      this.retire('unsupported_screen');
+    if (!this.validSize(columns, rows)) {
+      this.unsupported('resize geometry outside limits');
+      return false;
+    }
+    if (this.queuedOperations >= SCREEN_LIMITS.queuedOperations) {
+      this.unsupported('resize operation queue full');
       return false;
     }
     this.queuedOperations++;
@@ -237,7 +259,7 @@ export class BoundedScreen {
       };
       // Leave room for the later bounded wire envelope; this is not that wire codec.
       if (Buffer.byteLength(JSON.stringify(result)) > SCREEN_LIMITS.frameBytes - 1024) {
-        this.retire('unsupported_screen');
+        this.unsupported('snapshot frame exceeds byte limit');
         return null;
       }
       Object.freeze(result.lines);
@@ -245,7 +267,7 @@ export class BoundedScreen {
       this.cachedSnapshot = Object.freeze(result);
       return this.cachedSnapshot;
     } catch {
-      this.retire('unsupported_screen');
+      this.unsupported('snapshot projection failed');
       return null;
     }
   }
@@ -274,10 +296,13 @@ export class BoundedScreen {
           }
         }
       }
-      if (bytes > SCREEN_LIMITS.frameBytes - 1024) throw new Error('Unsupported terminal frame');
+      if (bytes > SCREEN_LIMITS.frameBytes - 1024) {
+        this.unsupported('picture frame exceeds byte limit');
+        return null;
+      }
       return rows;
     } catch {
-      this.retire('unsupported_screen');
+      this.unsupported('picture projection failed');
       return null;
     }
   }
@@ -414,7 +439,7 @@ export class BoundedScreen {
         await this.drain();
       } while (this.terminal && this.queue.length);
     } catch {
-      this.retire('unsupported_screen');
+      this.unsupported('emulator operation failed');
     } finally {
       this.running = false;
     }
@@ -440,13 +465,18 @@ export class BoundedScreen {
           offset += SCREEN_LIMITS.sliceBytes
         ) {
           const end = Math.min(offset + SCREEN_LIMITS.sliceBytes, operation.bytes.length);
-          const text = this.filter(
-            this.decoder.decode(operation.bytes.subarray(offset, end), { stream: true }),
-          );
+          let decoded: string;
+          try {
+            decoded = this.decoder.decode(operation.bytes.subarray(offset, end), { stream: true });
+          } catch {
+            this.unsupported('invalid UTF-8');
+            return;
+          }
+          const text = this.filter(decoded);
           if (!this.terminal) return;
           if (text && !(await this.writeOne(this.terminal, text))) return;
           if (this.historyRefused) {
-            this.retire('unsupported_screen');
+            this.unsupported('history projection failed');
             return;
           }
           if (this.terminal && !this.validate(this.terminal)) return;
@@ -471,7 +501,7 @@ export class BoundedScreen {
       };
       const timer = setTimeout(() => {
         finish(false);
-        this.retire('unsupported_screen');
+        this.unsupported('emulator write deadline exceeded');
       }, SCREEN_LIMITS.parseDeadlineMs);
       this.finishWrite = finish;
       terminal.write(text, () => finish(this.terminal === terminal));
@@ -486,27 +516,32 @@ export class BoundedScreen {
     let work = 0;
     const maximumWork = Math.max(SCREEN_LIMITS.minimumWorkCells, 4 * cells);
     for (const character of text) {
-      if (work > maximumWork) return this.unsupported();
-      const code = character.codePointAt(0);
-      if (code === undefined) return this.unsupported();
+      if (work > maximumWork) return this.unsupported('slice work limit exceeded');
+      const code = character.codePointAt(0) ?? 0;
       if (this.scanMode === 'osc' || this.scanMode === 'osc-escape') {
         this.oscBytes += Buffer.byteLength(character);
-        if (this.oscBytes > SCREEN_LIMITS.ignoredOscBytes) return this.unsupported();
-        if (this.scanMode === 'osc-escape' && character !== '\\') return this.unsupported();
+        if (this.oscBytes > SCREEN_LIMITS.ignoredOscBytes)
+          return this.unsupported('OSC byte limit exceeded');
+        if (this.scanMode === 'osc-escape' && character !== '\\')
+          return this.unsupported('invalid OSC terminator');
         if (code === 7 || (this.scanMode === 'osc-escape' && character === '\\')) {
           this.scanMode = 'text';
         } else if (code === 27) this.scanMode = 'osc-escape';
-        else if (code < 0x20) return this.unsupported();
+        else if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
+          return this.unsupported('control code in OSC payload');
         else this.scanMode = 'osc';
         continue;
       }
       if (this.scanMode === 'osc-code') {
-        if (character === ';' && safeOsc.has(this.control)) {
+        if (character === ';' && this.control) {
+          if (!safeOsc.has(this.control))
+            return this.unsupported(`unrecognized OSC ${this.control}`);
           this.control = '';
           this.scanMode = 'osc';
           continue;
         }
-        if (!/[0-9]/u.test(character) || this.control.length >= 4) return this.unsupported();
+        if (!/[0-9]/u.test(character) || this.control.length >= 4)
+          return this.unsupported('invalid OSC selector');
         this.control += character;
         continue;
       }
@@ -524,19 +559,27 @@ export class BoundedScreen {
         } else if ('78cDEHM=>'.includes(character)) {
           output.push(this.control + character);
           work += character === 'c' ? 2 * cells : columns + rows;
+          if (character === 'H') this.defaultTabStops = false;
           if (character === 'c') {
             this.cursorVisible = true;
+            this.defaultTabStops = true;
             this.synchronizedOutput = false;
           }
           this.scanMode = 'text';
           this.control = '';
-        } else return this.unsupported();
+        } else {
+          return this.unsupported(
+            code >= 0x20 && code <= 0x7e
+              ? `unrecognized ESC final 0x${code.toString(16)}`
+              : 'invalid byte after ESC',
+          );
+        }
         continue;
       }
       if (this.scanMode === 'charset') {
-        if (code < 0x30 || code > 0x7e) return this.unsupported();
+        if (code < 0x30 || code > 0x7e) return this.unsupported('invalid ESC charset final');
         if (this.control === '\x1b#' ? character !== '8' : !'0AB'.includes(character)) {
-          return this.unsupported();
+          return this.unsupported('unsupported ESC charset or alignment control');
         }
         work += this.control === '\x1b#' ? cells : 1;
         output.push(this.control + character);
@@ -545,52 +588,83 @@ export class BoundedScreen {
         continue;
       }
       if (this.scanMode === 'csi') {
-        if (code < 0x20 || code > 0x7e || this.control.length >= SCREEN_LIMITS.controlBytes)
-          return this.unsupported();
+        if (this.control.length >= SCREEN_LIMITS.controlBytes)
+          return this.unsupported('CSI byte limit exceeded');
+        if (code < 0x20 || code > 0x7e) return this.unsupported('invalid byte in CSI');
         this.control += character;
         if (code >= 0x40) {
+          const parameters = this.control.slice(2, -1);
+          // DECST8C requests the default eight-column stops. The pinned emulator
+          // already uses those stops unless ESC H or CSI g has changed them.
+          const resetTabs = character === 'W' && parameters === '?5';
+          if (resetTabs && !this.defaultTabStops)
+            return this.unsupported('DECST8C after tab-stop changes');
+          if (resetTabs || ignoredNegotiation(character, parameters)) {
+            this.control = '';
+            this.scanMode = 'text';
+            continue;
+          }
           if (!'@ABCDEFGH IJKLMPSTXZ`abcde fghlmnpqrstu'.includes(character))
-            return this.unsupported();
+            return this.unsupported(`unrecognized CSI final ${character}`);
           if (character === 'h' || character === 'l') {
-            const parameters = this.control.slice(2, -1);
-            const modes = parameters.replace(/^\?/u, '').split(';').map(Number);
-            const supported = parameters.startsWith('?')
+            const privateMode = parameters.startsWith('?');
+            if (!/^\??[0-9]+(?:;[0-9]+)*$/u.test(parameters))
+              return this.unsupported('invalid CSI mode parameters');
+            const modes = (privateMode ? parameters.slice(1) : parameters).split(';').map(Number);
+            const supported = privateMode
               ? [
                   1, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1047, 1048,
-                  1049, 2004, 2026,
+                  1049, 2004, 2026, 1007, 2031,
                 ]
               : [4, 20];
-            if (modes.some((mode) => !supported.includes(mode))) return this.unsupported();
+            if (modes.length > 32) return this.unsupported('CSI mode parameter limit exceeded');
+            const unknown = modes.find((mode) => !supported.includes(mode));
+            if (unknown !== undefined)
+              return this.unsupported(
+                `unsupported ${privateMode ? 'DEC' : 'ANSI'} mode ${unknown}`,
+              );
             work += modes.reduce(
               (cost, mode) => cost + ([47, 1047, 1049].includes(mode) ? 2 * cells : 1),
               0,
             );
-            if (parameters.startsWith('?') && modes.includes(25)) {
+            if (privateMode && modes.includes(25)) {
               this.cursorVisible = character === 'h';
             }
-            if (parameters.startsWith('?') && modes.includes(2026)) {
+            if (privateMode && modes.includes(2026)) {
               this.synchronizedOutput = character === 'h';
             }
+            // Alternate scroll and color-scheme notifications affect terminal
+            // input/replies only. Strip them, even in a list with display modes.
+            const retained = privateMode
+              ? modes.filter((mode) => mode !== 1007 && mode !== 2031)
+              : modes;
+            if (retained.length)
+              output.push(`\x1b[${privateMode ? '?' : ''}${retained.join(';')}${character}`);
           }
           // Project supported styles, but never expose text hidden by conceal.
           if (character === 'm') {
-            const attributes = safeAttributes(this.control.slice(2, -1));
-            if (attributes === null) return this.unsupported();
+            const attributes = safeAttributes(parameters);
+            if (attributes === false) return this.unsupported('SGR conceal');
+            if (attributes === null)
+              return this.unsupported('invalid or unsupported SGR parameters');
             if (attributes) output.push(attributes);
           }
           if (!'mncqthl'.includes(character)) {
-            const parameters = this.control.slice(2, -1);
             if (character === 'p' && parameters === '!') {
               work += cells;
               this.cursorVisible = true;
               this.synchronizedOutput = false;
             } else {
-              if (!/^[0-9;]*$/u.test(parameters)) return this.unsupported();
+              if (!/^[0-9;]*$/u.test(parameters))
+                return this.unsupported(`unsupported CSI ${character} parameters`);
               const counts = parameters.split(';').map(Number);
-              if (counts.some((count) => count > SCREEN_LIMITS.columns)) return this.unsupported();
+              if (counts.some((count) => count > SCREEN_LIMITS.columns))
+                return this.unsupported(`CSI ${character} parameter exceeds limit`);
               // REP can copy a combined cell into otherwise uncharged private
               // line-map entries. Conservatively refuse it after joining input.
-              if (character === 'b' && this.combiningBytes) return this.unsupported();
+              if (character === 'b' && this.combiningBytes)
+                return this.unsupported('CSI REP after joining input');
+              if (character === 'g') this.defaultTabStops = false;
               work += 'JLMST'.includes(character)
                 ? cells
                 : '@KP X'.includes(character)
@@ -601,7 +675,7 @@ export class BoundedScreen {
             }
           }
           // Attributes were normalized above. Ignore terminal replies and window metadata.
-          if (!'mncqt'.includes(character)) output.push(this.control);
+          if (!'mncqthl'.includes(character)) output.push(this.control);
           this.control = '';
           this.scanMode = 'text';
         }
@@ -614,43 +688,50 @@ export class BoundedScreen {
         if ([8, 9, 10, 11, 12, 13].includes(code)) {
           output.push(character);
           work += columns + rows;
-        } else if (![0, 7].includes(code)) return this.unsupported();
+        } else if (code !== 0 && code !== 7) {
+          return this.unsupported(`unsupported C0 control U+${code.toString(16)}`);
+        }
       } else if ((code >= 0x7f && code <= 0x9f) || misleading.test(character) || code === 0x200d) {
-        return this.unsupported();
+        return this.unsupported(`unsupported display control U+${code.toString(16)}`);
       } else {
         work++;
         if (joining.test(character)) {
           this.combiningBytes += Buffer.byteLength(character);
-          if (this.combiningBytes > SCREEN_LIMITS.combiningBytes) return this.unsupported();
+          if (this.combiningBytes > SCREEN_LIMITS.combiningBytes)
+            return this.unsupported('cumulative joining byte limit exceeded');
         }
         output.push(character);
       }
     }
-    if (work > maximumWork) return this.unsupported();
+    if (work > maximumWork) return this.unsupported('slice work limit exceeded');
     return output.join('');
   }
 
-  private unsupported(): '' {
+  private unsupported(detail: string): '' {
+    if (this.refusal === undefined) this.detail = detail;
     this.retire('unsupported_screen');
     return '';
   }
 
   private validate(terminal: Terminal): boolean {
     let cell = terminal.buffer.normal.getLine(0)?.getCell(0);
-    if (!cell) return Boolean(this.unsupported());
+    if (!cell) return Boolean(this.unsupported('missing normal buffer cell'));
     for (const buffer of [terminal.buffer.normal, terminal.buffer.alternate]) {
       if (buffer.length > terminal.rows + (buffer.type === 'normal' ? 1 : 0))
-        return Boolean(this.unsupported());
+        return Boolean(this.unsupported('buffer row limit exceeded'));
       let bytes = 0;
       for (let row = buffer.baseY; row < buffer.length; row++) {
         const line = buffer.getLine(row);
-        if (!line || line.length !== terminal.cols) return Boolean(this.unsupported());
+        if (!line || line.length !== terminal.cols)
+          return Boolean(this.unsupported('buffer row geometry mismatch'));
         bytes += Buffer.byteLength(line.translateToString(true));
-        if (bytes > SCREEN_LIMITS.textBytes) return Boolean(this.unsupported());
+        if (bytes > SCREEN_LIMITS.textBytes)
+          return Boolean(this.unsupported('buffer text byte limit exceeded'));
         for (let column = 0; column < terminal.cols; column++) {
           cell = line.getCell(column, cell);
-          if (!cell || Buffer.byteLength(cell.getChars()) > SCREEN_LIMITS.cellBytes)
-            return Boolean(this.unsupported());
+          if (!cell) return Boolean(this.unsupported('missing buffer cell'));
+          if (Buffer.byteLength(cell.getChars()) > SCREEN_LIMITS.cellBytes)
+            return Boolean(this.unsupported('cell byte limit exceeded'));
         }
       }
     }
