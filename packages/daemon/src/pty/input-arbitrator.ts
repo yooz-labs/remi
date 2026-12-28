@@ -224,6 +224,8 @@ export class WrapperInputArbitrator {
    * and when `uncounted` last grew: in `PendingEnter.at`. 0 for never.
    */
   private elsewhere = 0;
+  /** Last context-changing key outside the shortcuts verified for agy Clear. */
+  private unverifiedElsewhere = 0;
   private uncountedAt = 0;
   /** Enters that may have sent the box and wait for no report. */
   private uncounted = 0;
@@ -272,7 +274,8 @@ export class WrapperInputArbitrator {
   }
 
   private clearInputBlocker(policy: BoxClearPolicy): BoxClearRefusal['reason'] | null {
-    if (!policy.clearAfterOverlay && this.elsewhere > 0) return 'elsewhere';
+    if ((policy.clearAfterOverlay ? this.unverifiedElsewhere : this.elsewhere) > 0)
+      return 'elsewhere';
     if (this.uncounted > 0) return 'uncounted';
     if (!policy.retireStaleEnters && this.pendingEnters.length > 0) return 'pendingEnters';
     return null;
@@ -316,6 +319,7 @@ export class WrapperInputArbitrator {
     this.pendingEnters = [];
     this.uncounted = 0;
     this.elsewhere = 0;
+    this.unverifiedElsewhere = 0;
   }
 
   private now(): number {
@@ -461,7 +465,7 @@ export class WrapperInputArbitrator {
   private escaped(origin: TerminalInputOrigin, followsEscape: boolean): void {
     const eligible = !this.toPrompt && this.isResting() && this.mayWrite('message');
     this.lastEscapeAt = this.humanBytes;
-    if (followsEscape && eligible) this.otherKey();
+    if (followsEscape && eligible) this.otherKey(true);
     else if (
       followsEscape &&
       (this.toPrompt || this.pendingEnters.length > 0 || this.mayComeBack || this.shell)
@@ -578,6 +582,7 @@ export class WrapperInputArbitrator {
     if (enter === undefined) return false;
     this.pendingEnters.splice(0, at + 1);
     if (this.elsewhere <= enter.at) this.elsewhere = 0;
+    if (this.unverifiedElsewhere <= enter.at) this.unverifiedElsewhere = 0;
     if (this.uncountedAt <= enter.at) this.uncounted = 0;
     this.unsent = this.unsent.filter((each) => each.number > enter.after);
     return true;
@@ -1006,7 +1011,7 @@ export class WrapperInputArbitrator {
     }
     if (character < ' ' || (character >= '\x80' && character <= '\x9f')) {
       if (EDITING_CONTROLS.test(character)) this.editingKey();
-      else this.otherKey();
+      else this.otherKey(character === '\x0f' || character === '\x12');
       return;
     }
     const box = this.current;
@@ -1168,14 +1173,15 @@ export class WrapperInputArbitrator {
   }
 
   /** It can bring text into the box, such as from the history, or open something over it. */
-  private otherKey(): void {
+  private otherKey(verifiedOverlay = false): void {
     this.recallKey();
     this.elsewhere = this.humanBytes + this.lastUnsent;
+    if (!verifiedOverlay) this.unverifiedElsewhere = this.elsewhere;
   }
 
   private altKey(character: string): void {
     if (character === '\r' || character === '\n') this.markDraft();
-    else if (/^\p{L}$/u.test(character)) this.otherKey();
+    else if (/^\p{L}$/u.test(character)) this.otherKey(/^[bfd]$/.test(character));
     else if (character === '!') this.markDraft();
     else this.editingKey();
   }

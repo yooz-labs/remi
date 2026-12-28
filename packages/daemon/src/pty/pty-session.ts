@@ -508,6 +508,7 @@ export class PTYSession {
           {
             observed,
             restBlocker,
+            cursorVisible: () => this.modes.cursorVisible,
             activity: () => this.writes + this.agentState.generation + this.modes.generation,
             unavailable: () =>
               this.state === 'running' && this.process?.terminal ? unavailable() : 'ptyClosed',

@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { AgentStateObserver } from '../../src/pty/agent-state-observer.ts';
-import { AGY_ESCAPE_CLEAR } from '../../src/pty/clear-box.ts';
+import { AGY_ESCAPE_CLEAR, CTRL_C_CLEAR, beginBoxClear } from '../../src/pty/clear-box.ts';
 import { type ProgramSignals, WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
+import { VtModeObserver } from '../../src/pty/vt-mode-observer.ts';
 
 /** Most of these are about typing into the message box, with no prompt over it. */
 const noPrompt: ProgramSignals = {
@@ -1043,6 +1044,132 @@ describe('shell-mode review regressions', () => {
     expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
   });
 
+  test('only possible turns update the possible-turn clock', () => {
+    let time = 100;
+    const input = new WrapperInputArbitrator({ ...noPrompt, now: () => time });
+    input.observeWrite('terminal message\r', 'local');
+    expect(input.lastEnterAt).toBe(100);
+    expect(input.lastPossibleTurnEnterAt).toBe(100);
+    input.noteHarnessSubmit('terminal message');
+
+    for (const keys of ['\r', '/clear\r']) {
+      time += 100;
+      input.observeWrite(keys, 'local');
+      expect(input.lastEnterAt).toBe(time);
+      expect(input.lastPossibleTurnEnterAt).toBe(100);
+    }
+
+    time += 100;
+    input.observeWrite('/clear now\r', 'local');
+    expect(input.lastEnterAt).toBe(time);
+    expect(input.lastPossibleTurnEnterAt).toBe(time);
+  });
+
+  test.each([
+    ['shell mode', (input: WrapperInputArbitrator) => input.observeWrite(`!${BACKSPACE}`, 'local')],
+    [
+      'elsewhere',
+      (input: WrapperInputArbitrator) => {
+        input.observeWrite('\x0f\r', 'local');
+        input.noteShellReset();
+      },
+    ],
+    ['a returning draft', (input: WrapperInputArbitrator) => input.setMayComeBack(true)],
+    ['unsent text', (input: WrapperInputArbitrator) => input.noteUnsent('draft', 'insertion')],
+    ['a prompt', () => {}],
+    ['a pending key', (input: WrapperInputArbitrator) => input.observeWrite('\x1b[', 'attach')],
+  ] as const)('empty or bare /clear Enter may start a turn with %s', (blocker, prepare) => {
+    for (const keys of ['\r', '/clear\r']) {
+      let time = 100;
+      const input = new WrapperInputArbitrator({
+        ...noPrompt,
+        now: () => time,
+        promptUp: () => blocker === 'a prompt',
+      });
+      prepare(input);
+      time += 100;
+      input.observeWrite(keys, 'local');
+      expect(input.lastEnterAt).toBe(time);
+      expect(input.lastPossibleTurnEnterAt).toBe(time);
+    }
+  });
+
+  test.each(['\x1bb', '\x1bf', '\x1bd', '\x1b\x1b', '\x0f', '\x12'])(
+    'only agy Clear can retire the verified overlay %j',
+    (key) => {
+      const input = new WrapperInputArbitrator({ ...noPrompt, now: () => 100 });
+      input.observeWrite(key, 'local');
+      expect(input.clearRefusal(null, CTRL_C_CLEAR)).toMatchObject({
+        code: 'busy',
+        reason: 'elsewhere',
+      });
+      expect(input.finishClear(true, CTRL_C_CLEAR)).toBe(false);
+      expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
+      expect(input.finishClear(true, AGY_ESCAPE_CLEAR)).toBe(true);
+      expect(input.mayWrite('message')).toBe(true);
+    },
+  );
+
+  test('Alt+Backspace can leave a draft without marking a context change', () => {
+    const input = new WrapperInputArbitrator({ ...noPrompt, now: () => 100 });
+    input.observeWrite('two words\x1b\x7f', 'local');
+    expect(input.refusalReason('message')).toBe('current');
+    expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
+    expect(input.finishClear(true, AGY_ESCAPE_CLEAR)).toBe(true);
+  });
+
+  test.each(['\x07', '\x1b[103;5u', '\x1bx', '\x1b[98;4u'])(
+    'unverified shortcut %j blocks both policies even after a verified shortcut',
+    (key) => {
+      const input = new WrapperInputArbitrator({ ...noPrompt, now: () => 100 });
+      for (const write of [key, '\x0f']) {
+        input.observeWrite(write, 'local');
+        for (const policy of [CTRL_C_CLEAR, AGY_ESCAPE_CLEAR]) {
+          expect(input.clearRefusal(null, policy)).toMatchObject({
+            code: 'busy',
+            reason: 'elsewhere',
+          });
+          expect(input.finishClear(true, policy)).toBe(false);
+        }
+      }
+      input.observeWrite('\rterminal message\r', 'local');
+      input.noteHarnessSubmit('terminal message');
+      expect(input.mayWrite('message')).toBe(true);
+    },
+  );
+
+  test('the Clear refusal records the cursor visibility at commit', () => {
+    const input = new WrapperInputArbitrator(at(() => true));
+    const modes = new VtModeObserver();
+    const result = beginBoxClear(
+      input,
+      {
+        observed: () => ({}),
+        unavailable: () => null,
+        restBlocker: () => null,
+        cursorVisible: () => modes.cursorVisible,
+        activity: () => modes.generation,
+      },
+      AGY_ESCAPE_CLEAR,
+      (effect) => {
+        modes.observe(Buffer.from('\x1b[?25l'));
+        effect();
+        modes.observe(Buffer.from('\x1b[?25h'));
+        return true;
+      },
+      () => {
+        throw new Error('Clear wrote at a prompt');
+      },
+    );
+    expect(modes.cursorVisible).toBe(true);
+    expect(result).toEqual({
+      outcome: 'refused',
+      code: 'prompt_up',
+      reason: 'promptUp',
+      cursorVisible: false,
+    });
+  });
+
   test('an uncertain Enter requires a new idle report', () => {
     let time = 0;
     const now = () => time;
@@ -1055,6 +1182,7 @@ describe('shell-mode review regressions', () => {
     expect(atRest()).toBe(true);
     input.noteUnsent('possibly entered', 'message', true);
     expect(input.lastEnterAt).toBe(time);
+    expect(input.lastPossibleTurnEnterAt).toBe(time);
     expect(atRest()).toBe(false);
     time += 1;
     reports.observe(idle);
@@ -1069,7 +1197,13 @@ describe('shell-mode review regressions', () => {
   test.each(['exact', 'normal'] as const)(
     'a late agy model prompt report through the %s path leaves the newer Enter pending',
     (path) => {
-      const input = typed('/model gemini-3-pro same text\r');
+      const input = new WrapperInputArbitrator({ ...noPrompt, now: () => 100 });
+      input.observeWrite('/model gemini-3-pro same text\r', 'local');
+      expect(input.clearRefusal(null, CTRL_C_CLEAR)).toMatchObject({
+        code: 'busy',
+        reason: 'pendingEnters',
+      });
+      expect(input.finishClear(true, CTRL_C_CLEAR)).toBe(false);
       expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
       expect(input.finishClear(true, AGY_ESCAPE_CLEAR)).toBe(true);
       expect(may(input)).toEqual([true, true, true]);
@@ -1086,6 +1220,21 @@ describe('shell-mode review regressions', () => {
     const input = typed('\x12\r', 'next\r');
     input.noteHarnessSubmit('next');
     expect(input.state).toBe('clean');
+  });
+
+  test('an exact report retires only context changes that preceded its Enter', () => {
+    const input = typed('first\r', '\x07\r', 'second\r', '\x0f');
+    input.noteHarnessSubmit('first');
+    expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toMatchObject({
+      code: 'busy',
+      reason: 'elsewhere',
+    });
+    input.noteHarnessSubmit('second');
+    expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
+    expect(input.clearRefusal(null, CTRL_C_CLEAR)).toMatchObject({
+      code: 'busy',
+      reason: 'elsewhere',
+    });
   });
 
   test('it ends a pasted Enter that nobody reported', () => {

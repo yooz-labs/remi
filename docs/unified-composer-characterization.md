@@ -316,9 +316,13 @@ Three CSI-u Escapes restored the empty normal prompt after these keys, with one
 exception. From the Ctrl+R picker over a draft, the write closed the picker and
 left the draft intact. The alternate-screen and visible-cursor guards therefore
 still matter even with a previous `idle` report.
-Remi tracks Alt+B and the other Alt letters conservatively as possible context
-changes. Option+Backspace already takes the untracked edit path and CSI
-Option+Left/Right take the modified-arrow paths.
+Remi allows Clear to pass context-change marks for the probed Alt+B/F/D,
+double Escape, Ctrl+O, and Ctrl+R at the normal idle prompt with a visible cursor.
+Alt+Backspace takes the untracked edit path and CSI Alt+Left/Right take the
+modified-arrow paths.
+Ctrl+G opened an external editor in the December 26 probe.
+Its mark and those of other unprobed context-change keys keep Clear busy even
+if a verified shortcut follows them.
 
 An Enter on the empty box produced no output or OSC 7501 report.
 The menu identified `/clear` as a local command. Enter ran it, returned to the

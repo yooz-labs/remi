@@ -264,22 +264,22 @@ test('codex does not offer clear', async () => {
 
 const agyClear = '\x1b[27u\x1b[27u\x1b[27u';
 
-for (const [harness, blocker] of [
-  ['claude', 'elsewhere'],
-  ['claude', 'pending'],
-  ['claude', 'uncounted'],
-  ['agy', 'uncounted'],
+for (const [harness, blocker, reason] of [
+  ['claude', 'elsewhere', 'elsewhere'],
+  ['claude', 'pending', 'pending'],
+  ['claude', 'uncounted', 'unsent'],
+  ['agy', 'external editor', 'elsewhere'],
+  ['agy', 'uncounted', 'unsent'],
 ] as const) {
   test(`${harness} refuses composer clear with ${blocker} even after idle`, async () => {
     const { client, child, request } = await start('direct', undefined, harness);
     const { launched } = child;
     await launched.start();
     if (blocker === 'elsewhere') await launched.type('draft\x0f');
+    else if (blocker === 'external editor') await launched.type('draft\x07');
     else if (blocker === 'pending') await launched.type('draft\r');
     else launched.pty.input.noteUnsent('possibly entered', 'message', true);
-    expect(launched.pty.input.refusalReason('message')).toBe(
-      blocker === 'uncounted' ? 'unsent' : blocker,
-    );
+    expect(launched.pty.input.refusalReason('message')).toBe(reason);
     await launched.print(report('idle'));
     await Bun.sleep(1_000);
     expect(launched.pty.agentState.restingAfter(launched.pty.input.lastEnterAt, 0)).toBe(true);
@@ -299,7 +299,13 @@ test.each([
     const { client, child, request } = await start('direct', undefined, 'agy');
     const { launched } = child;
     await launched.start();
+    const includesEnter = raw.includes('\r');
+    if (includesEnter) await Bun.sleep(1_000);
     await launched.type(raw);
+    if (includesEnter) {
+      expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'busy' });
+      expect(await child.written()).toBe(raw);
+    }
     await Bun.sleep(1_000);
     expect(await client.submit(client.request('phone message'))).toMatchObject({
       outcome: 'refused',
@@ -330,6 +336,9 @@ for (const mode of ['direct', 'relay'] as const) {
     await launched.type(stale);
     expect(launched.pty.input.refusalReason('message')).toBe('pending');
     expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'busy' });
+    await Bun.sleep(1_000);
+    expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'busy' });
+    expect(await child.written()).toBe(stale);
     await launched.print(report('idle'));
     await Bun.sleep(1_000);
     expect(await client.submit(client.request('phone draft'))).toMatchObject({

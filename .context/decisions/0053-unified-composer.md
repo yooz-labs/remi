@@ -159,7 +159,11 @@ The web draft stays available for the next deliberate Send.
 Antigravity 1.6.4 uses one write of three CSI-u Escapes.
 It requires rest observed after the last Enter that could start a turn and the last work hook, a visible cursor, and the normal screen.
 A tracked empty-box Enter and the exact local `/clear` command can reuse the previous idle report after a one-second quiet period following Enter.
-A past overlay shortcut can still block Send. Once the terminal is back at the normal idle prompt, a witnessed clear resets that mark and can retire pending Enters, keeping a bounded record to recognize late reports.
+A past overlay shortcut can still block Send.
+At the normal idle prompt, Clear can pass the context-change marks for the verified Alt+B/F/D, double Escape, Ctrl+O, and Ctrl+R shortcuts.
+The verified Alt+Backspace edit does not set a context-change mark.
+Ctrl+G opens an external editor, and its mark and those of other unprobed context-change keys continue to block Clear as busy even after a verified shortcut.
+A witnessed clear resets the verified marks and can retire pending Enters, keeping a bounded record to recognize late reports.
 Both harnesses refuse clear when an Enter may have arrived without a reliable record.
 Claude Code also refuses when an overlay key was pressed or an Enter awaits a report.
 Managed PTY clear refusals log the guard that fired without recording draft text.

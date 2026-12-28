@@ -152,8 +152,8 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           signals.policy,
         );
         if (result.outcome !== 'refused') return result;
-        const { code, reason } = result;
-        const cursor = reason === 'promptUp' && !pty.modes.cursorVisible ? ' (!cursorVisible)' : '';
+        const { code, reason, cursorVisible } = result;
+        const cursor = cursorVisible === false ? ' (!cursorVisible)' : '';
         log(`[composer] clear refused (${code}): ${reason}${cursor}`);
         return { outcome: 'refused', code };
       };

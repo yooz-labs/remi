@@ -12,6 +12,7 @@ export const CTRL_C_CLEAR = Object.freeze({
 export const AGY_ESCAPE_CLEAR = Object.freeze({
   clearBytes: '\x1b[27u\x1b[27u\x1b[27u',
   retireStaleEnters: true,
+  // Only context-change keys covered by the agy 1.6.4 overlay probe.
   clearAfterOverlay: true,
 } as const);
 
@@ -27,6 +28,8 @@ export type ClearUnavailableReason =
   | '!bracketedPaste';
 type Refused = Extract<ComposerClearOutcome, { outcome: 'refused' }>;
 export type BoxClearRefusal = Refused & {
+  /** The cursor state when a prompt refusal was decided inside commit. */
+  readonly cursorVisible?: boolean;
   readonly reason:
     | ClearRestBlocker
     | ClearUnavailableReason
@@ -49,6 +52,7 @@ export interface ClearObservations {
   readonly observed: () => object;
   readonly unavailable: () => ClearUnavailableReason | null;
   readonly restBlocker: () => ClearRestBlocker | null;
+  readonly cursorVisible: () => boolean;
   /** Includes terminal input, OSC reports and terminal mode changes other than cursor redraws. */
   readonly activity: () => number;
 }
@@ -79,7 +83,10 @@ export function beginBoxClear(
       }
       const refusal = input.clearRefusal(signals.restBlocker(), policy);
       if (refusal !== null) {
-        outcome = refusal;
+        outcome =
+          refusal.reason === 'promptUp'
+            ? { ...refusal, cursorVisible: signals.cursorVisible() }
+            : refusal;
         return;
       }
       const prompt = signals.observed();
