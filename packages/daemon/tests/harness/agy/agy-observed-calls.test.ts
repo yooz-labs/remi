@@ -406,36 +406,41 @@ test('a stale invocation after OSC idle preserves the original elapsed time for 
   expect(agy.completed[0]?.elapsedMs).toBeGreaterThanOrEqual(400);
 });
 
-test('a refused send logs only the fixed draft reason', async () => {
+test('refused send and clear log only the fixed guard reasons', async () => {
   const agy = await launch();
   const { pty, input } = agy.session;
-  if (!input) throw new Error('The session has no composer driver');
+  if (!input?.clear) throw new Error('The session has no composer clear driver');
   const logs: string[] = [];
   let inCommit = false;
   const loggedInCommit: string[] = [];
   configureLogger({ writeLog: (line) => (inCommit ? loggedInCommit : logs).push(line) });
+  const admission = {
+    current: () => true,
+    commit: (write: () => void) => {
+      inCommit = true;
+      try {
+        write();
+      } finally {
+        inCommit = false;
+      }
+      return true;
+    },
+  };
   try {
     // Enable bracketed paste and send an idle report through the real terminal parser.
     agy.print('\x1b[?2004h\x1b]7501;state=idle:app=antigravity\x1b\\');
     await until(() => pty.agentState.state === 'idle', 'the idle report');
     await pty.write('private draft', undefined, 'local');
-    const outcome = await input.submit(
-      { id: 'send', text: 'private message' },
-      {
-        current: () => true,
-        commit: (write) => {
-          inCommit = true;
-          try {
-            write();
-          } finally {
-            inCommit = false;
-          }
-          return true;
-        },
-      },
-    );
+    const outcome = await input.submit({ id: 'send', text: 'private message' }, admission);
     expect(outcome).toEqual({ outcome: 'refused', code: 'tui_busy' });
-    expect(logs).toEqual(['[composer] tui_busy: current']);
+    pty.input.noteUnsent('private text with an uncertain Enter', 'message', true);
+    const context = input.context();
+    if (!context) throw new Error('The session has no composer context');
+    expect(await input.clear(context, admission)).toEqual({ outcome: 'refused', code: 'busy' });
+    expect(logs).toEqual([
+      '[composer] tui_busy: current',
+      '[composer] clear refused (busy): uncounted',
+    ]);
     expect(loggedInCommit).toEqual([]);
   } finally {
     __resetLoggerForTests();

@@ -293,6 +293,42 @@ Ctrl-G opened a terminal editor.
 A bracketed sentinel paste followed by two CSI-u Escapes left text in the slash case.
 Other CLI versions, renderers, and user keymaps were outside this probe.
 
+**Idle Clear deadlock probe, December 28, 2026 (Antigravity 1.6.4).**
+
+Ran the same executable in fresh empty Git repositories with the signed-in
+`HOME=/Users/yahya`, `TERM=xterm-256color`, and `AGY_CLI_OSC7501=on`.
+The 110×32 PTY screen was reconstructed with pyte.
+Trust confirmation emitted `idle` and returned to a visible cursor on the normal screen.
+The draft was a local bracketed paste of `RMIPROBE alpha beta`.
+For forward movement and word deletion the cursor started at the line's beginning.
+
+| Input | Empty box | Draft |
+| --- | --- | --- |
+| Option+Backspace (`1b 7f`) | No change | Deleted the last word |
+| Option+B (`1b 62`), Option+Left (`1b 5b 31 3b 33 44`) | Opened a full-screen overlay with a hidden cursor | Moved back one word |
+| Option+F (`1b 66`), Option+Right (`1b 5b 31 3b 33 43`) | No change | Moved forward one word |
+| Option+D (`1b 64`) | No change | Deleted the first word |
+| Escape twice (`1b 1b` in one write) | No change | Left the draft intact |
+| Ctrl+O (`0f`) | Redrew the prompt with a visible cursor | Left the draft intact |
+| Ctrl+R (`12`) | Opened a picker with a hidden cursor | Opened the same picker over the draft |
+
+Three CSI-u Escapes restored the empty normal prompt after these keys, with one
+exception. From the Ctrl+R picker over a draft, the write closed the picker and
+left the draft intact. The alternate-screen and visible-cursor guards therefore
+still matter even with a previous `idle` report.
+Remi tracks Alt+B and the other Alt letters conservatively as possible context
+changes. Option+Backspace already takes the untracked edit path and CSI
+Option+Left/Right take the modified-arrow paths.
+
+An Enter on the empty box produced no output or OSC 7501 report.
+The menu identified `/clear` as a local command. Enter ran it, returned to the
+empty normal prompt, and emitted no OSC 7501 report before cleanup.
+`/status` produced no matching command menu entry and was only typed into the draft.
+The clear sequence neither submitted a draft nor exited the CLI. The Enter probe
+exited with status 0 during explicit cleanup.
+Local receipts are in `/private/tmp/remi-agy-deadlock.eK8egV/` (`output.log`,
+`enters.log` and the corresponding raw PTY streams).
+
 ### E7
 
 **What is the first positive signal that a turn ended after Escape?**

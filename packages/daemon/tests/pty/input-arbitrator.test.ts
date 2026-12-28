@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { AgentStateObserver } from '../../src/pty/agent-state-observer.ts';
+import { AGY_ESCAPE_CLEAR } from '../../src/pty/clear-box.ts';
 import { type ProgramSignals, WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
 
 /** Most of these are about typing into the message box, with no prompt over it. */
@@ -1029,11 +1030,17 @@ describe('shell-mode review regressions', () => {
 
   test('remote clear waits for rest and for both input parsers to finish', () => {
     const input = typed('old draft\r');
-    expect(input.clearRefusal(false, true)).toBe('busy');
+    expect(input.clearRefusal('!atRest', AGY_ESCAPE_CLEAR)).toMatchObject({
+      code: 'busy',
+      reason: '!atRest',
+    });
     input.observeWrite('\x1b[', 'attach');
-    expect(input.clearRefusal(true, true)).toBe('busy');
+    expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toMatchObject({
+      code: 'busy',
+      reason: 'keyPending',
+    });
     input.observeWrite('12;40R', 'attach');
-    expect(input.clearRefusal(true, true)).toBeNull();
+    expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
   });
 
   test('an uncertain Enter requires a new idle report', () => {
@@ -1053,15 +1060,18 @@ describe('shell-mode review regressions', () => {
     reports.observe(idle);
     time += 1_000;
     expect(atRest()).toBe(true);
-    expect(input.clearRefusal(atRest(), true)).toBe('busy');
+    expect(input.clearRefusal(atRest() ? null : '!atRest', AGY_ESCAPE_CLEAR)).toMatchObject({
+      code: 'busy',
+      reason: 'uncounted',
+    });
   });
 
   test.each(['exact', 'normal'] as const)(
     'a late agy model prompt report through the %s path leaves the newer Enter pending',
     (path) => {
       const input = typed('/model gemini-3-pro same text\r');
-      expect(input.clearRefusal(true, true)).toBeNull();
-      expect(input.finishClear(true, true)).toBe(true);
+      expect(input.clearRefusal(null, AGY_ESCAPE_CLEAR)).toBeNull();
+      expect(input.finishClear(true, AGY_ESCAPE_CLEAR)).toBe(true);
       expect(may(input)).toEqual([true, true, true]);
       input.observeWrite('same text\r', 'local');
       if (path === 'exact') expect(input.noteExactHarnessSubmit('same text', true)).toBe(false);

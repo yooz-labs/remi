@@ -24,7 +24,7 @@ import {
 } from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
 import { log } from '../cli/logger.ts';
-import type { BoxClearPolicy } from '../pty/clear-box.ts';
+import type { BoxClearPolicy, ClearRestBlocker } from '../pty/clear-box.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
   DecisionChannel,
@@ -83,7 +83,7 @@ export interface ManagedPtyOptions {
   readonly imageReference?: (path: string) => string;
   /** This adapter has verified a clear sequence and can tell when the program is at rest. */
   readonly clearSignals?: {
-    readonly atRest: () => boolean;
+    readonly restBlocker: () => ClearRestBlocker | null;
     readonly observed: () => object;
     readonly policy: BoxClearPolicy;
   };
@@ -136,14 +136,27 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     this.takesImages = options.imageReference !== undefined;
     const signals = options.clearSignals;
     if (signals) {
-      this.clear = (context, admission) =>
-        pty.clearBox(
+      this.clear = async (context, admission) => {
+        const result = await pty.clearBox(
           (effect) => admission.commit(effect),
           signals.observed,
-          () => this.context() === context && options.started() && this.takesPaste(),
-          () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
+          () => {
+            if (this.context() !== context) return 'contextChanged';
+            if (!options.started()) return pty.modes.alternateScreen ? 'altScreen' : 'notStarted';
+            return this.takesPaste() ? null : '!bracketedPaste';
+          },
+          () => {
+            if (this.unreported !== 0) return 'unreportedEnters';
+            return this.state === 'idle' ? signals.restBlocker() : 'turnActive';
+          },
           signals.policy,
         );
+        if (result.outcome !== 'refused') return result;
+        const { code, reason } = result;
+        const cursor = reason === 'promptUp' && !pty.modes.cursorVisible ? ' (!cursorVisible)' : '';
+        log(`[composer] clear refused (${code}): ${reason}${cursor}`);
+        return { outcome: 'refused', code };
+      };
     }
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),

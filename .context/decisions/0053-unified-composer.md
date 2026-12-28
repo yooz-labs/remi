@@ -157,11 +157,13 @@ Before Claude has turned on bracketed paste its box is not live, and Ctrl-C coul
 A clear can discard the terminal draft and let Stop type `/exit` again.
 The web draft stays available for the next deliberate Send.
 Antigravity 1.6.4 uses one write of three CSI-u Escapes.
-It requires rest observed after the last Enter and work hook, a visible cursor, and the normal screen.
-A witnessed clear can retire pending Enters from before the rest report and keeps a bounded record of their text to recognize late reports.
-Both Claude Code and Antigravity refuse clear when a key could have opened an overlay or an Enter may have arrived without a reliable record.
-Claude Code also refuses while any Enter awaits a report.
-Codex sends directly to its thread.
+It requires rest observed after the last Enter that could start a turn and the last work hook, a visible cursor, and the normal screen.
+A tracked empty-box Enter and the exact local `/clear` command can reuse the previous idle report after a one-second quiet period following Enter.
+A past overlay shortcut can still block Send. Once the terminal is back at the normal idle prompt, a witnessed clear resets that mark and can retire pending Enters, keeping a bounded record to recognize late reports.
+Both harnesses refuse clear when an Enter may have arrived without a reliable record.
+Claude Code also refuses when an overlay key was pressed or an Enter awaits a report.
+Managed PTY clear refusals log the guard that fired without recording draft text.
+Codex sends directly to its thread and does not offer Clear.
 
 ## Consequences
 

@@ -34,6 +34,12 @@
  */
 
 import { startsWithShellCommand } from '@remi/shared';
+import {
+  type BoxClearPolicy,
+  type BoxClearRefusal,
+  CTRL_C_CLEAR,
+  type ClearRestBlocker,
+} from './clear-box.ts';
 
 export type TerminalInputOrigin = 'local' | 'attach';
 export type DraftState = 'clean' | 'draft';
@@ -235,6 +241,8 @@ export class WrapperInputArbitrator {
   private lastClearAttempt = Number.NEGATIVE_INFINITY;
   clearing = false;
   lastEnterAt = Number.NEGATIVE_INFINITY;
+  /** agy's known no-turn keys can leave its previous idle report in force. */
+  lastPossibleTurnEnterAt = Number.NEGATIVE_INFINITY;
   private lastEscapeAt = -1;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
     local: newParser('local'),
@@ -247,25 +255,34 @@ export class WrapperInputArbitrator {
 
   constructor(private readonly program: ProgramSignals = {}) {}
 
-  /** Remote Clear requires rest observed after the last Enter. */
   clearRefusal(
-    atRest: boolean,
-    retireStaleEnters = false,
-  ): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
-    if (this.isPromptUp()) return 'prompt_up';
-    if (this.now() - this.lastClearAttempt < CLEAR_COOLDOWN_MS) return 'too_soon';
-    if (this.clearInputBlocked(retireStaleEnters)) return 'busy';
-    if (this.mayWrite('message')) return 'not_needed';
-    if (!atRest || !this.boxLive() || this.mayComeBack || this.keyPending) return 'busy';
+    restBlocker: ClearRestBlocker | null,
+    policy: BoxClearPolicy,
+  ): BoxClearRefusal | null {
+    if (this.isPromptUp()) return { outcome: 'refused', code: 'prompt_up', reason: 'promptUp' };
+    if (this.now() - this.lastClearAttempt < CLEAR_COOLDOWN_MS)
+      return { outcome: 'refused', code: 'too_soon', reason: 'clearCooldown' };
+    const reason = this.clearInputBlocker(policy);
+    if (reason !== null) return { outcome: 'refused', code: 'busy', reason };
+    if (this.mayWrite('message'))
+      return { outcome: 'refused', code: 'not_needed', reason: 'boxClean' };
+    const blocker = restBlocker ?? this.clearBoxBlocker();
+    if (blocker !== null) return { outcome: 'refused', code: 'busy', reason: blocker };
     return null;
   }
 
-  private clearInputBlocked(retireStaleEnters: boolean): boolean {
-    return (
-      this.elsewhere > 0 ||
-      this.uncounted > 0 ||
-      (!retireStaleEnters && this.pendingEnters.length > 0)
-    );
+  private clearInputBlocker(policy: BoxClearPolicy): BoxClearRefusal['reason'] | null {
+    if (!policy.clearAfterOverlay && this.elsewhere > 0) return 'elsewhere';
+    if (this.uncounted > 0) return 'uncounted';
+    if (!policy.retireStaleEnters && this.pendingEnters.length > 0) return 'pendingEnters';
+    return null;
+  }
+
+  private clearBoxBlocker(): BoxClearRefusal['reason'] | null {
+    if (!this.boxLive()) return '!boxLive';
+    if (this.mayComeBack) return 'mayComeBack';
+    if (this.keyPending) return 'keyPending';
+    return null;
   }
 
   /** Record an attempted remote clear or Ctrl-C, even if the write fails. */
@@ -277,14 +294,14 @@ export class WrapperInputArbitrator {
    * With no intervening signal, the clear emptied the draft. A policy that admits stale Enters
    * retires them here so their late reports cannot confirm newer Enters. Keep the shell reset.
    */
-  finishClear(unchanged: boolean, retireStaleEnters = false): boolean {
-    if (!unchanged || this.clearInputBlocked(retireStaleEnters)) {
+  finishClear(unchanged: boolean, policy: BoxClearPolicy = CTRL_C_CLEAR): boolean {
+    if (!unchanged || this.clearInputBlocker(policy) !== null) {
       this.markDraft(false);
       return false;
     }
     this.current = emptyBox();
     this.unsent = [];
-    if (retireStaleEnters) this.overtakeEnters();
+    if (policy.retireStaleEnters) this.overtakeEnters();
     this.lastWasInterrupt = false;
     this.clears += 1;
     return true;
@@ -462,8 +479,8 @@ export class WrapperInputArbitrator {
   }
 
   /** Record a message Enter. A dialog Enter waits for no submit report. */
-  noteEnter(message = ''): void {
-    this.lastEnterAt = this.now();
+  noteEnter(message = '', mayStartTurn = true): void {
+    this.recordEnter(mayStartTurn);
     this.lastWasInterrupt = false;
     this.lastEscapeAt = -1;
     if (startsWithShellCommand(message)) this.shell = true;
@@ -1192,18 +1209,27 @@ export class WrapperInputArbitrator {
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
-    this.lastEnterAt = this.now();
+    // agy 1.6.4 sends no new idle report for an empty box or the bare /clear command.
+    // An untracked edit, overlay, unsent write, or prompt can change what Enter actually does.
+    const knownBox =
+      this.canEdit() &&
+      !this.shell &&
+      !this.mayComeBack &&
+      this.unsentKind === null &&
+      !this.keyPending;
     if (!this.current.draft) {
+      this.recordEnter(!knownBox || !this.mayWrite('message'));
       // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
       if (this.mayComeBack) this.noteUncounted();
       return;
     }
     if (!this.toPrompt) {
-      this.noteEnter();
+      this.noteEnter('', !knownBox || this.current.text !== '/clear');
     } else if (this.unsentKind !== null) {
       this.editingKey();
       this.noteUncounted();
     } else {
+      this.recordEnter();
       const { text, choice } = this.current;
       this.pendingEnters.push({
         draft: true,
@@ -1219,9 +1245,14 @@ export class WrapperInputArbitrator {
   }
 
   private noteUncounted(): void {
-    this.lastEnterAt = this.now();
+    this.recordEnter();
     this.uncounted += 1;
     this.uncountedAt = this.humanBytes + this.lastUnsent;
+  }
+
+  private recordEnter(mayStartTurn = true): void {
+    this.lastEnterAt = this.now();
+    if (mayStartTurn) this.lastPossibleTurnEnterAt = this.lastEnterAt;
   }
 
   /** Called once for each key, before what the key does. */

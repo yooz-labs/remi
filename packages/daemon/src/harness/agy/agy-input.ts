@@ -11,7 +11,6 @@ import {
   AGY_ESCAPE_CLEAR,
   type ManagedPtyOptions,
   ManagedPtyWrapperDriver,
-  isPromptUp,
 } from '../managed-pty-driver.ts';
 import { isModelArg } from '../model-args.ts';
 
@@ -50,14 +49,17 @@ export function createAgyInput(
     clearSignals: {
       policy: AGY_ESCAPE_CLEAR,
       observed: clearObservation,
-      atRest: () => {
+      restBlocker: () => {
+        if (!pty.modes.cursorVisible) return '!cursorVisible';
         const { lastWorkAt, lastStopAt } = clearObservation();
-        return (
-          !pty.modes.alternateScreen &&
-          pty.modes.cursorVisible &&
-          !isPromptUp(decisions) &&
-          pty.agentState.restingAfter(Math.max(lastWorkAt, pty.input.lastEnterAt), lastStopAt)
-        );
+        // A bare /clear or empty Enter can keep the old idle report. Give even those Enters
+        // the same quiet window for new state or hooks to reach us before writing Escapes.
+        return pty.agentState.restingAfter(
+          Math.max(lastWorkAt, pty.input.lastPossibleTurnEnterAt),
+          Math.max(lastStopAt, pty.input.lastEnterAt),
+        )
+          ? null
+          : '!atRest';
       },
     },
     blocked: (phase) => {

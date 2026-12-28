@@ -268,7 +268,6 @@ for (const [harness, blocker] of [
   ['claude', 'elsewhere'],
   ['claude', 'pending'],
   ['claude', 'uncounted'],
-  ['agy', 'elsewhere'],
   ['agy', 'uncounted'],
 ] as const) {
   test(`${harness} refuses composer clear with ${blocker} even after idle`, async () => {
@@ -290,6 +289,36 @@ for (const [harness, blocker] of [
   }, 30_000);
 }
 
+test.each([
+  ['an overlay shortcut at the idle prompt', '\x1bb'],
+  ['an empty Enter followed by a draft', '\rdraft'],
+  ['a non-turn slash command', '/clear\r'],
+] as const)(
+  'agy recovers from %s without a new idle report',
+  async (_, raw) => {
+    const { client, child, request } = await start('direct', undefined, 'agy');
+    const { launched } = child;
+    await launched.start();
+    await launched.type(raw);
+    await Bun.sleep(1_000);
+    expect(await client.submit(client.request('phone message'))).toMatchObject({
+      outcome: 'refused',
+      code: 'tui_busy',
+    });
+    expect(await clear(client, request())).toMatchObject({ outcome: 'cleared' });
+    expect(await child.written()).toBe(raw + agyClear);
+    expect(launched.pty.input.mayWrite('exit')).toBe(true);
+    const submit = client.submit(client.request('phone message'));
+    await client.until(
+      () => launched.bytes() === `${raw}${agyClear}${paste('phone message')}\r`,
+      'one new agy message',
+    );
+    await launched.took('phone message');
+    expect(await submit).toMatchObject({ outcome: 'accepted', delivery: 'started' });
+  },
+  30_000,
+);
+
 for (const mode of ['direct', 'relay'] as const) {
   test(`agy clear retires a stale Enter after fresh idle over ${mode}`, async () => {
     const { client, child, request } = await start(mode, undefined, 'agy');
@@ -297,7 +326,7 @@ for (const mode of ['direct', 'relay'] as const) {
     expect(client.ack?.capabilities).toContain('composer_clear');
     await launched.start();
     await Bun.sleep(1_000);
-    const stale = '/status\r';
+    const stale = 'terminal message\r';
     await launched.type(stale);
     expect(launched.pty.input.refusalReason('message')).toBe('pending');
     expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'busy' });
@@ -321,16 +350,20 @@ for (const mode of ['direct', 'relay'] as const) {
   }, 30_000);
 }
 
-test('agy clear refuses an already active alternate screen', async () => {
+test('agy clear waits for the terminal to leave an active alternate screen', async () => {
   const { client, child, request } = await start('direct', undefined, 'agy');
   const { launched } = child;
   await launched.start();
-  await launched.type('draft');
+  await launched.type('\x1bb');
   await Bun.sleep(1_000);
   await launched.print('\x1b[?1049h');
   expect(launched.pty.modes.alternateScreen).toBe(true);
   expect(await clear(client, request())).toMatchObject({ outcome: 'refused', code: 'unavailable' });
-  expect(await child.written()).toBe('draft');
+  expect(await child.written()).toBe('\x1bb');
+  await launched.type('\x1b[27u');
+  await launched.print('\x1b[?1049l');
+  expect(await clear(client, request())).toMatchObject({ outcome: 'cleared' });
+  expect(await child.written()).toBe(`\x1bb\x1b[27u${agyClear}`);
 }, 30_000);
 
 test.each(['PostInvocation', 'PostToolUse'] as const)(
