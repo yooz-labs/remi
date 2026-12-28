@@ -82,7 +82,7 @@ export interface ComposerServiceHost {
   readonly humanChat?: <T>(
     effect: () => Promise<T>,
   ) => Promise<T | { outcome: 'refused'; code: 'busy' }>;
-  /** Test seam: a composer that queues. No shipped session has one (D8). */
+  /** Test seam for exercising other queue policies. */
   readonly composerFor?: (session: RegisteredHarnessSession) => SessionComposer;
 }
 

@@ -1,6 +1,6 @@
 # ADR 0053: One composer contract for every harness
 
-**Status:** Accepted (owner answers Q2, Q3, Q5 and Q6, 2026-12-22 and 2026-12-23); implemented in the daemon, the web client and the Mac and iPhone apps; signed builds, physical devices and a deployed Worker are not tested
+**Status:** Accepted (owner answers Q2, Q3, Q5 and Q6, 2026-12-22 and 2026-12-23). P0-4 supersedes Q5 and Q6 for interactive text sends. Implemented in the daemon, the web client and the Mac and iPhone apps. Signed builds, physical devices and a deployed Worker are not tested.
 **Date:** 2026-12-23
 **Owner:** Yahya
 **Builds on:** ADR 0011 (verify before you describe), 0031 (held prompts), 0032 (harness seam), 0034 (relay v2), 0035 (capabilities), 0041 (image staging), 0042 (image insertion), 0043 (structured chat)
@@ -31,9 +31,11 @@ The codes are closed for this capability: a new code needs a new capability.
 **`queued` is provisional.**
 On the connection that sent it, exactly one later result with the same request id and sequence settles it.
 After the connection has closed there is no result on any connection.
-**No shipped session queues.**
-A message during Claude's reported turn is typed into that turn at once (Q6), and agy takes one only while it waits (Q5).
-The codes and rules exist, and are tested, because a client must know them before a harness queues.
+
+**Interactive Claude Code and Antigravity sessions queue text by default (P0-4).**
+Text submitted during a running turn waits in `TurnQueue` and is sent once the driver positively observes idle and the terminal is ready.
+Delegated Claude workers keep their inbox ordering and the composer refuses their sends as `busy` during a running turn. Codex still uses `turn/steer` during a running turn.
+An explicit next-message model selection requires idle and an empty queue. Sends with staged images remain unqueued and are refused as `busy` while the queue is non-empty.
 
 ### 2. What a client is told
 
@@ -83,7 +85,6 @@ A local sender on a daemon without authentication has no grant and no lock: its 
 | On a closed connection | Signed Direct | Relay child | Local |
 | --- | --- | --- | --- |
 | A queued message | sent once, if it is text only and the device was attached to the end (Q2) | dropped, zero bytes | dropped, zero bytes |
-| A queued message with images | dropped | dropped | has none |
 | Its result | nobody gets one | nobody; the machine channel ends | nobody gets one |
 
 A connection that closes before it could hear `queued` is treated the same way.
@@ -155,7 +156,12 @@ One press also clears a `/` or `@` list with its text (Claude Code 2.1.358). It 
 Before Claude has turned on bracketed paste its box is not live, and Ctrl-C could end the program, so clear is refused.
 A clear can discard the terminal draft and let Stop type `/exit` again.
 The web draft stays available for the next deliberate Send.
-Antigravity has no clear driver, and Codex sends directly to its thread.
+Antigravity 1.6.4 uses one write of three CSI-u Escapes.
+It requires rest observed after the last Enter and work hook, a visible cursor, and the normal screen.
+A witnessed clear can retire pending Enters from before the rest report and keeps a bounded record of their text to recognize late reports.
+Both Claude Code and Antigravity refuse clear when a key could have opened an overlay or an Enter may have arrived without a reliable record.
+Claude Code also refuses while any Enter awaits a report.
+Codex sends directly to its thread.
 
 ## Consequences
 
@@ -192,6 +198,6 @@ Antigravity has no clear driver, and Codex sends directly to its thread.
   The composer refuses it for both harnesses.
   Codex takes it as text.
   Typed chat from older clients still allows a leading `!` as the person's explicit choice.
-- **agy.** Only while it waits for a message. Some of its starts report nothing that Remi may count, and then it stays `starting` until its next `idle` report (see [the driver notes](../../docs/agent-reference/harnesses-and-codex.md)).
+- **agy.** The driver writes only while agy waits for a message. The composer queues interactive text during a turn and releases it when the driver observes idle and is ready. Some starts leave agy `starting` until its next `idle` report (see [the driver notes](../../docs/agent-reference/harnesses-and-codex.md)).
 - **What was measured.** Only PNG was sent to the real command-line programs, one per program. JPEG was tested up to the program's input.
 - Relay images were tested with the Worker from source. They were not tested with a deployed Worker, from a phone, or from a signed app.

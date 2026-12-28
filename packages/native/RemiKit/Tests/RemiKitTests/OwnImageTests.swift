@@ -235,10 +235,12 @@ private struct LiveOwnImageChat: View {
     }
 
     var body: some View {
+        let rows = RemiTranscriptGrouping.rows(for: entries, pinnedEntryIDs: [])
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 RemiTranscriptRowsView(
-                    rows: RemiTranscriptGrouping.rows(for: entries, pinnedEntryIDs: []),
+                    rows: rows,
+                    displayRows: RemiTranscriptGrouping.displayRows(for: rows, expanded: []),
                     expandedEntryIDs: .constant([])
                 ) { entry in
                     RemiTranscriptEntryView(

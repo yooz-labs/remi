@@ -136,8 +136,26 @@ class Program {
         else if (this.cursor > 0) this.box.splice(--this.cursor, 1);
         return;
       case 'left':
+      case 'ctrl-b':
         this.cursor = Math.max(0, this.cursor - 1);
         return;
+      case 'home':
+      case 'ctrl-a':
+        this.cursor = this.lineStart();
+        return;
+      case 'delete':
+      case 'ctrl-d':
+        this.box.splice(this.cursor, 1);
+        return;
+      case 'ctrl-k': {
+        const newline = this.box.findIndex(({ c }, offset) => offset >= this.cursor && c === '\n');
+        const end = Math.min(
+          newline === -1 ? this.box.length : newline,
+          this.lineStart() + BOX_WIDTH,
+        );
+        this.box.splice(this.cursor, Math.max(1, end - this.cursor));
+        return;
+      }
       case 'alt-p':
         this.transcript = true;
         return;
@@ -222,7 +240,10 @@ class Program {
     if (this.shell) {
       // The command starts no turn. That the mode stays is the worst case.
       this.history.push(`!${message.map(({ c }) => c).join('')}`);
-    } else if (message[0]?.c === '/') {
+    } else if (
+      message[0]?.c === '/' &&
+      !(this.name === 'agy' && /^\/model \S+ \S/.test(message.map(({ c }) => c).join('')))
+    ) {
       // A command starts no turn, and only the end of `/compact` is reported.
       if (message.map(({ c }) => c).join('') === '/compact') this.late.push({ kind: 'compacted' });
     } else if (this.running) this.queue.push(message);
@@ -235,7 +256,10 @@ class Program {
     this.turn = message;
     const text = message.map(({ c }) => c).join('');
     this.history.push(text);
-    this.late.push({ kind: 'report', text });
+    this.late.push({
+      kind: 'report',
+      text: this.name === 'agy' ? text.replace(/^\/model \S+ /, '') : text,
+    });
   }
 
   private next(): void {
@@ -290,11 +314,17 @@ const BYTES: Readonly<Record<string, string>> = {
   'ctrl-u': '\x15',
   'ctrl-y': '\x19',
   'ctrl-o': '\x0f',
+  'ctrl-a': '\x01',
+  'ctrl-b': '\x02',
+  'ctrl-d': '\x04',
+  'ctrl-k': '\x0b',
   backspace: '\x7f',
   up: '\x1b[A',
   down: '\x1b[B',
   right: '\x1b[C',
   'end-key': '\x1b[F',
+  home: '\x1b[H',
+  delete: '\x1b[3~',
   'ctrl-e': '\x05',
   'ctrl-f': '\x06',
   'alt-p': '\x1bp',
@@ -326,6 +356,12 @@ const STEPS: Readonly<Record<string, number>> = {
   down: 3,
   left: 3,
   right: 1,
+  home: 1,
+  delete: 1,
+  'ctrl-a': 1,
+  'ctrl-b': 1,
+  'ctrl-d': 1,
+  'ctrl-k': 1,
   'ctrl-c': 5,
   'ctrl-u': 4,
   'ctrl-y': 1,
@@ -370,6 +406,7 @@ const STEPS: Readonly<Record<string, number>> = {
   'image-failed': 1,
   'older-shell': 1,
   'model-command': 1,
+  'model-with-prompt': 2,
   'textless-hook': 1,
   image: 2,
   'card-answer': 2,
@@ -549,6 +586,7 @@ class Remi {
       }
       case 'model-command':
       case 'model-with-argument':
+      case 'model-with-prompt':
       case 'help-command':
       case 'status-command':
       case 'clear-command':
@@ -558,6 +596,7 @@ class Remi {
         const text = {
           'model-command': '/model',
           'model-with-argument': '/model choice',
+          'model-with-prompt': '/model choice hello',
           'help-command': '/help',
           'status-command': '/status',
           'clear-command': '/clear',
@@ -634,9 +673,9 @@ class Remi {
     switch (late?.kind) {
       case 'report':
         this.signals.clear();
-        // The known limit of `takeExactEnter`: a report of the same text counts for a swallowed Enter.
+        // The exact-match limit: a report of the same text counts for a swallowed Enter.
         if (late.text !== undefined && program.swallowed.has(late.text)) this.blind = true;
-        input.noteHarnessSubmit(textless ? undefined : late.text);
+        input.noteHarnessSubmit(textless ? undefined : late.text, program.name === 'agy');
         this.unreported = Math.max(0, this.unreported - 1);
         this.turn = 'running';
         return;
@@ -722,6 +761,7 @@ interface Outcome {
   /** The box is empty at the end, and nothing is up. */
   readonly ready: boolean;
   readonly refused: boolean;
+  readonly idle: boolean;
   readonly last: string;
   readonly recovered: boolean;
 }
@@ -737,6 +777,7 @@ function run(steps: readonly string[], program: ProgramName): Outcome {
     gap,
     ready: false,
     refused: false,
+    idle: false,
     last,
     recovered: false,
     ...rest,
@@ -759,7 +800,12 @@ function run(steps: readonly string[], program: ProgramName): Outcome {
   if (!ready) return done();
   const refused = !remi.input.mayWrite('message');
   // The first one can follow a text that nobody knows. Then the second is known completely.
-  return done({ ready, refused, recovered: remi.tryPlainMessage() || remi.tryPlainMessage() });
+  return done({
+    ready,
+    refused,
+    idle: !remi.program.running,
+    recovered: remi.tryPlainMessage() || remi.tryPlainMessage(),
+  });
 }
 
 const BAG = Object.entries(STEPS).flatMap(([name, often]) => Array<string>(often).fill(name));
@@ -800,7 +846,16 @@ function shrinkRecovery(steps: readonly string[], program: ProgramName): string[
 }
 
 function explore(program: ProgramName, from: number, to: number, until = Number.POSITIVE_INFINITY) {
-  const result = { sequences: 0, blind: 0, prompt: 0, box: 0, stillRefused: 0 };
+  const result = {
+    sequences: 0,
+    blind: 0,
+    prompt: 0,
+    box: 0,
+    stillRefused: 0,
+    idle: 0,
+    idleRefused: 0,
+    breaches: 0,
+  };
   const recoveryExamples: string[] = [];
   /** By the last key: how often the box was empty at the end, and how often still refused. */
   const ends = new Map<string, { ready: number; refused: number }>();
@@ -813,6 +868,10 @@ function explore(program: ProgramName, from: number, to: number, until = Number.
     result.prompt += outcome.gap.prompt;
     result.box += outcome.gap.box;
     if (outcome.ready) {
+      if (outcome.idle) {
+        result.idle += 1;
+        result.idleRefused += Number(outcome.refused);
+      }
       if (!outcome.recovered) {
         result.stillRefused += 1;
         if (recoveryExamples.length < 3)
@@ -822,7 +881,9 @@ function explore(program: ProgramName, from: number, to: number, until = Number.
       const refused = end.refused + Number(outcome.refused);
       ends.set(outcome.last, { ready: end.ready + 1, refused });
     }
-    if (outcome.breach === null || found.size >= 12) continue;
+    if (outcome.breach === null) continue;
+    result.breaches += 1;
+    if (found.size >= 12) continue;
     const small = shrink(steps, program);
     const now = run(small, program).breach;
     found.set(small.join(' '), { seed, steps: small, what: `${now?.rule}: ${now?.what}` });
@@ -896,7 +957,11 @@ const FOUND = [
 const ORDINARY = [
   'a b enter hooks end hooks',
   'a b backspace backspace',
+  'paste enter hooks end hooks',
+  'paste left right backspace backspace',
   'ab ctrl-u',
+  'ab home delete ctrl-k',
+  'ab ctrl-a a ctrl-b ctrl-d ctrl-k',
   'ab ctrl-c',
   'send hooks end hooks',
   'send hooks prompt-hook enter hooks end hooks',
@@ -938,12 +1003,19 @@ describe.each(modelPrograms)('the %s message box against an independent model', 
     const byHand = process.env['MODEL_SEEDS'] !== undefined;
     const started = performance.now();
     const until = byHand ? undefined : started + 4_000;
-    const { found, sequences, blind, prompt, box, ends, stillRefused, recoveryExamples } = explore(
-      modelProgram,
-      from,
-      to,
-      until,
-    );
+    const {
+      found,
+      sequences,
+      blind,
+      prompt,
+      box,
+      ends,
+      stillRefused,
+      recoveryExamples,
+      idle,
+      idleRefused,
+      breaches,
+    } = explore(modelProgram, from, to, until);
     const all = [...ends.values()];
     const sum = (of: 'ready' | 'refused') => all.reduce((before, each) => before + each[of], 0);
     const byKey = [...ends]
@@ -954,6 +1026,7 @@ describe.each(modelPrograms)('the %s message box against an independent model', 
         `[model] ${modelProgram} seeds ${from} to ${from + sequences - 1}, ${((performance.now() - started) / 1000).toFixed(1)} s`,
         `[model] known gap: ${blind} sequences met a prompt that no signal announced; then a prompt was open to a writer ${prompt} times, and a box with text ${box} times`,
         `[model] empty box at the end: ${sum('ready')}, and a message still refused: ${sum('refused')}`,
+        `[model] ${modelProgram} idle-and-empty refusals: ${idleRefused}/${idle} (${idle === 0 ? 0 : ((idleRefused / idle) * 100).toFixed(2)}%), breaches: ${breaches}`,
         `[model] refused, by the last key: ${byKey.join(', ')}`,
         `[model] after two plain messages at the terminal still refused: ${stillRefused}`,
         ...recoveryExamples.map((steps) => `[model] recovery remains refused: ${steps}`),

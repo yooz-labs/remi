@@ -2,7 +2,7 @@
  * Messages that wait for the running turn to end: in order, one per turn, in memory only.
  *
  * The queue decides only when. `release` sends the first message through the same checks as a direct
- * send, and what it refuses for now stays first. No shipped session has a queue (D8).
+ * send, and what it refuses for now stays first.
  */
 
 import type { InputOutcome, InputRefusal } from '../harness/types.ts';

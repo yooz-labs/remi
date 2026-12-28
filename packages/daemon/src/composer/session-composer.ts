@@ -43,8 +43,10 @@ export interface ComposerSend {
 }
 
 export interface SessionComposerOptions {
-  /** Let a send during a turn wait for its end. No shipped session does (D8). */
+  /** Let a text send during a turn wait for its end (ADR 0053). */
   readonly queueWhenBusy?: boolean;
+  /** Test seam for exercising cancellation and recovery with staged attachments. */
+  readonly queueAttachments?: boolean;
   /** The session is a delegated worker whose inbox owns the order, so nothing queues here. */
   readonly hasInbox?: () => boolean;
   /** Test seam: how long a message may wait. */
@@ -130,6 +132,8 @@ export class SessionComposer {
     if (driver === undefined) return refused('unavailable');
     if (send.attachments !== undefined && !driver.takesImages) return refused('unsupported');
     const selected = send.modelSelection !== undefined;
+    const unqueuedAttachments =
+      send.attachments !== undefined && this.options.queueAttachments !== true;
     if (selected && (!driver.modelSelectionMode || send.attachments)) return refused('unsupported');
     if (selected && (this.running !== null || this.queue.size > 0 || driver.turn?.() !== 'idle'))
       return refused('busy');
@@ -138,23 +142,24 @@ export class SessionComposer {
     return this.exclusive(async () => {
       const lost = this.contextRefusal(send);
       if (lost !== null) return refused(lost);
+      if (unqueuedAttachments && this.queue.size > 0) return refused('busy');
       const readiness = driver.readiness();
       if (readiness !== 'ready' && readiness !== 'busy') return refused(readiness);
+      const busy = driver.turn?.() === 'running' || readiness === 'busy';
+      const hasInbox = this.options.hasInbox?.() === true;
+      if (busy && hasInbox && !driver.steers) return refused('busy');
       if (
         !selected &&
-        this.mayQueue(driver) &&
-        (this.queue.size > 0 || driver.turn?.() === 'running')
+        !unqueuedAttachments &&
+        this.options.queueWhenBusy === true &&
+        !driver.steers &&
+        !hasInbox &&
+        (this.queue.size > 0 || busy)
       ) {
         return this.queue.add(send, Buffer.byteLength(send.text)) ?? refused('queue_full');
       }
       return readiness === 'busy' ? refused('busy') : this.write(send, selected, () => false);
     });
-  }
-
-  private mayQueue(driver: HarnessInputDriver): boolean {
-    return (
-      this.options.queueWhenBusy === true && !driver.steers && this.options.hasInbox?.() !== true
-    );
   }
 
   private contextRefusal(send: ComposerSend): InputRefusal | null {
@@ -228,17 +233,23 @@ export class SessionComposer {
   }
 }
 
-const composers = new WeakMap<HarnessInputDriver, SessionComposer>();
+const composers = new WeakMap<
+  HarnessInputDriver,
+  { composer: SessionComposer; hasInbox: boolean }
+>();
 
-/** The one composer of a launched session. It never queues. */
-export function composerOf(session: Pick<HarnessSession, 'input'>): SessionComposer {
+/** The one composer of a launched session. Interactive PTY drivers can queue text. */
+export function composerOf(session: Pick<HarnessSession, 'input' | 'hasInbox'>): SessionComposer {
   const { input } = session;
   if (input === undefined) return new SessionComposer(undefined);
-  let composer = composers.get(input);
-  if (composer === undefined) {
-    composer = new SessionComposer(input);
-    composers.set(input, composer);
+  const hasInbox = session.hasInbox === true;
+  const cached = composers.get(input);
+  if (cached !== undefined) {
+    if (cached.hasInbox !== hasInbox) throw new Error('Conflicting hasInbox for composer driver');
+    return cached.composer;
   }
+  const composer = new SessionComposer(input, { queueWhenBusy: true, hasInbox: () => hasInbox });
+  composers.set(input, { composer, hasInbox });
   return composer;
 }
 

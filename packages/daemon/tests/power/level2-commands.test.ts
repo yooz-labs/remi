@@ -38,13 +38,28 @@ import { childEnv } from '../helpers/child-env.ts';
 
 const SRC = join(import.meta.dir, '..', '..', 'src');
 
-/** Every `.ts` file under `dir`, recursively. */
+/** Every TypeScript or JavaScript file under `dir`, recursively. */
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) return sourceFiles(full);
-    return entry.name.endsWith('.ts') ? [full] : [];
+    return /\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name) ? [full] : [];
   });
+}
+
+function usesRealSwitch(node: ts.NewExpression): boolean {
+  const callee = ts.isPropertyAccessExpression(node.expression)
+    ? node.expression.name
+    : node.expression;
+  if (!ts.isIdentifier(callee) || callee.text !== 'SudoPmsetSwitch') return false;
+  let boundary = node.arguments?.[1];
+  while (boundary && ts.isParenthesizedExpression(boundary)) boundary = boundary.expression;
+  return (
+    boundary === undefined ||
+    boundary.kind === ts.SyntaxKind.NullKeyword ||
+    ts.isVoidExpression(boundary) ||
+    (ts.isIdentifier(boundary) && boundary.text === 'undefined')
+  );
 }
 
 /**
@@ -167,6 +182,65 @@ describe('one constant for each root-boundary command', () => {
         .map(({ file }) => file);
       expect({ literal, holders }).toEqual({ literal, holders: ['power/level2-commands.ts'] });
     }
+  });
+
+  test('only the switch and watchdog use the sudo constant, and tests inject the switch boundary', () => {
+    const sourceUsers: string[] = [];
+    const realSourceSwitches: string[] = [];
+    const realTestSwitches: string[] = [];
+    const tests = join(SRC, '..', 'tests');
+    for (const dir of [SRC, tests]) {
+      for (const file of sourceFiles(dir)) {
+        const source = ts.createSourceFile(
+          file,
+          readFileSync(file, 'utf8'),
+          ts.ScriptTarget.Latest,
+        );
+        const visit = (node: ts.Node): void => {
+          if (dir === SRC && ts.isIdentifier(node) && node.text === 'SUDO_PATH') {
+            sourceUsers.push(relative(SRC, file));
+          }
+          if (ts.isNewExpression(node) && usesRealSwitch(node)) {
+            const uses = dir === SRC ? realSourceSwitches : realTestSwitches;
+            uses.push(relative(dir, file));
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(source);
+      }
+    }
+    expect([...new Set(sourceUsers)].sort()).toEqual([
+      'power/level2-commands.ts',
+      'power/level2-switch.ts',
+      'power/watchdog-script.ts',
+    ]);
+    expect(realSourceSwitches).toEqual(['cli/hub-runtime.ts']);
+    expect(realTestSwitches).toEqual([]);
+  });
+
+  test('keep-awake CLI never names a privilege escalation executable', () => {
+    const file = join(SRC, 'cli', 'cmd-keep-awake.ts');
+    const literals = stringLiterals(file, readFileSync(file, 'utf8'));
+    expect(literals.filter((literal) => /(^|[\s/])sudo(?=\s|$)/.test(literal))).toEqual([]);
+  });
+
+  test.each([
+    ['SudoPmsetSwitch(settings)', true],
+    ['mod.SudoPmsetSwitch(settings, undefined)', true],
+    ['mod.SudoPmsetSwitch(settings, null)', true],
+    ['mod.SudoPmsetSwitch(settings, (void 0))', true],
+    ['mod.SudoPmsetSwitch(settings, boundary)', false],
+  ] as const)('the boundary scan handles %s without constructing it', (expression, expected) => {
+    const source = ts.createSourceFile('sample.ts', `new ${expression};`, ts.ScriptTarget.Latest);
+    const statement = source.statements[0];
+    if (
+      !statement ||
+      !ts.isExpressionStatement(statement) ||
+      !ts.isNewExpression(statement.expression)
+    ) {
+      throw new Error('expected a constructor expression');
+    }
+    expect(usesRealSwitch(statement.expression)).toBe(expected);
   });
 });
 

@@ -36,7 +36,7 @@ export function conformance(name: HarnessName): void {
     let it: Launched;
     beforeEach(async () => {
       fixtures = new Fixtures();
-      it = await fixtures.launch(name);
+      it = await fixtures.launch(name, { composerOptions: { queueWhenBusy: false } });
     });
     afterEach(() => fixtures.close());
 

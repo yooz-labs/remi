@@ -4,6 +4,7 @@ import type { AwakeConfig } from '../config/config.ts';
 import { AWAKE_HOLD_REFRESH_MS, type AwakeHoldState } from '../session/session-registry-file.ts';
 import type { SessionRegistryEvents } from '../session/session-registry.ts';
 import { AwakeSession, type AwakeSessionOptions } from './awake-session.ts';
+import { type BatteryReading, batteryReadingOptions, readBattery } from './readings/battery.ts';
 
 export interface AwakeWiringOptions {
   /** `remi serve`: the hub is session-less and never holds (#1773). */
@@ -12,7 +13,9 @@ export interface AwakeWiringOptions {
   readonly log: (message: string) => void;
   readonly platform?: NodeJS.Platform;
   /** Passed to each `AwakeSession`; tests use it for the holder and the clock. */
-  readonly session?: AwakeSessionOptions;
+  readonly session?: Omit<AwakeSessionOptions, 'readBattery'>;
+  /** Replaces the underlying read, with the same sharing and caching as the real reader. */
+  readonly readBattery?: () => Promise<BatteryReading>;
   /**
    * Publish a session's level 1 observation (#1805 MH4), null to clear it. The daemon writes it
    * to the session's live-sessions entry; the hub reads it there. Called on attach, on each hold
@@ -57,6 +60,24 @@ export function awakeApplies(
 export class AwakeWiring {
   private readonly sessions = new Map<UUID, AwakeSession>();
   private refreshHandle: unknown = null;
+  private batteryRead: Promise<BatteryReading> | null = null;
+
+  /** Share concurrent reads and keep a confirmed batteryless reading for this daemon. */
+  private readonly readBattery = (): Promise<BatteryReading> => {
+    this.batteryRead ??= (
+      this.options.readBattery?.() ?? readBattery(batteryReadingOptions(this.options.config))
+    ).then(
+      (reading) => {
+        if (reading.kind !== 'none') this.batteryRead = null;
+        return reading;
+      },
+      (error: unknown) => {
+        this.batteryRead = null;
+        throw error;
+      },
+    );
+    return this.batteryRead;
+  };
   readonly enabled: boolean;
 
   constructor(private readonly options: AwakeWiringOptions) {
@@ -90,6 +111,7 @@ export class AwakeWiring {
     const configured = this.options.session;
     const awake = new AwakeSession(sessionId, messageApi, this.options.config, this.options.log, {
       ...configured,
+      readBattery: this.readBattery,
       onHoldChange: (holding) => {
         configured?.onHoldChange?.(holding);
         if (this.sessions.get(sessionId) !== awake) return;

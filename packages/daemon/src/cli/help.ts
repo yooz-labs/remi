@@ -57,6 +57,20 @@ export const PROFILE_USAGE =
   'Usage: remi profile ls | add <id> | show <id> | login <id> | rename <id> | remove <id> | remote <id>';
 
 const commandHelp: Record<Exclude<Subcommand, HarnessSubcommand>, string[]> = {
+  'keep-awake': [
+    'Manage experimental Level 2 keep-awake on macOS.',
+    '',
+    bold('Usage:'),
+    entry('remi keep-awake [status]', 'Show Level 2 state and installed files'),
+    entry('remi keep-awake setup', 'Print privileged setup instructions'),
+    entry('remi keep-awake remove', 'Print privileged removal instructions'),
+    entry('remi keep-awake start [--hours N]', 'Request an immediate hold'),
+    entry('remi keep-awake extend [--hours N]', 'Extend the current hold'),
+    entry('remi keep-awake stop', 'Disarm and end the hold'),
+    entry('remi keep-awake arm', 'Allow automatic holds while there is work'),
+    entry('remi keep-awake watchdog install', 'Install and load the user LaunchAgent'),
+    entry('remi keep-awake watchdog uninstall', 'Unload and remove the user LaunchAgent'),
+  ],
   profile: [
     'Manage account profiles.',
     '',
@@ -547,6 +561,7 @@ export function formatHelp(version: string): string {
     '',
     bold('Configuration:'),
     entry('remi profile ls|add|show|login|rename|remove|remote', 'Manage account profiles'),
+    entry('remi keep-awake --help', 'Manage experimental Level 2 keep-awake (macOS)'),
     entry('remi config', 'Show effective configuration'),
     entry('remi config init', 'Create default config file'),
     entry('remi reload', 'Hot-reload config on running daemons'),

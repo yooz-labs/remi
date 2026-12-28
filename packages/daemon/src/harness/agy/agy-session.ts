@@ -220,6 +220,11 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   if (deps.selection?.effort !== undefined)
     throw new AgyLaunchRefusal('Antigravity model choices include any effort in the model id.', 2);
   const launchArgs = applyModelSelection(checked.args, deps.selection);
+  const separator = launchArgs.indexOf('--');
+  const options = separator === -1 ? launchArgs : launchArgs.slice(0, separator);
+  const slashCommands = !options.some(
+    (arg) => arg === '--disable-slash-commands' || arg.startsWith('--disable-slash-commands='),
+  );
 
   try {
     deps.bindingStore.preAssign({
@@ -243,8 +248,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   let disposed = false;
   let hookSeen = false;
+  let clearObservation = {
+    lastWorkAt: Number.NEGATIVE_INFINITY,
+    lastStopAt: Number.NEGATIVE_INFINITY,
+  };
   let boundConversationId: string | null = normalizeConversationId(checked.resumeConversationId);
   let turnStartedAtMs: number | null = null;
+  let idleTurnStartedAtMs: number | null = null;
+  let idleReported = false;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
   let reportedStatus: AgentStatus | null = null;
@@ -298,6 +309,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     onDecisionApplied: (decision) => {
       baseStatus = decision.decision === 'allow' ? 'executing' : 'thinking';
     },
+    onTerminalChoice: () => pty.input.noteChosen(),
     log: deps.log,
   });
 
@@ -354,6 +366,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     // and it is real work, so it notes activity. It never binds: a subagent carries its
     // own conversationId and transcriptPath, and binding them would rotate the session's
     // identity off the root conversation and force-release its holds (#1883).
+    clearObservation = { ...clearObservation };
     if (!hookSeen) {
       hookSeen = true;
       cancelTrustNotice();
@@ -390,6 +403,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onPreInvocation: (payload) => {
+      clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       const root =
         !disposed &&
         boundConversationId !== null &&
@@ -397,10 +411,15 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
         normalizeConversationId(payload.rootConversationId) === boundConversationId;
       if (root && isModelArg(payload.modelName))
         deps.onControlsChanged?.(sessionId, { model: { id: payload.modelName } });
-      // agy fires this before every model call. Only the first one of a turn (number 0, seen on
-      // 1.6.3) means that it took a message; a later one says nothing about a new draft.
+      // agy fires this before every model call. After OSC idle, a nonzero invocation may be late
+      // or from a new turn. Only a matching Enter proves that it took a new message.
       if (payload.invocationNum === 0 || turnStartedAtMs === null) {
-        pty.input.noteHarnessSubmit(payload.lastUserInput);
+        if (idleReported && payload.invocationNum !== 0) {
+          if (!pty.input.noteExactHarnessSubmit(payload.lastUserInput, slashCommands)) return;
+        } else {
+          pty.input.noteHarnessSubmit(payload.lastUserInput, slashCommands);
+        }
+        idleReported = false;
         input.turnStarted(
           payload.lastUserInput,
           root && payload.invocationNum === 0 ? { id: payload.modelName } : undefined,
@@ -409,18 +428,21 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
         input.turnContinued();
       }
       if (turnStartedAtMs === null) {
+        idleTurnStartedAtMs = null;
         turnStartedAtMs = Date.now();
       }
       baseStatus = 'thinking';
       publishStatus();
     },
     onPostInvocation: () => {
+      clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       transcript.flushNow();
       deps.turnEvents?.turnSucceeded(sessionId);
       baseStatus = 'thinking';
       publishStatus();
     },
     onPostToolUse: () => {
+      clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       transcript.flushNow();
       deps.turnEvents?.turnSucceeded(sessionId);
       baseStatus = 'thinking';
@@ -436,16 +458,20 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   function handleStop(payload: AgyHookPayload): void {
     if (disposed) return;
     const reentry = payload.continuationActive === true;
+    clearObservation = reentry
+      ? { ...clearObservation, lastWorkAt: performance.now() }
+      : { ...clearObservation, lastStopAt: performance.now() };
     transcript.flushNow();
     if (!reentry) {
       decisions.handleStop();
       input.turnEnded();
     }
 
-    const elapsedMs =
-      turnStartedAtMs === null ? undefined : Math.max(0, Date.now() - turnStartedAtMs);
+    const startedAt = turnStartedAtMs ?? idleTurnStartedAtMs;
+    const elapsedMs = startedAt === null ? undefined : Math.max(0, Date.now() - startedAt);
     if (!reentry) {
       turnStartedAtMs = null;
+      idleTurnStartedAtMs = null;
     }
 
     baseStatus = reentry ? 'thinking' : 'idle';
@@ -504,8 +530,12 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     }
   }
 
+  let cursorWasVisible = true;
   const outputSink: PtyOutputSink = {
     process: () => {
+      const { cursorVisible } = pty.modes;
+      if (cursorWasVisible && !cursorVisible) decisions.noteObservedDialog();
+      cursorWasVisible = cursorVisible;
       messageApi.noteWorkEvent({ type: 'activity' });
     },
     flush: () => {},
@@ -551,20 +581,30 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   // It reports a dialog that no hook announced, and hides its cursor while it draws one.
   decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
-  const separator = launchArgs.indexOf('--');
-  const options = separator === -1 ? launchArgs : launchArgs.slice(0, separator);
   const input = createAgyInput(
-    { pty, decisions, conversation: () => boundConversationId },
-    !options.some(
-      (arg) => arg === '--disable-slash-commands' || arg.startsWith('--disable-slash-commands='),
-    ),
+    {
+      pty,
+      decisions,
+      conversation: () => boundConversationId,
+      clearObservation: () => clearObservation,
+    },
+    slashCommands,
   );
 
   // agy fires no hook when Escape ends a turn; these two are what remains
   // (`docs/unified-composer-characterization.md`, E7).
   pty.input.onBareEscape(() => decisions.endObserved());
   pty.onAgentState((report) => {
-    if (report.state === 'idle') decisions.endObserved();
+    if (report.state === 'blocked') decisions.noteObservedDialog();
+    if (report.state !== 'idle') return;
+    decisions.endObserved();
+    // The driver's listener runs first and decides whether this report ended its turn.
+    if (input.turn() === 'idle') {
+      idleReported = true;
+      // Stop can still follow a normal OSC idle report and needs the old turn's elapsed time.
+      idleTurnStartedAtMs = turnStartedAtMs ?? idleTurnStartedAtMs;
+      turnStartedAtMs = null;
+    }
   });
 
   const dispose = (): void => {

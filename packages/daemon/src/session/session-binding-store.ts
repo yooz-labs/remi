@@ -106,6 +106,11 @@ export class SessionBindingStore {
     return this.store.findByClaudeSessionId(claudeSessionId);
   }
 
+  /** One read for the session list; several rows can bind the same transcript after resume. */
+  listClaudeRecords(): StoredSession[] {
+    return this.store.listClaudeRecords();
+  }
+
   /**
    * The row a resume of this Claude session starts from (#1129): like {@link getByClaudeSessionId},
    * but several exited rows of one session resolve to the newest instead of being an ambiguity.

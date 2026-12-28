@@ -18,6 +18,7 @@ import {
 import { AdapterRegistry, WebSocketAdapter } from './adapters/index.ts';
 import { type ParsedArgs, parseArgs } from './cli/arg-parser.ts';
 import { HUB_ROUTE_CAPABILITIES } from './cli/capabilities.ts';
+import { runKeepAwakeCommand } from './cli/cmd-keep-awake.ts';
 import { createDelegationRuntime, createSubagentHub } from './cli/delegation-runtime.ts';
 import {
   type InputHandlers,
@@ -37,6 +38,7 @@ import {
   createCleanupRunner,
   createHookLifecycle,
   createHubCensus,
+  createHubKeepAwake,
   createNetworkObservers,
   ensureLocalHub,
   initializeNetworkIdentity,
@@ -141,7 +143,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.9'; // REMI_COMPILED_VERSION
+      return '0.9.10-dev.17'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -151,7 +153,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.9'; // REMI_COMPILED_VERSION
+    return '0.9.10-dev.17'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -194,9 +196,15 @@ handleHelpAndVersion({
   REMI_VERSION,
 });
 
-const { remiConfig, loadedConfig } = readLaunchConfig({
-  parsedArgs,
-});
+if (parsedArgs.subcommand === 'keep-awake') {
+  process.exit(
+    await runKeepAwakeCommand(parsedArgs.subcommandArgs, () => {
+      const { remiConfig, loadedConfig } = readLaunchConfig({ parsedArgs });
+      return { settings: remiConfig.awake, warnings: loadedConfig.level2Warnings };
+    }),
+  );
+}
+const { remiConfig, loadedConfig } = readLaunchConfig({ parsedArgs });
 type LocalLaunch = {
   readonly harness: Harness;
   readonly prepare: () => Promise<string[]> | undefined;
@@ -759,7 +767,17 @@ const wrapperTerminal = createWrapperTerminal();
 const { outerRawOutput, handleLocalWriteDetach, wrapperPtyGate, cancelOrphanTimeout } =
   wrapperTerminal;
 
+const hubKeepAwake = createHubKeepAwake(
+  serveMode,
+  remiConfig.awake,
+  loadedConfig.level2Warnings,
+  REMI_DIR,
+  liveSessionsRegistry,
+);
+
 registerExitCleanup({
+  hubKeepAwake,
+  serveMode,
   awakeWiring,
   harnessId,
   harnessSessions,
@@ -991,6 +1009,7 @@ const {
   terminalCaptureHost,
 });
 const { cleanup, fatalTlsStartup } = createCleanupRunner({
+  hubKeepAwake,
   awakeWiring,
   cancelOrphanTimeout,
   cleanupStatusFile,
@@ -1006,7 +1025,6 @@ const { cleanup, fatalTlsStartup } = createCleanupRunner({
   registry,
   retireSecurePushRuntime,
   securePushRuntimes,
-  serveMode,
   sessionRegistry,
   get subagentHub() {
     return subagentHub;
@@ -1466,6 +1484,7 @@ const { websocketConfigFor } = await registerNetworkAdapters({
   liveSessionsRegistry,
   localCapabilityToken,
   localRelayControl,
+  hubKeepAwake,
   nativeImagesEnabled,
   promptUpWiring,
   pushLeaseMs,
@@ -1518,6 +1537,8 @@ sweepSessionUsage(REMI_DIR, serveMode, logError);
 const sessionPorts = { probeDaemonSessionPort, probeWrapperSessionPort, startSessionPort };
 if (cliDaemonMode) {
   await startHubOrDaemonRuntime({
+    hubKeepAwake,
+    level2Warnings: loadedConfig.level2Warnings,
     sessionPorts,
     launchArgs,
     launchRefusal,

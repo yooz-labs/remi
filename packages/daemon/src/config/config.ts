@@ -16,6 +16,18 @@ import {
 } from '../harness/registry.ts';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
 import {
+  LEVEL2_DEFAULTS,
+  LEVEL2_SETTING_KEYS,
+  type Level2Settings,
+  validateLevel2Settings,
+} from '../power/level2-settings.ts';
+import {
+  DEFAULT_KILL_GRACE_MS,
+  DEFAULT_MAX_STDERR_BYTES,
+  DEFAULT_MAX_STDOUT_BYTES,
+  DEFAULT_TIMEOUT_MS,
+} from '../power/readings/run-reading.ts';
+import {
   type Profiles,
   parseProfiles,
   profileCheckIntervalSeconds,
@@ -23,10 +35,12 @@ import {
 } from '../profiles/profile-config.ts';
 import { parseClaudeModels } from './claude-models.ts';
 import { remiHome } from './remi-home.ts';
-import { registryTemplateTable, settingNamesInTable } from './settings-registry.ts';
+import { registryTemplateTable } from './settings-registry.ts';
 
 const REMI_DIR = remiHome();
 export const CONFIG_PATH = path.join(REMI_DIR, 'config.toml');
+export const MAX_MINUTES_AS_SAFE_MS = Math.floor(Number.MAX_SAFE_INTEGER / 60_000);
+export const MAX_SECONDS_AS_SAFE_MS = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
 
 /** Operator-provided TLS file paths. Certificate rotation requires a restart. */
 export interface DaemonTlsConfig {
@@ -41,9 +55,9 @@ export interface DaemonPanesConfig {
 }
 
 const DEFAULT_DAEMON_PANES: DaemonPanesConfig = {
-  // Signed direct WSS read-only terminal pane (#1641). Restart required to change.
+  // Read-only terminal over signed direct WSS or Relay (#1641). Restart required.
   terminal_view: false,
-  // Signed direct WSS native Claude image staging and draft insertion (#1313). Restart required.
+  // Native Claude and Codex image uploads (ADR 0053). Restart required.
   native_images: false,
 };
 
@@ -94,19 +108,40 @@ export interface DisplayConfig {
   readonly max_bullet_length: number;
 }
 
-/** Per-session macOS idle-sleep assertion settings (#1773, level 1). */
-export interface AwakeConfig {
+/** macOS keep-awake settings for per-session Level 1 and hub-owned Level 2 (#1773). */
+export interface AwakeConfig extends Level2Settings {
   readonly level1: boolean;
   readonly question_hold_minutes: number;
   readonly idle_grace_seconds: number;
   readonly stuck_busy_minutes: number;
   readonly ttl_minutes: number;
+  readonly level1_battery_floor_percent: number;
+  readonly battery_check_seconds: number;
+  readonly level1_battery_unknown_reads: number;
+  readonly reading_deadline_ms: number;
+  readonly reading_stdout_max_bytes: number;
+  readonly reading_stderr_max_bytes: number;
+  readonly reading_kill_grace_ms: number;
 }
 
-export const AWAKE_MAX_QUESTION_HOLD_MINUTES = 24 * 60;
-export const AWAKE_MAX_IDLE_GRACE_SECONDS = 60 * 60;
-export const AWAKE_MAX_STUCK_BUSY_MINUTES = 24 * 60;
-export const AWAKE_MAX_TTL_MINUTES = 120;
+const AWAKE_LOADER_KEY_LIST = [
+  'level1',
+  'question_hold_minutes',
+  'idle_grace_seconds',
+  'stuck_busy_minutes',
+  'ttl_minutes',
+  'level1_battery_floor_percent',
+  'battery_check_seconds',
+  'level1_battery_unknown_reads',
+  'reading_deadline_ms',
+  'reading_stdout_max_bytes',
+  'reading_stderr_max_bytes',
+  'reading_kill_grace_ms',
+  ...LEVEL2_SETTING_KEYS,
+] as const satisfies readonly (keyof AwakeConfig)[];
+
+/** Names accepted by the TOML loader, independently of the hub settings registry. */
+export const AWAKE_LOADER_KEYS: ReadonlySet<string> = new Set(AWAKE_LOADER_KEY_LIST);
 
 /**
  * Turn-complete notification settings (#914). `Stop.last_assistant_message`
@@ -274,6 +309,14 @@ export const DEFAULT_CONFIG: RemiConfig = {
     idle_grace_seconds: 120,
     stuck_busy_minutes: 15,
     ttl_minutes: 20,
+    level1_battery_floor_percent: 20,
+    battery_check_seconds: 60,
+    level1_battery_unknown_reads: 3,
+    reading_deadline_ms: DEFAULT_TIMEOUT_MS,
+    reading_stdout_max_bytes: DEFAULT_MAX_STDOUT_BYTES,
+    reading_stderr_max_bytes: DEFAULT_MAX_STDERR_BYTES,
+    reading_kill_grace_ms: DEFAULT_KILL_GRACE_MS,
+    ...LEVEL2_DEFAULTS,
   },
   daemon: {
     tls: null,
@@ -421,11 +464,12 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
 }
 
 /**
- * A loaded config plus retired-setting flags that callers warn about at boot.
+ * A loaded config plus diagnostics that callers can report at boot.
  */
 export interface LoadedConfig {
   readonly config: RemiConfig;
   readonly removedRequireLocalAuth: boolean;
+  readonly level2Warnings: readonly string[];
 }
 
 /**
@@ -448,6 +492,7 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
       return {
         config: deepMerge(DEFAULT_CONFIG, {}),
         removedRequireLocalAuth: false,
+        level2Warnings: [],
       };
     }
     throw new Error(
@@ -482,24 +527,29 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
     const config = deepMerge(DEFAULT_CONFIG, parsed);
     validateAuth(config.auth, configPath);
     validateAgy(config.agy, configPath);
-    validateAwake(config.awake, configPath);
+    const level2Warnings = validateAwake(config.awake, configPath);
     validateTerminal(config.terminal, configPath);
     validateDaemon(config.daemon, configPath);
     validateNotifications(config.notifications, configPath);
     validatePrompts(config.prompts, configPath);
     return {
       config,
+      level2Warnings,
       removedRequireLocalAuth:
         typeof parsed['daemon'] === 'object' &&
         parsed['daemon'] !== null &&
         'require_local_auth' in parsed['daemon'],
     };
   } catch (err) {
-    throw new Error(
+    const ConfigError = err instanceof UnsupportedAwakeKeyError ? UnsupportedAwakeKeyError : Error;
+    throw new ConfigError(
       `Invalid TOML in ${configPath}: ${errorToString(err)}. Fix the syntax or delete the file to use defaults.`,
     );
   }
 }
+
+/** Lets the hub report unknown loader keys without forwarding their names. */
+export class UnsupportedAwakeKeyError extends Error {}
 
 function validateAwakeTable(table: unknown, configPath: string): void {
   if (table === undefined) return;
@@ -510,32 +560,47 @@ function validateAwakeTable(table: unknown, configPath: string): void {
   if (prototype !== Object.prototype && prototype !== null) {
     throw new Error(`Invalid awake in ${configPath}: expected a table`);
   }
-  // The supported names are the settings registry's `[awake]` entries (#1805, ADR 0052).
-  const supported = new Set(settingNamesInTable('awake'));
-  const unknown = Object.keys(table).filter((key) => !supported.has(key));
+  const unknown = Object.keys(table).filter((key) => !AWAKE_LOADER_KEYS.has(key));
   if (unknown.length > 0) {
-    throw new Error(`Invalid awake in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
+    throw new UnsupportedAwakeKeyError(
+      `Invalid awake in ${configPath}: unsupported key(s): ${unknown.join(', ')}`,
+    );
   }
 }
 
-function validateAwake(cfg: AwakeConfig, configPath: string): void {
+function validateAwake(cfg: AwakeConfig, configPath: string): readonly string[] {
   if (typeof cfg.level1 !== 'boolean') {
     throw new Error(`Invalid awake.level1 in ${configPath}: must be a boolean (true/false).`);
   }
-  const ranges: ReadonlyArray<readonly [keyof AwakeConfig, number, string]> = [
-    ['question_hold_minutes', AWAKE_MAX_QUESTION_HOLD_MINUTES, 'minutes'],
-    ['idle_grace_seconds', AWAKE_MAX_IDLE_GRACE_SECONDS, 'seconds'],
-    ['stuck_busy_minutes', AWAKE_MAX_STUCK_BUSY_MINUTES, 'minutes'],
-    ['ttl_minutes', AWAKE_MAX_TTL_MINUTES, 'minutes'],
-  ];
-  for (const [key, max, unit] of ranges) {
-    const value: unknown = cfg[key];
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
+  const floor = cfg.level1_battery_floor_percent;
+  if (!Number.isInteger(floor) || floor < 0 || floor > 100) {
+    throw new Error(
+      `Invalid awake.level1_battery_floor_percent in ${configPath}: must be an integer from 0 to 100.`,
+    );
+  }
+  const maxima = {
+    question_hold_minutes: MAX_MINUTES_AS_SAFE_MS,
+    idle_grace_seconds: MAX_SECONDS_AS_SAFE_MS,
+    stuck_busy_minutes: MAX_MINUTES_AS_SAFE_MS,
+    ttl_minutes: MAX_MINUTES_AS_SAFE_MS,
+    battery_check_seconds: MAX_SECONDS_AS_SAFE_MS,
+    level1_battery_unknown_reads: Number.MAX_SAFE_INTEGER,
+    reading_deadline_ms: Number.MAX_SAFE_INTEGER,
+    reading_stdout_max_bytes: Number.MAX_SAFE_INTEGER,
+    reading_stderr_max_bytes: Number.MAX_SAFE_INTEGER,
+    reading_kill_grace_ms: Number.MAX_SAFE_INTEGER,
+  };
+  for (const [key, max] of Object.entries(maxima) as [keyof typeof maxima, number][]) {
+    const value = cfg[key];
+    if (!Number.isSafeInteger(value) || value < 1 || value > max) {
       throw new Error(
-        `Invalid awake.${key} in ${configPath}: must be a positive integer from 1 to ${max} ${unit}.`,
+        `Invalid awake.${key} in ${configPath}: must be a positive integer up to ${max}.`,
       );
     }
   }
+  const level2 = validateLevel2Settings(cfg);
+  if (!level2.ok) throw new Error(level2.errors.join('. '));
+  return level2.warnings;
 }
 
 /** Validate before merging: scalar/array tables and unknown keys must not disappear. */
@@ -955,7 +1020,16 @@ default = "${DEFAULT_CONFIG.harness.default}"
 # and holds write/command tools in headless sessions or explicit --mode plan / default.
 permission_cards = "${DEFAULT_CONFIG.agy.permission_cards}"
 
-${registryTemplateTable('awake')}
+${registryTemplateTable('awake')}# Battery and power-reader controls (config file only).
+# battery_check_seconds = ${DEFAULT_CONFIG.awake.battery_check_seconds}
+# level1_battery_unknown_reads = ${DEFAULT_CONFIG.awake.level1_battery_unknown_reads}
+# reading_deadline_ms = ${DEFAULT_CONFIG.awake.reading_deadline_ms}
+# reading_stdout_max_bytes = ${DEFAULT_CONFIG.awake.reading_stdout_max_bytes}
+# reading_stderr_max_bytes = ${DEFAULT_CONFIG.awake.reading_stderr_max_bytes}
+# reading_kill_grace_ms = ${DEFAULT_CONFIG.awake.reading_kill_grace_ms}
+# Level 2 is opt-in on macOS and requires the local power switch and watchdog setup.
+${LEVEL2_SETTING_KEYS.map((key) => `# ${key} = ${JSON.stringify(LEVEL2_DEFAULTS[key])}`).join('\n')}
+
 [daemon]
 # Start a hub before local interactive sessions when none is running.
 hub_auto_start = ${DEFAULT_CONFIG.daemon.hub_auto_start}
@@ -979,14 +1053,17 @@ allowed_origins = []
 # private_key_file = "certificates/server.key"
 
 # [daemon.panes]
-# Signed direct WSS read-only terminal pane (restart required). Kept off by default (#1641).
+# Read-only terminal over signed direct WSS or Relay (restart required, off by default, #1641).
+# Relay requires a hub with terminal_view_relay.
 # terminal_view = ${DEFAULT_DAEMON_PANES.terminal_view}
-# Signed direct WSS native Claude image staging and draft insertion (restart required). Kept off by default (#1313).
+# Native Claude and Codex image uploads over signed direct WSS or Relay (ADR 0053).
+# Restart required. Off by default.
 # native_images = ${DEFAULT_DAEMON_PANES.native_images}
 
 [network]
 mdns = ${DEFAULT_CONFIG.network.mdns}
-# Opt-in authenticated hub relay (#1198); client/deployed acceptance pending.
+# Opt-in authenticated hub relay (#1198). The v2 Worker was deployed on 2026-10-20.
+# Later Worker source changes require the owner to redeploy.
 # remi serve --relay opts in; --no-relay wins. Pair locally with remi pair --relay.
 relay = ${DEFAULT_CONFIG.network.relay}
 signaling_url = "${DEFAULT_CONFIG.network.signaling_url}"
@@ -1092,11 +1169,13 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push(`  permission_cards = "${config.agy.permission_cards}"`);
   lines.push('');
   lines.push('[awake]');
-  lines.push(`  level1 = ${config.awake.level1}`);
-  lines.push(`  question_hold_minutes = ${config.awake.question_hold_minutes}`);
-  lines.push(`  idle_grace_seconds = ${config.awake.idle_grace_seconds}`);
-  lines.push(`  stuck_busy_minutes = ${config.awake.stuck_busy_minutes}`);
-  lines.push(`  ttl_minutes = ${config.awake.ttl_minutes}`);
+  for (const key of AWAKE_LOADER_KEY_LIST) {
+    const value =
+      key === 'foreign_holder_ignore'
+        ? `[${config.awake[key].length} names]`
+        : JSON.stringify(config.awake[key]);
+    lines.push(`  ${key} = ${value}`);
+  }
   lines.push('');
   lines.push('[daemon]');
   lines.push(`  hub_auto_start = ${config.daemon.hub_auto_start}`);

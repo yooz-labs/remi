@@ -572,6 +572,11 @@ export class SessionStore {
     }
   }
 
+  /** All Claude records for transcript visibility, including historical rows, without purging. */
+  listClaudeRecords(): StoredSession[] {
+    return this.read().filter(isClaudeRecord);
+  }
+
   /** Find a session by its Claude session ID. */
   findByClaudeSessionId(claudeSessionId: string): StoredSession | null {
     const sessions = this.read();

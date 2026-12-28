@@ -25,6 +25,11 @@ import {
  * - `session_profiles` (#1749): `session_profiles_request` lists selectable profiles
  *   (`cli/handlers/session-profiles-events.ts`); `create_session_request.profile`
  *   chooses one (`cli/handlers/create-session-events.ts`).
+ * - `profile_usage` (#1750): `profile_usage_request` and `profile_usage_refresh_request`
+ *   read and refresh usage reports (`cli/handlers/profile-usage-events.ts`).
+ * - `subagent_board`: `subagent_session_state` reports delegated worker state to
+ *   opted-in clients. `subagent_control_request` asks to take over or hand back a
+ *   worker (`cli/session-endpoints.ts`).
  * - `unified_composer` (ADR 0053): `composer_submit_request` is understood. It is listed also where
  *   nothing takes a message, such as on a hub; the ack's `composer` says what a session takes.
  */

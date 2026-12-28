@@ -25,6 +25,7 @@ import type {
 /** WebSocket adapter configuration */
 export interface WebSocketAdapterConfig extends AdapterConfig {
   readonly relayControl?: ServerConfig['relayControl'];
+  readonly keepAwakeControl?: ServerConfig['keepAwakeControl'];
   /** Port to listen on */
   readonly port: number;
 
@@ -84,6 +85,7 @@ export class WebSocketAdapter implements ConnectionAdapter {
       ...(config.allowedOrigins && { allowedOrigins: config.allowedOrigins }),
       ...(config.capabilityToken && { capabilityToken: config.capabilityToken }),
       ...(config.relayControl && { relayControl: config.relayControl }),
+      ...(config.keepAwakeControl && { keepAwakeControl: config.keepAwakeControl }),
       ...(config.nativeImageIngressEnabled !== undefined && {
         nativeImageIngressEnabled: config.nativeImageIngressEnabled,
       }),
@@ -173,6 +175,7 @@ export class WebSocketAdapter implements ConnectionAdapter {
       ...(this.config.allowedOrigins && { allowedOrigins: this.config.allowedOrigins }),
       ...(this.config.capabilityToken && { capabilityToken: this.config.capabilityToken }),
       ...(this.config.relayControl && { relayControl: this.config.relayControl }),
+      ...(this.config.keepAwakeControl && { keepAwakeControl: this.config.keepAwakeControl }),
       // Let daemon handle HelloAck to include resume info
       connection: {
         skipHelloAck: true,

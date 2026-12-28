@@ -1,0 +1,11 @@
+gui/000/com.apple.geoanalyticsd = {
+	path = /System/Library/LaunchAgents/com.apple.geoanalyticsd.plist
+	type = LaunchAgent
+	state = running
+	program = /System/Library/PrivateFrameworks/GeoAnalytics.framework/geoanalyticsd
+	arguments = {
+		/System/Library/PrivateFrameworks/GeoAnalytics.framework/geoanalyticsd
+	}
+	run interval = 432000 seconds
+	properties = supports transactions | supports pressured exit | system service | exponential throttling | tle system
+}

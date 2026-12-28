@@ -18,11 +18,10 @@
  * After `revertFailureMarkerThreshold` consecutive failures (a revert that
  * did not clear the flag, or a run past its time limit) the script leaves a
  * `revert-failed` file next to the lease, holding the last failure line, and
- * removes it at the next successful revert. Nothing reads that file yet: the
- * hub and `remi keep-awake status` (later slices, L2-CORE and L2-CLI) will
- * surface it.
+ * removes it at the next successful revert. `remi keep-awake status` reports
+ * the local marker, including when the hub is unavailable.
  *
- * Nothing writes or installs this script yet.
+ * `remi keep-awake watchdog install` writes the script and loads the user agent.
  */
 
 import * as path from 'node:path';

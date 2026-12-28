@@ -141,6 +141,82 @@ struct RemiOrderedTranscriptTests {
         #expect(transcript.suffix(history.count + 2) == history)
     }
 
+    @Test func compactMappedSuffixStopsAfterFindingEnoughVisibleEntries() throws {
+        let transcript = RemiOrderedTranscript()
+        for index in 0..<10 {
+            try transcript.apply(message("\(index)", index.isMultiple(of: 2) ? "visible" : ""))
+        }
+        var visited: [String] = []
+        let transform: (TranscriptContentMessage) -> String? = {
+            visited.append($0.entryUuid)
+            return $0.content.isEmpty ? nil : $0.entryUuid
+        }
+        #expect(transcript.compactMappedSuffix(0, transform).isEmpty)
+        #expect(transcript.compactMappedSuffix(-1, transform).isEmpty)
+        #expect(visited.isEmpty)
+        #expect(transcript.compactMappedSuffix(2, transform) == ["6", "8"])
+        #expect(visited == ["9", "8", "7", "6"])
+        #expect(transcript.compactMappedSuffix(20, transform) == ["0", "2", "4", "6", "8"])
+    }
+
+    @Test func journalDistinguishesInPlaceUpdatesFromMoveToEnd() throws {
+        let transcript = RemiOrderedTranscript()
+        let a = try message("a", "first")
+        let b = try message("b", "second")
+        let updated = try message("a", "updated")
+        transcript.apply(a)
+        transcript.updateInPlace(b)
+        transcript.updateInPlace(updated)
+        #expect(transcript.entries == [updated, b])
+        transcript.apply(updated)
+        transcript.updateInPlace(a)
+        #expect(transcript.entries == [b, a])
+        #expect(transcript.revision == 5)
+
+        let mutations = try #require(transcript.mutations(after: 0))
+        #expect(mutations.map(\.message) == [a, b, updated, updated, a])
+        #expect(mutations.map(\.kind) == [
+            .append, .append, .replaceInPlace(wasTail: false), .replaceAtEnd(wasTail: false),
+            .replaceInPlace(wasTail: true),
+        ])
+    }
+
+    @Test func journalRetainsExactly128MutationsInOrder() throws {
+        let transcript = RemiOrderedTranscript()
+        for index in 0..<300 { try transcript.apply(message("same", "\(index)")) }
+        #expect(transcript.revision == 300)
+        #expect(transcript.mutations(after: 171) == nil)
+        #expect(transcript.mutations(after: 172)?.map(\.message.content) == (172..<300).map { "\($0)" })
+        #expect(transcript.mutations(after: 300)?.isEmpty == true)
+        #expect(transcript.mutations(after: UInt64.max) == nil)
+    }
+
+    @Test func completedReplayInvalidatesTheJournalOnlyForAnAuthoritativeSwap() throws {
+        let transcript = RemiOrderedTranscript()
+        let staged = RemiOrderedTranscript()
+        let a = try message("a", "first")
+        let b = try message("b", "second")
+        transcript.apply(a)
+        staged.apply(b)
+        transcript.reconcileCompletedReplay(with: staged)
+        #expect(transcript.entries == [a, b])
+        #expect(transcript.revision == 2)
+        #expect(transcript.mutations(after: 1)?.map(\.message) == [b])
+
+        let replay = RemiOrderedTranscript()
+        replay.apply(b)
+        transcript.reconcileCompletedReplay(with: replay)
+        #expect(transcript.entries == [b])
+        #expect(transcript.revision == 3)
+        #expect(transcript.mutations(after: 2) == nil)
+        #expect(transcript.mutations(after: 3)?.isEmpty == true)
+
+        transcript.updateInPlace(a)
+        #expect(transcript.revision == 4)
+        #expect(transcript.mutations(after: 2) == nil)
+        #expect(transcript.mutations(after: 3)?.map(\.message) == [a])
+    }
+
     // The counter is self-reported, so the source guard also rejects common uncounted scans.
 #if DEBUG
     @Test(arguments: [1_000, 4_000])
@@ -194,7 +270,7 @@ struct RemiOrderedTranscriptTests {
         let storeCode = codeLines(receiveBody + "\n" + finishBody)
             .replacingOccurrences(of: "transcriptsLoading.contains(key)", with: "")
 
-        for forbidden in ["removeAll", "firstIndex", ".contains(", "remove(at:"] {
+        for forbidden in ["removeAll", "removeFirst", "firstIndex", ".contains(", "remove(at:"] {
             #expect(!transcriptCode.contains(forbidden), "ordered transcript must not scan with \(forbidden)")
             #expect(!storeCode.contains(forbidden), "MachineStore transcript paths must not scan with \(forbidden)")
         }
@@ -203,6 +279,8 @@ struct RemiOrderedTranscriptTests {
         #expect(indexZeroInsert.firstMatch(in: storeCode, range: fullStoreRange) == nil)
         #expect(receiveBody.components(separatedBy: "transcript.apply(").count - 1 == 2)
         #expect(finishBody.contains("transcript.apply(message)"))
+        #expect(finishBody.contains("transcript.updateInPlace(message)"))
+        #expect(finishBody.contains("transcript.reconcileCompletedReplay(with: staged)"))
         #expect(!transcriptCode.isEmpty)
     }
 

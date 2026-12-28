@@ -26,7 +26,7 @@ async function start() {
     mode: 'direct',
     harnesses: ['claude'],
     devices: [device.publicKeyRaw],
-    queues: () => true,
+    queueAttachments: true,
   });
   fixture = running;
   const child = running.child('claude');

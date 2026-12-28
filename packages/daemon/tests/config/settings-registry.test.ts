@@ -6,10 +6,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
-  AWAKE_MAX_IDLE_GRACE_SECONDS,
-  AWAKE_MAX_QUESTION_HOLD_MINUTES,
-  AWAKE_MAX_STUCK_BUSY_MINUTES,
-  AWAKE_MAX_TTL_MINUTES,
+  AWAKE_LOADER_KEYS,
   DEFAULT_CONFIG,
   generateDefaultConfig,
   parseConfigText,
@@ -22,6 +19,9 @@ import {
   settingNamesInTable,
   settingsRegistry,
 } from '../../src/config/settings-registry.ts';
+import { LEVEL2_SETTING_KEYS } from '../../src/power/level2-settings.ts';
+
+const level2WireKeys = LEVEL2_SETTING_KEYS.map((name) => `awake.${name}`);
 
 const load = (text: string) => parseConfigText(text, 'config.toml').config;
 const loads = (text: string) => () => load(text);
@@ -33,7 +33,7 @@ function entry(key: string): SettingDefinition {
 }
 
 describe('registry shape', () => {
-  test('the keys are exactly the six of SETTING_KEYS, in page order', () => {
+  test('the keys are exactly those in SETTING_KEYS, in page order', () => {
     expect(settingsRegistry().map((d) => d.key)).toEqual([...SETTING_KEYS]);
     expect(SETTING_KEYS).toEqual([
       'awake.level1',
@@ -41,6 +41,7 @@ describe('registry shape', () => {
       'awake.idle_grace_seconds',
       'awake.stuck_busy_minutes',
       'awake.ttl_minutes',
+      'awake.level1_battery_floor_percent',
       'display.max_bullet_length',
     ]);
   });
@@ -90,20 +91,29 @@ describe('drift against DEFAULT_CONFIG and the loader', () => {
     }
   });
 
-  test('awake bounds are the loader constants; display is any nonnegative safe integer', () => {
+  test('awake bounds match safe milliseconds or percent; display uses a safe integer', () => {
     expect(entry('awake.question_hold_minutes')).toMatchObject({
       min: 1,
-      max: AWAKE_MAX_QUESTION_HOLD_MINUTES,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
     });
     expect(entry('awake.idle_grace_seconds')).toMatchObject({
       min: 1,
-      max: AWAKE_MAX_IDLE_GRACE_SECONDS,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 1_000),
     });
     expect(entry('awake.stuck_busy_minutes')).toMatchObject({
       min: 1,
-      max: AWAKE_MAX_STUCK_BUSY_MINUTES,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
     });
-    expect(entry('awake.ttl_minutes')).toMatchObject({ min: 1, max: AWAKE_MAX_TTL_MINUTES });
+    expect(entry('awake.ttl_minutes')).toMatchObject({
+      min: 1,
+      max: Math.floor(Number.MAX_SAFE_INTEGER / 60_000),
+    });
+    expect(entry('awake.level1_battery_floor_percent')).toMatchObject({
+      min: 0,
+      max: 100,
+      unit: 'percent',
+      default: 20,
+    });
     expect(entry('display.max_bullet_length')).toMatchObject({
       min: 0,
       max: Number.MAX_SAFE_INTEGER,
@@ -138,19 +148,34 @@ describe('drift against DEFAULT_CONFIG and the loader', () => {
     expect(isValidSettingValue(d, 'true')).toBe(false);
   });
 
-  test("the loader's supported [awake] keys are the registry's", () => {
-    expect(settingNamesInTable('awake')).toEqual([
-      'level1',
-      'question_hold_minutes',
-      'idle_grace_seconds',
-      'stuck_busy_minutes',
-      'ttl_minutes',
-    ]);
+  test('the loader accepts exactly the [awake] names in DEFAULT_CONFIG', () => {
+    expect(AWAKE_LOADER_KEYS).toEqual(new Set(Object.keys(DEFAULT_CONFIG.awake)));
+  });
+
+  test('battery polling and reader mechanism keys stay off the wire', () => {
+    for (const name of [
+      'battery_check_seconds',
+      'level1_battery_unknown_reads',
+      'reading_deadline_ms',
+      'reading_stdout_max_bytes',
+      'reading_stderr_max_bytes',
+      'reading_kill_grace_ms',
+    ]) {
+      expect(AWAKE_LOADER_KEYS.has(name)).toBe(true);
+      expect(settingDefinition(`awake.${name}`)).toBeUndefined();
+    }
+  });
+
+  test('the loader accepts every registry [awake] name', () => {
+    expect(settingNamesInTable('awake').filter((name) => !AWAKE_LOADER_KEYS.has(name))).toEqual([]);
     for (const name of settingNamesInTable('awake')) {
       const value = name === 'level1' ? 'true' : '5';
       expect(loads(`[awake]\n${name} = ${value}\n`)).not.toThrow();
     }
-    expect(loads('[awake]\nlevel1_battery_floor_percent = 20\n')).toThrow();
+  });
+
+  test('Level 2 settings stay outside the wire registry', () => {
+    expect(SETTING_KEYS.filter((key) => level2WireKeys.includes(key))).toEqual([]);
   });
 
   test('[display] keeps loading old files and tolerates unknown keys', () => {

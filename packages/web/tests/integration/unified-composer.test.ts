@@ -364,29 +364,24 @@ test(
 );
 
 describe('during a turn', () => {
-  const DURING: ReadonlyArray<readonly [ComposerHarness, string]> = [
-    ['claude', 'pty_submitted'],
-    ['codex', 'steered'],
-  ];
-  for (const [harness, delivery] of DURING)
-    test(
-      `${harness} takes a message into the running turn: ${delivery}`,
-      async () => {
-        const { fixture, app } = await start({ mode: 'direct', harnesses: [harness] });
-        const child = fixture.child(harness);
-        await open(app, fixture, child);
-        await app.ready();
-        await child.command('busy');
-        app.send('now');
-        await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
-        expect(child.results).toMatchObject([{ outcome: 'accepted', delivery }]);
-        expect(count(await reached(child), 'now')).toBe(1);
-      },
-      TIMEOUT,
-    );
+  test(
+    'Codex steers the running turn',
+    async () => {
+      const { fixture, app } = await start({ mode: 'direct', harnesses: ['codex'] });
+      const child = fixture.child('codex');
+      await open(app, fixture, child);
+      await app.ready();
+      await child.command('busy');
+      app.send('now');
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+      expect(child.results).toMatchObject([{ outcome: 'accepted', delivery: 'steered' }]);
+      expect(count(await reached(child), 'now')).toBe(1);
+    },
+    TIMEOUT,
+  );
 
   test(
-    'agy refuses it as busy, the draft stays, and nothing is sent when the turn ends',
+    'agy keeps the draft while the binding updates, then queues the next send',
     async () => {
       const { fixture, app } = await start({ mode: 'direct', harnesses: ['agy'] });
       const child = fixture.child('agy');
@@ -404,21 +399,13 @@ describe('during a turn', () => {
       );
       expect(app.draft).toBe('wait');
       app.send('wait');
-      await app.until(
-        () => app.refusal === 'The agent is working. Your message was not sent.',
-        'the busy refusal',
-      );
-      expect(app.offersSendAgain).toBe(true);
-      expect(app.draft).toBe('wait');
-      expect(app.rows).toEqual([]);
-      await child.command('idle');
-      await Bun.sleep(QUIET);
+      await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
+      expect(app.draft).toBe('');
       expect(await child.written()).toBe('');
-      expect(child.requests).toMatchObject({ composer: 2, typed: 0 });
-      // Only the person sends it.
-      app.send(app.draft);
+      await child.command('idle');
       await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
       expect(await child.written()).toBe(`${paste('wait')}\r`);
+      expect(child.requests).toMatchObject({ composer: 2, typed: 0 });
     },
     TIMEOUT,
   );
@@ -1313,7 +1300,7 @@ describe('a late refusal of a message with a reply and an image', () => {
       const { fixture, app, child, refuse } = await queued({
         mode: 'direct',
         harnesses: ['claude'],
-        queues: () => true,
+        queueAttachments: true,
       });
       const now = olderAcks(child);
       const again = async () => {

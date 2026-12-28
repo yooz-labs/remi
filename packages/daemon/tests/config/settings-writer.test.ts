@@ -20,6 +20,7 @@ import {
   validateChanges,
   writeSettings,
 } from '../../src/config/settings-writer.ts';
+import { LEVEL2_DEFAULTS, LEVEL2_SETTING_KEYS } from '../../src/power/level2-settings.ts';
 import { editConfigFile } from '../../src/profiles/config-edit.ts';
 
 const SENTINEL = 'sentinel-not-a-token';
@@ -89,7 +90,7 @@ describe('read model', () => {
     put('[awake]\nttl_minutes = 25\n');
     expect(read(false).settings.every((s) => !s.writable)).toBe(true);
     expect(read(true).settings.every((s) => s.writable)).toBe(true);
-    put('[awake]\nttl_minutes = 999\n');
+    put('[awake]\nttl_minutes = 0\n');
     expect(read(true).settings.every((s) => !s.writable)).toBe(true);
     expect(setting('awake.ttl_minutes')).toMatchObject({
       setInFile: true,
@@ -129,7 +130,7 @@ describe('read model', () => {
     const cases: Array<[string, { code: ConfigFileErrorCode; key?: string }]> = [
       [`this is = not [toml ${SENTINEL}`, { code: 'CONFIG_PARSE_FAILED' }],
       [
-        `[awake]\nttl_minutes = 999\n[x]\ny = "${SENTINEL}"\n`,
+        `[awake]\nttl_minutes = 0\n[x]\ny = "${SENTINEL}"\n`,
         { code: 'CONFIG_SETTING_INVALID', key: 'awake.ttl_minutes' },
       ],
       [`[awake]\n${SENTINEL.replaceAll('-', '_')} = 1\n`, { code: 'CONFIG_UNKNOWN_SETTING' }],
@@ -221,6 +222,27 @@ describe('read model', () => {
 });
 
 describe('validation before the file', () => {
+  test('Level 2 settings are absent from reads and unwritable', () => {
+    const original = [
+      '[awake]',
+      'ttl_minutes = 25',
+      ...LEVEL2_SETTING_KEYS.map((name) => `${name} = ${JSON.stringify(LEVEL2_DEFAULTS[name])}`),
+      '',
+    ].join('\n');
+    put(original);
+    const model = read();
+    expect(model.file).toEqual({ exists: true, valid: true });
+    expect(model.unknownKeys).toEqual([]);
+    for (const name of LEVEL2_SETTING_KEYS) {
+      const key = `awake.${name}`;
+      expect(model.settings.some((setting) => setting.key === key)).toBe(false);
+      expect(codes(write([{ key, reset: true }], { revision: model.revision }))).toEqual([
+        { code: 'CONFIG_KEY_NOT_WRITABLE', key: undefined },
+      ]);
+    }
+    expect(bytes()).toBe(original);
+  });
+
   test('registry keys, distinct keys, typed values, at most sixteen', () => {
     expect(validateChanges([{ key: 'awake.ttl_minutes', value: 30 }]).ok).toBe(true);
     const outside = validateChanges([{ key: 'telegram.bot_token', value: 1 }]);
@@ -253,7 +275,7 @@ describe('dry run, no-op and creation', () => {
     expect(outcome).toMatchObject({ ok: true, dryRun: true, committed: false, revision: before });
     expect(bytes()).toBe('[awake]\nttl_minutes = 25\n');
     expect(fs.statSync(configPath).mtimeMs).toBe(mtime);
-    expect(codes(write([{ key: 'awake.ttl_minutes', value: 121 }], { dryRun: true }))).toEqual([
+    expect(codes(write([{ key: 'awake.ttl_minutes', value: 0 }], { dryRun: true }))).toEqual([
       { code: 'CONFIG_VALUE_INVALID', key: 'awake.ttl_minutes' },
     ]);
   });
@@ -343,7 +365,7 @@ describe('all or none', () => {
       codes(
         write([
           { key: 'awake.question_hold_minutes', value: 45 },
-          { key: 'awake.ttl_minutes', value: 500 },
+          { key: 'awake.ttl_minutes', value: 0 },
         ]),
       ),
     ).toEqual([{ code: 'CONFIG_VALUE_INVALID', key: 'awake.ttl_minutes' }]);
@@ -389,6 +411,17 @@ describe('all or none', () => {
 });
 
 describe('byte identity', () => {
+  test('writing an awake setting preserves comments and its siblings byte for byte', () => {
+    const original =
+      '[awake]\n# keep this note\nlevel1 = false # mine\nttl_minutes   = 25  # keep\nidle_grace_seconds = 90\n# end\n';
+    put(original);
+    expect(write([{ key: 'awake.ttl_minutes', value: 30 }])).toMatchObject({
+      ok: true,
+      committed: true,
+    });
+    expect(bytes()).toBe(original.replace('25  # keep', '30  # keep'));
+  });
+
   test('CRLF: only the edited line changes and keeps its CRLF', () => {
     put('# top\r\n[awake]\r\nttl_minutes = 25\r\nlevel1 = true\r\n# end\r\n');
     expect(write([{ key: 'awake.ttl_minutes', value: 30 }]).ok).toBe(true);
@@ -671,7 +704,7 @@ describe('buildCandidate', () => {
     const change = validateChanges([{ key: 'awake.ttl_minutes', value: 30 }]);
     if (!change.ok) throw new Error('invalid');
     expect(
-      buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 999\n' }, change.changes),
+      buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 0\n' }, change.changes),
     ).toMatchObject({ ok: false, error: { code: 'CONFIG_FILE_INVALID' } });
     const reset = validateChanges([{ key: 'awake.ttl_minutes', reset: true }]);
     if (!reset.ok) throw new Error('invalid');
@@ -685,7 +718,7 @@ describe('buildCandidate', () => {
     const definition = settingDefinition('awake.ttl_minutes');
     if (!definition) throw new Error('missing registry entry');
     // Constructed directly, as if validateChanges had been bypassed: only the loader stops it.
-    const unchecked = [{ definition, change: { key: definition.key, value: 999 } }];
+    const unchecked = [{ definition, change: { key: definition.key, value: 0 } }];
     expect(
       buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 20\n' }, unchecked),
     ).toMatchObject({

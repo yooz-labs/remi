@@ -61,8 +61,14 @@ unknown and reused-PID charges remain unchanged. Malformed or unknown-policy
 state refuses admission. The archived actual version-1 reader/writer rejects
 version 2, preventing mixed policies from silently sharing a home.
 
-An exclusively created `.terminal-view-namespace` marker in Remi home binds
-the namespace's device/inode. Either surviving piece prevents automatic
+An exclusively created `.terminal-view-namespace` marker in Remi home stores
+the namespace's original device/inode. On macOS, an open can accept device
+renumbering after reboot when the directory inode still matches, the private
+directory and marker share a current device, and the existing version-2 ledger
+matches the marker and validates under the lock. The persisted token and charges
+are preserved during open. Each open handle pins the current device and inode
+of both the directory and marker and checks them for every operation.
+Either surviving piece prevents automatic
 initialization after its counterpart disappears. Missing/incomplete/corrupt
 existing state refuses admission; a failed initialization may require operator
 repair after all owners have stopped. No repair command is implemented here.

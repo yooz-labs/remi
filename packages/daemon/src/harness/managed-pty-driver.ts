@@ -23,6 +23,8 @@ import {
   validComposerText,
 } from '@remi/shared';
 import { promptUpFor } from '../cli/handlers/prompt-up.ts';
+import { log } from '../cli/logger.ts';
+import type { BoxClearPolicy } from '../pty/clear-box.ts';
 import type { InputPhase, PTYSession } from '../pty/index.ts';
 import type {
   DecisionChannel,
@@ -33,6 +35,8 @@ import type {
   InputReadiness,
   InputRefusal,
 } from './types.ts';
+
+export { AGY_ESCAPE_CLEAR } from '../pty/clear-box.ts';
 
 /** How long a submit waits for the program to report the message. */
 const CONFIRM_MS = 2_000;
@@ -77,8 +81,12 @@ export interface ManagedPtyOptions {
   readonly putBack?: () => Promise<boolean>;
   /** How this program's message names an image file. Left out for a program that takes none. */
   readonly imageReference?: (path: string) => string;
-  /** This adapter has established what Ctrl-C does at rest and can tell when it is at rest. */
-  readonly clearSignals?: { readonly atRest: () => boolean; readonly observed: () => object };
+  /** This adapter has verified a clear sequence and can tell when the program is at rest. */
+  readonly clearSignals?: {
+    readonly atRest: () => boolean;
+    readonly observed: () => object;
+    readonly policy: BoxClearPolicy;
+  };
 }
 
 /** One submit that waits for the program to report its text. */
@@ -134,6 +142,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           signals.observed,
           () => this.context() === context && options.started() && this.takesPaste(),
           () => this.state === 'idle' && this.unreported === 0 && signals.atRest(),
+          signals.policy,
         );
     }
     this.removers = [
@@ -302,10 +311,12 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
       let ran = false;
       let wrote = false;
       let kept = false;
+      let reason: ReturnType<typeof this.options.pty.input.refusalReason> = null;
       try {
         kept = admission.commit(() => {
           ran = true;
           send.refusal = this.refusalAt(phase, context, idleOnly);
+          if (send.refusal === 'tui_busy') reason = this.options.pty.input.refusalReason('message');
           if (send.refusal === null && phase === 'text' && images?.retire() === false) {
             send.refusal = 'attachment_unavailable';
           }
@@ -331,6 +342,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
         send.broken = true;
         throw error;
       }
+      if (reason !== null) log(`[composer] tui_busy: ${reason}`);
       if (ran) {
         send.broken = wrote && !kept;
         return wrote;

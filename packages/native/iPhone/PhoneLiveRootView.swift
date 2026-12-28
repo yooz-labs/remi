@@ -963,11 +963,10 @@ struct PhoneLiveRootView: View {
         }
     }
 
-    private func transcript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
-        // Pending entries follow every confirmed entry, so an agent reply that arrives before
-        // the echo of an earlier message shows above that message.
-        confirmedTranscript(machineID: machineID, sessionID: sessionID)
-            + pendingEntries(machineID: machineID, sessionID: sessionID)
+    private func transcriptInput(machineID: String, sessionID: String) -> PhoneTranscriptInput {
+        let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
+        return PhoneTranscriptInput(conversationID: sessionID, source: store.transcriptsBySession[key],
+            pending: pendingEntries(machineID: machineID, sessionID: sessionID))
     }
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
@@ -976,16 +975,10 @@ struct PhoneLiveRootView: View {
         }
     }
 
-    private func confirmedTranscript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
-        let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
-        // The shared display model (M2 sender attribution included), the same one the Mac uses.
-        return (store.transcriptsBySession[key]?.entries ?? []).compactMap(RemiTranscriptEntry.init(transcript:))
-    }
-
-    /// The latest of a session's conversation for its card on the board: the latest 24
-    /// confirmed entries, then the messages not confirmed yet.
+    /// The latest 24 confirmed entries, followed by any pending messages.
     private func boardEntries(_ session: RemiSessionSummary) -> [RemiTranscriptEntry] {
-        Array(confirmedTranscript(machineID: session.machineID, sessionID: session.id).suffix(24))
+        let key = store.sessionKey(machineID: session.machineID, sessionID: session.id)
+        return (store.transcriptsBySession[key]?.compactMappedSuffix(24, RemiTranscriptEntry.init(transcript:)) ?? [])
             + pendingEntries(machineID: session.machineID, sessionID: session.id)
     }
 
@@ -1160,14 +1153,14 @@ struct PhoneLiveRootView: View {
         return SessionScreen(
             session: session,
             chatMediaStore: store,
-            transcript: transcript(machineID: session.machineID, sessionID: session.id),
+            transcriptInput: transcriptInput(machineID: session.machineID, sessionID: session.id),
             questions: questions(machineID: session.machineID, sessionID: session.id),
             views: store.sessionViewsBySession[viewsKey] ?? [],
             viewsLoaded: store.sessionViewsBySession[viewsKey] != nil,
             isLoadingTranscript: { store.isLoadingTranscript(machineID: session.machineID, sessionID: $0) },
             initialConversationID: route.conversationID,
             initialQuestionID: focus,
-            transcriptForView: { transcript(machineID: session.machineID, sessionID: $0) },
+            transcriptInputForView: { transcriptInput(machineID: session.machineID, sessionID: $0) },
             onSelectView: { viewID in
                 store.prioritizeTranscript(
                     machineID: session.machineID,

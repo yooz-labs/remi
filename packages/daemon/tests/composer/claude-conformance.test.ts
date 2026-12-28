@@ -12,7 +12,7 @@ describe('claude: its own cases', () => {
   let it: Launched;
   beforeEach(async () => {
     fixtures = new Fixtures();
-    it = await fixtures.launch('claude');
+    it = await fixtures.launch('claude', { composerOptions: { queueWhenBusy: false } });
   });
   afterEach(() => fixtures.close());
 

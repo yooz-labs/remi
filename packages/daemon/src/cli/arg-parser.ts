@@ -23,6 +23,7 @@ const SUBCOMMAND_LIST = [
   'pair',
   'devices',
   'profile',
+  'keep-awake',
   'config',
   'keygen',
   'export-key',
@@ -479,6 +480,17 @@ export function parseArgs(
       // Once a harness alias is selected, later command-looking words are its arguments.
       // An alias only starts a command when none was given: `remi stop codex` still stops.
       subcommand = arg;
+      if (subcommand === 'keep-awake') {
+        // Keep invalid options in this command too, so a later `stop` or
+        // `start` can never be interpreted as a top-level hub command.
+        for (const operand of args.slice(i + 1)) {
+          if (operand === '--help' || operand === '-h') showHelp = true;
+          else if (operand === '--version' || operand === '-v') showVersion = true;
+          else subcommandArgs.push(operand);
+        }
+        subcommandArg = subcommandArgs[0];
+        break;
+      }
       if (SUBCOMMANDS_WITH_ARG_LIST.has(subcommand)) {
         // Consume every following operand up to the first flag: the verb and
         // its arguments both belong to this subcommand.

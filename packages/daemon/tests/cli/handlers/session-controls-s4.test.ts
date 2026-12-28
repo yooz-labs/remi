@@ -55,6 +55,7 @@ if (output === 'hang') {
   process.stderr.write('private'.repeat(10000));
   process.stdout.write(${JSON.stringify(AGY)});
 } else {
+  process.stderr.write('Fetching available models...\\n');
   process.stdout.write(output);
 }
 `,
@@ -245,6 +246,37 @@ test('Agy lists complete atomic rows from argv and selected environment, and sha
     expect((await f.choices('lab', 'claude')).status).toBe('listed');
     expect(f.profileEnvironments).toEqual(f.directories);
     expect(readFileSync(f.output, 'utf8')).toBe(AGY);
+  } finally {
+    f.close();
+  }
+});
+
+test.each(['\n', '\r\n'])('agy parses stdout rows with stderr progress (%j)', async (newline) => {
+  const f = fixture();
+  try {
+    writeFileSync(
+      f.output,
+      `gemini-4-neon-high\tGemini Neon (High)${newline}gemini-pro-orchestrator\tOrchestrator (Carbon)${newline}`,
+    );
+    expect(await f.choices('default', 'agy')).toMatchObject({
+      status: 'listed',
+      models: [
+        {
+          id: 'gemini-4-neon-high',
+          label: 'Gemini Neon (High)',
+          efforts: [],
+          defaultEffort: null,
+          isDefault: false,
+        },
+        {
+          id: 'gemini-pro-orchestrator',
+          label: 'Orchestrator (Carbon)',
+          efforts: [],
+          defaultEffort: null,
+          isDefault: false,
+        },
+      ],
+    });
   } finally {
     f.close();
   }
