@@ -53,11 +53,10 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
 
   const clearSignals = {
     policy: CTRL_C_CLEAR,
-    atRest: () =>
-      deps.pty.agentState.restingAfter(
-        Math.max(lastWorkAt, deps.pty.input.lastEnterAt),
-        lastStopAt,
-      ),
+    restBlocker: () =>
+      deps.pty.agentState.restingAfter(Math.max(lastWorkAt, deps.pty.input.lastEnterAt), lastStopAt)
+        ? null
+        : ('!atRest' as const),
     observed: () => observation,
   };
 

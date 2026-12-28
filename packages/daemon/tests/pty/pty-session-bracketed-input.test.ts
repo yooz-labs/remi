@@ -146,8 +146,8 @@ describe('PTYSession.close', () => {
             return true;
           },
           () => observation,
-          () => true,
-          () => true,
+          () => null,
+          () => null,
         )
       ).outcome,
     ).toBe('refused');
@@ -209,8 +209,8 @@ describe('PTYSession.close', () => {
         return true;
       },
       () => observation,
-      () => true,
-      () => true,
+      () => null,
+      () => null,
     );
     await waiting;
     const closing = session.close();

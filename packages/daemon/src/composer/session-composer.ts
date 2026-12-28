@@ -10,6 +10,7 @@
  */
 
 import type { ComposerClearOutcome, ComposerModelSelection } from '@remi/shared';
+import { log } from '../cli/logger.ts';
 import type {
   HarnessInputDriver,
   HarnessSession,
@@ -98,7 +99,11 @@ export class SessionComposer {
     const driver = this.driver;
     if (!driver?.clear) return { outcome: 'refused', code: 'unsupported' };
     if (this.clearIds.includes(id)) return { outcome: 'refused', code: 'unavailable' };
-    if (this.running !== null || this.queue.size > 0) return { outcome: 'refused', code: 'busy' };
+    if (this.running !== null || this.queue.size > 0) {
+      const reason = this.running !== null ? 'sendRunning' : 'sendQueued';
+      log(`[composer] clear refused (busy): ${reason}`);
+      return { outcome: 'refused', code: 'busy' };
+    }
     this.clearIds.push(id);
     if (this.clearIds.length > SETTLED_IDS) this.clearIds.shift();
     return this.exclusive(driver.clear.bind(driver, context, admission));
