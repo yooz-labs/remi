@@ -16,7 +16,7 @@ fetch_sha256() {
   download_url="$url"
 
   for ((attempt = 1; attempt <= 5; attempt++)); do
-    if sha=$(curl -sfL --max-time 60 "$download_url" | shasum -a 256 | cut -d' ' -f1) &&
+    if sha=$(curl -sfL --max-time 60 -H 'Cache-Control: no-cache' "$download_url" | shasum -a 256 | cut -d' ' -f1) &&
       [[ "$sha" =~ ^[[:xdigit:]]{64}$ && "$sha" != "$empty_sha" ]]; then
       echo "  $platform: $sha" >&2
       printf '%s\n' "$sha"
