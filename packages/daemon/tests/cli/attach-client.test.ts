@@ -1834,4 +1834,130 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('refreshed hello_ack does not register duplicate stdin listeners or double keystrokes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-attach-double-hello-'));
+    const resultPath = path.join(dir, 'result.json');
+    const targetSessionId = generateId() as UUID;
+    const rotatedSessionId = generateId() as UUID;
+    const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
+
+    const receivedInputs: Array<{ sessionId: string; content: string }> = [];
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    let proc: Bun.Subprocess | null = null;
+    try {
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              // Initial attach hello_ack, followed by live refreshed hello_acks
+              // (matching harness binding / session controls broadcasts).
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+                ws.send(serialize(createHelloAck('1.0.0', rotatedSessionId)));
+              }, 30);
+            } else if (msg.type === 'user_input') {
+              receivedInputs.push({ sessionId: msg.sessionId, content: msg.content });
+              if (
+                receivedInputs
+                  .map((i) => i.content)
+                  .join('')
+                  .includes('/resume')
+              ) {
+                ws.close();
+              }
+            }
+          },
+          close() {},
+        },
+      });
+
+      const script = `
+        import * as fs from 'node:fs';
+        import { runAttachClient } from ${JSON.stringify(attachMod)};
+
+        let stdinListenersDuringAttach = -1;
+        let resizeListenersDuringAttach = -1;
+        let ackCount = 0;
+        const res = await runAttachClient({
+          host: '127.0.0.1',
+          port: ${server.port},
+          sessionId: ${JSON.stringify(targetSessionId)},
+          timeout: 3000,
+          outputFd: 1,
+          onWebSocket: (ws) => {
+            ws.addEventListener('message', (event) => {
+              if (String(event.data).includes('"hello_ack"')) {
+                ackCount += 1;
+                if (ackCount === 3) {
+                  setTimeout(() => {
+                    stdinListenersDuringAttach = process.stdin.listenerCount('data');
+                    resizeListenersDuringAttach = process.stdout.listenerCount('resize');
+                    process.stdin.emit('data', Buffer.from('/resume'));
+                  }, 20);
+                }
+              }
+            });
+          },
+        });
+        fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
+          res,
+          stdinListenersDuringAttach,
+          resizeListenersDuringAttach,
+          stdinListenersAfterDetach: process.stdin.listenerCount('data'),
+          resizeListenersAfterDetach: process.stdout.listenerCount('resize'),
+        }));
+      `;
+
+      const chunks: Buffer[] = [];
+      proc = Bun.spawn([process.execPath, '-e', script], {
+        env: childEnv({
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          TERM: 'xterm-256color',
+        }),
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(_term, chunk) {
+            chunks.push(Buffer.from(chunk));
+          },
+        },
+      });
+
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      const saved = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        res: { exitCode: number; reason: string };
+        stdinListenersDuringAttach: number;
+        resizeListenersDuringAttach: number;
+        stdinListenersAfterDetach: number;
+        resizeListenersAfterDetach: number;
+      };
+      expect(saved.stdinListenersDuringAttach).toBe(1);
+      expect(saved.resizeListenersDuringAttach).toBe(1);
+      expect(saved.stdinListenersAfterDetach).toBe(0);
+      expect(saved.resizeListenersAfterDetach).toBe(0);
+      expect(receivedInputs).toEqual([{ sessionId: rotatedSessionId, content: '/resume' }]);
+      const bannerCount =
+        Buffer.concat(chunks).toString('latin1').split('[attached to session ').length - 1;
+      expect(bannerCount).toBe(1);
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      server?.stop(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

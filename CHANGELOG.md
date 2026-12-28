@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Remote attach / `remi new --host` double typing:** Ignore refreshed `hello_ack` frames once already attached (updating only `attachedSessionId`) so live session-control and harness-binding broadcasts do not register duplicate `stdin` listeners or double every keystroke.
+
 - **Send during a turn.** Interactive Claude Code and Antigravity sessions queue text-only messages by default and send them when the current turn ends and the terminal is ready.
 - **Long messages on iPhone, iPad and Mac:** Show more and Show less keep the selected message in view, and expanded replies render in smaller sections with fenced code preserved.
 - **Incremental transcript presentation on Mac, iPhone and iPad (#1820, #2042):** Session views update cached transcript rows from a bounded change history and rebuild the rows when a replay changes their order or the cache falls behind.

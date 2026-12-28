@@ -89,6 +89,7 @@ export async function createRemoteSession(
   return new Promise<RemoteSessionResult>((resolve, reject) => {
     let settled = false;
     let authInProgress = false;
+    let createSent = false;
     let ws: WebSocket;
 
     try {
@@ -125,6 +126,7 @@ export async function createRemoteSession(
 
     function handleMessage(msg: ProtocolMessage): void {
       if (msg.type === 'hello_ack') {
+        if (createSent) return;
         if (profile !== undefined) {
           const support = hubSupport(msg, ['session_profiles']);
           if (!support.supported) {
@@ -147,6 +149,7 @@ export async function createRemoteSession(
           );
           return;
         }
+        createSent = true;
         ws.send(
           serialize(
             createCreateSessionRequest(directory, {
