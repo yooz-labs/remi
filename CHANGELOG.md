@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Antigravity remote Send:** Messages can send as soon as the main turn ends, even while
+  Antigravity reports background tasks or subagents as working.
 - **Terminal view in Ghostty and Kitty:** Host grapheme and resize mode switches
   and bounded Kitty graphics commands no longer interrupt text capture.
 - **Antigravity remote Clear:** Recover the idle message box after a terminal shortcut,
