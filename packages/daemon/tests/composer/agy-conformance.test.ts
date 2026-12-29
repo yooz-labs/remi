@@ -6,7 +6,16 @@ import {
   sessionHasChatWriter,
 } from '../../src/cli/handlers/session-list-entries.ts';
 import { conformance, written } from './conformance.ts';
-import { Fixtures, type Launched, paste, refused, report, uncertain, until } from './fixture.ts';
+import {
+  Fixtures,
+  type Launched,
+  open,
+  paste,
+  refused,
+  report,
+  uncertain,
+  until,
+} from './fixture.ts';
 
 conformance('agy');
 
@@ -34,6 +43,68 @@ describe('agy: the default composer queue', () => {
     expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
     expect(await written(it)).toEqual([`${paste('hello')}\r`]);
   });
+
+  test('sends immediately after root Stop while OSC still reports working', async () => {
+    await it.took('from the terminal');
+    await it.hook('Stop', { continuationActive: false });
+    expect(it.pty.agentState.state).toBe('working');
+    expect(it.driver.readiness()).toBe('ready');
+
+    const sent = it.send('hello');
+    await until(() => it.bytes().endsWith('\r'), 'the immediate Enter');
+    await it.took('hello');
+    expect(await sent).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+  });
+
+  test('releases queued text only on the final root Stop while OSC still reports working', async () => {
+    await it.took('from the terminal');
+    const waiting = await it.send('hello');
+    if (waiting.outcome !== 'queued') throw new Error(`Not queued: ${JSON.stringify(waiting)}`);
+
+    await it.hook('Stop', { continuationActive: false, conversationId: 'background' });
+    expect(it.driver.turn?.()).toBe('running');
+    expect(it.driver.readiness()).toBe('busy');
+    expect(await written(it)).toEqual([]);
+
+    await it.hook('Stop', { continuationActive: true, executionNum: 1 });
+    expect(it.driver.turn?.()).toBe('running');
+    expect(it.driver.readiness()).toBe('busy');
+    expect(await written(it)).toEqual([]);
+
+    await it.hook('Stop', { continuationActive: false, executionNum: 2 });
+    expect(it.pty.agentState.state).toBe('working');
+    await until(() => it.bytes().endsWith('\r'), 'the queued Enter after root Stop');
+    await it.took('hello');
+    expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+  });
+
+  test.each([false, true])(
+    'model send after root Stop with new PTY work before Enter = %s',
+    async (newWork) => {
+      await it.took('from the terminal');
+      await it.hook('Stop', { continuationActive: false });
+      const text = 'hello';
+      const model = 'gpt-probe-b';
+      const selected = paste(`/model ${model} ${text}`);
+      if (newWork) it.beforeEnter(() => it.print(report('working')));
+      const sent = it.send(text, undefined, { modelSelection: { model } });
+      if (newWork) {
+        expect(await sent).toEqual(uncertain('partial_input'));
+        expect(await written(it)).toEqual([selected]);
+      } else {
+        await until(() => it.bytes().endsWith('\r'), 'the model prompt Enter');
+        await it.hook('PreInvocation', { invocationNum: 0, lastUserInput: text, modelName: model });
+        expect(await sent).toEqual({
+          outcome: 'accepted',
+          delivery: 'started',
+          observedModelSelection: { model },
+        });
+        expect(await written(it)).toEqual([`${selected}\r`]);
+      }
+    },
+  );
 
   test('refuses a model selection while idle with text still queued', async () => {
     await it.took('from the terminal');
@@ -115,6 +186,102 @@ describe('agy: a message only while it waits for one', () => {
     // A report of work without a hook counts as well.
     await it.print(report('working'));
     expect(await it.send('hello')).toEqual(refused('busy'));
+    expect(await written(it)).toEqual([]);
+  });
+
+  test.each([
+    ['PreInvocation', { invocationNum: 1 }],
+    ['PostInvocation', {}],
+    ['PostToolUse', { toolCall: { id: 'tool', name: 'run_command' } }],
+    ['Stop', { continuationActive: true, executionNum: 1 }],
+  ])('%s restores the work guard after root Stop', async (event, fields) => {
+    await it.start();
+    await it.took('from the terminal');
+    await it.hook('Stop', { continuationActive: false });
+    expect(it.driver.readiness()).toBe('ready');
+    await it.hook(event, fields);
+    expect(await it.send('hello')).toEqual(refused('busy'));
+    expect(await written(it)).toEqual([]);
+  });
+
+  test('a local draft and Enter still guard a remote send after root Stop', async () => {
+    await it.start();
+    await it.took('previous turn');
+    await it.hook('Stop', { continuationActive: false });
+    expect(it.driver.readiness()).toBe('ready');
+    await it.type('local message');
+    expect(await it.send('hello')).toEqual(refused('tui_busy'));
+    await it.type('\r');
+    expect(await it.send('hello')).toEqual(refused('tui_busy'));
+    await it.hook('PreInvocation', { invocationNum: 0, lastUserInput: 'local message' });
+    expect(await it.send('hello')).toEqual(refused('busy'));
+    expect(await written(it)).toEqual(['local message\r']);
+  });
+
+  test('a stale nonzero PreInvocation after OSC idle leaves the root Stop in effect', async () => {
+    await it.start();
+    await it.took('previous turn');
+    await it.print(report('idle'));
+    await it.hook('Stop', { continuationActive: false });
+    await it.print(report('working'));
+    await it.hook('PreInvocation', { invocationNum: 1, lastUserInput: 'previous turn' });
+    expect(it.driver.turn?.()).toBe('idle');
+    expect(it.driver.readiness()).toBe('ready');
+  });
+
+  test('a root permission decision restores the work guard after root Stop', async () => {
+    const held = await fixtures.launch('agy', { extraArgs: ['--mode', 'default'] });
+    await held.start();
+    await held.took('previous turn');
+    await held.hook('Stop', { continuationActive: false });
+    expect(held.driver.readiness()).toBe('ready');
+
+    const asking = held.hook('PreToolUse', {
+      toolCall: { id: 'command', name: 'run_command', args: { CommandLine: 'ls' } },
+    });
+    await until(() => held.session.decisions.hasOpenHookPrompt(), 'the held permission');
+    const [question] = held.registry.getSession(held.sessionId)?.currentQuestions.values() ?? [];
+    const no = question?.options.find((option) => option.isNo);
+    if (!question || !no) throw new Error('No held permission with a No option');
+    expect(held.session.decisions.answerHeld(question.id, { kind: 'option', option: no })).toBe(
+      'resolved',
+    );
+    await asking;
+    expect(held.driver.readiness()).toBe('busy');
+    expect(await written(held)).toEqual([]);
+  });
+
+  test('Clear still requires OSC rest after root Stop', async () => {
+    await it.start();
+    await it.took('previous turn');
+    await it.hook('Stop', { continuationActive: false });
+    expect(it.driver.readiness()).toBe('ready');
+    await it.type('draft');
+    expect(await it.composer.clear('clear-after-stop', it.driver.context() ?? {}, open())).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    expect(await written(it)).toEqual(['draft']);
+  });
+
+  test.each([
+    [report('blocked:kind=permission'), 'prompt_up'],
+    [report('error'), 'unavailable'],
+    [report('clear'), 'unavailable'],
+    [report('unrecognized'), 'unavailable'],
+    ['\x1b[?25l', 'prompt_up'],
+    ['\x1b[?1049h', 'starting'],
+  ] as const)('retains the %j terminal guard after root Stop (%s)', async (output, code) => {
+    await it.start();
+    await it.took('from the terminal');
+    await it.hook('Stop', { continuationActive: false });
+    expect(it.driver.readiness()).toBe('ready');
+    await it.print(output);
+    expect(await it.send('hello')).toEqual(refused(code));
+    if (code === 'unavailable') {
+      await it.print(report('working'));
+      expect(it.driver.readiness()).toBe('busy');
+    }
     expect(await written(it)).toEqual([]);
   });
 
