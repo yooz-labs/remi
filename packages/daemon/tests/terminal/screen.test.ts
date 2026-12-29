@@ -119,6 +119,30 @@ describe('bounded read-only terminal screen (#1608)', () => {
     }
   });
 
+  test('discards split Kitty graphics queries and commands without writing them to xterm', async () => {
+    const model = new BoundedScreen(40, 4);
+    const terminal = Reflect.get(model, 'terminal') as Terminal;
+    const writeToTerminal = terminal.write.bind(terminal);
+    const writes: (string | Uint8Array)[] = [];
+    terminal.write = (data, callback) => {
+      writes.push(data);
+      writeToTerminal(data, callback);
+    };
+    try {
+      for (const chunk of ['left\x1b', '_', 'Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b']) {
+        await write(model, chunk);
+        expect(model.snapshot()).toBeNull();
+      }
+      // A payload plus ST can fill the entire ignored-metadata byte budget.
+      const payload = 'A'.repeat(SCREEN_LIMITS.ignoredOscBytes - 2);
+      await write(model, `\\\x1b_G${payload}\x1b\\right`);
+      expect(model.snapshot()?.lines[0]).toBe('leftright');
+      expect(writes).toEqual(['left', 'right']);
+    } finally {
+      model.retire();
+    }
+  });
+
   test.each([
     ['Kitty push', '>1', 'u'],
     ['Kitty push with disambiguation and alternate keys', '>5', 'u'],
@@ -137,7 +161,11 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['default tab stops', '?5', 'W'],
     ['alternate scroll off', '?1007', 'l'],
     ['alternate scroll on', '?1007', 'h'],
+    ['grapheme mode on', '?2027', 'h'],
+    ['grapheme mode off', '?2027', 'l'],
     ['color scheme notifications on', '?2031', 'h'],
+    ['in-band resize notifications on', '?2048', 'h'],
+    ['in-band resize notifications off', '?2048', 'l'],
   ])('strips %s before xterm can process or reply', async (_, parameters, final) => {
     const model = new BoundedScreen(40, 4);
     const terminal = Reflect.get(model, 'terminal') as Terminal;
@@ -168,10 +196,10 @@ describe('bounded read-only terminal screen (#1608)', () => {
   test('keeps display modes in a list with input-only private modes', async () => {
     const model = new BoundedScreen(40, 4);
     try {
-      await write(model, 'normal\x1b[?1007;1049;2031;25l\x1b[?2031;1049h\x1b[Halt');
+      await write(model, 'normal\x1b[?1007;1049;2031;2027;25l\x1b[?2048;1049h\x1b[Halt');
       expect(model.snapshot()?.lines[0]).toBe('alt');
       expect(model.snapshot()?.cursor).toBeNull();
-      await write(model, '\x1b[?1007;1049l\x1b[?2031;25h');
+      await write(model, '\x1b[?2027;1049l\x1b[?2048;25h');
       expect(model.snapshot()?.lines[0]).toBe('normal');
       expect(model.snapshot()?.cursor).not.toBeNull();
     } finally {
@@ -193,6 +221,15 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['ambiguous color that enables concealment', '\x1b[38;2;0:0;8mhidden'],
     ['repeated combined cells', `e\u0301\x1b[239b\r${'X'.repeat(240)}`],
     ['graphics', '\x1bPqgraphic\x1b\\'],
+    ['unknown APC', '\x1b_Xpayload\x1b\\'],
+    ['Kitty graphics terminated by BEL', '\x1b_Ga=q;AAAA\x07'],
+    ['Kitty graphics with C0 in its payload', '\x1b_Ga=q;AAA\x18A\x1b\\'],
+    ['Kitty graphics with a bare C1 terminator', '\x1b_Ga=q;AAAA\u009c'],
+    ['Kitty graphics with an invalid terminator', '\x1b_Ga=q;AAAA\x1b[Hvisible'],
+    [
+      'oversized Kitty graphics payload',
+      `\x1b_G${'é'.repeat(SCREEN_LIMITS.ignoredOscBytes / 2)}\x1b\\`,
+    ],
     ['OSC graphics', '\x1b]1337;File=owned\x07'],
     ['cancelled OSC', '\x1b]0;title\x18visible'],
     ['malformed OSC terminator', '\x1b]0;title\x1b[Hvisible'],
@@ -203,8 +240,12 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['invalid Kitty operation', '\x1b[=5;8u'],
     ['unrecognized SGR prefix', '\x1b[>4;8mhidden'],
     ['invalid mode query syntax', '\x1b[?2026;8$p'],
-    ['unsupported display mode', '\x1b[?2027h'],
-    ['unsupported mode mixed with input-only modes', '\x1b[?2031;69h'],
+    ['unsupported display mode', '\x1b[?2028h'],
+    ['unsupported mode mixed with host modes', '\x1b[?2027;2048;69h'],
+    ['non-private grapheme mode on', '\x1b[2027h'],
+    ['non-private grapheme mode off', '\x1b[2027l'],
+    ['non-private resize mode on', '\x1b[2048h'],
+    ['non-private resize mode off', '\x1b[2048l'],
     ['tab reset after custom stop', '\x1b[5G\x1bH\x1b[?5W'],
     ['tab reset after clearing stops', '\x1b[3g\x1b[?5W'],
     ['oversized control', `\x1b[${'1;'.repeat(80)}H`],

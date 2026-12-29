@@ -256,6 +256,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   let turnStartedAtMs: number | null = null;
   let idleTurnStartedAtMs: number | null = null;
   let idleReported = false;
+  // OSC 7501 can stay working after the main turn ends while background work runs.
+  let mainTurnStopped = false;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
   let reportedStatus: AgentStatus | null = null;
@@ -307,6 +309,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onDecisionApplied: (decision) => {
+      mainTurnStopped = false;
       baseStatus = decision.decision === 'allow' ? 'executing' : 'thinking';
     },
     onTerminalChoice: () => pty.input.noteChosen(),
@@ -397,6 +400,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     decisions,
     onAnyHook: noteHookObserved,
     onSessionStart: () => {
+      mainTurnStopped = false;
       if (!decisions.hasWaitingPrompt()) {
         baseStatus = 'idle';
       }
@@ -427,6 +431,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       } else {
         input.turnContinued();
       }
+      mainTurnStopped = false;
       if (turnStartedAtMs === null) {
         idleTurnStartedAtMs = null;
         turnStartedAtMs = Date.now();
@@ -435,6 +440,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onPostInvocation: () => {
+      mainTurnStopped = false;
       clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       transcript.flushNow();
       deps.turnEvents?.turnSucceeded(sessionId);
@@ -442,6 +448,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       publishStatus();
     },
     onPostToolUse: () => {
+      mainTurnStopped = false;
       clearObservation = { ...clearObservation, lastWorkAt: performance.now() };
       transcript.flushNow();
       deps.turnEvents?.turnSucceeded(sessionId);
@@ -458,6 +465,9 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   function handleStop(payload: AgyHookPayload): void {
     if (disposed) return;
     const reentry = payload.continuationActive === true;
+    const agentState = pty.agentState.state;
+    mainTurnStopped =
+      !reentry && (agentState === 'working' || agentState === 'idle' || agentState === 'done');
     clearObservation = reentry
       ? { ...clearObservation, lastWorkAt: performance.now() }
       : { ...clearObservation, lastStopAt: performance.now() };
@@ -587,15 +597,21 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       decisions,
       conversation: () => boundConversationId,
       clearObservation: () => clearObservation,
+      mainTurnStopped: () => mainTurnStopped,
     },
     slashCommands,
   );
+  pty.onMessageEnter(() => {
+    mainTurnStopped = false;
+  });
 
   // agy fires no hook when Escape ends a turn; these two are what remains
   // (`docs/unified-composer-characterization.md`, E7).
   pty.input.onBareEscape(() => decisions.endObserved());
   pty.onAgentState((report) => {
     if (report.state === 'blocked') decisions.noteObservedDialog();
+    // Once OSC leaves working/blocked (rest, error, clear, or unknown), a later working report needs new hook evidence.
+    if (report.state !== 'working' && report.state !== 'blocked') mainTurnStopped = false;
     if (report.state !== 'idle') return;
     decisions.endObserved();
     // The driver's listener runs first and decides whether this report ended its turn.
