@@ -6,14 +6,17 @@
  */
 
 import { generateId, now } from '@remi/shared';
-import type { AgentStatus, ComposerClearOutcome, Timestamp, UUID } from '@remi/shared';
+import type { AgentStatus, Timestamp, UUID } from '@remi/shared';
 import { AGENT_STATE_QUERY_REPLY, AgentStateObserver } from './agent-state-observer.ts';
 import type { AgentStateReport } from './agent-state-observer.ts';
 import { withoutRemiSecrets } from './child-env.ts';
 import {
+  type BoxClearOutcome,
   type BoxClearPolicy,
   CLEAR_OBSERVATION_MS,
   CTRL_C_CLEAR,
+  type ClearRestBlocker,
+  type ClearUnavailableReason,
   beginBoxClear,
 } from './clear-box.ts';
 import { WrapperInputArbitrator } from './input-arbitrator.ts';
@@ -490,11 +493,13 @@ export class PTYSession {
   async clearBox(
     commit: (effect: () => void) => boolean,
     observed: () => object,
-    available: () => boolean,
-    atRest: () => boolean,
+    unavailable: () => ClearUnavailableReason | null,
+    restBlocker: () => ClearRestBlocker | null,
     policy: BoxClearPolicy = CTRL_C_CLEAR,
-  ): Promise<ComposerClearOutcome> {
-    if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
+  ): Promise<BoxClearOutcome> {
+    if (this.clearPending) return { outcome: 'refused', code: 'busy', reason: 'clearPending' };
+    if (this.writesPending !== 0)
+      return { outcome: 'refused', code: 'busy', reason: 'writesPending' };
     this.clearPending = true;
     try {
       return await this.enqueueWrite(async () => {
@@ -502,9 +507,11 @@ export class PTYSession {
           this.input,
           {
             observed,
-            atRest,
+            restBlocker,
+            cursorVisible: () => this.modes.cursorVisible,
             activity: () => this.writes + this.agentState.generation + this.modes.generation,
-            available: () => this.state === 'running' && !!this.process?.terminal && available(),
+            unavailable: () =>
+              this.state === 'running' && this.process?.terminal ? unavailable() : 'ptyClosed',
           },
           policy,
           commit,

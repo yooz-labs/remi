@@ -257,28 +257,42 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           PLATFORMS=("darwin-arm64" "linux-arm64" "linux-x64")
 
-          probe_tarball() {
-            local status
-            status=$(curl -sfI --max-time 15 --output /dev/null --write-out '%{http_code}' "$1") && [[ "$status" == 200 ]]
+          probe_platform() {
+            local plat="$1" out_file="$2" tarball_url status
+            # Check registry metadata first so we do not poison the tarball CDN
+            # edge cache with a premature 404 before publish propagates.
+            if ! tarball_url=$(npm view "@yooz-labs/remi-${plat}@${VERSION}" dist.tarball 2>/dev/null) || [[ -z "$tarball_url" ]]; then
+              printf '%s:metadata-pending' "$plat" > "$out_file"
+              return 1
+            fi
+            status=$(curl -sSLI --max-time 15 -H 'Cache-Control: no-cache' --output /dev/null --write-out '%{http_code}' "$tarball_url" || true)
+            if [[ "$status" == "200" ]]; then
+              return 0
+            fi
+            printf '%s:http-%s' "$plat" "${status:-err}" > "$out_file"
+            return 1
           }
 
           echo "Waiting for all platform tarballs on npm..."
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
           sleep 15
           for ((i = 1; i <= 48; i++)); do
             NEXT_PROBE=$((SECONDS + 15))
-            NONCE="${i}-$(date +%s)"
             PIDS=()
             # Probe together so slow responses do not stack across platforms.
-            for PLAT in "${PLATFORMS[@]}"; do
-              URL="https://registry.npmjs.org/@yooz-labs/remi-${PLAT}/-/remi-${PLAT}-${VERSION}.tgz"
-              # Keep negative responses off the canonical tarball URL's cache key.
-              probe_tarball "${URL}?cb=${NONCE}" &
+            for INDEX in "${!PLATFORMS[@]}"; do
+              PLAT="${PLATFORMS[$INDEX]}"
+              rm -f "${TMP_DIR}/${PLAT}"
+              probe_platform "$PLAT" "${TMP_DIR}/${PLAT}" &
               PIDS+=("$!")
             done
             MISSING=()
             for INDEX in "${!PIDS[@]}"; do
               if ! wait "${PIDS[$INDEX]}"; then
-                MISSING+=("${PLATFORMS[$INDEX]}")
+                PLAT="${PLATFORMS[$INDEX]}"
+                DETAIL=$(cat "${TMP_DIR}/${PLAT}" 2>/dev/null || printf '%s:unknown' "$PLAT")
+                MISSING+=("$DETAIL")
               fi
             done
             if [[ ${#MISSING[@]} -eq 0 ]]; then

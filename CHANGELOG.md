@@ -4,6 +4,11 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Antigravity remote Clear:** Recover the idle message box after a terminal shortcut,
+  empty Enter, or local `/clear` command. The daemon logs which guard refused Clear
+  without including draft text.
+- **Terminal view for Antigravity, Claude Code and Codex:** Terminal state reports and keyboard negotiation no longer make live screens unavailable. When capture rejects a screen, Remi logs the cause without logging terminal content.
+
 - **Remote attach / `remi new --host` double typing:** Ignore refreshed `hello_ack` frames once already attached (updating only `attachedSessionId`) so live session-control and harness-binding broadcasts do not register duplicate `stdin` listeners or double every keystroke.
 
 - **Send during a turn.** Interactive Claude Code and Antigravity sessions queue text-only messages by default and send them when the current turn ends and the terminal is ready.
