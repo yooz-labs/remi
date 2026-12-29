@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Terminal view in Ghostty and Kitty:** Host grapheme and resize mode switches
+  and bounded Kitty graphics commands no longer interrupt text capture.
 - **Antigravity remote Clear:** Recover the idle message box after a terminal shortcut,
   empty Enter, or local `/clear` command. The daemon logs which guard refused Clear
   without including draft text.

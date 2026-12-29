@@ -42,7 +42,18 @@ export interface HistoryPage {
 type Operation =
   | { readonly kind: 'output'; readonly bytes: Uint8Array }
   | { readonly kind: 'resize'; readonly columns: number; readonly rows: number };
-type ScanMode = 'text' | 'escape' | 'csi' | 'charset' | 'osc-code' | 'osc' | 'osc-escape';
+type ScanMode =
+  | 'text'
+  | 'escape'
+  | 'csi'
+  | 'charset'
+  | 'osc-code'
+  | 'apc-code'
+  | 'string'
+  | 'string-escape';
+// Alternate scroll, grapheme clustering, color-scheme and resize notifications
+// are handled by the host. The snapshot keeps the pinned Unicode-6 cell widths.
+const ignoredPrivateModes = new Set([1007, 2027, 2031, 2048]);
 const safeOsc = new Set([
   '0',
   '1',
@@ -123,7 +134,8 @@ export class BoundedScreen {
   private finishWrite: ((ok: boolean) => void) | undefined;
   private scanMode: ScanMode = 'text';
   private control = '';
-  private oscBytes = 0;
+  private stringKind: 'OSC' | 'APC' = 'OSC';
+  private stringBytes = 0;
   private combiningBytes = 0;
   private cursorVisible = true;
   private defaultTabStops = true;
@@ -518,18 +530,24 @@ export class BoundedScreen {
     for (const character of text) {
       if (work > maximumWork) return this.unsupported('slice work limit exceeded');
       const code = character.codePointAt(0) ?? 0;
-      if (this.scanMode === 'osc' || this.scanMode === 'osc-escape') {
-        this.oscBytes += Buffer.byteLength(character);
-        if (this.oscBytes > SCREEN_LIMITS.ignoredOscBytes)
-          return this.unsupported('OSC byte limit exceeded');
-        if (this.scanMode === 'osc-escape' && character !== '\\')
-          return this.unsupported('invalid OSC terminator');
-        if (code === 7 || (this.scanMode === 'osc-escape' && character === '\\')) {
+      if (this.scanMode === 'string' || this.scanMode === 'string-escape') {
+        // Discard payloads in place under the existing ignored-metadata budget.
+        this.stringBytes += Buffer.byteLength(character);
+        if (this.stringBytes > SCREEN_LIMITS.ignoredOscBytes)
+          return this.unsupported(`${this.stringKind} byte limit exceeded`);
+        if (this.scanMode === 'string-escape') {
+          if (character !== '\\') return this.unsupported(`invalid ${this.stringKind} terminator`);
           this.scanMode = 'text';
-        } else if (code === 27) this.scanMode = 'osc-escape';
+        } else if (code === 7 && this.stringKind === 'OSC') {
+          this.scanMode = 'text';
+        } else if (code === 27) this.scanMode = 'string-escape';
         else if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
-          return this.unsupported('control code in OSC payload');
-        else this.scanMode = 'osc';
+          return this.unsupported(`control code in ${this.stringKind} payload`);
+        continue;
+      }
+      if (this.scanMode === 'apc-code') {
+        if (character !== 'G') return this.unsupported('unrecognized APC selector');
+        this.scanMode = 'string';
         continue;
       }
       if (this.scanMode === 'osc-code') {
@@ -537,7 +555,7 @@ export class BoundedScreen {
           if (!safeOsc.has(this.control))
             return this.unsupported(`unrecognized OSC ${this.control}`);
           this.control = '';
-          this.scanMode = 'osc';
+          this.scanMode = 'string';
           continue;
         }
         if (!/[0-9]/u.test(character) || this.control.length >= 4)
@@ -549,10 +567,11 @@ export class BoundedScreen {
         if (character === '[') {
           this.scanMode = 'csi';
           this.control += character;
-        } else if (character === ']') {
-          this.scanMode = 'osc-code';
+        } else if (character === ']' || character === '_') {
+          this.scanMode = character === ']' ? 'osc-code' : 'apc-code';
+          this.stringKind = character === ']' ? 'OSC' : 'APC';
           this.control = '';
-          this.oscBytes = 0;
+          this.stringBytes = 0;
         } else if ('()*+#'.includes(character)) {
           this.scanMode = 'charset';
           this.control += character;
@@ -614,11 +633,14 @@ export class BoundedScreen {
             const supported = privateMode
               ? [
                   1, 6, 7, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1047, 1048,
-                  1049, 2004, 2026, 1007, 2031,
+                  1049, 2004, 2026,
                 ]
               : [4, 20];
             if (modes.length > 32) return this.unsupported('CSI mode parameter limit exceeded');
-            const unknown = modes.find((mode) => !supported.includes(mode));
+            const unknown = modes.find(
+              (mode) =>
+                !supported.includes(mode) && !(privateMode && ignoredPrivateModes.has(mode)),
+            );
             if (unknown !== undefined)
               return this.unsupported(
                 `unsupported ${privateMode ? 'DEC' : 'ANSI'} mode ${unknown}`,
@@ -633,10 +655,8 @@ export class BoundedScreen {
             if (privateMode && modes.includes(2026)) {
               this.synchronizedOutput = character === 'h';
             }
-            // Alternate scroll and color-scheme notifications affect terminal
-            // input/replies only. Strip them, even in a list with display modes.
             const retained = privateMode
-              ? modes.filter((mode) => mode !== 1007 && mode !== 2031)
+              ? modes.filter((mode) => !ignoredPrivateModes.has(mode))
               : modes;
             if (retained.length)
               output.push(`\x1b[${privateMode ? '?' : ''}${retained.join(';')}${character}`);
