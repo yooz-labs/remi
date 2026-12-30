@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import testWeights from '../../../../scripts/ci/daemon-test-weights.json';
 import {
   discoverTests,
   parseWorkerArgs,
@@ -11,9 +12,13 @@ import {
 const root = fs.realpathSync(path.resolve(import.meta.dir, '../../../..'));
 const runner = path.join(root, 'scripts/ci/run-bun-test-batches.ts');
 const fixtures: string[] = [];
-const daemon = 'packages/daemon';
-const folders = [daemon, daemon, daemon, daemon, 'packages/web', 'tests/integration'];
+const folders = [
+  ...Array.from({ length: 8 }, () => 'packages/daemon'),
+  'packages/web',
+  ...Array.from({ length: 3 }, () => 'tests/integration'),
+];
 const workerFiles = folders.map((folder, index) => `${folder}/case-${index}.test.ts`);
+const weights: Record<string, number> = testWeights;
 
 function fixture(): string {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'remi-ci-batches-')));
@@ -75,49 +80,55 @@ test('discovery matches actual Bun headers across supported suffixes and extensi
   expect(() => discoverTests(directory)).toThrow('Unsupported Bun discovery/coverage settings');
 });
 
-test('the checkout partitions completely and deterministically into six nonempty shards', () => {
+test('the checkout partitions completely and deterministically into twelve nonempty shards', () => {
   const files = discoverTests(root);
   const shards = partitionTests(files);
-  expect(shards).toHaveLength(6);
+  expect(shards).toHaveLength(12);
   expect(shards.every((shard) => shard.length > 0)).toBe(true);
   expect(shards.flat().sort()).toEqual([...files].sort());
   expect(new Set(shards.flat()).size).toBe(files.length);
   expect(partitionTests([...files].reverse())).toEqual(shards);
-  const daemon = shards.slice(0, 4).flat();
+  const daemon = shards.slice(0, 8).flat();
   expect(daemon.every((file) => file.startsWith('packages/daemon/'))).toBe(true);
   expect(daemon).toContain('packages/daemon/tests/cli/remote-new-client.test.ts');
-  expect(shards[4]).toEqual(files.filter((file) => /^packages\/(shared|web)\//.test(file)));
-  expect(shards[5]).toEqual(files.filter((file) => !/^packages\/(daemon|shared|web)\//.test(file)));
+  expect(shards[8]).toEqual(files.filter((file) => /^packages\/(shared|web)\//.test(file)));
+  expect(shards.slice(9).flat().sort()).toEqual(
+    files.filter((file) => !/^packages\/(daemon|shared|web)\//.test(file)).sort(),
+  );
   expect(() => partitionTests([...files, files[0] as string])).toThrow('exactly once');
-  expect(() => partitionTests(files.filter((file) => !shards[5]?.includes(file)))).toThrow(
+  expect(() => partitionTests(files.filter((file) => !shards[8]?.includes(file)))).toThrow(
     'nonempty',
   );
 });
 
-test('the largest timing weights place daemon files before new files with the default weight', () => {
-  const slow = 'packages/daemon/tests/harness/codex/thread-tracker.test.ts';
-  const medium = 'packages/daemon/tests/integration/file-download-cli.test.ts';
-  const fast = 'packages/daemon/tests/authority-nonblocking.test.ts';
-  const added = 'packages/daemon/tests/new.test.ts';
-  const secondNew = 'packages/daemon/tests/newer.test.ts';
-  const shared = 'packages/shared/tests/shared.test.ts';
-  const integration = 'tests/integration/other.test.ts';
-  expect(partitionTests([added, shared, medium, fast, integration, slow, secondNew])).toEqual([
-    [slow],
-    [medium],
-    [fast],
-    [added, secondNew],
-    [shared],
-    [integration],
-  ]);
+test('timing weights balance daemon and remaining shards and separate slow signaling from terminal relay', () => {
+  const shards = partitionTests(discoverTests(root));
+  const remaining = shards.slice(9);
+  for (const group of [shards.slice(0, 8), remaining]) {
+    const totals = group.map((shard) => shard.reduce((sum, file) => sum + (weights[file] ?? 1), 0));
+    expect(Math.max(...totals)).toBeLessThan(Math.min(...totals) * 1.1);
+  }
+  const terminalRelay = remaining.find((shard) =>
+    shard.includes('tests/integration/terminal-relay-view.test.ts'),
+  );
+  expect(terminalRelay).toBeDefined();
+  expect(terminalRelay).not.toContain('packages/signaling/tests/e2e/hibernation.e2e.test.ts');
+  expect(terminalRelay).not.toContain('packages/signaling/tests/e2e/push.e2e.test.ts');
 });
 
 test('CLI selection requires a known worker or aggregate', () => {
-  for (const index of [0, 1, 2, 3, 4, 5])
+  for (let index = 0; index < 12; index++)
     expect(parseWorkerArgs([`--worker=${index}`])).toBe(index);
   expect(parseWorkerArgs(['--aggregate'])).toBe('aggregate');
-  for (const args of [[], ['--worker=6'], ['--worker=-1'], ['--worker=3', '--aggregate']])
-    expect(() => parseWorkerArgs(args)).toThrow('Expected --worker=0..5 or --aggregate');
+  for (const args of [
+    [],
+    ['--worker=12'],
+    ['--worker=-1'],
+    ['--worker=01'],
+    ['--worker=1.0'],
+    ['--worker=3', '--aggregate'],
+  ])
+    expect(() => parseWorkerArgs(args)).toThrow('Expected --worker=0..11 or --aggregate');
 });
 
 test('a real failing Bun worker writes a failed receipt and no threshold summary', async () => {
@@ -125,7 +136,7 @@ test('a real failing Bun worker writes a failed receipt and no threshold summary
   const failing =
     "import { expect, test } from 'bun:test'; test('fixture', () => expect(1).toBe(0));";
   for (const file of workerFiles) write(directory, file, failing);
-  const result = await run(directory, runner, '--worker=4');
+  const result = await run(directory, runner, '--worker=8');
   expect(result.code).toBeGreaterThan(0);
   expect(result.output).toContain('1 fail');
   const receiptPath = path.join(directory, 'coverage/test-lanes/shard-result.json');
@@ -169,7 +180,7 @@ test('branch', () => expect(${branch}()).toBe(${branch === 'first' ? 10 : 20}));
     fs.renameSync(lane, path.join(input, `worker-${index}`));
   }
 
-  const last = path.join(input, 'worker-5');
+  const last = path.join(input, 'worker-11');
   fs.renameSync(last, lane);
   const missing = await run(directory, runner, '--aggregate');
   expect(missing.code).toBe(1);
@@ -180,9 +191,9 @@ test('branch', () => expect(${branch}()).toBe(${branch === 'first' ? 10 : 20}));
   const receiptPath = path.join(last, 'shard-result.json');
   const original = fs.readFileSync(receiptPath, 'utf8');
   for (const [change, error] of [
-    [{ exitCode: 1 }, 'Invalid result for worker-5'],
-    [{ runtime: 'other-revision' }, 'Invalid result for worker-5'],
-    [{ files: shards[4] }, 'Test partition mismatch for worker-5'],
+    [{ exitCode: 1 }, 'Invalid result for worker-11'],
+    [{ runtime: 'other-revision' }, 'Invalid result for worker-11'],
+    [{ files: shards[10] }, 'Test partition mismatch for worker-11'],
   ] as const) {
     fs.writeFileSync(receiptPath, JSON.stringify({ ...JSON.parse(original), ...change }));
     const invalid = await run(directory, runner, '--aggregate');

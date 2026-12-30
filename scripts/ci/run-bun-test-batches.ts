@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import path from 'node:path';
-import daemonWeights from './daemon-test-weights.json';
+import testWeights from './daemon-test-weights.json';
 import {
   type SourceSnapshot,
   lineSummary,
@@ -11,12 +11,12 @@ import {
   unionLineCoverage,
 } from './merge-bun-line-coverage';
 
-const WORKERS = 6;
+const WORKERS = 12;
 const TIMEOUT_MS = 12 * 60_000;
 // Only source extensions Bun can instrument may enter the coverage snapshot.
 const EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']);
 const TEST_SUFFIX = /(?:\.test|_test|\.spec|_spec)$/;
-const weights: Record<string, number> = daemonWeights;
+const weights: Record<string, number> = testWeights;
 
 function requireValue(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -62,23 +62,30 @@ export function discoverTests(root: string): string[] {
   return files.sort(compare);
 }
 
-export function partitionTests(files: string[]): string[][] {
-  const daemon = files.filter((file) => file.startsWith('packages/daemon/'));
-  daemon.sort((a, b) => (weights[b] ?? 1) - (weights[a] ?? 1) || compare(a, b));
-  const balanced = Array.from({ length: 4 }, () => ({ files: [] as string[], seconds: 0 }));
-  for (const file of daemon) {
+function balanceTests(files: string[], workerCount: number): string[][] {
+  files.sort((a, b) => (weights[b] ?? 1) - (weights[a] ?? 1) || compare(a, b));
+  const balanced = Array.from({ length: workerCount }, () => ({
+    files: [] as string[],
+    seconds: 0,
+  }));
+  for (const file of files) {
     const lightest = balanced.reduce((a, b) => (a.seconds <= b.seconds ? a : b));
     lightest.files.push(file);
     lightest.seconds += weights[file] ?? 1;
   }
+  return balanced.map((shard) => shard.files);
+}
+
+export function partitionTests(files: string[]): string[][] {
+  const daemon: string[] = [];
   const sharedWeb: string[] = [];
   const remaining: string[] = [];
   for (const file of files) {
-    if (file.startsWith('packages/daemon/')) continue;
-    const shard = /^packages\/(shared|web)\//.test(file) ? sharedWeb : remaining;
-    shard.push(file);
+    if (file.startsWith('packages/daemon/')) daemon.push(file);
+    else if (/^packages\/(shared|web)\//.test(file)) sharedWeb.push(file);
+    else remaining.push(file);
   }
-  const shards = [...balanced.map((shard) => shard.files), sharedWeb, remaining];
+  const shards = [...balanceTests(daemon, 8), sharedWeb, ...balanceTests(remaining, 3)];
   const flat = shards.flat();
   const assigned = new Set(flat);
   requireValue(
@@ -94,11 +101,14 @@ export function partitionTests(files: string[]): string[][] {
 
 export function parseWorkerArgs(args: string[]): number | 'aggregate' {
   const arg = args[0] ?? '';
+  if (args.length === 1 && arg === '--aggregate') return 'aggregate';
+  const match = /^--worker=(0|[1-9][0-9]*)$/.exec(arg);
+  const worker = Number(match?.[1]);
   requireValue(
-    args.length === 1 && (arg === '--aggregate' || /^--worker=[0-5]$/.test(arg)),
-    'Expected --worker=0..5 or --aggregate',
+    args.length === 1 && worker < WORKERS,
+    `Expected --worker=0..${WORKERS - 1} or --aggregate`,
   );
-  return arg === '--aggregate' ? 'aggregate' : Number(arg.slice('--worker='.length));
+  return worker;
 }
 
 async function runWorker(root: string, workerIndex: number, files: string[]): Promise<void> {
@@ -199,7 +209,7 @@ function aggregateWorkers(root: string, shards: string[][]): void {
   requireValue(!fs.existsSync(summary), 'Refusing existing threshold summary');
   const names = shards.map((_, index) => `worker-${index}`);
   requireValue(
-    JSON.stringify(fs.readdirSync(input).sort(compare)) === JSON.stringify(names),
+    JSON.stringify(fs.readdirSync(input).sort(compare)) === JSON.stringify(names.toSorted(compare)),
     'Missing or unexpected test worker',
   );
   const reports = names.map((name, index) => {

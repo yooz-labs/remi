@@ -89,7 +89,14 @@ describe('CI test step keeps its output for the threshold check', () => {
     expect(workflow.split(workerCommand)).toHaveLength(2);
     expect(workflow.split(aggregateCommand)).toHaveLength(2);
     expect(workflow.split(command)).toHaveLength(3);
-    expect(workflow).toContain('worker: [0, 1, 2, 3, 4, 5]');
+    const workers = Array.from({ length: 12 }, (_, index) => index);
+    expect(workflow).toContain(`worker: [${workers.join(', ')}]`);
+    const downloads = workflow.matchAll(
+      /^ {10}name: test-worker-(\d+)-\$\{\{ github\.run_id \}\}\n {10}path: coverage\/test-workers\/worker-(\d+)$/gm,
+    );
+    expect(Array.from(downloads, ([, artifact, directory]) => [artifact, directory])).toEqual(
+      workers.map((worker) => [String(worker), String(worker)]),
+    );
     expect(workflow).toContain('needs: [scope, scope-validate, test-workers]');
     const runner = readFileSync(join(repoRoot, 'scripts/ci/run-bun-test-batches.ts'), 'utf8');
     expect(runner.split('Bun.spawn(argv,')).toHaveLength(2);
