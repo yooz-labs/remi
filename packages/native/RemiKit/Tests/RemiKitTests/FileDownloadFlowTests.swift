@@ -231,14 +231,14 @@ struct FileDownloadFlowTests {
 }
 
 struct PaneTransportPolicyTests {
-    @Test func currentPolicyEnablesOnlyTheTerminalOnEncryptedRoutes() throws {
+    @Test func currentPolicyEnablesTerminalAndKeepsFileDownloadDisabled() throws {
         #expect(PaneTransportPolicy.current.directTerminalView)
         #expect(!PaneTransportPolicy.current.directFileDownload)
         #expect(!PaneTransportPolicy.current.directSecureTransport)
         #expect(!PaneTransportPolicy.current.relaySemanticChild)
 
         let plain = MachineEndpoint(host: "127.0.0.1", port: 28100)
-        #expect(try #require(PaneTransportPolicy.blockReason(for: plain, needs: .terminalView)).contains("secure connection"))
+        #expect(PaneTransportPolicy.blockReason(for: plain, needs: .terminalView) == nil)
         #expect(try #require(PaneTransportPolicy.blockReason(for: plain, needs: .fileDownload)).contains("secure connection"))
 
         let wss = MachineEndpoint.secureDirect(host: "studio.example.invalid", port: 28100)

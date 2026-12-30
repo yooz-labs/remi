@@ -41,7 +41,7 @@ struct TerminalRoute {
     struct ID: Equatable {
         let endpoint: MachineEndpoint
         let connection: UUID
-        /// The admitted relay channel; a direct route has its admission for that.
+        /// The admitted relay channel or signed plain direct socket. WSS uses its secure admission.
         let socket: UUID?
         let binding: AttachedBinding
         var styled = false
@@ -54,10 +54,9 @@ struct TerminalRoute {
 
 /// The terminal picture of a session (ADR 0047), for as long as someone looks at it.
 ///
-/// **Route.** A picture travels over an admitted signed `wss://` connection or over the encrypted relay,
-/// never over plain `ws://`. A computer with a `wss://` entry uses that. Otherwise it is the relay that
-/// this device is paired with: the channel that chat already uses, or a `TerminalRelayLink` beside a
-/// plain direct connection. Chat, its order and its drafts stay where they are either way.
+/// **Route.** A picture travels over signed direct WSS, signed direct WS on Tailscale or loopback,
+/// or the paired relay. The relay can use the channel that chat already uses or a `TerminalRelayLink`
+/// beside direct chat. Chat, its order and its drafts stay on their own route.
 ///
 /// **Lifetime.** `openTerminal` and `leaveTerminal` count who looks. The first one opens the view, the
 /// last one closes it at once, and between them `tickPanes` keeps it going: it reads again, waits for a
@@ -452,7 +451,9 @@ extension MachineStore {
             return machine.hasLoadedSessions && (isListed || routeBySession[key] == nil)
                 ? .blocked(.sessionEnded) : .waiting(.sessionUnreachable)
         }
-        let result = machine.isSecureProfile ? secureTerminalRoute(key, machine) : relayTerminalRoute(key, machine)
+        let result = machine.isSecureProfile
+            ? secureTerminalRoute(key, machine)
+            : directPlainTerminalRoute(key, machine) ?? relayTerminalRoute(key, machine)
         // The view stays bound to the exact sockets and key that it was opened with.
         if case .ready = result, let admission = terminalWatches[key]?.admission,
            revalidateSecureDirectAdmission(admission) != nil { return .blocked(.identityChanged) }
@@ -487,6 +488,39 @@ extension MachineStore {
         return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: nil, binding: binding,
                                               styled: optional.styled, history: optional.history),
                                     connection: connection, admission: admission))
+    }
+
+    /// A nil result selects the relay route. Wait for the direct child's own evidence before falling back.
+    private func directPlainTerminalRoute(_ key: MachineSessionKey, _ machine: MachineState) -> TerminalRouteResult? {
+        guard machine.endpoint.isTailscaleOrLoopbackDirect, !machine.endpoint.secure,
+              paneTransportPolicy.reason(for: machine.endpoint, needs: .terminalView) == nil else { return nil }
+        guard let endpoint = routeBySession[key], let connection = connections[endpoint],
+              let generation = connectionGenerations[endpoint],
+              let hello = helloAcksByEndpoint[endpoint], hello.generation == generation
+        else { return .waiting(.sessionUnreachable) }
+        guard endpoint.isTailscaleOrLoopbackDirect, !endpoint.secure,
+              paneTransportPolicy.reason(for: endpoint, needs: .terminalView) == nil
+        else { return .blocked(.needsEncryption) }
+        // On direct sockets this key comes from RemiConnection's authenticated, admitted hello.
+        guard let authority = hello.authorityKey,
+              let savedKey = machine.durableMachinePublicKey,
+              (try? RelayCrypto.unb64(savedKey)) == authority,
+              let named = hello.sessionId, WireGuards.same(named, key.sessionID)
+        else { return .blocked(.identityChanged) }
+        let attached = attachedBinding(of: machine, sessionID: key.sessionID)
+        guard Self.currentTerminalEvidence(hello, binding: attached) else { return .waiting(.sessionUnreachable) }
+        if let reason = Self.terminalReason(of: hello.ack, unavailable: hello.terminalUnavailable) { return .blocked(reason) }
+        guard let binding = attached else { return .waiting(.notStarted) }
+        // Older daemons omitted terminal_view on their plain listener without reporting a refusal.
+        if !Self.offersTerminal(hello.ack),
+           let relay = pairedRelay(of: machine), machine.connectionPreference.permits(relay) {
+            return nil
+        }
+        guard Self.offersTerminal(hello.ack) else { return .waiting(.unavailable) }
+        let optional = Self.terminalExtensions(child: hello.ack)
+        return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: hello.socket.id,
+                                              binding: binding, styled: optional.styled, history: optional.history),
+                                    connection: connection, admission: nil))
     }
 
     private func relayTerminalRoute(_ key: MachineSessionKey, _ machine: MachineState) -> TerminalRouteResult {
@@ -592,7 +626,8 @@ extension MachineStore {
             prepareComposer(machineID: machine.id, sessionID: key.sessionID)
             return
         }
-        guard let relay = pairedRelay(of: machine), machine.connectionPreference.permits(relay) else { return }
+        guard directPlainTerminalRoute(key, machine) == nil,
+              let relay = pairedRelay(of: machine), machine.connectionPreference.permits(relay) else { return }
         if let link = terminalLinks[machine.id], isCurrent(link, of: machine, relay: relay), link.phase != .stopped {
             link.attach(key.sessionID)
         } else {

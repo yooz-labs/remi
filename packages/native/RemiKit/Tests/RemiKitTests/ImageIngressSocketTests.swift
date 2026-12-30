@@ -229,7 +229,7 @@ private struct GenericImageFrame: Encodable, Sendable {
                 try await client.sendEncodedFrame(terminal, policy: PaneTransportPolicy(directSecureTransport: true, relaySemanticChild: false))
                 Issue.record("Plain ws:// terminal frame must be refused even when policy enables direct transport")
             } catch is PaneTransportBlocked {
-                // Expected: unencrypted ws:// never carries terminal frames.
+                // Expected: directSecureTransport policy leaves directTailscaleOrLoopbackTerminalView false.
             }
             try await client.send(SessionListRequestMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format()))
             let deadline = clock.now.advanced(by: eventWaitTimeout)
