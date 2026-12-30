@@ -114,6 +114,7 @@ import {
   type SessionChoiceAuthority,
   createSessionExtra,
 } from './client-message-events.ts';
+import { isProtectedDirectTerminalTransport } from './peer-helpers.ts';
 import { type ClientMessageHandlers, routeClientMessage } from './route-client-message.ts';
 
 /** Internal actual listener provenance, never a client assertion or wire field. */
@@ -803,7 +804,7 @@ export class Connection {
     const ping = ws.ping;
     if (
       !this.isConnected ||
-      (this.connectionListenerTransport !== 'public-tls' && !this.terminalRelayChild) ||
+      (!isProtectedDirectTerminalTransport(this) && !this.terminalRelayChild) ||
       !buffered ||
       !ping
     )
