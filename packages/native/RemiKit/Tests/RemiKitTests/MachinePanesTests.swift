@@ -174,7 +174,7 @@ struct MachinePanesTests {
         #expect(f.store.terminalViews.isEmpty && f.store.fileDownloads.isEmpty && f.sent.frames.isEmpty)
     }
 
-    @Test func currentPolicyAdmitsWSSOnlyForTerminalAndBlocksPlainWSAndFileDownload() throws {
+    @Test func currentPolicyAdmitsWSSTerminalAndBlocksLANTerminalAndFileDownload() throws {
         let secure = try fixture()
         defer { secure.cleanup() }
         #expect(secure.store.routeBySession[secure.store.sessionKey(machineID: secure.machine, sessionID: Self.sessionA)] == secure.childA)
@@ -193,6 +193,33 @@ struct MachinePanesTests {
             plain.store.beginFileDownload(machineID: plain.machine, sessionID: Self.sessionA, path: "a.txt")
                 == .blocked(PaneTransportPolicy.current.reason(for: plain.childA, needs: .fileDownload)!))
         #expect(plain.store.terminalViews.isEmpty && plain.store.fileDownloads.isEmpty)
+    }
+
+    @Test(arguments: [
+        "100.64.0.1", "100.127.255.254", "mac.tail123.ts.net", "TS.NET",
+        "fd7a:115c:a1e0::1", "[FD7A:115C:A1E0::1%utun0]", "::FFFF:100.64.0.1",
+        "127.0.0.1", "127.255.40.3", "::1", "[::1%lo0]", "[::FFFF:127.2.3.4]", "LOCALHOST",
+    ])
+    func qualifiedPlainHostsCarryOnlyTerminal(_ host: String) {
+        let endpoint = MachineEndpoint(host: host, port: 18765)
+        let policy = PaneTransportPolicy.current
+        #expect(endpoint.isTailscaleOrLoopbackDirect)
+        #expect(policy.reason(for: endpoint, needs: .terminalView) == nil)
+        for capability: HubCapability? in [.fileDownload, .imageStaging, .imageInsertion, nil] {
+            #expect(policy.reason(for: endpoint, needs: capability) != nil)
+        }
+        let injected = PaneTransportPolicy(directSecureTransport: true, relaySemanticChild: true)
+        #expect(injected.reason(for: endpoint, needs: .terminalView) != nil)
+    }
+
+    @Test(arguments: [
+        "192.168.1.5", "10.0.0.1", "example.com", "ts.net.example.com", "localhost.example.com",
+        "100.63.255.255", "100.128.0.0", "::ffff:100.128.0.0", "fd7a:115c:a1e1::1", "128.0.0.1", "::2",
+    ])
+    func otherPlainHostsCannotCarryTerminal(_ host: String) {
+        let endpoint = MachineEndpoint(host: host, port: 18765)
+        #expect(!endpoint.isTailscaleOrLoopbackDirect)
+        #expect(PaneTransportPolicy.current.reason(for: endpoint, needs: .terminalView) == PaneTransportPolicy.insecureDirectReason)
     }
 
     @Test func hubOnlyCapabilityDoesNotAdmitAChildWithoutIt() throws {

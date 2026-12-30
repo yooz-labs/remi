@@ -147,11 +147,11 @@ struct TerminalStoreTests {
             .filter { !($0.value is NSNull) }
     }
 
-    /// The plain direct child ack says nothing about a terminal by itself, as on `ws://`.
-    private func home(relay: Bool = true, preference: MachineConnectionPreference = .automatic, hub: [String: Any] = [:],
-                      child: [String: Any] = [:], rows: [[String: Any]]? = nil) throws -> Home {
+    /// By default the direct child has no Terminal capability, as on an older daemon.
+    private func home(relay: Bool = true, host: String = "192.0.2.50", preference: MachineConnectionPreference = .automatic,
+                      hub: [String: Any] = [:], child: [String: Any]? = [:], rows: [[String: Any]]? = nil) throws -> Home {
         let raw = Self.key.base64EncodedString()
-        let direct = MachineEndpoint(host: "192.0.2.50", port: 28050, expectedPublicKey: raw)
+        let direct = MachineEndpoint(host: host, port: 28050, expectedPublicKey: raw)
         let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Self.key))
         let relayRoute = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
         let store = MachineStore(
@@ -172,11 +172,13 @@ struct TerminalStoreTests {
         for (session, port) in [(Self.session, 28051), (Self.other, 28052)] {
             let endpoint = direct.sessionChild(port: port)
             let generation = try #require(store.connectionGenerations[endpoint])
-            store.ownedObserveParentHello(endpoint, key: Self.key)
-            store.receive(.hello(try Self.sessionAck(session, ["capabilities": []].merging(child) { $1 }), authorityPublicKey: Self.key),
-                          from: endpoint, generation: generation)
+            if let child {
+                store.ownedObserveParentHello(endpoint, key: Self.key)
+                store.receive(.hello(try Self.sessionAck(session, ["capabilities": []].merging(child) { $1 }), authorityPublicKey: Self.key),
+                              from: endpoint, generation: generation)
+                store.receive(.connected(sessionId: session), from: endpoint, generation: generation)
+            }
             store.routeBySession[store.sessionKey(machineID: store.machines[0].id, sessionID: session)] = endpoint
-            store.receive(.connected(sessionId: session), from: endpoint, generation: generation)
         }
         let machine = try #require(store.machines.first)
         #expect(machine.status == .connected && machine.endpoint == direct)
@@ -189,6 +191,49 @@ struct TerminalStoreTests {
     }
 
     // MARK: The way
+
+    @Test(arguments: ["100.64.0.1", "127.0.0.1"])
+    func qualifiedDirectTerminalWorksWithoutRelay(_ host: String) throws {
+        let tailscale = host == "100.64.0.1"
+        try with(home(relay: tailscale, host: host, preference: tailscale ? .tailscaleOnly : .automatic,
+                      child: ["capabilities": ["terminal_view"]])) { home in
+            #expect(home.open() == .started)
+            #expect(home.link == nil)
+            let child = try #require(home.store.routeBySession[home.key])
+            #expect(home.store.terminalWatches[home.key]?.route?.endpoint == child)
+            guard case .open(let open)? = home.requests.last else { Issue.record("expected direct open"); return }
+            let reply = SessionTerminalOpened(header: Self.header(), requestId: open.header.id, viewId: Self.view,
+                                              expiresAt: "2099-01-01T00:00:00.000Z")
+            try home.deliver(.terminalView(.opened(reply)), from: child)
+            guard case .read? = home.requests.last else { Issue.record("expected direct read"); return }
+            try home.deliver(.connecting(attempt: 1), from: child)
+            #expect(home.store.terminalWatches[home.key]?.route == nil)
+            home.wait(1)
+            #expect(home.link == nil)
+        }
+    }
+
+    @Test func waitsForDirectChildBeforeStartingLegacyRelayFallback() throws {
+        try with(home(host: "mac.tail123.ts.net", child: nil)) { home in
+            #expect(home.open() == .waiting)
+            #expect(home.link == nil && home.requests.isEmpty)
+            let child = try #require(home.store.routeBySession[home.key])
+            home.store.ownedObserveParentHello(child, key: Self.key)
+            try home.deliver(.hello(Self.sessionAck(Self.session, ["capabilities": []]), authorityPublicKey: Self.key), from: child)
+            #expect(home.link != nil && home.requests.isEmpty)
+            try home.admitLink()
+            #expect(home.store.terminalWatches[home.key]?.route?.endpoint == home.link?.relay)
+            guard case .open? = home.requests.last else { Issue.record("expected relay open"); return }
+        }
+    }
+
+    @Test(arguments: [TerminalUnavailable.off, .notCaptured, .unsupportedScreen])
+    func directChildRefusalDoesNotStartRelay(_ unavailable: TerminalUnavailable) throws {
+        try with(home(host: "localhost", child: ["terminalUnavailable": unavailable.rawValue])) { home in
+            #expect(home.open() == .blocked(TerminalReason(unavailable)))
+            #expect(home.link == nil && home.requests.isEmpty)
+        }
+    }
 
     @Test func thePictureComesOverTheRelayAndChatKeepsItsConnection() throws {
         try with(home()) { home in

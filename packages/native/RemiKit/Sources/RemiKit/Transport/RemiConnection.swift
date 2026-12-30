@@ -739,9 +739,8 @@ public actor RemiConnection {
     /// Sends a frame already encoded and validated by its strict codec (`encodedFrame()` of the
     /// terminal-view and file-fetch families), through the same path as `send`.
     ///
-    /// Image frames are always refused. `session_terminal_*` requires an admitted direct `wss://`
-    /// connection allowed by `PaneTransportPolicy.current`. `file_fetch_*` and relay routes remain
-    /// blocked in this version of the app.
+    /// Image frames are always refused. `session_terminal_*` requires an admitted connection
+    /// allowed by `PaneTransportPolicy.current`. File downloads are disabled in that policy.
     public func sendEncodedFrame(_ frame: String) async throws {
         try await sendEncodedFrame(frame, policy: .current)
     }
@@ -752,7 +751,7 @@ public actor RemiConnection {
     }
 
     /// Sends one message after refusing image-family frames and any disallowed pane-family frame
-    /// (`file_fetch_*`, un-admitted/insecure/relay `session_terminal_*`) before the socket is called.
+    /// before the socket is called.
     /// Outgoing frames are expected to be well-formed JSON from JSONEncoder or WireJSON.serialized().
     public func send<T: Encodable & Sendable>(_ message: T,
         validateBeforeSend: (@Sendable () throws -> Void)? = nil) async throws {
@@ -760,8 +759,7 @@ public actor RemiConnection {
         try await deliver(data, validateBeforeSend: validateBeforeSend)
     }
 
-    /// Refuses image-family frames always, file-fetch frames in this version, and terminal-view
-    /// frames outside an admitted, signed direct `wss://` route allowed by `panePolicy`.
+    /// Checks the carrier and policy for terminal and file requests. Generic image sends are refused.
     /// Runs before touching the socket or relay channel so blocked probes write zero wire bytes.
     private func validateOutgoingFrame(_ data: Data, panePolicy: PaneTransportPolicy, requirePaneFamily: Bool,
                                        chatAttempt: ChatAttempt?, chatMedia: Bool = false) throws {
@@ -849,8 +847,8 @@ public actor RemiConnection {
         }
     }
 
-    /// Why this connection carries no `session_terminal_*` frame, in either direction. Only an admitted
-    /// signed `wss://` connection and an admitted relay channel do; plain `ws://` never does.
+    /// Terminal frames need an admitted relay channel or a signed direct connection over WSS,
+    /// Tailscale, or loopback.
     private func terminalCarrierBlock(_ policy: PaneTransportPolicy) -> String? {
         if configuration.relayPin != nil {
             guard policy.relayTerminalView else { return PaneTransportPolicy.relayBlockedReason }
@@ -859,10 +857,13 @@ public actor RemiConnection {
             }
             return nil
         }
-        guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
+        let scheme = configuration.url.scheme?.lowercased()
+        if configuration.secureTransport, scheme == "wss" {
+            guard policy.directTerminalView else { return PaneTransportPolicy.terminalDisabledReason }
+        } else if scheme != "ws" || !policy.directTailscaleOrLoopbackTerminalView
+                    || !MachineEndpoint.isTailscaleOrLoopbackHost(configuration.url.host ?? "") {
             return PaneTransportPolicy.insecureDirectReason
         }
-        guard policy.directTerminalView else { return PaneTransportPolicy.terminalDisabledReason }
         guard authenticatedServerPublicKey != nil, applicationAdmitted else {
             return "Terminal views require a signed, admitted connection."
         }
@@ -2524,7 +2525,7 @@ public actor RemiConnection {
         case "session_terminal_opened", "session_terminal_snapshot", "session_terminal_unchanged",
             "session_terminal_closed", "session_terminal_refused", "session_terminal_styled_snapshot",
             "session_terminal_history_page":
-            // A picture is read only from an encrypted connection, whoever sends one.
+            // The same carrier and admission checks apply to requests and responses.
             if terminalCarrierBlock(terminalPolicy) == nil, let message = try? TerminalViewMessage.decode(data),
                admitsTerminalExtension(message) {
                 eventHandler(.terminalView(message))

@@ -579,11 +579,12 @@ struct DirectTerminalPaneSourceTests {
             #expect(store.openTerminal(machineID: mID, sessionID: fakeSession) == .blocked(.sessionEnded))
         }
 
-        // 2. Plaintext ws:// even with terminal_view = true
+        // 2. A no-auth loopback WS connection cannot carry Terminal.
         try await withOwned { scope in
             let client = ClientIdentity()
             let plain = scope.keep(try await FixtureIPC(
-                mode: "hub-direct", client: client, options: ["harness": "claude", "tls": false, "terminalView": true]))
+                mode: "hub-direct", client: client,
+                options: ["harness": "claude", "tls": false, "auth": false, "terminalView": true]))
             let rootPort = try #require(plain.meta["rootPort"] as? Int)
             let sessionID = try #require(plain.meta["sessionId"] as? String)
             let store = try makeSecureStore(scope, client: client, session: nil)
@@ -594,11 +595,10 @@ struct DirectTerminalPaneSourceTests {
                 return store.ownedSessionRoutes[store.sessionKey(machineID: m.id, sessionID: sessionID)] != nil
             })
             let mID = try #require(store.machines.first?.id)
-            // The session's connection is there before the list that names it: not an ended session.
-            #expect(store.terminalReason(machineID: mID, sessionID: sessionID) != .sessionEnded)
-            try #require(await waitUntil(15) { store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(.needsEncryption) })
-            store.tickPanes()
-            #expect(store.terminalPane(machineID: mID, sessionID: sessionID) == .reason(.needsEncryption))
+            try #require(await waitUntil(15) {
+                store.openTerminal(machineID: mID, sessionID: sessionID) == .blocked(.identityChanged)
+            })
+            #expect(store.terminalPane(machineID: mID, sessionID: sessionID) == .reason(.identityChanged))
             #expect(store.terminalLinks.isEmpty && store.terminalViews.isEmpty)
             let stats = try await plain.command(["cmd": "stats"])
             #expect(stats["plainTerminals"] as? Int == 0)

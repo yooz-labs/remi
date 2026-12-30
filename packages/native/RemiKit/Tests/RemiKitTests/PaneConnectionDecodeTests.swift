@@ -383,17 +383,19 @@ struct PaneConnectionDecodeTests {
 
     /// The one rule of the terminal's transport, in both directions, on a plain connection whose peer
     /// knows the machine key and offers `terminal_view`.
-    @Test func plainDirectWritesNoPictureFrameAndReadsNone() async throws {
+    @Test(arguments: [true, false])
+    func loopbackTerminalRequiresSignedAdmission(_ signed: Bool) async throws {
         let client = ClientIdentity()
         let fixture = try await FixtureIPC(mode: "decode-probe", client: client)
         do {
             let sessionID = try #require(fixture.meta["sessionId"] as? String)
-            let port = try #require(fixture.meta["plainPort"] as? Int)
+            let port = try #require(fixture.meta[signed ? "plainPort" : "unsignedPlainPort"] as? Int)
             let recorder = ConnectionRecorder()
             let connection = RemiConnection(
                 configuration: .init(
                     url: try #require(URL(string: "ws://127.0.0.1:\(port)/ws")),
-                    clientVersion: "test", clientId: "plain", expectedServerPublicKey: fixture.meta["publicKey"] as? String),
+                    clientVersion: "test", clientId: "plain",
+                    expectedServerPublicKey: signed ? fixture.meta["publicKey"] as? String : nil),
                 identity: client,
                 stateHandler: { s in Task { await recorder.state(s) } },
                 eventHandler: { e in Task { await recorder.event(e) } })
@@ -408,8 +410,12 @@ struct PaneConnectionDecodeTests {
                 .close(SessionTerminalClose(header: header, viewId: view)),
             ] {
                 let frame = try request.encodedFrame()
-                await #expect(throws: PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)) {
+                if signed {
                     try await connection.sendEncodedFrame(frame)
+                } else {
+                    await #expect(throws: PaneTransportBlocked(reason: "Terminal views require a signed, admitted connection.")) {
+                        try await connection.sendEncodedFrame(frame)
+                    }
                 }
             }
             let answers: [TerminalViewMessage] = [
@@ -419,14 +425,35 @@ struct PaneConnectionDecodeTests {
                 .unchanged(SessionTerminalUnchanged(header: header, requestId: id, viewId: view, revision: 1)),
             ]
             for answer in answers {
-                _ = try await fixture.command(["cmd": "send_inbound", "target": "plain", "raw": try answer.encodedFrame()])
+                _ = try await fixture.command(["cmd": "send_inbound", "target": signed ? "plain" : "unsignedPlain",
+                                               "raw": try answer.encodedFrame()])
             }
-            try #require(await waitUntil(30) { await recorder.snapshot().unsupported.count == answers.count })
-            #expect(await recorder.snapshot().terminals.isEmpty)
-            #expect(try await fixture.command(["cmd": "stats"])["wsTerminals"] as? Int == 0)
+            if signed {
+                try #require(await waitUntil { await recorder.snapshot().terminals.count == answers.count })
+                #expect(await recorder.snapshot().unsupported.isEmpty)
+                #expect((try await fixture.command(["cmd": "stats"])["wsTerminals"] as? Int ?? 0) >= 3)
+            } else {
+                try #require(await waitUntil { await recorder.snapshot().unsupported.count == answers.count })
+                #expect(await recorder.snapshot().terminals.isEmpty)
+                #expect(try await fixture.command(["cmd": "stats"])["unsignedTerminals"] as? Int == 0)
+            }
             await connection.stop()
         } catch { await fixture.stop(); throw error }
         await fixture.stop()
+    }
+
+    @Test func lanTerminalFailsCarrierCheck() async throws {
+        let connection = RemiConnection(
+            configuration: .init(url: try #require(URL(string: "ws://192.168.1.5:18765/ws")),
+                                 clientVersion: "test", clientId: "lan"),
+            identity: ClientIdentity(), stateHandler: { _ in }, eventHandler: { _ in })
+        let id = "00000000-0000-4000-8000-000000000101"
+        let header = WireHeader(id: id, timestamp: Self.sampleStamp, sessionId: id)
+        let frame = try TerminalViewMessage.open(SessionTerminalOpen(
+            header: header, binding: AttachedBinding(harness: .claude, harnessSessionId: id))).encodedFrame()
+        await #expect(throws: PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)) {
+            try await connection.sendEncodedFrame(frame)
+        }
     }
 
     @Test func genericAndEncodedSendsProduceZeroUnqualifiedWritesAndZeroFileResponseBytes() async throws {
@@ -525,7 +552,7 @@ struct PaneConnectionDecodeTests {
                     policy: permissive)
             }
 
-            // Plain ws:// & unsigned wss:// refuse terminal AND file via both generic send and encoded send (even permissive).
+            // The injected policy enables WSS only. Unqualified generic and encoded requests write no bytes.
             for blockedConn in [wsConn, unsignedConn] {
                 await #expect(throws: PaneTransportBlocked.self) {
                     try await blockedConn.send(GenericFrame(type: "session_terminal_open", id: uuid, timestamp: Self.sampleStamp, sessionId: sessionID))

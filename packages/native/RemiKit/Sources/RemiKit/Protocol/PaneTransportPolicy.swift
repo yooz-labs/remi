@@ -9,9 +9,9 @@ import Foundation
 ///
 /// ADR 0041, ADR 0042, ADR 0045 and ADR 0047 allow pane/image families only on qualified
 /// encrypted transports: a signed, admitted direct `wss://` connection, or the end-to-end
-/// encrypted relay. This version enables terminal views (`session_terminal_*`) on direct `wss://` and
-/// on the relay, staged images (`image_upload_*`) on direct `wss://` and on the relay, and insertion into a draft
-/// (`image_insert_*`) on direct `wss://`. Plain `ws://` carries none of them, and file downloads
+/// encrypted relay. Terminal views (`session_terminal_*`) also allow signed, admitted direct `ws://`
+/// on Tailscale and loopback. Staged images (`image_upload_*`) use direct `wss://` or the relay,
+/// and insertion into a draft (`image_insert_*`) uses direct `wss://`. File downloads
 /// (`file_fetch_*`) stay off. Tests inject another policy through the store's internal
 /// seam; public callers always use `current`.
 public struct PaneTransportPolicy: Sendable, Equatable {
@@ -21,6 +21,8 @@ public struct PaneTransportPolicy: Sendable, Equatable {
 
     /// Whether an admitted direct `wss://` route may carry `session_terminal_*`.
     public let directTerminalView: Bool
+    /// Whether an admitted signed direct `ws://` Tailscale or loopback route may carry terminal views.
+    public let directTailscaleOrLoopbackTerminalView: Bool
     /// Whether an admitted direct `wss://` route may carry `file_fetch_*`.
     public let directFileDownload: Bool
     /// Whether an admitted direct `wss://` child may carry native image staging and insertion.
@@ -38,12 +40,14 @@ public struct PaneTransportPolicy: Sendable, Equatable {
     public init(
         directTerminalView: Bool,
         directFileDownload: Bool,
+        directTailscaleOrLoopbackTerminalView: Bool = false,
         directImages: Bool = false,
         relayTerminalView: Bool = false,
         relayImages: Bool = false,
         relaySemanticChild: Bool
     ) {
         self.directTerminalView = directTerminalView
+        self.directTailscaleOrLoopbackTerminalView = directTailscaleOrLoopbackTerminalView
         self.directFileDownload = directFileDownload
         self.directImages = directImages
         self.relayTerminalView = relayTerminalView
@@ -51,10 +55,11 @@ public struct PaneTransportPolicy: Sendable, Equatable {
         self.relaySemanticChild = relaySemanticChild
     }
 
-    init(directSecureTransport: Bool, relaySemanticChild: Bool) {
+    init(directSecureTransport: Bool, relaySemanticChild: Bool, directTailscaleOrLoopbackTerminalView: Bool = false) {
         self.init(
             directTerminalView: directSecureTransport,
             directFileDownload: directSecureTransport,
+            directTailscaleOrLoopbackTerminalView: directTailscaleOrLoopbackTerminalView,
             directImages: directSecureTransport,
             relayTerminalView: relaySemanticChild,
             relaySemanticChild: relaySemanticChild
@@ -64,6 +69,7 @@ public struct PaneTransportPolicy: Sendable, Equatable {
     public static let current = PaneTransportPolicy(
         directTerminalView: true,
         directFileDownload: false,
+        directTailscaleOrLoopbackTerminalView: true,
         directImages: true,
         relayTerminalView: true,
         relayImages: true,
@@ -114,6 +120,10 @@ public struct PaneTransportPolicy: Sendable, Equatable {
 
     func reason(for endpoint: MachineEndpoint, needs capability: HubCapability? = nil) -> String? {
         let isSecure = endpoint.relayPin == nil && endpoint.secure && endpoint.webSocketURL?.scheme == "wss"
+        if capability == .terminalView, directTailscaleOrLoopbackTerminalView,
+           endpoint.isTailscaleOrLoopbackDirect {
+            return nil
+        }
         return reason(viaRelay: endpoint.relayPin != nil, secure: isSecure, needs: capability)
     }
 
