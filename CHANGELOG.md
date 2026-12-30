@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Homebrew upgrades:** New Claude Code and Antigravity hook registrations use a verified
+  stable Homebrew path so they keep working when an upgrade removes the old keg.
 - **Read-only Terminal view over Tailscale and loopback:** When Terminal view is enabled,
   signed direct `ws://` connections from these peers can show the live screen.
   Other direct peers still require `wss://` or an enrolled Relay route.

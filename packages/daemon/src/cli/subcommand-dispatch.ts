@@ -27,6 +27,7 @@ import {
 } from '../session/index.ts';
 import type { OlderRemiFinding } from '../session/legacy-writers.ts';
 import { findOlderRemi } from '../session/older-remi-probe.ts';
+import { resolveStableExecutablePath } from '../session/stable-executable-path.ts';
 import { looseArgs, parseHostPath } from './arg-parser.ts';
 import type { ParsedArgs } from './arg-parser.ts';
 import { runConfigCommand } from './cmd-config.ts';
@@ -312,11 +313,10 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
     }
     const platform = process.platform;
     const home = os.homedir();
-    // Prefer the PATH-resolved `remi` (a symlink like /opt/homebrew/bin/remi
-    // survives a brew upgrade) over process.execPath (a versioned Cellar path
-    // baked at install time breaks when the old keg is removed, #542).
+    // Prefer the PATH-resolved `remi` (#542). An absolute Homebrew invocation
+    // can also use a stable path when `remi` isn't on PATH.
     const pathResolved = Bun.which('remi');
-    const binaryPath = pathResolved ?? process.execPath;
+    const binaryPath = pathResolved ?? resolveStableExecutablePath(process.execPath);
 
     if (platform === 'darwin') {
       // Template rationale (serve-not-daemon, KeepAlive semantics) lives with
@@ -342,10 +342,13 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
         if (result.exitCode === 0) {
           console.log(`Installed LaunchAgent: ${dest}`);
           console.log(`Hub binary: ${binaryPath}${pathResolved ? ' (PATH-resolved)' : ''}`);
-          if (!pathResolved) {
+          if (!pathResolved && binaryPath === process.execPath) {
             console.log('note: no `remi` on PATH; the absolute binary path was baked into the');
             console.log('LaunchAgent. Re-run `remi --install` after upgrading remi.');
-          } else if (fs.realpathSync(pathResolved) !== fs.realpathSync(process.execPath)) {
+          } else if (
+            pathResolved &&
+            fs.realpathSync(pathResolved) !== fs.realpathSync(process.execPath)
+          ) {
             // A dev running --install from a local dist/remi while a different
             // remi sits on PATH would otherwise silently bake the OTHER binary.
             console.log('note: PATH remi differs from the binary running --install');

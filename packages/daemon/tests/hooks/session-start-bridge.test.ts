@@ -15,9 +15,11 @@ import {
 } from '../../src/hooks/hook-types.ts';
 import {
   SESSION_START_BRIDGE_FILENAME,
+  ensureSessionStartBridgeScript,
   sessionStartBridgeCommand,
   sessionStartBridgeUrl,
 } from '../../src/hooks/session-start-bridge.ts';
+import { shellQuote } from '../../src/session/shell-quote.ts';
 
 interface Matcher {
   matcher?: string;
@@ -257,5 +259,40 @@ describe('the command', () => {
       `BUN_BE_BUN=1 /opt/remi /r/hooks/${SESSION_START_BRIDGE_FILENAME} --url http://127.0.0.1:1/hooks`,
     );
     expect(sessionStartBridgeUrl(command)).toBe('http://127.0.0.1:1/hooks');
+  });
+
+  test('uses the default Homebrew executable through a keg replacement', async () => {
+    const prefix = fs.realpathSync(directory);
+    const cellar = path.join(prefix, 'Cellar', 'bun');
+    const oldKeg = path.join(cellar, '1.0.0');
+    const newKeg = path.join(cellar, '1.0.1');
+    const oldExecutable = path.join(oldKeg, 'bin', 'bun');
+    const stableExecutable = path.join(prefix, 'bin', 'bun');
+    fs.mkdirSync(path.dirname(oldExecutable), { recursive: true });
+    fs.mkdirSync(path.dirname(stableExecutable));
+    fs.copyFileSync(process.execPath, oldExecutable, fs.constants.COPYFILE_FICLONE);
+    fs.symlinkSync(oldExecutable, stableExecutable);
+
+    const received: SessionStartHookInput[] = [];
+    const { url } = start((input) => received.push(input));
+    const bridgeModule = path.resolve(import.meta.dir, '../../src/hooks/session-start-bridge.ts');
+    const child = Bun.spawnSync([
+      stableExecutable,
+      '--no-env-file',
+      '-e',
+      `import { sessionStartBridgeCommand } from ${JSON.stringify(bridgeModule)};
+       console.log(sessionStartBridgeCommand(${JSON.stringify(hooksDir)}, ${JSON.stringify(url)}));`,
+    ]);
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    const command = child.stdout.toString().trim();
+    expect(command).toStartWith(`${shellQuote(stableExecutable)} `);
+
+    fs.renameSync(oldKeg, newKeg);
+    fs.unlinkSync(stableExecutable);
+    fs.symlinkSync(path.join(newKeg, 'bin', 'bun'), stableExecutable);
+    ensureSessionStartBridgeScript(hooksDir);
+    const result = await run(command, payload('compact'));
+    expect([result.code, result.output]).toEqual([0, '']);
+    expect(received.map((input) => input.source)).toEqual(['compact']);
   });
 });
