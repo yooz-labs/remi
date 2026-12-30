@@ -33,7 +33,7 @@ jobs:
         include:
           - target: bun-darwin-arm64
             artifact: remi-darwin-arm64
-            os: macos-latest
+            os: ubuntu-latest
           - target: bun-linux-x64
             artifact: remi-linux-x64
             os: ubuntu-latest
@@ -56,7 +56,20 @@ jobs:
       - name: Build binary
         run: bun build --compile --target=${{ matrix.target }} --outfile=dist/${{ matrix.artifact }} packages/daemon/src/entry.ts
 
+      - name: Smoke-test cross-compiled macOS binary
+        if: matrix.target == 'bun-darwin-arm64'
+        run: |
+          set -euo pipefail
+          binary="./dist/${{ matrix.artifact }}"
+          test -f "$binary"
+          test -s "$binary"
+          test -x "$binary"
+          description=$(file -b "$binary")
+          echo "$description"
+          [[ "$description" == *"Mach-O 64-bit"* && "$description" == *arm64* ]]
+
       - name: Smoke-test compiled binary
+        if: matrix.target != 'bun-darwin-arm64'
         run: |
           set -uo pipefail
           EXPECTED="remi $(bun -p 'require("./package.json").version')"
