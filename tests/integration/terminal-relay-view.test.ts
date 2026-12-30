@@ -551,6 +551,11 @@ async function startTerminal(
       'plain signed chat attached',
     );
     if (error) throw error;
+    // Simulate an unprotected LAN plain-WS chat peer (loopback is now eligible under ADR 0047 2a).
+    for (const { id } of adapter.directConnections()) {
+      const conn = adapter.getDirectConnection(id);
+      if (conn && !conn.terminalRelayChild) Reflect.set(conn, '_peerAddress', '192.168.1.20');
+    }
     return { ws, received, terminalBytes: () => terminalBytes };
   }
   const chat = (content: string) => {

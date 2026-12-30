@@ -26,6 +26,7 @@ import type { SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { AwakeWiring } from '../power/awake-wiring.ts';
 import { currentProfiles } from '../profiles/current-profiles.ts';
 import type { Profile } from '../profiles/profile-config.ts';
+import { isProtectedDirectTerminalTransport } from '../server/peer-helpers.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { SessionRegistryFile } from '../session/session-registry-file.ts';
 import { normalizeHarnessSession } from '../session/session-registry.ts';
@@ -520,12 +521,15 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
     for (const id of targets) {
       try {
         const connection = adapter.getDirectConnection(id);
-        const key = connection ? connectionDeviceKey(connection) : null;
+        if (!connection?.isConnected) continue;
+        const key = connectionDeviceKey(connection);
         const attachment = sessionRegistry.getAttachmentToken(id);
         const transportAllowed =
-          connection?.structuredChatProxyAuthority ||
-          connection?.connectionListenerTransport === 'public-tls';
-        if (!connection?.isConnected || !transportAllowed || !key || !attachment) continue;
+          connection.structuredChatProxyAuthority ||
+          (feature === 'terminal_view'
+            ? isProtectedDirectTerminalTransport(connection)
+            : connection.connectionListenerTransport === 'public-tls');
+        if (!transportAllowed || !key || !attachment) continue;
         const grant = readConnectionAuthorizationEpoch(
           connection,
           deps.relayTrust,

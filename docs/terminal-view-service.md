@@ -1,7 +1,8 @@
 # Signed direct terminal view service (#1643)
 
-The daemon implements strict terminal open/read/close on signed public WSS and
-verified Relay child connections. Attached session daemons advertise `terminal_view`
+The daemon implements strict terminal open/read/close on signed public WSS,
+signed public WS from Tailscale or loopback TCP peers, and verified Relay child
+connections. Attached session daemons advertise `terminal_view`
 when startup `[daemon.panes].terminal_view = true` (default `false`) and a live capture
 is available. Fully enrolled Relay devices also need the machine hub's
 `terminal_view_relay` capability. The Mac, iPhone and iPad apps call both ways; over the
@@ -12,11 +13,11 @@ Input stays in chat and approval controls. The terminal service exposes normaliz
 snapshots without input or resize.
 
 Admission captures the original device grant, connection, attachment, runtime,
-PTY, capture, and binding. Signed Direct WSS and the verified local Relay child
-qualify. Plain Direct WS, a pairing ticket and a local capability alone are excluded.
+PTY, capture, and binding. A pairing ticket or local capability alone cannot
+establish a device grant.
 The nonblocking grant lock encloses the final snapshot check and native writes.
 The native pong and empty local queue settle the charge.
-On Direct WSS, an optional response can still be silent under capacity pressure.
+On Direct, an optional response can still be silent under capacity pressure.
 On Relay, the hub owns one snapshot lane, validates both directions, and queues
 up to eight control replies or reservations. Busy grant locks are retried before
 counter assignment. A missing device pong blocks new reads on that channel while
@@ -46,7 +47,7 @@ Transient busy, wrong-view and future-revision refusals leave an open lease
 active. Logical expiry does not pretend that pending native bytes were disposed;
 uncertain ownership can keep fixed charge after the receipt becomes inaccessible.
 
-TLS ownership follows #1646: only an actual matching pong for a fresh native ping
+Native send ownership follows #1646: only an actual matching pong for a fresh native ping
 ordered after the frame, plus open/zero plaintext buffering, can release it.
 Socket-owned data routes native drain/pong/close even after the active Connection
 map removes its entry. Domain ACK/pong, timers, logical disconnect and
@@ -294,17 +295,16 @@ thresholds, 2,000 ms child timeout and stream/topology assertions are unchanged.
 Both pinned Bun versions must pass the CI controls; full hosted checks remain
 required before merge. This does not change the backend qualification.
 
-## Native direct terminal pane integration (2026-12-10, #1641)
+## WSS terminal pane integration (2026-12-10, #1641)
 
 Following owner decision J2 and ADR 0047's 2026-12-10 amendment, `terminal_view`
 is registered in `PROTOCOL_CAPABILITIES` and conditionally included on an
 attached session's `hello_ack` on `public-tls` direct signed
 WSS connections when startup `[daemon.panes].terminal_view` is `true` (default
 `false`, validated strictly at startup, never hot-reloaded on `SIGUSR1` or
-placed in `DAEMON_CAPABILITIES`). Hub roots, query mode, plain `ws://`,
-unauthenticated peers and uncommitted Codex bindings keep
-`terminal_view` unadvertised and unavailable on Direct. The Relay boundary is
-described above and in ADR 0047.
+placed in `DAEMON_CAPABILITIES`). Hub roots, query mode, unauthenticated peers
+and uncommitted Codex bindings keep `terminal_view` unadvertised and unavailable
+on Direct. See ADR 0047 for the subsequent Relay and signed WS amendments.
 
 Local source/fixture verification against shipping `entry.ts serve` hubs,
 attached `--daemon` children (`claude` and `codex`), real `WebSocketServer` TLS

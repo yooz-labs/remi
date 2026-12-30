@@ -167,7 +167,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        worker: [0, 1, 2, 3, 4, 5]
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - name: Fail unvalidated scope
         if: needs.scope.result != 'success'
@@ -279,6 +279,36 @@ jobs:
         with:
           name: test-worker-5-${{ github.run_id }}
           path: coverage/test-workers/worker-5
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-6-${{ github.run_id }}
+          path: coverage/test-workers/worker-6
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-7-${{ github.run_id }}
+          path: coverage/test-workers/worker-7
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-8-${{ github.run_id }}
+          path: coverage/test-workers/worker-8
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-9-${{ github.run_id }}
+          path: coverage/test-workers/worker-9
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-10-${{ github.run_id }}
+          path: coverage/test-workers/worker-10
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-11-${{ github.run_id }}
+          path: coverage/test-workers/worker-11
       - name: Aggregate coverage
         if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         run: |

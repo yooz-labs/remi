@@ -882,6 +882,7 @@ const AGY_MAY_IMPORT: ReadonlyArray<{ readonly target: string; readonly why: str
   },
   { target: 'session/session-store', why: 'SessionStore and StoredSession records' },
   { target: 'session/shell-quote', why: 'shellQuote for hook commands and resume command lines' },
+  { target: 'session/stable-executable-path', why: 'stable runtime path for persistent hooks' },
   {
     target: 'session/session-binding-store',
     why: 'SessionBindingStore.preAssign and updateHarnessIdentity',

@@ -1,8 +1,8 @@
-/** Shipping CLI capture/service composition; default-off refusal and enabled WSS capture (#1641). */
+/** Shipping CLI capture/service composition over signed direct WSS and loopback WS. */
 import { expect, test } from 'bun:test';
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   type HelloAckMessage,
@@ -19,6 +19,7 @@ import {
   unlockIdentity,
 } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { isTailscaleAddress } from '../../src/server/peer-helpers.ts';
 import { until } from '../helpers/browser-link-service-fixture.ts';
 import { directTlsFixture } from '../helpers/direct-tls-fixture.ts';
 import { installFakeAgents } from '../helpers/fake-agent-clis.ts';
@@ -172,9 +173,21 @@ test.each(['claude', 'codex'] as const)(
   30000,
 );
 
-test.each(['claude', 'codex'] as const)(
-  'enabled [daemon.panes].terminal_view qualifies signed direct WSS %s open, read, unchanged and close',
-  async (harness) => {
+const tailscaleIPv4 = Object.values(networkInterfaces())
+  .flat()
+  .find((entry) => entry?.family === 'IPv4' && isTailscaleAddress(entry.address))?.address;
+test.each([
+  { harness: 'claude', route: 'WSS', tls: true },
+  { harness: 'codex', route: 'WSS', tls: true },
+  { harness: 'claude', route: 'loopback WS', tls: false },
+  { harness: 'codex', route: 'loopback WS', tls: false },
+  ...(tailscaleIPv4
+    ? [{ harness: 'codex', route: 'Tailscale IPv4 WS', tls: false, bind: tailscaleIPv4 } as const]
+    : []),
+] as const)(
+  'enabled Terminal view qualifies signed $route $harness open, read, unchanged and close',
+  async (entry) => {
+    const { harness, tls } = entry;
     const directory = fs.mkdtempSync(join(tmpdir(), 'remi-capture-cli-on-'));
     const marker = `capture-on-${randomBytes(8).toString('hex')}`;
     const { preload, receipt, retired } = createCapturePreload(directory, marker);
@@ -183,6 +196,8 @@ test.each(['claude', 'codex'] as const)(
     try {
       f = await fileDownloadCliFixture({
         harness,
+        tls,
+        ...('bind' in entry && { bind: entry.bind }),
         known: harness === 'claude',
         panes: { terminalView: true },
         consumerOutput: `\x1b[2J\x1b[H${marker}\x1b[6n`,
@@ -238,6 +253,10 @@ test.each(['claude', 'codex'] as const)(
 
       if (!bindingId) throw new Error('Expected committed harnessSessionId');
       expect(peer.hello().capabilities).toContain('terminal_view');
+      if (!tls) {
+        expect(peer.hello().capabilities).not.toContain('file_download');
+        expect(peer.hello().capabilities).not.toContain('browser_links');
+      }
 
       const requestIds: string[] = [];
       const submit = (request: TerminalViewRequest) => {
@@ -369,43 +388,6 @@ test.each(['claude', 'codex'] as const)(
   },
   30000,
 );
-
-test('enabled [daemon.panes].terminal_view still withholds capability and refuses terminal ingress on plain WS', async () => {
-  const f = await fileDownloadCliFixture({
-    harness: 'claude',
-    tls: false,
-    panes: { terminalView: true },
-    consumerOutput: '\x1b[2J\x1b[HPLAIN_CONTROL\x1b[6n',
-  });
-  try {
-    const peer = await f.peer();
-    expect(peer.hello().capabilities).not.toContain('terminal_view');
-    peer.ws.send(
-      encodeTerminalViewFrame({
-        type: 'session_terminal_open',
-        id: randomUUID(),
-        timestamp: new Date().toISOString(),
-        sessionId: peer.hello().sessionId ?? randomUUID(),
-        binding: {
-          harness: 'claude',
-          harnessSessionId: peer.hello().harnessSessionId ?? randomUUID(),
-        },
-      }),
-    );
-    const ping = createPing();
-    peer.ws.send(serialize(ping));
-    await until(
-      () => peer.received.some((message) => message.type === 'pong' && message.pingId === ping.id),
-      'plain WS stays alive without terminal',
-    );
-    await Bun.sleep(60);
-    expect(peer.terminalFrames).toEqual([]);
-    expect(readReservedViews(f.files.home)).toHaveLength(0);
-  } finally {
-    const closed = await f.close();
-    expect(closed.stdin.byteLength).toBe(0);
-  }
-}, 30000);
 
 async function withDirectTlsDaemon(
   extraArgs: readonly string[],

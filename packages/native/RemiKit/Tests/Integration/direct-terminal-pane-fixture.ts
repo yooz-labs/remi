@@ -944,7 +944,7 @@ Bun.serve({
       >();
       const roleByConnection = new WeakMap<
         Connection,
-        'rootA' | 'rootB' | 'childA' | 'childB' | 'plain' | 'unsigned'
+        'rootA' | 'rootB' | 'childA' | 'childB' | 'plain' | 'unsigned' | 'unsignedPlain'
       >();
       const origHandleMessage = Connection.prototype.handleMessage;
       const origHandleTerminal = Connection.prototype.handleTerminalViewFrame;
@@ -959,7 +959,7 @@ Bun.serve({
           if (t.startsWith('session_terminal_')) {
             if (role === 'childA') counters.wssTerminals++;
             else if (role === 'plain') counters.wsTerminals++;
-            else if (role === 'unsigned') counters.unsignedTerminals++;
+            else if (role === 'unsigned' || role === 'unsignedPlain') counters.unsignedTerminals++;
           } else if (t.startsWith('file_fetch_')) {
             if (role === 'childA') {
               counters.wssFiles++;
@@ -987,7 +987,7 @@ Bun.serve({
       });
 
       const makeServer = (
-        role: 'rootA' | 'rootB' | 'childA' | 'childB' | 'plain' | 'unsigned',
+        role: 'rootA' | 'rootB' | 'childA' | 'childB' | 'plain' | 'unsigned' | 'unsignedPlain',
         signer: { store: IdentityStore; unlocked: typeof unlocked } | null,
         withTls: boolean,
         listedChildPort?: () => number,
@@ -1076,6 +1076,7 @@ Bun.serve({
       );
       const plain = makeServer('plain', { store: trust, unlocked }, false);
       const unsigned = makeServer('unsigned', null, true);
+      const unsignedPlain = makeServer('unsignedPlain', null, false);
       await Promise.all([
         rootA.start(),
         rootB.start(),
@@ -1083,6 +1084,7 @@ Bun.serve({
         childB.start(),
         plain.start(),
         unsigned.start(),
+        unsignedPlain.start(),
       ]);
 
       out({
@@ -1093,6 +1095,7 @@ Bun.serve({
         childBPort: childB.port,
         plainPort: plain.port,
         unsignedPort: unsigned.port,
+        unsignedPlainPort: unsignedPlain.port,
         publicKey: unlocked.publicKeyRaw,
         otherKey: otherUnlocked.publicKeyRaw,
         sessionId,

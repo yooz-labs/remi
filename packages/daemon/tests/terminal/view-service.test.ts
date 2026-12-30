@@ -1125,15 +1125,6 @@ test('foreign IDs and malformed original frames have bounded strict refusals wit
   );
 });
 
-test('plain signed WS never enters a terminal send and remains available for ordinary protocol', async () => {
-  const f = await fixture({ tls: false });
-  const peer = await f.client();
-  peer.ws.send(encodeTerminalViewFrame(peer.open()));
-  await Bun.sleep(60);
-  expect(peer.frames).toEqual([]);
-  expect(peer.connection()?.isConnected).toBe(true);
-});
-
 for (const change of ['runtime', 'attachment', 'binding'] as const)
   test(`original ${change} change cannot produce another terminal snapshot`, async () => {
     const f = await fixture();
@@ -1285,12 +1276,6 @@ for (const harness of ['claude', 'codex', 'agy'] as const)
       gated.close();
     }
   });
-
-test('plain WS peer is always reported unavailable even when startup flag is enabled', async () => {
-  const f = await fixture({ tls: false });
-  const peer = await f.client();
-  expect(f.service.isAvailable(peer.id)).toBe(false);
-});
 
 test('T2 styled and history reads use the existing signed WSS lease and read floor', async () => {
   const f = await fixture({

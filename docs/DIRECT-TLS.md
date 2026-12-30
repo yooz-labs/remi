@@ -102,9 +102,10 @@ address may be typed with or without brackets; zone IDs are refused.
 
 This is source only. No distributed build includes it yet, a positive
 system-trust receipt is pending, and pairing QR codes and mDNS still describe
-only `ws://`. `PaneTransportPolicy.current` enables opt-in direct signed-WSS
-`terminal_view` (`directTerminalView: true`), while file download and relay
-panes remain off.
+only `ws://`. `PaneTransportPolicy.current` enables Terminal view over signed
+direct WSS, signed direct WS on Tailscale or loopback, and Relay.
+It enables image staging over signed direct WSS and Relay, and image insertion
+over signed direct WSS. `file_download` remains off.
 
 The new browser-link and file-download capabilities remain unavailable until
 their actual handlers and clients are integrated and verified. Their release

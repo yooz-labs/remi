@@ -1,6 +1,6 @@
 # ADR 0047: Strict normalized terminal-view frames
 
-**Status:** accepted wire with signed Direct WSS (#1641) and enrolled Relay child routing (T1a)
+**Status:** accepted wire with signed Direct WSS (#1641), signed Direct WS on eligible peers (Owner Option 2a), and enrolled Relay child routing (T1a)
 **Date:** 2026-10-22
 **Owner:** Yahya
 
@@ -163,7 +163,7 @@ The child uses the loopback upgrade capability and the existing Relay authority 
 for the original enrolled device. The startup setting still defaults to off.
 Admission and snapshot send check the original grant, enrollment, connection, attachment,
 runtime, PTY, capture and binding. A local capability alone, a pairing ticket and plain
-Direct WS grant no view.
+Direct WS outside the peers approved below grant no view.
 
 The child settles its charge at the ordered native pong and local drain.
 The hub has a separate snapshot lane until the matching encrypted pong.
@@ -182,6 +182,16 @@ An active view quota can return `busy`. An open immediately after a close or an
 ended view can also briefly return `busy` while the old reservation is released.
 The client retries the open after a brief delay. T2 owns any finer client explanation.
 
+## Amendment: signed Direct WS on Tailscale and loopback peers (Owner Option 2a)
+
+An attached session daemon with `[daemon.panes].terminal_view = true` may advertise
+and serve read-only Terminal view over signed direct `ws://` when the actual TCP
+peer is a literal loopback IP or falls in Tailscale's `100.64.0.0/10` (including
+IPv4-mapped IPv6) or `fd7a:115c:a1e0::/48`.
+Signed device authentication and the original grant, attachment and binding checks
+remain mandatory. Other direct peers, including untrusted LAN peers, require
+`wss://` or must use an enrolled Relay route.
+
 ## Amendment: optional styled reads and history (T2)
 
 Protocol version 1 retains the original eight shapes. The secure pane codec
@@ -199,8 +209,8 @@ The current attached child must list `terminal_view` and
 `terminal_view_styled` for styled reads. History also requires
 `terminal_view_history`. On Relay, the admitted hub supplies
 `terminal_view_relay` and the same optional capabilities as a routing
-advertisement. Signed Direct checks the current attached child on the signed
-WSS route. A styled read can still receive the original `unchanged` reply.
+advertisement. Signed Direct checks the current attached child on an eligible
+signed route. A styled read can still receive the original `unchanged` reply.
 Both new requests can receive a correlated `refused` naming their operation.
 
 Each styled line has `text` and three canonical, unpadded base64url buffers.
