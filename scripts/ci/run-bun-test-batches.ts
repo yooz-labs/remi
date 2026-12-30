@@ -85,7 +85,11 @@ export function partitionTests(files: string[]): string[][] {
     else if (/^packages\/(shared|web)\//.test(file)) sharedWeb.push(file);
     else remaining.push(file);
   }
-  const shards = [...balanceTests(daemon, 8), sharedWeb, ...balanceTests(remaining, 3)];
+  const shards = [
+    ...balanceTests(daemon, 7),
+    ...balanceTests(sharedWeb, 2),
+    ...balanceTests(remaining, 3),
+  ];
   const flat = shards.flat();
   const assigned = new Set(flat);
   requireValue(

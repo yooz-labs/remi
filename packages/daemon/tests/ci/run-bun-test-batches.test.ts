@@ -13,7 +13,8 @@ const root = fs.realpathSync(path.resolve(import.meta.dir, '../../../..'));
 const runner = path.join(root, 'scripts/ci/run-bun-test-batches.ts');
 const fixtures: string[] = [];
 const folders = [
-  ...Array.from({ length: 8 }, () => 'packages/daemon'),
+  ...Array.from({ length: 7 }, () => 'packages/daemon'),
+  'packages/shared',
   'packages/web',
   ...Array.from({ length: 3 }, () => 'tests/integration'),
 ];
@@ -88,26 +89,33 @@ test('the checkout partitions completely and deterministically into twelve nonem
   expect(shards.flat().sort()).toEqual([...files].sort());
   expect(new Set(shards.flat()).size).toBe(files.length);
   expect(partitionTests([...files].reverse())).toEqual(shards);
-  const daemon = shards.slice(0, 8).flat();
+  const daemon = shards.slice(0, 7).flat();
   expect(daemon.every((file) => file.startsWith('packages/daemon/'))).toBe(true);
   expect(daemon).toContain('packages/daemon/tests/cli/remote-new-client.test.ts');
-  expect(shards[8]).toEqual(files.filter((file) => /^packages\/(shared|web)\//.test(file)));
+  const sharedWeb = files.filter((file) => /^packages\/(shared|web)\//.test(file));
+  expect(shards.slice(7, 9).flat().sort()).toEqual([...sharedWeb].sort());
   expect(shards.slice(9).flat().sort()).toEqual(
     files.filter((file) => !/^packages\/(daemon|shared|web)\//.test(file)).sort(),
   );
   expect(() => partitionTests([...files, files[0] as string])).toThrow('exactly once');
-  expect(() => partitionTests(files.filter((file) => !shards[8]?.includes(file)))).toThrow(
+  expect(() => partitionTests(files.filter((file) => !sharedWeb.includes(file)))).toThrow(
     'nonempty',
   );
 });
 
-test('timing weights balance daemon and remaining shards and separate slow signaling from terminal relay', () => {
+test('timing weights balance all shard groups and separate slow suites', () => {
   const shards = partitionTests(discoverTests(root));
+  const sharedWeb = shards.slice(7, 9);
   const remaining = shards.slice(9);
-  for (const group of [shards.slice(0, 8), remaining]) {
+  for (const group of [shards.slice(0, 7), sharedWeb, remaining]) {
     const totals = group.map((shard) => shard.reduce((sum, file) => sum + (weights[file] ?? 1), 0));
     expect(Math.max(...totals)).toBeLessThan(Math.min(...totals) * 1.1);
   }
+  const unifiedComposer = sharedWeb.find((shard) =>
+    shard.includes('packages/web/tests/integration/unified-composer.test.ts'),
+  );
+  expect(unifiedComposer).toBeDefined();
+  expect(unifiedComposer).not.toContain('packages/web/tests/relay-client-outcomes.test.ts');
   const terminalRelay = remaining.find((shard) =>
     shard.includes('tests/integration/terminal-relay-view.test.ts'),
   );
