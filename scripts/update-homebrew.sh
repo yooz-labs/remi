@@ -9,10 +9,14 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
   exit 1
 fi
 
+RELEASE_URL="https://github.com/yooz-labs/remi/releases/download/v${VERSION}"
+# Allow the release test to serve archives locally while emitting canonical URLs.
+DOWNLOAD_ROOT="${REMI_RELEASE_DOWNLOAD_ROOT:-$RELEASE_URL}"
+
 fetch_sha256() {
   local platform="$1" url download_url sha attempt
   local empty_sha="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-  url="https://registry.npmjs.org/@yooz-labs/remi-${platform}/-/remi-${platform}-${VERSION}.tgz"
+  url="${DOWNLOAD_ROOT}/remi-${platform}.tar.gz"
   download_url="$url"
 
   for ((attempt = 1; attempt <= 5; attempt++)); do
@@ -33,7 +37,7 @@ fetch_sha256() {
   return 1
 }
 
-echo "==> Fetching SHA-256 hashes from npm registry..." >&2
+echo "==> Fetching SHA-256 hashes for GitHub Release assets..." >&2
 DARWIN_ARM64_SHA=$(fetch_sha256 darwin-arm64)
 LINUX_ARM64_SHA=$(fetch_sha256 linux-arm64)
 LINUX_X64_SHA=$(fetch_sha256 linux-x64)
@@ -46,24 +50,23 @@ FORMULA="class Remi < Formula
 
   on_macos do
     depends_on arch: :arm64
-    url \"https://registry.npmjs.org/@yooz-labs/remi-darwin-arm64/-/remi-darwin-arm64-${VERSION}.tgz\"
+    url \"${RELEASE_URL}/remi-darwin-arm64.tar.gz\"
     sha256 \"${DARWIN_ARM64_SHA}\"
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url \"https://registry.npmjs.org/@yooz-labs/remi-linux-arm64/-/remi-linux-arm64-${VERSION}.tgz\"
+      url \"${RELEASE_URL}/remi-linux-arm64.tar.gz\"
       sha256 \"${LINUX_ARM64_SHA}\"
     else
-      url \"https://registry.npmjs.org/@yooz-labs/remi-linux-x64/-/remi-linux-x64-${VERSION}.tgz\"
+      url \"${RELEASE_URL}/remi-linux-x64.tar.gz\"
       sha256 \"${LINUX_X64_SHA}\"
     end
   end
 
   def install
     bin.install \"bin/remi\"
-    # License, notice and the bundled packages' notices (#1131); a tarball from
-    # before #1131 has no THIRD_PARTY_NOTICES, so only what exists is installed.
+    # License, notice and the bundled packages' notices (#1131).
     doc.install Dir[\"LICENSE\", \"NOTICE\", \"THIRD_PARTY_NOTICES\"]
   end
 

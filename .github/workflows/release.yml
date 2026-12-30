@@ -127,15 +127,33 @@ jobs:
           bun install --frozen-lockfile
           bun scripts/third-party-notices.ts --out ../THIRD_PARTY_NOTICES --version "${GITHUB_REF_NAME#v}"
 
+      - name: Package Homebrew tarballs
+        run: |
+          set -euo pipefail
+          STAGING_DIR=$(mktemp -d)
+          trap 'rm -rf "$STAGING_DIR"' EXIT
+          for PLAT in darwin-arm64 linux-arm64 linux-x64; do
+            PACKAGE_DIR="$STAGING_DIR/remi-$PLAT"
+            mkdir -p "$PACKAGE_DIR/bin"
+            install -m 0755 "artifacts/remi-$PLAT/remi-$PLAT" "$PACKAGE_DIR/bin/remi"
+            # Reuse the standalone Apache license and notice shipped with each npm binary.
+            cp "source/npm/remi-$PLAT/LICENSE" "source/npm/remi-$PLAT/NOTICE" THIRD_PARTY_NOTICES "$PACKAGE_DIR/"
+            COPYFILE_DISABLE=1 tar -czf "remi-$PLAT.tar.gz" -C "$PACKAGE_DIR" bin/remi LICENSE NOTICE THIRD_PARTY_NOTICES
+          done
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ steps.release-type.outputs.is_dev == 'true' }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             artifacts/remi-darwin-arm64/remi-darwin-arm64
             artifacts/remi-linux-x64/remi-linux-x64
             artifacts/remi-linux-arm64/remi-linux-arm64
+            remi-darwin-arm64.tar.gz
+            remi-linux-arm64.tar.gz
+            remi-linux-x64.tar.gz
             THIRD_PARTY_NOTICES
 
     outputs:
@@ -179,8 +197,7 @@ jobs:
 
       - name: Generate third-party notices
         # From the bundle's real inputs (#1131); fails if a bundled package has
-        # no license file. Shipped in every package next to LICENSE and NOTICE,
-        # so the Homebrew formula (which installs from these tarballs) has it too.
+        # no license file. Shipped in every package next to LICENSE and NOTICE.
         run: |
           set -euo pipefail
           bun install --frozen-lockfile
@@ -243,72 +260,13 @@ jobs:
 
   update-homebrew:
     timeout-minutes: 30
-    needs: [publish-npm, release]
+    needs: [release]
     # Only update Homebrew for stable releases
     if: needs.release.outputs.is_dev == 'false'
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v5
-
-      - name: Wait for npm registry propagation
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          PLATFORMS=("darwin-arm64" "linux-arm64" "linux-x64")
-
-          probe_platform() {
-            local plat="$1" out_file="$2" tarball_url status
-            # Check registry metadata first so we do not poison the tarball CDN
-            # edge cache with a premature 404 before publish propagates.
-            if ! tarball_url=$(npm view "@yooz-labs/remi-${plat}@${VERSION}" dist.tarball 2>/dev/null) || [[ -z "$tarball_url" ]]; then
-              printf '%s:metadata-pending' "$plat" > "$out_file"
-              return 1
-            fi
-            status=$(curl -sSLI --max-time 15 -H 'Cache-Control: no-cache' --output /dev/null --write-out '%{http_code}' "$tarball_url" || true)
-            if [[ "$status" == "200" ]]; then
-              return 0
-            fi
-            printf '%s:http-%s' "$plat" "${status:-err}" > "$out_file"
-            return 1
-          }
-
-          echo "Waiting for all platform tarballs on npm..."
-          TMP_DIR=$(mktemp -d)
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          sleep 15
-          for ((i = 1; i <= 48; i++)); do
-            NEXT_PROBE=$((SECONDS + 15))
-            PIDS=()
-            # Probe together so slow responses do not stack across platforms.
-            for INDEX in "${!PLATFORMS[@]}"; do
-              PLAT="${PLATFORMS[$INDEX]}"
-              rm -f "${TMP_DIR}/${PLAT}"
-              probe_platform "$PLAT" "${TMP_DIR}/${PLAT}" &
-              PIDS+=("$!")
-            done
-            MISSING=()
-            for INDEX in "${!PIDS[@]}"; do
-              if ! wait "${PIDS[$INDEX]}"; then
-                PLAT="${PLATFORMS[$INDEX]}"
-                DETAIL=$(cat "${TMP_DIR}/${PLAT}" 2>/dev/null || printf '%s:unknown' "$PLAT")
-                MISSING+=("$DETAIL")
-              fi
-            done
-            if [[ ${#MISSING[@]} -eq 0 ]]; then
-              echo "All packages available on attempt ${i}/48"
-              break
-            fi
-            echo "Attempt ${i}/48, still waiting for: ${MISSING[*]}"
-            if [[ $i -eq 48 ]]; then
-              echo "ERROR: Timed out waiting for npm packages: ${MISSING[*]}" >&2
-              exit 1
-            fi
-            REMAINING=$((NEXT_PROBE - SECONDS))
-            if ((REMAINING > 0)); then
-              sleep "$REMAINING"
-            fi
-          done
 
       - name: Update Homebrew formula
         env:
