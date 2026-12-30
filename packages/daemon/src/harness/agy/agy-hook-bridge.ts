@@ -21,6 +21,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { shellQuote } from '../../session/shell-quote.ts';
+import { resolveStableExecutablePath } from '../../session/stable-executable-path.ts';
 
 export const AGY_HOOK_BRIDGE_FILENAME = 'agy-hook-bridge-v2.mjs';
 /** Non-secret per-session environment variable that isolates shared-workspace hooks (#1881). */
@@ -300,7 +301,7 @@ export function resolveAgyBridgeRuntime(
 ): { readonly envPrefix: string; readonly executable: string } {
   return {
     envPrefix: isCompiled ? 'BUN_BE_BUN=1' : '',
-    executable: execPath,
+    executable: resolveStableExecutablePath(execPath),
   };
 }
 

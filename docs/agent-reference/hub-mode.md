@@ -25,9 +25,10 @@ registers itself in live-sessions.
 - A session-less daemon answers `hello` with `hello_ack{sessionId: null}`;
   clients then discover children via the session-list `daemonPorts` broadcast
   (live-sessions watcher, all modes).
-- `--install` generates a LaunchAgent running `<PATH-resolved remi> serve`
-  with `KeepAlive.SuccessfulExit=false` (clean stop stays stopped; crash
-  exit(1) restarts).
+- `--install` generates a LaunchAgent running `remi serve` with
+  `KeepAlive.SuccessfulExit=false` (clean stop stays stopped; crash exit(1) restarts).
+  It uses `remi` from `PATH` when available. Otherwise, it uses the running executable's
+  path, preferring a stable Homebrew path that resolves to that executable.
 - A `create_session_request` may name a harness and its arguments (#1179; see the "Harness identity and
   `create_session_request`" section of [harnesses-and-codex.md](harnesses-and-codex.md)). The hub itself is still session-less and Claude-only: it only
   spawns the child daemon that hosts the Codex or Claude session.

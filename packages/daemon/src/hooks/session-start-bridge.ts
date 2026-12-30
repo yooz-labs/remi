@@ -15,6 +15,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { shellQuote } from '../session/shell-quote.ts';
+import { resolveStableExecutablePath } from '../session/stable-executable-path.ts';
 
 /** Names the entry as Remi's. A changed script needs no new name; a changed argument list does. */
 export const SESSION_START_BRIDGE_FILENAME = 'claude-session-start-bridge-v1.mjs';
@@ -70,7 +71,7 @@ export function sessionStartBridgeCommand(
   hooksDir: string,
   hookUrl: string,
   runtime: { readonly executable: string; readonly compiled: boolean } = {
-    executable: process.execPath,
+    executable: resolveStableExecutablePath(process.execPath),
     compiled: Bun.main.startsWith('/$bunfs/'),
   },
 ): string {
