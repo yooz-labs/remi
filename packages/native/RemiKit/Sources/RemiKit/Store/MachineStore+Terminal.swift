@@ -503,19 +503,19 @@ extension MachineStore {
         else { return .blocked(.needsEncryption) }
         // On direct sockets this key comes from RemiConnection's authenticated, admitted hello.
         guard let authority = hello.authorityKey,
-              machine.durableMachinePublicKey.map({ (try? RelayCrypto.unb64($0)) == authority }) ?? true,
+              let savedKey = machine.durableMachinePublicKey,
+              (try? RelayCrypto.unb64(savedKey)) == authority,
               let named = hello.sessionId, WireGuards.same(named, key.sessionID)
         else { return .blocked(.identityChanged) }
         let attached = attachedBinding(of: machine, sessionID: key.sessionID)
         guard Self.currentTerminalEvidence(hello, binding: attached) else { return .waiting(.sessionUnreachable) }
-        if let unavailable = hello.terminalUnavailable { return .blocked(TerminalReason(unavailable)) }
+        if let reason = Self.terminalReason(of: hello.ack, unavailable: hello.terminalUnavailable) { return .blocked(reason) }
+        guard let binding = attached else { return .waiting(.notStarted) }
         // Older daemons omitted terminal_view on their plain listener without reporting a refusal.
-        if !hello.ack.capabilities.contains(where: { WireGuards.same($0, HubCapability.terminalView.rawValue) }),
+        if !Self.offersTerminal(hello.ack),
            let relay = pairedRelay(of: machine), machine.connectionPreference.permits(relay) {
             return nil
         }
-        if let reason = Self.terminalReason(of: hello.ack, unavailable: nil) { return .blocked(reason) }
-        guard let binding = attached else { return .waiting(.notStarted) }
         guard Self.offersTerminal(hello.ack) else { return .waiting(.unavailable) }
         let optional = Self.terminalExtensions(child: hello.ack)
         return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: hello.socket.id,

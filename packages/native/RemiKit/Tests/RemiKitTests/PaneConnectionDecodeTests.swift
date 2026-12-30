@@ -552,7 +552,8 @@ struct PaneConnectionDecodeTests {
                     policy: permissive)
             }
 
-            // The injected policy enables WSS only. Unqualified generic and encoded requests write no bytes.
+            // The injected policy enables WSS only (leaving directTailscaleOrLoopbackTerminalView false);
+            // generic send refuses malformed terminal frames without a binding and refuses file frames on ws://.
             for blockedConn in [wsConn, unsignedConn] {
                 await #expect(throws: PaneTransportBlocked.self) {
                     try await blockedConn.send(GenericFrame(type: "session_terminal_open", id: uuid, timestamp: Self.sampleStamp, sessionId: sessionID))

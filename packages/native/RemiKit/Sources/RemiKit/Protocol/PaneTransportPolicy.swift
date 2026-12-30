@@ -120,7 +120,7 @@ public struct PaneTransportPolicy: Sendable, Equatable {
 
     func reason(for endpoint: MachineEndpoint, needs capability: HubCapability? = nil) -> String? {
         let isSecure = endpoint.relayPin == nil && endpoint.secure && endpoint.webSocketURL?.scheme == "wss"
-        if capability == .terminalView, directTailscaleOrLoopbackTerminalView,
+        if capability == .terminalView, !endpoint.secure, directTailscaleOrLoopbackTerminalView,
            endpoint.isTailscaleOrLoopbackDirect {
             return nil
         }

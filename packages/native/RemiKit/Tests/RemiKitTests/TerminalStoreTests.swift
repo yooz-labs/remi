@@ -195,7 +195,7 @@ struct TerminalStoreTests {
     @Test(arguments: ["100.64.0.1", "127.0.0.1"])
     func qualifiedDirectTerminalWorksWithoutRelay(_ host: String) throws {
         let tailscale = host == "100.64.0.1"
-        try with(home(relay: tailscale, host: host, preference: tailscale ? .tailscaleOnly : .automatic,
+        try with(home(relay: tailscale, host: host, preference: .automatic,
                       child: ["capabilities": ["terminal_view"]])) { home in
             #expect(home.open() == .started)
             #expect(home.link == nil)

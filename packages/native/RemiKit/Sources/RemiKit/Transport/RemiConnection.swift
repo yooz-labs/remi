@@ -860,7 +860,7 @@ public actor RemiConnection {
         let scheme = configuration.url.scheme?.lowercased()
         if configuration.secureTransport, scheme == "wss" {
             guard policy.directTerminalView else { return PaneTransportPolicy.terminalDisabledReason }
-        } else if scheme != "ws" || !policy.directTailscaleOrLoopbackTerminalView
+        } else if configuration.secureTransport || scheme != "ws" || !policy.directTailscaleOrLoopbackTerminalView
                     || !MachineEndpoint.isTailscaleOrLoopbackHost(configuration.url.host ?? "") {
             return PaneTransportPolicy.insecureDirectReason
         }
