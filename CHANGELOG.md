@@ -4,6 +4,9 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Read-only Terminal view over Tailscale and loopback:** When Terminal view is enabled,
+  signed direct `ws://` connections from these peers can show the live screen.
+  Other direct peers still require `wss://` or an enrolled Relay route.
 - **Antigravity remote Send:** Messages can send as soon as the main turn ends, even while
   Antigravity reports background tasks or subagents as working.
 - **Terminal view in Ghostty and Kitty:** Host grapheme and resize mode switches

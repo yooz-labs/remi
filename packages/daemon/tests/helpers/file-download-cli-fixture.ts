@@ -28,6 +28,7 @@ export async function fileDownloadCliFixture(
     harness?: 'claude' | 'codex';
     known?: boolean;
     tls?: boolean;
+    bind?: string;
     relay?: 'flag' | 'config' | 'off';
     panes?: { readonly terminalView?: boolean };
     mode?: 'daemon' | 'wrapper';
@@ -208,6 +209,8 @@ export async function fileDownloadCliFixture(
     });
     let configuration =
       options.tls === false ? files.config.replace(files.tlsTable, '') : files.config;
+    const bind = options.bind ?? '127.0.0.1';
+    configuration = configuration.replace('bind="127.0.0.1"', `bind=${JSON.stringify(bind)}`);
     if (options.relay === 'config' || options.relay === 'off')
       configuration = configuration.replace('relay=false', 'relay=true');
     if (options.panes?.terminalView !== undefined)
@@ -261,7 +264,7 @@ await new Promise<void>((resolve)=>{
     const identity = await createIdentity();
     await trust.addAuthorizedKey(identity.publicKey, 'owned download CLI client');
     const reservation = Bun.serve({
-      hostname: '127.0.0.1',
+      hostname: bind,
       port: 0,
       fetch: () => new Response('owned'),
     });
@@ -346,7 +349,7 @@ await new Promise<void>((resolve)=>{
       return id;
     }
     if (harness === 'codex' && options.known !== false) await learnCodexIdentity();
-    const url = `${options.tls === false ? 'ws' : 'wss'}://127.0.0.1:${port}/ws`;
+    const url = `${options.tls === false ? 'ws' : 'wss'}://${bind}:${port}/ws`;
     async function peer() {
       const unlocked = await unlockIdentity(identity);
       const ws = new WebSocket(url, {

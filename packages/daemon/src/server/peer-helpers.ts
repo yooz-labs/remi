@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import type { Connection } from './connection.ts';
 
 /** TCP peer classification. Headers and client addresses never confer local capability admission. */
 /**
@@ -37,6 +38,54 @@ export function isLoopbackAddress(host: string | null | undefined): boolean {
   }
 
   return isIPv4Loopback(lower);
+}
+
+/** Validate before URL canonicalization, which otherwise also accepts IPv4 shorthand. */
+function normalizePeerIP(host: string | null | undefined): string | null {
+  let ip = host?.trim().toLowerCase() ?? '';
+  if (ip.includes(':')) {
+    if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+    if (ip.includes('[') || ip.includes(']')) return null;
+    ip = ip.split('%', 1)[0] ?? '';
+  }
+  const family = isIP(ip);
+  if (family === 0) return null;
+  if (family === 4) return ip;
+
+  const canonical = new URL(`http://[${ip}]`).hostname.slice(1, -1);
+  if (!canonical.startsWith('::ffff:')) return canonical;
+  const [high = '', low = ''] = canonical.slice('::ffff:'.length).split(':');
+  const upper = Number.parseInt(high, 16);
+  const lower = Number.parseInt(low, 16);
+  return `${upper >> 8}.${upper & 0xff}.${lower >> 8}.${lower & 0xff}`;
+}
+
+function isTailscaleIP(ip: string): boolean {
+  if (ip.startsWith('fd7a:115c:a1e0:')) return true;
+  if (!ip.startsWith('100.')) return false;
+  const second = Number(ip.split('.')[1]);
+  return second >= 64 && second <= 127;
+}
+
+export function isTailscaleAddress(host: string | null | undefined): boolean {
+  const ip = normalizePeerIP(host);
+  return ip !== null && isTailscaleIP(ip);
+}
+
+export function isProtectedDirectTerminalPeer(peerAddress: string | null | undefined): boolean {
+  const ip = normalizePeerIP(peerAddress);
+  return ip !== null && (isLoopbackAddress(ip) || isTailscaleIP(ip));
+}
+
+/** Terminal transport eligibility only. The service separately verifies the signed device grant. */
+export function isProtectedDirectTerminalTransport(
+  connection: Pick<Connection, 'connectionListenerTransport' | 'connectionPeerAddress'>,
+): boolean {
+  return (
+    connection.connectionListenerTransport === 'public-tls' ||
+    (connection.connectionListenerTransport === 'public-plain' &&
+      isProtectedDirectTerminalPeer(connection.connectionPeerAddress))
+  );
 }
 
 /** #873: only a valid daemon capability over actual TCP loopback replaces a challenge. */

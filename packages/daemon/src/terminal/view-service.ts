@@ -1,4 +1,4 @@
-/** Read-only views on signed direct WSS and verified Relay children. */
+/** Read-only views on eligible signed direct routes and verified Relay children. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
   TerminalHistoryPosition,
@@ -19,6 +19,7 @@ import {
 import type { SessionRuntime, TerminalHandle } from '../harness/types.ts';
 import type { SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { Connection } from '../server/connection.ts';
+import { isProtectedDirectTerminalTransport } from '../server/peer-helpers.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
@@ -188,7 +189,7 @@ export class TerminalViewService {
       !connection.isConnected ||
       (identity.proxy
         ? !connection.terminalRelayChild
-        : connection.connectionListenerTransport !== 'public-tls') ||
+        : !isProtectedDirectTerminalTransport(connection)) ||
       this.direct(connection.id) !== connection ||
       !session.runtime.isRunning ||
       !attachment ||
@@ -258,6 +259,7 @@ export class TerminalViewService {
     const record: Record = {
       authority,
       view,
+      // Ordered native WebSocket pong and drain also prove completion on plain WS.
       slot: new TerminalSendSlot(transport, 'tls-receipt'),
       unsubscribe: () => {},
       viewId: '',

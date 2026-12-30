@@ -1,4 +1,4 @@
-/** Actual isolated signed WSS, registry, binding, launch capture and zero-input PTY. */
+/** Isolated WebSocket, registry, binding, launch capture and zero-input PTY. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -39,6 +39,7 @@ export async function terminalServiceFixture(
   options: {
     harness?: TerminalViewBinding['harness'];
     tls?: boolean;
+    auth?: boolean;
     files?: ReturnType<typeof directTlsFixture>;
     deferredCapture?: boolean;
     size?: { cols: number; rows: number };
@@ -165,10 +166,10 @@ export async function terminalServiceFixture(
   try {
     const trust = new IdentityStore(join(files.home, 'auth'));
     if (!trust.load()) await trust.generate();
-    const authenticator = new Authenticator({
-      identity: await trust.unlock(),
-      identityStore: trust,
-    });
+    const authenticator =
+      options.auth === false
+        ? undefined
+        : new Authenticator({ identity: await trust.unlock(), identityStore: trust });
     if (!options.deferredCapture) await launch();
     const messageApi =
       options.messageApiFactory?.(registry, sessionId) ?? new MessageAPI({ sessionId });
@@ -180,7 +181,7 @@ export async function terminalServiceFixture(
       {
         port: 0,
         host: '127.0.0.1',
-        authenticator,
+        ...(authenticator && { authenticator }),
         ...(options.tls !== false && { tls: files.tls }),
       },
       {
@@ -230,6 +231,12 @@ export async function terminalServiceFixture(
       const frames: TerminalViewMessage[] = [];
       let failure: unknown;
       let helloId: string | undefined;
+      const sendHello = () => {
+        const hello = createHello(randomUUID(), 'owned terminal test');
+        helloId = hello.id;
+        ws.send(serialize(hello));
+      };
+      if (!authenticator && ws instanceof WebSocket) ws.onopen = sendHello;
       ws.onmessage = async (event: { data: unknown }) => {
         try {
           const text = String(event.data);
@@ -249,9 +256,7 @@ export async function terminalServiceFixture(
               ),
             );
           } else if (message.type === 'auth_result' && message.success) {
-            const hello = createHello(randomUUID(), 'owned terminal test');
-            helloId = hello.id;
-            ws.send(serialize(hello));
+            sendHello();
           } else if (message.type === 'ping') ws.send(serialize(createPong(message.id)));
         } catch (error) {
           failure = error;
@@ -269,7 +274,7 @@ export async function terminalServiceFixture(
                 frame.type === 'ack' &&
                 (frame['ack'] as { messageId?: string } | undefined)?.messageId === helloId,
             )),
-        'actual signed terminal peer',
+        'actual terminal peer hello',
       );
       if (failure !== undefined) throw failure;
       // The normal hello ACK precedes terminal ingress; terminal assertions start here.
