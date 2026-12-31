@@ -255,9 +255,20 @@ struct TerminalRenderTests {
         try await view.settle()
         let initialScrollWidth = probe.scrollWidth
         let initialContent = probe.contentFrame
+        let expectedWidth = min(RemiTheme.Size.readableContentWidth, canvas.width) - RemiTheme.Spacing.m * 2
+        let expectedMinX = (canvas.width - min(RemiTheme.Size.readableContentWidth, canvas.width)) / 2 + RemiTheme.Spacing.m
+        #expect(abs(initialScrollWidth - canvas.width) <= 1, "initial scroll width \(initialScrollWidth)")
+        #expect(abs(initialContent.width - expectedWidth) <= 1, "initial content \(initialContent)")
+        #expect(abs(initialContent.minX - expectedMinX) <= 1, "initial minX \(initialContent)")
 
         try await view.choose(segment: 2)
+        let chatWidth = RemiSessionViewWidth(canvas.width).chatWidth
+        #expect(abs(probe.scrollWidth - chatWidth) <= 1, "both scroll width \(probe.scrollWidth)")
+        #expect(abs(probe.contentFrame.width - (chatWidth - RemiTheme.Spacing.m * 2)) <= 1, "both content \(probe.contentFrame)")
+
         try await view.choose(segment: 1)
+        #expect(view.shows("Terminal, view only"))
+
         try await view.choose(segment: 0)
         #expect(abs(probe.scrollWidth - initialScrollWidth) <= 1,
                 "after Both -> Terminal -> Chat scroll width \(probe.scrollWidth) vs \(initialScrollWidth)")
@@ -277,6 +288,9 @@ struct TerminalRenderTests {
         defer { view.close() }
         try await view.settle()
         try await view.choose(segment: 2)
+        let initialChatWidth = RemiSessionViewWidth(1_200).chatWidth
+        #expect(abs(probe.scrollWidth - initialChatWidth) <= 1, "both scroll width \(probe.scrollWidth)")
+        #expect(abs(probe.contentFrame.width - (initialChatWidth - RemiTheme.Spacing.m * 2)) <= 1, "both content \(probe.contentFrame)")
         try await view.choose(segment: 0)
 
         for nextWidth: CGFloat in [1_200, 800, 500] {

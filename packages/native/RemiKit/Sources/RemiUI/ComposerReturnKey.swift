@@ -55,7 +55,9 @@ public struct RemiComposerSendShortcutSetting: View {
 }
 
 /// What the Return key does with a hardware keyboard in the message field. By default Return
-/// sends and Shift+Return (or Option+Return) starts a new line; Command+Return mode flips that.
+/// sends and Shift+Return (or Option+Return) starts a new line. In Command+Return mode,
+/// Command+Return sends and plain Return (as well as Shift, Option, or Control+Return)
+/// starts a new line.
 ///
 /// Kept apart from the view so the rule is tested.
 public enum RemiComposerReturnKey {
@@ -88,19 +90,21 @@ public enum RemiComposerReturnKey {
     }
 
     /// Whether the active text input responder is holding uncommitted input-method text.
+    /// On macOS, any text input responder is asked rather than only `NSTextView`, since the
+    /// field editor's class is the system's to change.
     @MainActor
     public static var isComposingText: Bool {
         #if os(macOS)
-        let responder = (NSApp.keyWindow ?? NSApp.mainWindow)?.firstResponder
-        return (responder as? NSTextInputClient)?.hasMarkedText() ?? false
+        return isComposingText(in: NSApp.currentEvent?.window ?? NSApp.keyWindow ?? NSApp.mainWindow)
         #elseif os(iOS)
         for scene in UIApplication.shared.connectedScenes {
             guard scene.activationState == .foregroundActive,
                   let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows where window.isKeyWindow {
                 if let responder = findFirstResponder(in: window),
-                   let textInput = responder as? UITextInput {
-                    return textInput.markedTextRange != nil
+                   let textInput = responder as? UITextInput,
+                   textInput.markedTextRange != nil {
+                    return true
                 }
             }
         }
@@ -109,6 +113,13 @@ public enum RemiComposerReturnKey {
         return false
         #endif
     }
+
+    #if os(macOS)
+    @MainActor
+    static func isComposingText(in window: NSWindow?) -> Bool {
+        (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false
+    }
+    #endif
 
     #if os(iOS)
     @MainActor

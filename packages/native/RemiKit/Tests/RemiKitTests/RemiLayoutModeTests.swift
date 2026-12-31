@@ -88,7 +88,7 @@ import Testing
         #expect(zeroInitial.leading == 165)
     }
 
-    @Test func scrollColumnWithExplicitWidthShrinksAcrossSizes() {
+    @Test func scrollColumnWithExplicitWidthCentersAcrossStaticCanvasWidths() {
         let expected: [(CGFloat, CGFloat, CGFloat)] = [
             (1_200, 720, 240),
             (800, 720, 40),
@@ -100,6 +100,27 @@ import Testing
             #expect(measured.leading == expectedLeading, "canvas \(canvas): got \(measured.leading)")
         }
     }
+
+    #if os(macOS)
+    @Test func scrollColumnStandaloneNilWidthCentersAtCap() async throws {
+        final class Box: @unchecked Sendable { var frame = CGRect.zero }
+        let box = Box()
+        let content = ScrollView {
+            Color.clear
+                .frame(height: 10)
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("standalone-scroll-canvas")) }) {
+                    box.frame = $0
+                }
+                .remiReadableScrollColumn()
+        }
+        .coordinateSpace(name: "standalone-scroll-canvas")
+        let view = RenderedView(content, size: CGSize(width: 1_050, height: 80))
+        defer { view.close() }
+        try await view.settle()
+        #expect(abs(box.frame.width - 720) <= 1, "got \(box.frame)")
+        #expect(abs(box.frame.minX - 165) <= 1, "got \(box.frame)")
+    }
+    #endif
 
     @Test func scrollColumnShrinksBelowExplicitWidthWhenSideViewerNarrowsScrollView() {
         let narrowed = scrollColumn(in: 560, offeredWidth: 1_050)

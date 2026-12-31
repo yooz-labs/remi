@@ -42,11 +42,14 @@ public extension View {
     }
 }
 
-/// Caps and centers scroll-view content. When `RemiSessionPanes` passes an explicit pane width,
-/// `minWidth: 0, maxWidth: .infinity` avoids `containerRelativeFrame` retaining a stale width
-/// across `Both -> Chat`, window shrinking, or when the `.remiChatMedia` side viewer narrows
-/// the scroll view, while `idealWidth` updates centering when the pane resizes (#1239).
-/// Standalone callers with a nil width keep `containerRelativeFrame`.
+/// The scroll view's width, as the container gives it. Beside another pane the Mac gives the
+/// width of the window instead, so `RemiSessionPanes` passes its own pane width there.
+///
+/// With an explicit pane width, this avoids `containerRelativeFrame` because SwiftUI can retain
+/// a stale container width across `Both -> Chat` and window shrinking. Using `minWidth: 0,
+/// maxWidth: .infinity` also lets the column shrink cleanly when `.remiChatMedia` side-viewer
+/// padding narrows the scroll view while `RemiSessionPanes` still passes the outer `width.width`.
+/// Standalone callers with a nil width keep `containerRelativeFrame` (#1239).
 private struct RemiScrollColumnWidth: ViewModifier {
     @Environment(\.remiScrollColumnWidth) private var width
 
@@ -55,7 +58,7 @@ private struct RemiScrollColumnWidth: ViewModifier {
             let cap = width > 0 ? min(RemiTheme.Size.readableContentWidth, width) : RemiTheme.Size.readableContentWidth
             content
                 .frame(maxWidth: cap)
-                .frame(minWidth: 0, idealWidth: width > 0 ? width : nil, maxWidth: .infinity, alignment: .center)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .center)
         } else {
             content
                 .frame(maxWidth: RemiTheme.Size.readableContentWidth)
