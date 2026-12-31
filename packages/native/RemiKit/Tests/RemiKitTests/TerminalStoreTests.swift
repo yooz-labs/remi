@@ -1257,5 +1257,312 @@ struct TerminalStoreTests {
             #expect(afterMismatch.durableMachinePublicKey == RelayCrypto.b64(Self.key))
         }
     }
+
+    // MARK: Interactive terminal input (I3)
+
+    @Test func terminalInputRequiresCapabilityOnBothDirectAndRelay() throws {
+        // Direct without terminal_input: supportsInput stays false, unlock and send refuse.
+        try with(home(relay: false, host: "127.0.0.1", child: ["capabilities": ["terminal_view"]])) { home in
+            #expect(home.open() == .started)
+            let child = try #require(home.store.routeBySession[home.key])
+            guard case .open(let open)? = home.requests.last else { Issue.record("no open"); return }
+            try home.deliver(.terminalView(.opened(SessionTerminalOpened(
+                header: Self.header(), requestId: open.header.id, viewId: Self.view, expiresAt: "2099-01-01T00:00:00.000Z"))),
+                             from: child)
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).supportsInput)
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+            let before = home.requests.count
+            #expect(!home.store.sendTerminalInput(Data("ls\r".utf8), machineID: home.machineID, sessionID: Self.session))
+            #expect(home.requests.count == before)
+        }
+
+        // Relay where only child lists terminal_input (hub lacks it): supportsInput stays false.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("ALPHA")
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).supportsInput)
+            #expect(!home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+        }
+
+        // Relay where only hub lists terminal_input (child lacks it): supportsInput stays false.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view"]])
+            try home.answerOpen()
+            try home.answerRead("ALPHA")
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).supportsInput)
+            #expect(!home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+        }
+
+        // Unopened session: sendTerminalInput returns false and does not leak terminalInputStates.
+        try with(home()) { home in
+            #expect(!home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+            #expect(home.store.terminalInputStates.isEmpty)
+        }
+
+        // Relay where both hub and child list terminal_input: supportsInput is true and input sends.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("ALPHA")
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).supportsInput)
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+            #expect(home.store.sendTerminalInput(Data("ls\r".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let input)? = home.requests.last else { Issue.record("expected input frame"); return }
+            #expect(input.viewId == Self.view)
+            #expect(SessionTerminalInput.decodeInputData(input.data) == Data("ls\r".utf8))
+        }
+    }
+
+    @Test func sendTerminalInputDoesNotBlockOnReadAndResultSchedulesPromptRefresh() throws {
+        try with(home(relay: false, host: "127.0.0.1", child: ["capabilities": ["terminal_view", "terminal_input"]])) { home in
+            #expect(home.open() == .started)
+            let child = try #require(home.store.routeBySession[home.key])
+            guard case .open(let open)? = home.requests.last else { Issue.record("no open"); return }
+            try home.deliver(.terminalView(.opened(SessionTerminalOpened(
+                header: Self.header(), requestId: open.header.id, viewId: Self.view, expiresAt: "2099-01-01T00:00:00.000Z"))),
+                             from: child)
+            // First read is already in flight (`isReading == true`): input still sends immediately.
+            guard case .read(let firstRead)? = home.requests.last else { Issue.record("expected read"); return }
+            #expect(home.store.terminalViews[home.key]?.isReading == true)
+            #expect(home.store.sendTerminalInput(Data("x".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let duringRead)? = home.requests.last else { Issue.record("expected input"); return }
+
+            // Settle the in-flight read; next read is scheduled 1.0s away.
+            try home.deliver(.terminalView(.snapshot(SessionTerminalSnapshot(
+                header: Self.header(), requestId: firstRead.header.id, viewId: Self.view, revision: 1,
+                columns: 40, rows: 1, lines: ["prompt> "], cursor: nil))), from: child)
+            let readScheduledAt = try #require(home.store.terminalViews[home.key]?.nextReadAt)
+            #expect(abs(readScheduledAt - (home.clock.now + TerminalViewController.readInterval)) < 0.001)
+
+            // Accepted input pulls the next read forward to 0.15s on direct routes without advancing lastHostAnswer.
+            let lastAnswerBefore = home.store.terminalWatches[home.key]?.lastHostAnswer
+            home.clock.now += 0.2
+            try home.deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: duringRead.header.id, viewId: Self.view, acceptedBytes: 1))), from: child)
+            #expect(home.store.terminalWatches[home.key]?.lastHostAnswer == lastAnswerBefore)
+            let accelerated = try #require(home.store.terminalViews[home.key]?.nextReadAt)
+            #expect(abs(accelerated - (home.clock.now + 0.15)) < 0.001)
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests.isEmpty == true)
+
+            // Advancing 0.2s issues the follow-up read promptly (well before 1.0s readInterval).
+            home.wait(0.2)
+            guard case .read? = home.requests.last else { Issue.record("expected prompt refresh read"); return }
+        }
+    }
+
+    @Test func inputRepliesRejectUnknownRequestIdMismatchedViewIdAndWrongAcceptedBytes() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.sendTerminalInput(Data("ab".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let sent)? = home.requests.last else { Issue.record("no input"); return }
+            let scheduledBefore = try #require(home.store.terminalViews[home.key]?.nextReadAt)
+
+            // Unknown requestId on .inputResult and .refused(.input) is ignored completely.
+            let unknownReq = "00000000-0000-4000-8000-0000000000ff"
+            try #require(home.link).deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: unknownReq, viewId: Self.view, acceptedBytes: 2))))
+            try #require(home.link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: Self.header(), requestId: unknownReq, operation: .input, code: .expired))))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests[sent.header.id] != nil)
+            #expect(home.store.terminalViews[home.key]?.nextReadAt == scheduledBefore)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+
+            // Mismatched viewId on .inputResult is ignored without retiring the active pending request.
+            let otherView = "BAECAwQFBgcICQoLDA0ODw"
+            try #require(home.link).deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: sent.header.id, viewId: otherView, acceptedBytes: 2))))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests[sent.header.id] != nil)
+            #expect(home.store.terminalViews[home.key]?.nextReadAt == scheduledBefore)
+
+            // Matching requestId and viewId with mismatched acceptedBytes retires pending without accelerating read.
+            try #require(home.link).deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: sent.header.id, viewId: Self.view, acceptedBytes: 1))))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests.isEmpty == true)
+            #expect(home.store.terminalViews[home.key]?.nextReadAt == scheduledBefore)
+        }
+    }
+
+    @Test func inputRefusalsHandleBusyExpiredAndBindingChangedWithoutReplaying() throws {
+        // 1. Busy keeps the open view alive and preserves temporary unlock, never replays.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let sent)? = home.requests.last else { Issue.record("no input"); return }
+            let countBefore = home.requests.count
+            try #require(home.link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: Self.header(), requestId: sent.header.id, operation: .input, code: .busy))))
+            let state = home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session)
+            #expect(state.notice == "Terminal input is busy.")
+            #expect(state.supportsInput && state.temporarilyUnlocked)
+            #expect(home.picture == ["LIVE"] && !home.isStale)
+            home.wait(2)
+            #expect(home.requests.dropFirst(countBefore).allSatisfy { if case .input = $0 { false } else { true } })
+        }
+
+        // 2. Expired resets and reopens the view without replaying the refused input.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let sent)? = home.requests.last else { Issue.record("no input"); return }
+            try #require(home.link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: Self.header(), requestId: sent.header.id, operation: .input, code: .expired))))
+            let state = home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session)
+            #expect(state.notice == "Terminal view expired.")
+            #expect(!state.temporarilyUnlocked)
+            guard case .open(let reopened)? = home.requests.last else { Issue.record("expected reopen after expired"); return }
+            #expect(home.requests.filter { if case .input = $0 { true } else { false } }.count == 1)
+            // Once the fresh view opens, the stale expired notice clears automatically.
+            try home.answer(reopened, view: "BAECAwQFBgcICQoLDA0ODw")
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).notice == nil)
+        }
+
+        // 3. bindingChanged clears temporary unlock, marks conversationChanged, and sets unavailable notice without replaying.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let sent)? = home.requests.last else { Issue.record("no input"); return }
+            try #require(home.link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: Self.header(), requestId: sent.header.id, operation: .input, code: .bindingChanged))))
+            let state = home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session)
+            #expect(!state.temporarilyUnlocked && !state.supportsInput)
+            #expect(state.notice == "Terminal input is unavailable.")
+            #expect(home.reason == .conversationChanged)
+            #expect(home.requests.filter { if case .input = $0 { true } else { false } }.count == 1)
+        }
+    }
+
+    @Test func pendingInputCapAndTTLPruningNeverReplay() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+
+            for i in 0..<MachineStore.maxPendingTerminalInputs {
+                #expect(home.store.sendTerminalInput(Data("\(i)".utf8), machineID: home.machineID, sessionID: Self.session))
+            }
+            // 17th request is refused locally while 16 are pending.
+            #expect(!home.store.sendTerminalInput(Data("overflow".utf8), machineID: home.machineID, sessionID: Self.session))
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).notice == "Terminal input is busy.")
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests.count == MachineStore.maxPendingTerminalInputs)
+
+            // Advancing past responseTimeout (15s) prunes stale pending entries without replaying any.
+            home.clock.now += TerminalViewController.responseTimeout + 0.1
+            #expect(home.store.sendTerminalInput(Data("after-ttl".utf8), machineID: home.machineID, sessionID: Self.session))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests.count == 1)
+            #expect(home.requests.filter { if case .input = $0 { true } else { false } }.count == 17)
+        }
+    }
+
+    @Test func temporaryUnlockSurvivesLeaseRenewalAndClearsOnLeaveAndFaults() throws {
+        // 1. Automatic same-route lease renewal keeps supportsInput, temporarilyUnlocked, and live picture stable.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+
+            // Next read gets host `expired`, triggering `TerminalViewController.leaseEnded` -> `.opening` on the same route.
+            home.wait(1.0)
+            guard case .read(let readReq)? = home.requests.last else { Issue.record("no read"); return }
+            try #require(home.link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: Self.header(), requestId: readReq.header.id, operation: .read, code: .expired))))
+            #expect(home.store.terminalViews[home.key]?.state == .opening)
+            #expect(home.picture == ["LIVE"] && !home.isStale)
+            let duringRenewal = home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session)
+            #expect(duringRenewal.supportsInput && duringRenewal.temporarilyUnlocked)
+            // Typing during the brief `.opening` window returns false with a notice, without clearing unlock or replaying.
+            #expect(!home.store.sendTerminalInput(Data("k".utf8), machineID: home.machineID, sessionID: Self.session))
+            let afterNotice = home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session)
+            #expect(afterNotice.temporarilyUnlocked && afterNotice.notice != nil)
+            #expect(home.requests.filter { if case .input = $0 { true } else { false } }.isEmpty)
+
+            // Renewal finishes with a new viewId; unlock stays active and typing works immediately.
+            let newView = "BAECAwQFBgcICQoLDA0ODw"
+            guard case .open(let renewOpen)? = home.requests.last else { Issue.record("no renew open"); return }
+            try home.answer(renewOpen, view: newView)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+            #expect(home.store.sendTerminalInput(Data("k".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let afterRenew)? = home.requests.last else { Issue.record("expected input"); return }
+            #expect(afterRenew.viewId == newView)
+
+            // Leaving clears temporary unlock.
+            home.leave()
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+        }
+
+        // 2. Disconnect / offline and retireAllTerminals clear temporary unlock.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+
+            try #require(home.link).deliver(.retrying(attempt: 1, delaySeconds: 1))
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+        }
+
+        // 3. retireAllTerminals clears temporary unlock and all terminal input state.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+
+            _ = home.store.retireAllTerminals()
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+            #expect(home.store.terminalInputStates.isEmpty)
+        }
+    }
 }
 #endif

@@ -375,8 +375,8 @@ struct TerminalViewControllerTests {
     }
 
     @Test func neverSendsAnythingButOpenReadAndClose() throws {
-        // Walk a long sequence; every action must be one of the three read-only operations
-        // and no action carries text, keys or geometry (no such operation exists).
+        // Walk a long sequence; TerminalViewController emits only open, read and close actions
+        // and leaves `session_terminal_input` outside its state machine.
         var c = try Self.opened()
         var actions: [TerminalViewController.Action] = []
         for step in 1...30 {
@@ -393,7 +393,7 @@ struct TerminalViewControllerTests {
         #expect(!actions.isEmpty)
         #expect(TerminalViewOperation.allCases.map(\.rawValue) == [
             "session_terminal_open", "session_terminal_read", "session_terminal_read_styled",
-            "session_terminal_read_history", "session_terminal_close",
+            "session_terminal_read_history", "session_terminal_input", "session_terminal_close",
         ])
     }
 

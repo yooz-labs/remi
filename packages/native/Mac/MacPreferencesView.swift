@@ -144,6 +144,9 @@ struct MacPreferencesView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            PreferencesCard(title: "Terminal", systemImage: "terminal") {
+                RemiTerminalInputSetting()
+            }
             PreferencesCard(title: "Menu bar", systemImage: "menubar.rectangle") {
                 Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
             }
