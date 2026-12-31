@@ -279,7 +279,7 @@ function ignoredNegotiation(final: string, parameters: string): boolean {
   // xterm modifyOtherKeys and ANSI/DEC mode status queries have no display effect.
   if (final === 'm') return /^>4(?:;[012])?$/u.test(parameters);
   if (final === 'p') return /^\??[0-9]{1,9}\$$/u.test(parameters);
-  // XTSMGRAPHICS capability queries have no display effect.
+  // XTSMGRAPHICS read/reset/set requests have no display effect here because Sixel/ReGIS are refused.
   if (final === 'S') return /^\?[0-9]{1,4}(?:;[0-9]{1,4}){1,3}$/u.test(parameters);
   // XTSAVE/XTRESTORE only for non-empty lists of non-display input/host DEC modes.
   if ((final === 's' || final === 'r') && parameters.startsWith('?')) {
@@ -381,6 +381,7 @@ function safeAttributes(parameters: string, concealed: boolean): ParsedAttribute
       retained.push(String(code));
     }
   }
+  if (retained.length > 32) return null;
   return {
     sequence: retained.length ? `\x1b[${retained.join(';')}m` : '',
     concealed: nextConcealed,
