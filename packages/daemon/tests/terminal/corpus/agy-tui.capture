@@ -1,0 +1,6 @@
+# Sanitized Antigravity (agy) TUI fixture (zero secrets, zero real paths)
+OUT 1700000003000 sanitized "\u001b[?2026h\u001b[2J\u001b[H\u001b[>5u"
+OUT 1700000003010 sanitized "\u001b[34magy\u001b[0m \u001b[36mready\u001b[0m\u001b]75"
+OUT 1700000003020 sanitized "01;state=thinking\u0007\r\n\u001b[92mOK\u001b[0m checking"
+OUT 1700000003030 sanitized "\u001b]7501;state=idle\u001b"
+OUT 1700000003040 sanitized "\\\r\n\u001b[2K\u001b[33mResult:\u001b[0m clean\u001b[<1u\u001b[?2026l"
