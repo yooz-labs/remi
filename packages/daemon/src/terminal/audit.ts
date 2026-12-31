@@ -204,12 +204,12 @@ export function auditTerminalStream(
 
   const state = createScreenFilterState();
   let fatalDecoder = new TextDecoder('utf-8', { fatal: true });
-  let pending = new Uint8Array(0);
+  let pending: Uint8Array = new Uint8Array(0);
   let totalBytes = 0;
   let chunkCount = 0;
   let decodedByteOffset = 0;
   let bomChecked = false;
-  let leadingBytes = new Uint8Array(0);
+  let leadingBytes: Uint8Array = new Uint8Array(0);
 
   const scanValid = (text: string, byteOffset: number): void => {
     if (!text) return;
