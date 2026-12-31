@@ -5,10 +5,16 @@ import type {
   TerminalPictureRow,
   TerminalUnavailable,
 } from '@remi/shared';
-import { logError } from '../cli/logger.ts';
+import { log, logError } from '../cli/logger.ts';
 import type { PTYObservation, PTYSession } from '../pty/pty-session.ts';
 import { TerminalReservationError, TerminalReservations } from './reservations.ts';
-import { BoundedScreen, type HistoryPage, SCREEN_LIMITS, type ScreenSnapshot } from './screen.ts';
+import {
+  BoundedScreen,
+  type BoundedScreenSuspendReason,
+  type HistoryPage,
+  SCREEN_LIMITS,
+  type ScreenSnapshot,
+} from './screen.ts';
 
 // Native PTY reads can fragment a 32 KiB redraw into many 1 KiB callbacks.
 // Coalesce into one owned bounded operation, without raising the primitive's limits.
@@ -27,6 +33,7 @@ export interface BorrowedTerminalFrame {
 }
 export interface TerminalCaptureView {
   readonly available: boolean;
+  readonly retired: boolean;
   borrow(): BorrowedTerminalFrame | null;
   retire(): void;
 }
@@ -53,6 +60,7 @@ interface View extends Charge {
 interface Capture extends Charge {
   readonly sessionId: string;
   readonly onUnavailable: (() => void) | undefined;
+  readonly onAvailable: (() => void) | undefined;
   readonly views: Set<View>;
   context: TerminalCaptureContext | null;
   observation: PTYObservation | null;
@@ -60,6 +68,7 @@ interface Capture extends Charge {
   ingress: { readonly bytes: Uint8Array; used: number } | null;
   revision: number;
   monitoring: boolean;
+  recovered: boolean;
 }
 
 export class TerminalCaptureHost {
@@ -78,7 +87,11 @@ export class TerminalCaptureHost {
   async prepare(
     sessionId: string,
     pty: PTYSession,
-    options?: { readonly disabled?: boolean; readonly onUnavailable?: () => void },
+    options?: {
+      readonly disabled?: boolean;
+      readonly onUnavailable?: () => void;
+      readonly onAvailable?: () => void;
+    },
   ): Promise<boolean> {
     if (options?.disabled || this.closing || this.captures.has(sessionId)) return false;
     this.missing.set(sessionId, 'not_captured');
@@ -117,6 +130,7 @@ export class TerminalCaptureHost {
     const capture: Capture = {
       sessionId,
       onUnavailable: options?.onUnavailable,
+      onAvailable: options?.onAvailable,
       reservation,
       ledger,
       views: new Set(),
@@ -128,40 +142,73 @@ export class TerminalCaptureHost {
       retired: false,
       borrowed: false,
       monitoring: false,
+      recovered: false,
       settled: false,
       safeToRelease: true,
       queued: false,
       idle: Promise.resolve(),
     };
-    const host = this;
-    capture.context = Object.freeze({
-      get revision() {
-        return capture.revision;
-      },
-      get available() {
-        return host.available(capture);
-      },
-      borrow: () => host.borrow(capture),
-      reserveView: (device: string, connection: string) =>
-        host.reserveView(capture, device, connection),
-    });
+    this.mintContext(capture);
     this.captures.set(sessionId, capture);
     capture.observation = pty.observeFromLaunch({
       starting: (size) => {
-        capture.screen = new BoundedScreen(size.cols, size.rows);
-        if (!capture.screen.available) this.retire(capture);
+        capture.screen = new BoundedScreen(size.cols, size.rows, {
+          onSuspend: (reason) => this.handleSuspended(capture, reason),
+          onRecover: () => this.handleRecovered(capture),
+        });
+        if (capture.screen.state === 'suspended') {
+          this.handleSuspended(
+            capture,
+            capture.screen.reason === 'geometry' ? 'geometry' : 'backpressure',
+          );
+        } else if (!capture.screen.available) {
+          this.retire(capture);
+        }
       },
       output: (bytes) => {
-        if (!this.ingest(capture, bytes) || !this.advance(capture)) this.retire(capture);
-        else this.monitor(capture);
+        const screen = capture.screen;
+        if (!screen || capture.retired) {
+          this.retire(capture);
+          return;
+        }
+        if (screen.state === 'suspended') {
+          if (screen.observe(bytes)) this.monitor(capture);
+          else if (this.screenRetired(screen)) this.retire(capture);
+          return;
+        }
+        if (!this.ingest(capture, bytes)) {
+          if (capture.screen?.state !== 'suspended') this.retire(capture);
+        } else if (!this.advance(capture)) {
+          this.retire(capture);
+        } else {
+          this.monitor(capture);
+        }
       },
       resized: (size) => {
-        if (
-          !this.flushIngress(capture) ||
-          !capture.screen?.resize(size.cols, size.rows) ||
-          !this.advance(capture)
-        )
+        const screen = capture.screen;
+        if (!screen || capture.retired) {
           this.retire(capture);
+          return;
+        }
+        if (screen.state === 'suspended') {
+          screen.resize(size.cols, size.rows);
+          if (this.screenRetired(screen)) this.retire(capture);
+          return;
+        }
+        if (!this.flushIngress(capture)) {
+          if (capture.screen?.state === 'suspended') {
+            capture.screen.resize(size.cols, size.rows);
+            if (this.screenRetired(capture.screen)) this.retire(capture);
+          } else {
+            this.retire(capture);
+          }
+          return;
+        }
+        if (!screen.resize(size.cols, size.rows)) {
+          if (capture.screen?.state !== 'suspended') this.retire(capture);
+          return;
+        }
+        if (!this.advance(capture)) this.retire(capture);
         else this.monitor(capture);
       },
       ended: () => this.retire(capture, undefined, { notify: false }),
@@ -173,6 +220,55 @@ export class TerminalCaptureHost {
     }
     this.missing.delete(sessionId);
     return true; // Prepared, not a claim that a running/current screen is available yet.
+  }
+
+  private screenRetired(screen: BoundedScreen): boolean {
+    return screen.state === 'retired';
+  }
+
+  private mintContext(capture: Capture): TerminalCaptureContext {
+    const host = this;
+    const context: TerminalCaptureContext = Object.freeze({
+      get revision() {
+        return capture.revision;
+      },
+      get available() {
+        return capture.context === context && host.available(capture);
+      },
+      borrow: () => (capture.context === context ? host.borrow(capture) : null),
+      reserveView: (device: string, connection: string) => {
+        if (capture.context !== context) throw new TerminalReservationError('unavailable');
+        return host.reserveView(capture, device, connection);
+      },
+    });
+    capture.context = context;
+    return context;
+  }
+
+  private handleSuspended(capture: Capture, reason: BoundedScreenSuspendReason): void {
+    if (capture.retired || this.captures.get(capture.sessionId) !== capture) return;
+    capture.ingress = null;
+    capture.recovered = false;
+    for (const view of capture.views) this.retireView(view);
+    const alreadySuspended = this.missing.get(capture.sessionId) === 'suspended';
+    this.missing.set(capture.sessionId, 'suspended');
+    if (!alreadySuspended) {
+      queueMicrotask(() => logError(`[terminal] suspended: ${reason}`));
+      capture.onUnavailable?.();
+    }
+  }
+
+  private handleRecovered(capture: Capture): void {
+    if (capture.retired || this.captures.get(capture.sessionId) !== capture) return;
+    this.mintContext(capture);
+    this.missing.delete(capture.sessionId);
+    capture.recovered = true;
+    if (!this.advance(capture)) {
+      this.retire(capture);
+      return;
+    }
+    queueMicrotask(() => log('[terminal] recovered'));
+    capture.onAvailable?.();
   }
 
   private advance(capture: Capture): boolean {
@@ -189,7 +285,8 @@ export class TerminalCaptureHost {
       bytes.byteLength >
       SCREEN_LIMITS.queuedBytes - screen.pending.bytes - (capture.ingress?.used ?? 0)
     ) {
-      screen.retire('backpressure');
+      capture.ingress = null;
+      screen.suspend('backpressure');
       return false;
     }
     const ingress = capture.ingress;
@@ -204,7 +301,8 @@ export class TerminalCaptureHost {
     if (!screen.pending.operations || bytes.byteLength >= INGRESS_BATCH_BYTES)
       return screen.observe(bytes);
     if (screen.pending.operations >= SCREEN_LIMITS.queuedOperations) {
-      screen.retire('backpressure');
+      capture.ingress = null;
+      screen.suspend('backpressure');
       return false;
     }
     // Capacity, including unused padding, plus primitive-owned bytes never exceeds 64 KiB.
@@ -213,7 +311,8 @@ export class TerminalCaptureHost {
       SCREEN_LIMITS.queuedBytes - screen.pending.bytes,
     );
     if (capacity < bytes.byteLength) {
-      screen.retire('backpressure');
+      capture.ingress = null;
+      screen.suspend('backpressure');
       return false;
     }
     const buffer = new Uint8Array(capacity);
@@ -236,19 +335,35 @@ export class TerminalCaptureHost {
     void capture.screen.whenIdle().then(() => {
       capture.monitoring = false;
       if (capture.retired) return;
-      if (!capture.screen?.available || !this.flushIngress(capture)) this.retire(capture);
-      else if (capture.screen.pending.operations) this.monitor(capture);
+      const screen = capture.screen;
+      if (!screen || screen.state === 'retired') {
+        this.retire(capture);
+        return;
+      }
+      if (screen.state === 'suspended') {
+        capture.ingress = null;
+        return;
+      }
+      if (!this.flushIngress(capture)) {
+        if (capture.screen?.state !== 'suspended') this.retire(capture);
+      } else if (screen.pending.operations) {
+        this.monitor(capture);
+      }
     });
   }
 
   private available(capture: Capture): boolean {
     if (capture.retired || this.captures.get(capture.sessionId) !== capture) return false;
-    if (
-      (capture.observation && !capture.observation.active) ||
-      (capture.screen && !capture.screen.available)
-    ) {
+    if (capture.observation && !capture.observation.active) {
       this.retire(capture);
       return false;
+    }
+    if (capture.screen) {
+      if (capture.screen.state === 'suspended') return false;
+      if (!capture.screen.available) {
+        this.retire(capture);
+        return false;
+      }
     }
     return !!capture.observation?.running && !!capture.screen?.available;
   }
@@ -256,6 +371,12 @@ export class TerminalCaptureHost {
   contextFor(sessionId: string): TerminalCaptureContext | null {
     const capture = this.captures.get(sessionId);
     return capture && this.available(capture) ? capture.context : null;
+  }
+
+  /** True when the live session recovered from a prior suspension and peers may clear stale metadata. */
+  hasRecovered(sessionId: string): boolean {
+    const capture = this.captures.get(sessionId);
+    return Boolean(capture?.recovered && this.available(capture));
   }
 
   private reserveView(capture: Capture, device: string, connection: string): TerminalCaptureView {
@@ -284,6 +405,9 @@ export class TerminalCaptureHost {
     return Object.freeze({
       get available() {
         return host.viewAvailable(view);
+      },
+      get retired() {
+        return view.retired;
       },
       borrow: () => host.borrowView(view),
       retire: () => host.retireView(view),
@@ -360,7 +484,8 @@ export class TerminalCaptureHost {
     const screen = capture.screen;
     const snapshot = screen?.snapshot();
     if (!screen || !snapshot) {
-      if (!capture.screen?.available) this.retire(capture);
+      if (capture.screen && capture.screen.state !== 'suspended' && !capture.screen.available)
+        this.retire(capture);
       return null;
     }
     capture.borrowed = true;
@@ -409,7 +534,6 @@ export class TerminalCaptureHost {
     for (const view of capture.views) this.retireView(view);
     if (this.captures.get(capture.sessionId) === capture) {
       this.captures.delete(capture.sessionId);
-      const backpressure = capture.screen?.reason === 'backpressure';
       const reason =
         failure ??
         (capture.screen?.reason === 'unsupported_screen' ? 'unsupported_screen' : 'not_captured');
@@ -418,8 +542,6 @@ export class TerminalCaptureHost {
         const detail = capture.screen?.unsupportedDetail ?? 'no diagnostic';
         // Retirement can start in a PTY callback. Keep log I/O off that callback.
         queueMicrotask(() => logError(`[terminal] unsupported_screen: ${detail}`));
-      } else if (backpressure) {
-        queueMicrotask(() => logError('[terminal] backpressure: capture retired'));
       }
       if (options?.notify !== false && (wasLive || reason !== 'not_captured'))
         capture.onUnavailable?.();

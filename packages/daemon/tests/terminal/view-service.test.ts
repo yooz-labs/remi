@@ -1322,3 +1322,113 @@ test('T2 styled and history reads use the existing signed WSS lease and read flo
   });
   expect(legacy).not.toHaveProperty('history');
 });
+
+test('T3 suspension transitions whyUnavailable, retires pre-suspension views via fresh context, and allows fresh open on recovery', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  expect(f.service.whyUnavailable(f.sessionId)).toBeUndefined();
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const first = await peer.submit(peer.read(opened.viewId));
+  assert(first.type === 'session_terminal_snapshot');
+  expect(first.lines[0]).toBe('FIRST');
+
+  const preContext = f.capture.contextFor(f.sessionId);
+  expect(preContext).not.toBeNull();
+  const preRecord = records(f).get(peer.connection() as object) as
+    | { view: { available: boolean } }
+    | undefined;
+  expect(preRecord?.view.available).toBe(true);
+
+  // Suspend capture via out-of-range geometry resize on the real PTY.
+  f.pty.resize({ cols: 240, rows: 80 });
+  await until(
+    () => f.service.whyUnavailable(f.sessionId) === 'suspended',
+    'service reports suspended while geometry is out of bounds',
+  );
+  expect(f.capture.contextFor(f.sessionId)).toBeNull();
+  expect(f.service.isAvailable(peer.id)).toBe(false);
+  expect(preRecord?.view.available).toBe(false);
+
+  // Reads against the pre-suspension view produce no snapshot and retire the old record.
+  const staleRead = peer.read(opened.viewId);
+  peer.ws.send(encodeTerminalViewFrame(staleRead));
+  await until(
+    () => records(f).size === 0 && views(f).length === 0,
+    'pre-suspension record and view reservation retire on suspended read',
+  );
+  expect(
+    peer.frames.some(
+      (frame) => frame.type === 'session_terminal_snapshot' && frame.requestId === staleRead.id,
+    ),
+  ).toBe(false);
+
+  // Recover via resize back into bounds + ESC c full reset.
+  f.pty.resize({ cols: 40, rows: 4 });
+  fs.writeFileSync(
+    `${f.prefix}.next`,
+    JSON.stringify({
+      sequence: 1,
+      kind: 'output',
+      output: Buffer.from('\x1bcRECOVERED_VIEW').toString('base64'),
+    }),
+  );
+  fs.renameSync(`${f.prefix}.next`, `${f.prefix}.command`);
+  await until(() => {
+    if (f.service.whyUnavailable(f.sessionId) !== undefined || !f.service.isAvailable(peer.id))
+      return false;
+    const frame = f.capture.contextFor(f.sessionId)?.borrow();
+    if (!frame) return false;
+    const ready = frame.snapshot.lines[0] === 'RECOVERED_VIEW';
+    frame.release();
+    return ready;
+  }, 'service recovers and settles after verifiable full reset');
+  const postContext = f.capture.contextFor(f.sessionId);
+  expect(postContext).not.toBeNull();
+  expect(postContext).not.toBe(preContext);
+
+  // Pre-suspension viewId cannot be read after recovery; opening a new view works cleanly.
+  const staleAfterRecover = peer.read(opened.viewId);
+  const staleReply = await peer.submit(staleAfterRecover);
+  expect(staleReply).toMatchObject({ type: 'session_terminal_refused', code: 'unavailable' });
+  await until(() => {
+    const r = records(f).get(peer.connection() as object) as
+      | { slot: { busy: boolean } }
+      | undefined;
+    return !r || !r.slot.busy;
+  }, 'refusal receipt settles before fresh open');
+
+  const reopened = await peer.submit(peer.open());
+  assert(reopened.type === 'session_terminal_opened');
+  expect(reopened.viewId).not.toBe(opened.viewId);
+  const freshSnap = await peer.submit(peer.read(reopened.viewId));
+  assert(freshSnap.type === 'session_terminal_snapshot');
+  expect(freshSnap.lines[0]).toBe('RECOVERED_VIEW');
+});
+
+test('T3 retired capture view is refused as unavailable rather than held as busy', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const record = records(f).get(peer.connection() as object) as {
+    view: { available: boolean; retire(): void };
+    slot: { busy: boolean };
+    intent: unknown;
+  };
+  await until(() => !record.slot.busy, 'Open receipt settles');
+  // Retire the underlying capture view while the capture context remains live.
+  record.view.retire();
+  expect(record.view.available).toBe(false);
+  expect(f.capture.contextFor(f.sessionId)?.available).toBe(true);
+
+  const read = peer.read(opened.viewId);
+  peer.ws.send(encodeTerminalViewFrame(read));
+  await until(() => records(f).size === 0, 'service retires record when view.available is false');
+  expect(record.intent).toBeNull();
+  expect(
+    peer.frames.some(
+      (frame) => frame.type === 'session_terminal_snapshot' && frame.requestId === read.id,
+    ),
+  ).toBe(false);
+});

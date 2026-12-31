@@ -177,30 +177,30 @@ describe('sanitized PTY corpus replay', () => {
     }
   });
 
-  test('unicode-edge.capture documents expected pre-T3 audit triggers in one pass', async () => {
+  test('unicode-edge.capture audits clean and stays available with valid wire frames', async () => {
     const raw = readFixture('unicode-edge.capture');
     expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(64 * 1024);
     const chunks = parsePtyCapture(raw);
     const audit = auditTerminalStream(chunks, { cols: 80, rows: 24 });
 
-    // Explicit pre-T3 expected-triggers assertion (T3 will tighten ZWJ / combining handling).
-    expect(audit.unsupportedCounts).toEqual({
-      'unsupported display control U+200d': 2,
-      'unsupported display control U+202e': 1,
-      'cumulative joining byte limit exceeded': 1,
-    });
-    expect(audit.maxCombiningBytes).toBeGreaterThan(SCREEN_LIMITS.combiningBytes);
+    expect(audit.unsupportedCounts).toEqual({});
+    expect(audit.firstByteOffset).toEqual({});
+    expect(audit.maxCombiningBytes).toBeLessThanOrEqual(SCREEN_LIMITS.combiningBytes);
     expect(JSON.stringify(audit)).not.toContain('FAKE_BIDI_SENTINEL');
 
-    // BoundedScreen still fails closed on unicode-edge.capture before T3.
     const screen = new BoundedScreen(80, 24);
     try {
-      for (const chunk of chunks) {
-        if (!screen.observe(chunk)) break;
-        await screen.whenIdle();
-      }
-      expect(screen.available).toBe(false);
-      expect(screen.snapshot()).toBeNull();
+      await feedChunks(screen, chunks);
+      expect(screen.available).toBe(true);
+      expect(screen.unsupportedDetail).toBeUndefined();
+      assertNoInvisibleCells(screen);
+      assertRoundTripsWire(screen);
+      const snapshot = screen.snapshot();
+      const joined = snapshot?.lines.join('\n') ?? '';
+      expect(joined).not.toContain('\u200d');
+      expect(joined).not.toContain('\ufe0f');
+      expect(joined).not.toContain('\u202e');
+      expect(joined).toContain('\ufffdFAKE_BIDI_SENTINEL');
     } finally {
       screen.retire();
     }
@@ -213,6 +213,10 @@ describe('deterministic BoundedScreen fuzzing', () => {
     '界',
     'e\u0301',
     '☀\ufe0f',
+    '👩\u200d💻',
+    '\u202eSAFE',
+    '\u200b\u00ad\x7f\x01',
+    '\u0085\u2028',
     ' ',
     '\r\n',
     '\x1b[0m',
@@ -274,8 +278,6 @@ describe('deterministic BoundedScreen fuzzing', () => {
     '\x1b_XNOPE\x1b\\',
     '\x1b[?2028h',
     '\x1b[1000000C',
-    '\u200d',
-    '\u202eNOPE',
     '\x1b[241b',
   ];
 

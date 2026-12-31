@@ -59,7 +59,7 @@ describe('one-pass non-retiring auditTerminalStream', () => {
   test('reports multiple distinct unsupported triggers in one pass without leaking payloads', () => {
     const secretOsc = 'SECRET_OSC_TOKEN_98765';
     const secretDcs = 'SECRET_DCS_TOKEN_54321';
-    const secretBidi = 'SECRET_BIDI_TEXT_11111';
+    const secretFile = 'SECRET_FILE_TOKEN_11111';
     const secretText = 'SECRET_VISIBLE_TEXT_22222';
     const stream = encode(
       [
@@ -67,8 +67,8 @@ describe('one-pass non-retiring auditTerminalStream', () => {
         `\x1b]abc;${secretOsc}\x07`,
         `\x1bP+x${secretDcs}\x1b\\`,
         '\x1b[38:2:10:20m',
-        `\u202e${secretBidi}`,
-        '👩\u200d💻',
+        `\x1b]1337;File=${secretFile}\x07`,
+        '\x1b[?2028h',
         '\x1b]7501;private-state\x1b[2J',
         'e\u0301'.repeat(SCREEN_LIMITS.combiningBytes / 2 + 5),
       ].join(''),
@@ -81,12 +81,11 @@ describe('one-pass non-retiring auditTerminalStream', () => {
       'invalid OSC selector': 1,
       'unrecognized DCS selector': 1,
       'invalid or unsupported SGR parameters': 1,
-      'unsupported display control U+202e': 1,
-      'unsupported display control U+200d': 1,
+      'unsupported OSC 1337 File': 1,
+      'unsupported DEC mode 2028': 1,
       'invalid OSC terminator': 1,
-      'cumulative joining byte limit exceeded': 1,
     });
-    expect(report.maxCombiningBytes).toBe(SCREEN_LIMITS.combiningBytes + 10);
+    expect(report.maxCombiningBytes).toBe(SCREEN_LIMITS.combiningBytes);
     expect(report.maxControlBytes).toBeGreaterThanOrEqual('\x1b[38:2:10:20m'.length);
     expect(report.maxStringBytes).toBeGreaterThanOrEqual(secretDcs.length);
 
@@ -95,10 +94,9 @@ describe('one-pass non-retiring auditTerminalStream', () => {
       'invalid OSC selector',
       'unrecognized DCS selector',
       'invalid or unsupported SGR parameters',
-      'unsupported display control U+202e',
-      'unsupported display control U+200d',
+      'unsupported OSC 1337 File',
+      'unsupported DEC mode 2028',
       'invalid OSC terminator',
-      'cumulative joining byte limit exceeded',
     ] as const;
     let previousOffset = -1;
     for (const detail of expectedOrder) {
@@ -113,9 +111,26 @@ describe('one-pass non-retiring auditTerminalStream', () => {
     const serialized = JSON.stringify(report);
     expect(serialized).not.toContain(secretOsc);
     expect(serialized).not.toContain(secretDcs);
-    expect(serialized).not.toContain(secretBidi);
+    expect(serialized).not.toContain(secretFile);
     expect(serialized).not.toContain(secretText);
     expect(serialized).not.toContain('private-state');
+  });
+
+  test('audits OJC-2 sanitized Unicode controls and excess combining marks with zero unsupported triggers', () => {
+    const stream = encode(
+      [
+        '👩\u200d💻',
+        '\u26a0\ufe0f\u26a0\ufe0e',
+        '\u200b\u200c\u2060\ufeff\u00ad\x7f\x01\x06\x0e\x1a\x1c\x1f',
+        '\u0080\u0085\u009f\u061c\u200e\u200f\u2028\u2029\u202a\u202e\u2066\u2069',
+        'e\u0301'.repeat(SCREEN_LIMITS.combiningBytes),
+        'X\x1b[10b',
+      ].join(''),
+    );
+    const report = auditTerminalStream([stream], { cols: 80, rows: 24 });
+    expect(report.unsupportedCounts).toEqual({});
+    expect(report.firstByteOffset).toEqual({});
+    expect(report.maxCombiningBytes).toBe(SCREEN_LIMITS.combiningBytes);
   });
 
   test('matches BoundedScreen detail strings for representative rejections', async () => {
@@ -128,9 +143,7 @@ describe('one-pass non-retiring auditTerminalStream', () => {
       '\x1b[38:2:10:20m',
       '\x1b[?2028h',
       '\x1b[1000000C',
-      '👩\u200d💻',
-      '\u202ehidden',
-      'e\u0301'.repeat(SCREEN_LIMITS.combiningBytes / 2 + 1),
+      '\x1b[241b',
       `\x1b]0;${'a'.repeat(SCREEN_LIMITS.ignoredOscBytes)}\x07`,
       `\x1b[${'1;'.repeat(80)}H`,
     ];
@@ -155,7 +168,12 @@ describe('one-pass non-retiring auditTerminalStream', () => {
     const oversizedOsc = `\x1b]0;${'a'.repeat(SCREEN_LIMITS.ignoredOscBytes + 50)}\x07`;
     const oversizedCsi = `\x1b[${'1;'.repeat(70)}H`;
     const report = auditTerminalStream(
-      [new Uint8Array([0xc0, 0xaf]), encode(oversizedOsc), encode(oversizedCsi), encode('\u200d')],
+      [
+        new Uint8Array([0xc0, 0xaf]),
+        encode(oversizedOsc),
+        encode(oversizedCsi),
+        encode('\x1b[?2028h'),
+      ],
       { cols: 80, rows: 24 },
     );
 
@@ -164,41 +182,42 @@ describe('one-pass non-retiring auditTerminalStream', () => {
       'invalid UTF-8': 2,
       'OSC byte limit exceeded': 1,
       'CSI byte limit exceeded': 1,
-      'unsupported display control U+200d': 1,
+      'unsupported DEC mode 2028': 1,
     });
     expect(report.maxStringBytes).toBe(SCREEN_LIMITS.ignoredOscBytes + 51);
     expect(report.maxControlBytes).toBe(oversizedCsi.length);
   });
 
   test('preserves exact byte offsets across invalid UTF-8, split tails, BOM, and EOF truncation', () => {
-    const sameChunk = new Uint8Array([0xc0, 0xaf, 0xe2, 0x80, 0x8d]);
+    const badMode = encode('\x1b[?2028h'); // final 'h' is at +7
+    const sameChunk = new Uint8Array([0xc0, 0xaf, ...badMode]);
     const sameReport = auditTerminalStream([sameChunk], { cols: 80, rows: 24 });
     expect(sameReport.unsupportedCounts).toEqual({
       'invalid UTF-8': 2,
-      'unsupported display control U+200d': 1,
+      'unsupported DEC mode 2028': 1,
     });
     expect(sameReport.firstByteOffset['invalid UTF-8']).toBe(0);
-    expect(sameReport.firstByteOffset['unsupported display control U+200d']).toBe(2);
+    expect(sameReport.firstByteOffset['unsupported DEC mode 2028']).toBe(9);
 
     const splitReport = auditTerminalStream(
-      [new Uint8Array([0xff, 0xe2]), new Uint8Array([0x80, 0x8d])],
+      [new Uint8Array([0xff, 0xe2]), new Uint8Array([0x80, 0x94, ...badMode])],
       { cols: 80, rows: 24 },
     );
     expect(splitReport.unsupportedCounts).toEqual({
       'invalid UTF-8': 1,
-      'unsupported display control U+200d': 1,
+      'unsupported DEC mode 2028': 1,
     });
     expect(splitReport.firstByteOffset['invalid UTF-8']).toBe(0);
-    expect(splitReport.firstByteOffset['unsupported display control U+200d']).toBe(1);
+    expect(splitReport.firstByteOffset['unsupported DEC mode 2028']).toBe(11);
 
     const bomReport = auditTerminalStream(
-      [new Uint8Array([0xef, 0xbb]), new Uint8Array([0xbf, 0xe2, 0x80, 0x8d])],
+      [new Uint8Array([0xef, 0xbb]), new Uint8Array([0xbf, ...badMode])],
       { cols: 80, rows: 24 },
     );
     expect(bomReport.unsupportedCounts).toEqual({
-      'unsupported display control U+200d': 1,
+      'unsupported DEC mode 2028': 1,
     });
-    expect(bomReport.firstByteOffset['unsupported display control U+200d']).toBe(3);
+    expect(bomReport.firstByteOffset['unsupported DEC mode 2028']).toBe(10);
 
     const eofReport = auditTerminalStream([new Uint8Array([0x61, 0xe2])], { cols: 80, rows: 24 });
     expect(eofReport.unsupportedCounts).toEqual({ 'invalid UTF-8': 1 });
@@ -219,13 +238,13 @@ describe('one-pass non-retiring auditTerminalStream', () => {
     expect(bomPrimedFailReport.firstByteOffset['invalid UTF-8']).toBe(3);
 
     const standaloneBomValidReport = auditTerminalStream(
-      [new Uint8Array([0xef, 0xbb, 0xbf]), new Uint8Array([0xe2, 0x80, 0x8d])],
+      [new Uint8Array([0xef, 0xbb, 0xbf]), badMode],
       { cols: 80, rows: 24 },
     );
     expect(standaloneBomValidReport.unsupportedCounts).toEqual({
-      'unsupported display control U+200d': 1,
+      'unsupported DEC mode 2028': 1,
     });
-    expect(standaloneBomValidReport.firstByteOffset['unsupported display control U+200d']).toBe(3);
+    expect(standaloneBomValidReport.firstByteOffset['unsupported DEC mode 2028']).toBe(10);
 
     const standaloneBomInvalidReport = auditTerminalStream(
       [new Uint8Array([0xef, 0xbb, 0xbf]), new Uint8Array([0xff])],
@@ -235,44 +254,44 @@ describe('one-pass non-retiring auditTerminalStream', () => {
     expect(standaloneBomInvalidReport.firstByteOffset['invalid UTF-8']).toBe(3);
 
     const doubleBomReport = auditTerminalStream(
-      [new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0xe2, 0x80, 0x8d])],
+      [new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, ...badMode])],
       { cols: 80, rows: 24 },
     );
     expect(doubleBomReport.unsupportedCounts).toEqual({
-      'unsupported display control U+200d': 1,
+      'unsupported DEC mode 2028': 1,
     });
-    expect(doubleBomReport.firstByteOffset['unsupported display control U+200d']).toBe(6);
+    expect(doubleBomReport.firstByteOffset['unsupported DEC mode 2028']).toBe(13);
   });
 
   test('recovers cleanly from aborted selectors, string-escape, and charset sequences', () => {
     const cases: readonly { readonly input: string; readonly expected: Record<string, number> }[] =
       [
         {
-          input: '\x1b_\x1b\\hello\u200d',
+          input: '\x1b_\x1b\\hello\x1b[?2028h',
           expected: {
             'unrecognized APC selector': 1,
-            'unsupported display control U+200d': 1,
+            'unsupported DEC mode 2028': 1,
           },
         },
         {
-          input: '\x1bP\x1b\\hello\u200d',
+          input: '\x1bP\x1b\\hello\x1b[?2028h',
           expected: {
             'unrecognized DCS selector': 1,
-            'unsupported display control U+200d': 1,
+            'unsupported DEC mode 2028': 1,
           },
         },
         {
-          input: '\x1bP+\x1b\\hello\u200d',
+          input: '\x1bP+\x1b\\hello\x1b[?2028h',
           expected: {
             'unrecognized DCS selector': 1,
-            'unsupported display control U+200d': 1,
+            'unsupported DEC mode 2028': 1,
           },
         },
         {
-          input: '\x1b]\x9chello\u200d',
+          input: '\x1b]\x9chello\x1b[?2028h',
           expected: {
             'invalid OSC selector': 1,
-            'unsupported display control U+200d': 1,
+            'unsupported DEC mode 2028': 1,
           },
         },
         {
@@ -298,14 +317,14 @@ describe('one-pass non-retiring auditTerminalStream', () => {
 
   test('reports exact byte offsets across split multi-byte UTF-8 chunks', () => {
     const prefix = encode('界'); // 3 bytes
-    const zwj = encode('\u200d'); // 3 bytes starting at offset 3
-    const combined = new Uint8Array([...prefix, ...zwj]);
+    const badMode = encode('\x1b[?2028h'); // 8 bytes, final 'h' at offset 10
+    const combined = new Uint8Array([...prefix, ...badMode]);
     const oneByteChunks = Array.from(combined, (byte) => new Uint8Array([byte]));
     const report = auditTerminalStream(oneByteChunks, { cols: 80, rows: 24 });
-    expect(report.totalBytes).toBe(6);
-    expect(report.chunkCount).toBe(6);
-    expect(report.unsupportedCounts).toEqual({ 'unsupported display control U+200d': 1 });
-    expect(report.firstByteOffset['unsupported display control U+200d']).toBe(3);
+    expect(report.totalBytes).toBe(11);
+    expect(report.chunkCount).toBe(11);
+    expect(report.unsupportedCounts).toEqual({ 'unsupported DEC mode 2028': 1 });
+    expect(report.firstByteOffset['unsupported DEC mode 2028']).toBe(10);
   });
 
   test('reports invalid geometry without throwing', () => {

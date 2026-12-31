@@ -52,6 +52,12 @@ export type ScreenScanMode =
   | 'apc-code'
   | 'string'
   | 'string-escape';
+export type BoundedScreenState = 'live' | 'suspended' | 'retired';
+export type BoundedScreenSuspendReason = 'backpressure' | 'geometry';
+export interface BoundedScreenOptions {
+  readonly onSuspend?: (reason: BoundedScreenSuspendReason) => void;
+  readonly onRecover?: () => void;
+}
 export interface ScreenFilterState {
   scanMode: ScreenScanMode;
   control: string;
@@ -62,8 +68,11 @@ export interface ScreenFilterState {
   stringLimitReported: boolean;
   oscCheck1337File: boolean;
   osc1337Prefix: string;
+  normalCombiningBytes: number;
+  altCombiningBytes: number;
   combiningBytes: number;
-  combiningLimitReported: boolean;
+  currentCellBytes: number;
+  lastCharCombined: boolean;
   concealed: boolean;
   activeBuffer: 'normal' | 'alternate';
   savedConcealedNormal: boolean;
@@ -87,6 +96,10 @@ export interface ScreenScanOptions {
   readonly emitOutput?: boolean;
   /** Optional high-water marks updated in place during scanning. */
   readonly metrics?: ScreenScanMetrics;
+  /** Invoked on ESC c (RIS) full reset. */
+  readonly onFullReset?: () => void;
+  /** Invoked before leaving alternate buffer (?47l/?1047l/?1049l); return true to stop scanning. */
+  readonly onLeaveAltBuffer?: () => boolean;
 }
 
 export function validScreenSize(columns: number, rows: number): boolean {
@@ -111,8 +124,11 @@ export function createScreenFilterState(): ScreenFilterState {
     stringLimitReported: false,
     oscCheck1337File: false,
     osc1337Prefix: '',
+    normalCombiningBytes: 0,
+    altCombiningBytes: 0,
     combiningBytes: 0,
-    combiningLimitReported: false,
+    currentCellBytes: 0,
+    lastCharCombined: false,
     concealed: false,
     activeBuffer: 'normal',
     savedConcealedNormal: false,
@@ -379,10 +395,10 @@ export function unicodeV6Width(cp: number): 0 | 1 | 2 {
   return 1;
 }
 
-// Covers the pinned Unicode-6 zero-width table, including Hangul V/T jamo.
-// Charge cumulatively: overwritten combined strings may remain in private line maps.
-const joining = /[\p{Mark}\p{Cf}\u06de\u1160-\u11ff]/u;
-const misleading = /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+// Wire-banned bidi controls and Unicode line/paragraph separators replaced with U+FFFD (OJC-2).
+const replacedDisplayControl = /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+// Non-bidi format controls (Cf) dropped before xterm alongside U+200D, U+FE0E, U+FE0F, DEL, C0.
+const formatControl = /\p{Cf}/u;
 
 function ignoredNegotiation(final: string, parameters: string): boolean {
   if (final === 'u') {
@@ -674,6 +690,8 @@ export function scanScreenText(
         state.controlLength = state.control.length;
       } else if ('78cDEHM=>'.includes(character)) {
         if (emitOutput) output.push(state.control + character);
+        state.currentCellBytes = 0;
+        state.lastCharCombined = false;
         work += character === 'c' ? 2 * cells : columns + rows;
         if (character === 'H') state.defaultTabStops = false;
         if (character === '7') saveConcealedState(state);
@@ -687,6 +705,10 @@ export function scanScreenText(
           state.savedConcealedNormal = false;
           state.savedConcealedAlternate = false;
           state.repBlockedByConceal = false;
+          state.normalCombiningBytes = 0;
+          state.altCombiningBytes = 0;
+          state.combiningBytes = 0;
+          options.onFullReset?.();
         }
         state.scanMode = 'text';
         state.control = '';
@@ -731,6 +753,8 @@ export function scanScreenText(
       }
       work += state.control === '\x1b#' ? cells : 1;
       if (emitOutput) output.push(state.control + character);
+      state.currentCellBytes = 0;
+      state.lastCharCombined = false;
       state.control = '';
       state.controlLength = 0;
       state.scanMode = 'text';
@@ -837,27 +861,49 @@ export function scanScreenText(
             for (const mode of modes) {
               if (mode === 25) state.cursorVisible = set;
               else if (mode === 2026) state.synchronizedOutput = set;
-              else if (mode === 47 || mode === 1047)
-                state.activeBuffer = set ? 'alternate' : 'normal';
-              else if (mode === 1048) {
+              else if (mode === 47 || mode === 1047) {
+                if (set) {
+                  if (state.activeBuffer !== 'alternate') {
+                    state.altCombiningBytes = 0;
+                    state.combiningBytes = state.normalCombiningBytes;
+                  }
+                  state.activeBuffer = 'alternate';
+                } else {
+                  if (options.onLeaveAltBuffer?.()) {
+                    resetCsiState(state);
+                    return '';
+                  }
+                  state.activeBuffer = 'normal';
+                }
+              } else if (mode === 1048) {
                 if (set) saveConcealedState(state);
                 else restoreConcealedState(state);
               } else if (mode === 1049) {
                 if (set) {
                   saveConcealedState(state);
+                  if (state.activeBuffer !== 'alternate') {
+                    state.altCombiningBytes = 0;
+                    state.combiningBytes = state.normalCombiningBytes;
+                  }
                   state.activeBuffer = 'alternate';
                 } else {
+                  if (options.onLeaveAltBuffer?.()) {
+                    resetCsiState(state);
+                    return '';
+                  }
                   state.activeBuffer = 'normal';
                   restoreConcealedState(state);
                 }
               }
             }
           }
-          if (emitOutput) {
-            const retained = privateMode
-              ? modes.filter((mode) => !ignoredPrivateModes.has(mode))
-              : modes;
-            if (retained.length)
+          const retained = privateMode
+            ? modes.filter((mode) => !ignoredPrivateModes.has(mode))
+            : modes;
+          if (retained.length) {
+            state.currentCellBytes = 0;
+            state.lastCharCombined = false;
+            if (emitOutput)
               output.push(`\x1b[${privateMode ? '?' : ''}${retained.join(';')}${character}`);
           }
         }
@@ -871,7 +917,11 @@ export function scanScreenText(
           }
           state.concealed = attributes.concealed;
           if (attributes.sawConceal || state.concealed) state.repBlockedByConceal = true;
-          if (emitOutput && attributes.sequence) output.push(attributes.sequence);
+          if (attributes.sequence) {
+            state.currentCellBytes = 0;
+            state.lastCharCombined = false;
+            if (emitOutput) output.push(attributes.sequence);
+          }
         }
         if (!'mncqthl'.includes(character)) {
           let emitted = state.control;
@@ -921,13 +971,6 @@ export function scanScreenText(
               resetCsiState(state);
               continue;
             }
-            // REP can copy a combined cell into otherwise uncharged private
-            // line-map entries. Conservatively refuse it after joining input.
-            if (character === 'b' && state.combiningBytes) {
-              if (onUnsupported('CSI REP after joining input', currentOffset)) return '';
-              resetCsiState(state);
-              continue;
-            }
             if (character === 'g') state.defaultTabStops = false;
             if (character === 's') saveConcealedState(state);
             if (character === 'u') restoreConcealedState(state);
@@ -939,12 +982,29 @@ export function scanScreenText(
                 : character === 'b'
                   ? repeatCount
                   : 1;
-            if (emitOutput && character === 'b' && (state.concealed || state.repBlockedByConceal)) {
-              emitted = state.concealed ? ' '.repeat(repeatCount) : '';
+            // REP copies the last emitted cell; suppress it when the last cell is combined
+            // or blocked by conceal so _combined maps can never grow without charge.
+            if (character === 'b') {
+              if (state.concealed) {
+                emitted = ' '.repeat(repeatCount);
+              } else if (state.repBlockedByConceal || state.lastCharCombined) {
+                emitted = '';
+              }
             }
           }
           // Attributes were normalized above. Ignore terminal replies and window metadata.
-          if (emitOutput && emitted) output.push(emitted);
+          if (emitted) {
+            if (character === 'b') {
+              if (state.concealed) {
+                state.currentCellBytes = 1;
+                state.lastCharCombined = false;
+              }
+            } else {
+              state.currentCellBytes = 0;
+              state.lastCharCombined = false;
+            }
+            if (emitOutput) output.push(emitted);
+          }
         }
         resetCsiState(state);
       }
@@ -957,37 +1017,67 @@ export function scanScreenText(
     } else if (code < 0x20) {
       if ([8, 9, 10, 11, 12, 13].includes(code)) {
         if (emitOutput) output.push(character);
+        state.currentCellBytes = 0;
+        state.lastCharCombined = false;
         work += columns + rows;
-      } else if (code !== 0 && code !== 7) {
-        if (onUnsupported(`unsupported C0 control U+${code.toString(16)}`, currentOffset))
-          return '';
+      } else {
+        // Tier 2 (OJC-2): drop unexpected non-display C0 controls cleanly.
+        work++;
       }
-    } else if ((code >= 0x7f && code <= 0x9f) || misleading.test(character) || code === 0x200d) {
-      if (onUnsupported(`unsupported display control U+${code.toString(16)}`, currentOffset))
-        return '';
-    } else {
+    } else if (code === 0x7f || code === 0x200d || code === 0xfe0e || code === 0xfe0f) {
+      // Tier 2 (OJC-2): drop DEL, ZWJ, and emoji variation selectors cleanly.
+      work++;
+    } else if ((code >= 0x80 && code <= 0x9f) || replacedDisplayControl.test(character)) {
+      // Tier 2 (OJC-2): replace C1, bidi controls, and U+2028/U+2029 with safe U+FFFD (width 1).
       work++;
       if (state.concealed) {
         state.repBlockedByConceal = true;
-        if (emitOutput) {
-          const width = unicodeV6Width(code);
-          if (width === 1) output.push(' ');
-          else if (width === 2) output.push('  ');
-        }
+        state.currentCellBytes = 1;
+        state.lastCharCombined = false;
+        if (emitOutput) output.push(' ');
       } else {
-        if (joining.test(character)) {
-          state.combiningBytes += charBytes;
-          if (metrics && state.combiningBytes > metrics.maxCombiningBytes)
-            metrics.maxCombiningBytes = state.combiningBytes;
-          if (
-            state.combiningBytes > SCREEN_LIMITS.combiningBytes &&
-            !state.combiningLimitReported
-          ) {
-            if (onUnsupported('cumulative joining byte limit exceeded', currentOffset)) return '';
-            state.combiningLimitReported = true;
-          }
+        state.repBlockedByConceal = false;
+        state.currentCellBytes = 3;
+        state.lastCharCombined = false;
+        if (emitOutput) output.push('\ufffd');
+      }
+    } else if (formatControl.test(character)) {
+      // Tier 2 (OJC-2): drop remaining non-bidi Cf format controls cleanly.
+      work++;
+    } else {
+      work++;
+      const width = unicodeV6Width(code);
+      if (state.concealed) {
+        state.repBlockedByConceal = true;
+        if (width === 1) {
+          state.currentCellBytes = 1;
+          state.lastCharCombined = false;
+          if (emitOutput) output.push(' ');
+        } else if (width === 2) {
+          state.currentCellBytes = 1;
+          state.lastCharCombined = false;
+          if (emitOutput) output.push('  ');
         }
-        if (unicodeV6Width(code) > 0) state.repBlockedByConceal = false;
+      } else if (width === 0) {
+        // Tier 2 (C5/M2): enforce 64 B cell and 2048 B buffer budgets by dropping excess marks.
+        if (
+          state.currentCellBytes + charBytes > SCREEN_LIMITS.cellBytes ||
+          state.combiningBytes + charBytes > SCREEN_LIMITS.combiningBytes
+        ) {
+          continue;
+        }
+        state.currentCellBytes += charBytes;
+        if (state.activeBuffer === 'alternate') state.altCombiningBytes += charBytes;
+        else state.normalCombiningBytes += charBytes;
+        state.combiningBytes = state.normalCombiningBytes + state.altCombiningBytes;
+        if (metrics && state.combiningBytes > metrics.maxCombiningBytes)
+          metrics.maxCombiningBytes = state.combiningBytes;
+        state.lastCharCombined = true;
+        if (emitOutput) output.push(character);
+      } else {
+        state.repBlockedByConceal = false;
+        state.currentCellBytes = charBytes;
+        state.lastCharCombined = false;
         if (emitOutput) output.push(character);
       }
     }
@@ -998,17 +1088,103 @@ export function scanScreenText(
   return emitOutput ? output.join('') : '';
 }
 
+type RecoveryScanMode =
+  | 'text'
+  | 'escape'
+  | 'csi'
+  | 'charset'
+  | 'osc'
+  | 'dcs'
+  | 'apc'
+  | 'str'
+  | 'string-escape';
+
+interface RecoveryScannerState {
+  mode: RecoveryScanMode;
+  control: string;
+  controlOverflow: boolean;
+  stringKind: 'osc' | 'dcs' | 'apc' | 'str';
+  sawExplicitSgrReset: boolean;
+  seenClear2J: boolean;
+  seenCursorHome: boolean;
+  bridge: string;
+  inSyncOutput: boolean;
+}
+
+const recoveryEncoder = new TextEncoder();
+
+function createRecoveryScannerState(): RecoveryScannerState {
+  return {
+    mode: 'text',
+    control: '',
+    controlOverflow: false,
+    stringKind: 'osc',
+    sawExplicitSgrReset: false,
+    seenClear2J: false,
+    seenCursorHome: false,
+    bridge: '',
+    inSyncOutput: false,
+  };
+}
+
+function resetRecoveryBridge(state: RecoveryScannerState): void {
+  state.seenClear2J = false;
+  state.seenCursorHome = false;
+  state.bridge = '';
+}
+
+function isRecoveryCursorHome(final: string, parameters: string): boolean {
+  if (final !== 'H' && final !== 'f') return false;
+  if (!parameters.length) return true;
+  if (!/^[0-9;]*$/u.test(parameters)) return false;
+  const parts = parameters.split(';');
+  if (parts.length > 2) return false;
+  const row = Number(parts[0] ?? '');
+  const col = Number(parts[1] ?? '');
+  return (row === 0 || row === 1) && (col === 0 || col === 1);
+}
+
+function isRecoveryClear2J(final: string, parameters: string): boolean {
+  return final === 'J' && /^[0-9]+$/u.test(parameters) && Number(parameters) === 2;
+}
+
+function isRecoveryClear3J(final: string, parameters: string): boolean {
+  return final === 'J' && /^[0-9]+$/u.test(parameters) && Number(parameters) === 3;
+}
+
+function isRecoveryBridgeSgrReset(final: string, parameters: string): boolean {
+  return (
+    final === 'm' &&
+    (parameters === '' ||
+      (/^[0-9]+$/u.test(parameters) && (Number(parameters) === 0 || Number(parameters) === 28)))
+  );
+}
+
+function isRecoverySyncStart(final: string, parameters: string): boolean {
+  return final === 'h' && /^\?[0-9]+$/u.test(parameters) && Number(parameters.slice(1)) === 2026;
+}
+
 /** Bounded read-only screen primitive (#1608): no PTY input, transport or domain authority. */
 export class BoundedScreen {
   private terminal: Terminal | undefined;
-  private readonly decoder = new TextDecoder('utf-8', { fatal: true });
+  private screenState: BoundedScreenState = 'live';
+  private suspendReason: BoundedScreenSuspendReason | undefined;
+  private lastSize: { cols: number; rows: number };
+  private readonly onSuspend: ((reason: BoundedScreenSuspendReason) => void) | undefined;
+  private readonly onRecover: (() => void) | undefined;
+  private decoder = new TextDecoder('utf-8', { fatal: true });
+  private suspendedDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  private suspendedPendingUtf8Bytes = 0;
+  private skipLeadingContinuationBytes = 0;
+  private recoveryScanner: RecoveryScannerState = createRecoveryScannerState();
+  private recoveringAltOnly = false;
   private readonly queue: Operation[] = [];
   private queuedBytes = 0;
   private queuedOperations = 0;
   private running = false;
   private idle: Promise<void> = Promise.resolve();
   private finishWrite: ((ok: boolean) => void) | undefined;
-  private readonly filterState: ScreenFilterState = createScreenFilterState();
+  private filterState: ScreenFilterState = createScreenFilterState();
   private combiningBytes = 0;
   private refusal: string | undefined;
   private detail: string | undefined;
@@ -1020,12 +1196,23 @@ export class BoundedScreen {
   private historyBytes = 0;
   private readonly history: Buffer[] = [];
 
-  constructor(columns: number, rows: number) {
+  constructor(columns: number, rows: number, options?: BoundedScreenOptions) {
+    this.lastSize = { cols: columns, rows };
+    this.onSuspend = options?.onSuspend;
+    this.onRecover = options?.onRecover;
     if (!validScreenSize(columns, rows)) {
-      this.unsupported('initial geometry outside limits');
+      this.screenState = 'suspended';
+      this.suspendReason = 'geometry';
+      this.refusal = 'geometry';
+      this.skipLeadingContinuationBytes = 3;
       return;
     }
-    this.terminal = new Terminal({
+    this.mountTerminal(columns, rows);
+    // Deliberately no onData/onBinary/title/link/clipboard sink or process reference.
+  }
+
+  private mountTerminal(columns: number, rows: number): boolean {
+    const terminal = new Terminal({
       cols: columns,
       rows,
       scrollback: 1,
@@ -1033,8 +1220,8 @@ export class BoundedScreen {
       disableStdin: true,
       logLevel: 'off',
     });
-    this.terminal.onScroll(() => {
-      if (this.historyRefused) return;
+    terminal.onScroll(() => {
+      if (this.terminal !== terminal || this.historyRefused) return;
       try {
         this.recordScroll();
       } catch {
@@ -1042,27 +1229,40 @@ export class BoundedScreen {
         this.historyRefused = true;
       }
     });
-    this.terminal.parser.registerEscHandler({ final: 'c' }, () => {
-      this.resetHistory();
+    terminal.parser.registerEscHandler({ final: 'c' }, () => {
+      if (this.terminal === terminal) this.resetHistory();
       return false;
     });
-    this.terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
+    terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
       // DECSTR starts a new history generation and keeps the observer marker on the last row.
-      this.resetHistory(true);
+      if (this.terminal === terminal) this.resetHistory(true);
       return false;
     });
-    this.terminal.parser.registerCsiHandler({ final: 'J' }, (params) => {
+    terminal.parser.registerCsiHandler({ final: 'J' }, (params) => {
       // The emulator erases only the active buffer. Keep the normal buffer's marker
       // when erasing from the alternate screen so returning to normal cannot recopy its row.
-      if (params[0] === 3) this.resetHistory(this.terminal?.buffer.active.type === 'alternate');
+      if (this.terminal === terminal && params[0] === 3)
+        this.resetHistory(terminal.buffer.active.type === 'alternate');
       return false;
     });
-    if (this.terminal.unicode.activeVersion !== '6') this.unsupported('unexpected Unicode version');
-    // Deliberately no onData/onBinary/title/link/clipboard sink or process reference.
+    if (terminal.unicode.activeVersion !== '6') {
+      terminal.dispose();
+      this.unsupported('unexpected Unicode version');
+      return false;
+    }
+    this.terminal = terminal;
+    this.screenState = 'live';
+    this.suspendReason = undefined;
+    this.refusal = undefined;
+    return true;
+  }
+
+  get state(): BoundedScreenState {
+    return this.screenState;
   }
 
   get available(): boolean {
-    return this.terminal !== undefined;
+    return this.screenState === 'live' && this.terminal !== undefined;
   }
 
   get reason(): string | undefined {
@@ -1079,13 +1279,19 @@ export class BoundedScreen {
   }
 
   observe(bytes: Uint8Array): boolean {
+    if (this.screenState === 'retired') return false;
+    if (this.screenState === 'suspended') {
+      if (!bytes.byteLength) return false;
+      if (!validScreenSize(this.lastSize.cols, this.lastSize.rows)) return false;
+      return this.scanSuspendedAndRecover(bytes);
+    }
     if (!this.terminal) return false;
     if (!bytes.byteLength) return true;
     if (
       bytes.byteLength > SCREEN_LIMITS.queuedBytes - this.queuedBytes ||
       this.queuedOperations >= SCREEN_LIMITS.queuedOperations
     ) {
-      this.retire('backpressure');
+      this.suspend('backpressure');
       return false;
     }
     this.queuedBytes += bytes.byteLength;
@@ -1098,13 +1304,25 @@ export class BoundedScreen {
 
   /** Geometry comes from the existing local PTY owner; this never resizes a PTY. */
   resize(columns: number, rows: number): boolean {
-    if (!this.terminal) return false;
+    if (this.screenState === 'retired') return false;
+    const wasValid = validScreenSize(this.lastSize.cols, this.lastSize.rows);
+    this.lastSize = { cols: columns, rows };
     if (!validScreenSize(columns, rows)) {
-      this.unsupported('resize geometry outside limits');
+      this.suspend('geometry');
       return false;
     }
+    if (this.screenState === 'suspended') {
+      if (!wasValid) {
+        this.suspendedDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+        this.suspendedPendingUtf8Bytes = 0;
+        this.skipLeadingContinuationBytes = 3;
+        this.recoveryScanner = createRecoveryScannerState();
+      }
+      return false;
+    }
+    if (!this.terminal) return false;
     if (this.queuedOperations >= SCREEN_LIMITS.queuedOperations) {
-      this.unsupported('resize operation queue full');
+      this.suspend('backpressure');
       return false;
     }
     this.queuedOperations++;
@@ -1112,6 +1330,295 @@ export class BoundedScreen {
     this.queue.push({ kind: 'resize', columns, rows });
     this.start();
     return true;
+  }
+
+  /**
+   * Recoverably suspend capture for transient backpressure or out-of-range geometry.
+   * Disposes xterm immediately to O(1) zero-buffer memory until a verifiable full reset arrives.
+   */
+  suspend(reason: BoundedScreenSuspendReason): void {
+    if (this.screenState === 'retired') return;
+    const wasLive = this.screenState === 'live';
+    this.screenState = 'suspended';
+    this.suspendReason = reason;
+    this.refusal = reason;
+    this.recoveringAltOnly = false;
+    const terminal = this.terminal;
+    this.terminal = undefined;
+    this.queue.length = 0;
+    this.queuedBytes = 0;
+    this.queuedOperations = 0;
+    this.cachedSnapshot = undefined;
+    this.historyRefused = false;
+    this.resetHistory();
+    this.decoder = new TextDecoder('utf-8', { fatal: true });
+    this.suspendedDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    this.suspendedPendingUtf8Bytes = 0;
+    this.skipLeadingContinuationBytes = 3;
+    this.filterState = createScreenFilterState();
+    this.combiningBytes = 0;
+    this.recoveryScanner = createRecoveryScannerState();
+    this.finishWrite?.(false);
+    this.finishWrite = undefined;
+    terminal?.dispose();
+    if (wasLive) this.onSuspend?.(reason);
+  }
+
+  private tryRecover(prefix: string, tail: Uint8Array, altOnly: boolean): boolean {
+    const prefixBytes = recoveryEncoder.encode(prefix);
+    const totalLength = prefixBytes.byteLength + tail.byteLength;
+    if (totalLength > SCREEN_LIMITS.queuedBytes) return false;
+    const combined = new Uint8Array(totalLength);
+    combined.set(prefixBytes, 0);
+    combined.set(tail, prefixBytes.byteLength);
+    this.decoder = new TextDecoder('utf-8', { fatal: true });
+    this.suspendedDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    this.suspendedPendingUtf8Bytes = 0;
+    this.skipLeadingContinuationBytes = 0;
+    this.filterState = createScreenFilterState();
+    this.combiningBytes = 0;
+    this.recoveryScanner = createRecoveryScannerState();
+    this.cachedSnapshot = undefined;
+    this.historyRefused = false;
+    this.resetHistory();
+    this.recoveringAltOnly = altOnly;
+    if (!this.mountTerminal(this.lastSize.cols, this.lastSize.rows)) return false;
+    this.queuedBytes = combined.byteLength;
+    this.queuedOperations = 1;
+    this.queue.push({ kind: 'output', bytes: combined });
+    this.start();
+    this.onRecover?.();
+    return true;
+  }
+
+  private scanSuspendedAndRecover(bytes: Uint8Array): boolean {
+    let start = 0;
+    if (this.skipLeadingContinuationBytes > 0) {
+      while (
+        start < bytes.byteLength &&
+        this.skipLeadingContinuationBytes > 0 &&
+        ((bytes[start] ?? 0) & 0xc0) === 0x80
+      ) {
+        start++;
+        this.skipLeadingContinuationBytes--;
+      }
+      if (start < bytes.byteLength && ((bytes[start] ?? 0) & 0xc0) !== 0x80) {
+        this.skipLeadingContinuationBytes = 0;
+      }
+      if (start >= bytes.byteLength) return false;
+    }
+
+    const s = this.recoveryScanner;
+    for (let offset = start; offset < bytes.byteLength; offset += SCREEN_LIMITS.sliceBytes) {
+      const end = Math.min(offset + SCREEN_LIMITS.sliceBytes, bytes.byteLength);
+      const slice = bytes.subarray(offset, end);
+      let decoded: string;
+      try {
+        decoded = this.suspendedDecoder.decode(slice, { stream: true });
+      } catch {
+        this.unsupported('invalid UTF-8');
+        return false;
+      }
+      let bytePos = -this.suspendedPendingUtf8Bytes;
+      for (const character of decoded) {
+        bytePos += Buffer.byteLength(character);
+        const code = character.codePointAt(0) ?? 0;
+
+        if (
+          s.mode === 'osc' ||
+          s.mode === 'dcs' ||
+          s.mode === 'apc' ||
+          s.mode === 'str' ||
+          s.mode === 'string-escape'
+        ) {
+          if (s.mode === 'string-escape') {
+            if (character === '\\') s.mode = 'text';
+            else if (code !== 27) s.mode = s.stringKind;
+          } else if (code === 7 && s.stringKind === 'osc') {
+            s.mode = 'text';
+          } else if (code === 27) {
+            s.mode = 'string-escape';
+          }
+          continue;
+        }
+
+        if (s.mode === 'charset') {
+          resetRecoveryBridge(s);
+          s.mode = code === 27 ? 'escape' : 'text';
+          continue;
+        }
+
+        if (s.mode === 'escape') {
+          if (character === '[') {
+            s.mode = 'csi';
+            s.control = '';
+            s.controlOverflow = false;
+          } else if (character === ']') {
+            s.mode = 'osc';
+            s.stringKind = 'osc';
+            resetRecoveryBridge(s);
+          } else if (character === 'P') {
+            s.mode = 'dcs';
+            s.stringKind = 'dcs';
+            resetRecoveryBridge(s);
+          } else if (character === '_') {
+            s.mode = 'apc';
+            s.stringKind = 'apc';
+            resetRecoveryBridge(s);
+          } else if (character === '^' || character === 'X') {
+            s.mode = 'str';
+            s.stringKind = 'str';
+            resetRecoveryBridge(s);
+          } else if ('()*+#'.includes(character)) {
+            s.mode = 'charset';
+            resetRecoveryBridge(s);
+          } else if (character === 'c') {
+            s.mode = 'text';
+            resetRecoveryBridge(s);
+            if (this.tryRecover('\x1bc', bytes.subarray(offset + bytePos), false)) return true;
+            // Tail exceeded queuedBytes; keep scanning for a later reset inside the burst.
+            s.sawExplicitSgrReset = true;
+            s.inSyncOutput = false;
+          } else {
+            if (character === '8') s.sawExplicitSgrReset = false;
+            resetRecoveryBridge(s);
+            s.mode = code === 27 ? 'escape' : 'text';
+          }
+          continue;
+        }
+
+        if (s.mode === 'csi') {
+          if (code < 0x20 || code > 0x7e) {
+            resetRecoveryBridge(s);
+            s.mode = code === 27 ? 'escape' : 'text';
+            continue;
+          }
+          if (code < 0x40) {
+            if (s.control.length < SCREEN_LIMITS.controlBytes) s.control += character;
+            else s.controlOverflow = true;
+            continue;
+          }
+          const params = s.control;
+          const overflow = s.controlOverflow;
+          s.control = '';
+          s.controlOverflow = false;
+          s.mode = 'text';
+          if (overflow) {
+            resetRecoveryBridge(s);
+            continue;
+          }
+
+          if (character === 'm') {
+            const parsed = safeAttributes(params, true);
+            if (parsed === null) {
+              s.sawExplicitSgrReset = false;
+              resetRecoveryBridge(s);
+            } else {
+              if (!parsed.concealed) s.sawExplicitSgrReset = true;
+              else if (parsed.sawConceal) s.sawExplicitSgrReset = false;
+              if (
+                (s.seenClear2J || s.seenCursorHome) &&
+                isRecoveryBridgeSgrReset('m', params) &&
+                s.bridge.length <= 96
+              ) {
+                s.bridge += `\x1b[${params}m`;
+              } else {
+                resetRecoveryBridge(s);
+              }
+            }
+            continue;
+          }
+
+          if (character === 'u' && params === '') {
+            s.sawExplicitSgrReset = false;
+            resetRecoveryBridge(s);
+            continue;
+          }
+
+          if (character === 'l' && /^\?[0-9]+(?:;[0-9]+)*$/u.test(params)) {
+            const modes = params.slice(1).split(';').map(Number);
+            if (modes.includes(2026)) s.inSyncOutput = false;
+            if (modes.includes(1048) || modes.includes(1049)) s.sawExplicitSgrReset = false;
+            resetRecoveryBridge(s);
+            continue;
+          }
+
+          if (character === 'h' && /^\?[0-9]+(?:;[0-9]+)*$/u.test(params)) {
+            const modes = params.slice(1).split(';').map(Number);
+            if (modes.includes(2026)) s.inSyncOutput = true;
+            if (params === '?1049' && s.sawExplicitSgrReset) {
+              resetRecoveryBridge(s);
+              const prefix = `${s.inSyncOutput ? '\x1b[?2026h' : ''}\x1b[?1049h`;
+              if (this.tryRecover(prefix, bytes.subarray(offset + bytePos), true)) return true;
+              continue;
+            }
+            if (
+              (s.seenClear2J || s.seenCursorHome) &&
+              isRecoverySyncStart('h', params) &&
+              s.bridge.length <= 96
+            ) {
+              s.bridge += `\x1b[${params}h`;
+              continue;
+            }
+            resetRecoveryBridge(s);
+            continue;
+          }
+
+          if (isRecoveryClear2J(character, params)) {
+            if (s.seenCursorHome) {
+              const seq = `${s.bridge}\x1b[${params}J`;
+              resetRecoveryBridge(s);
+              if (s.sawExplicitSgrReset) {
+                const syncPrefix =
+                  s.inSyncOutput && !seq.includes('\x1b[?2026h') ? '\x1b[?2026h' : '';
+                if (this.tryRecover(syncPrefix + seq, bytes.subarray(offset + bytePos), false))
+                  return true;
+              }
+            } else {
+              s.seenClear2J = true;
+              s.seenCursorHome = false;
+              s.bridge = `\x1b[${params}J`;
+            }
+            continue;
+          }
+
+          if (isRecoveryCursorHome(character, params)) {
+            if (s.seenClear2J) {
+              const seq = `${s.bridge}\x1b[${params}${character}`;
+              resetRecoveryBridge(s);
+              if (s.sawExplicitSgrReset) {
+                const syncPrefix =
+                  s.inSyncOutput && !seq.includes('\x1b[?2026h') ? '\x1b[?2026h' : '';
+                if (this.tryRecover(syncPrefix + seq, bytes.subarray(offset + bytePos), false))
+                  return true;
+              }
+            } else {
+              s.seenCursorHome = true;
+              s.seenClear2J = false;
+              s.bridge = `\x1b[${params}${character}`;
+            }
+            continue;
+          }
+
+          if (
+            (s.seenClear2J || s.seenCursorHome) &&
+            isRecoveryClear3J(character, params) &&
+            s.bridge.length <= 96
+          ) {
+            s.bridge += `\x1b[${params}J`;
+            continue;
+          }
+
+          resetRecoveryBridge(s);
+          continue;
+        }
+
+        if (code === 27) s.mode = 'escape';
+        else resetRecoveryBridge(s);
+      }
+      this.suspendedPendingUtf8Bytes = slice.byteLength - bytePos;
+    }
+    return false;
   }
 
   whenIdle(): Promise<void> {
@@ -1292,22 +1799,21 @@ export class BoundedScreen {
   }
 
   retire(reason = 'closed'): void {
-    if (this.refusal === undefined) this.refusal = reason;
+    if (this.screenState === 'retired') return;
+    this.screenState = 'retired';
+    this.suspendReason = undefined;
+    this.recoveringAltOnly = false;
+    this.refusal = reason;
     const terminal = this.terminal;
     this.terminal = undefined;
     this.queue.length = 0;
     this.queuedBytes = 0;
     this.queuedOperations = 0;
-    this.filterState.control = '';
-    this.filterState.controlLength = 0;
-    this.filterState.csiLimitReported = false;
-    this.filterState.oscCheck1337File = false;
-    this.filterState.osc1337Prefix = '';
-    this.filterState.concealed = false;
-    this.filterState.activeBuffer = 'normal';
-    this.filterState.savedConcealedNormal = false;
-    this.filterState.savedConcealedAlternate = false;
-    this.filterState.repBlockedByConceal = false;
+    this.filterState = createScreenFilterState();
+    this.combiningBytes = 0;
+    this.recoveryScanner = createRecoveryScannerState();
+    this.suspendedPendingUtf8Bytes = 0;
+    this.skipLeadingContinuationBytes = 0;
     this.cachedSnapshot = undefined;
     this.resetHistory();
     this.finishWrite?.(false);
@@ -1337,21 +1843,21 @@ export class BoundedScreen {
 
   private async drain(): Promise<void> {
     while (this.terminal && this.queue.length) {
+      const terminal = this.terminal;
       const operation = this.queue.shift();
       if (!operation) break;
       if (operation.kind === 'resize') {
         this.resetHistory();
         // Drop xterm's single observer row before resize can reflow it.
-        const terminal = this.terminal;
         terminal.options.scrollback = 0;
         terminal.resize(operation.columns, operation.rows);
         terminal.options.scrollback = 1;
         this.resetHistory();
-        if (!this.validate(this.terminal)) return;
+        if (this.terminal !== terminal || !this.validate(terminal)) return;
       } else {
         for (
           let offset = 0;
-          this.terminal && offset < operation.bytes.length;
+          this.terminal === terminal && offset < operation.bytes.length;
           offset += SCREEN_LIMITS.sliceBytes
         ) {
           const end = Math.min(offset + SCREEN_LIMITS.sliceBytes, operation.bytes.length);
@@ -1363,16 +1869,17 @@ export class BoundedScreen {
             return;
           }
           const text = this.filter(decoded);
-          if (!this.terminal) return;
-          if (text && !(await this.writeOne(this.terminal, text))) return;
+          if (this.terminal !== terminal) return;
+          if (text && !(await this.writeOne(terminal, text))) return;
+          if (this.terminal !== terminal) return;
           if (this.historyRefused) {
             this.unsupported('history projection failed');
             return;
           }
-          if (this.terminal && !this.validate(this.terminal)) return;
+          if (!this.validate(terminal)) return;
           await Bun.sleep(0);
         }
-        if (!this.terminal) return;
+        if (this.terminal !== terminal) return;
         this.queuedBytes -= operation.bytes.length;
       }
       this.queuedOperations--;
@@ -1386,12 +1893,12 @@ export class BoundedScreen {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        this.finishWrite = undefined;
+        if (this.finishWrite === finish) this.finishWrite = undefined;
         resolve(ok);
       };
       const timer = setTimeout(() => {
         finish(false);
-        this.unsupported('emulator write deadline exceeded');
+        if (this.terminal === terminal) this.unsupported('emulator write deadline exceeded');
       }, SCREEN_LIMITS.parseDeadlineMs);
       this.finishWrite = finish;
       terminal.write(text, () => finish(this.terminal === terminal));
@@ -1406,13 +1913,21 @@ export class BoundedScreen {
         this.unsupported(detail);
         return true;
       },
+      onFullReset: () => {
+        this.recoveringAltOnly = false;
+      },
+      onLeaveAltBuffer: () => {
+        if (!this.recoveringAltOnly) return false;
+        this.suspend('backpressure');
+        return true;
+      },
     });
     this.combiningBytes = this.filterState.combiningBytes;
     return result;
   }
 
   private unsupported(detail: string): '' {
-    if (this.refusal === undefined) this.detail = detail;
+    if (this.screenState !== 'retired') this.detail = detail;
     this.retire('unsupported_screen');
     return '';
   }

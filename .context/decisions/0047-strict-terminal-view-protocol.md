@@ -255,3 +255,37 @@ producer in `BoundedScreen` stops treating SGR conceal (`\x1b[8m`), valid
   may still receive `hello_ack` refreshes carrying `terminalUnavailable`
   metadata when `whyUnavailable` reports a reason, while `terminal_view` remains
   strictly excluded from their advertised capabilities.
+
+## Amendment: three-tier producer sanitization and additive `suspended` availability (2026-12-30, OJC-2 and OJC-4)
+
+Following owner decisions OJC-2 and OJC-4 (2026-12-30), protocol version 1,
+its wire message shapes, `unsafeText` validation, and frame ceilings remain
+unchanged, with two clarifications and one strictly additive `TerminalUnavailable`
+reason:
+
+- **Amendment to lines 53-54 (wire-banned Unicode controls and combining marks):**
+  The wire invariant ("Text contains no C0/C1/escape controls, row separators,
+  bidi display controls or zero-width joiner") stays strictly enforced by the
+  shared codec. However, the earlier producer rule ("A producer screen outside
+  this subset is unavailable, never truncated") is amended for Tier 2
+  sanitization: `BoundedScreen` deterministically drops `U+200D`, `U+FE0E`,
+  `U+FE0F`, non-bidi `\p{Cf}` format controls, `DEL`, and unexpected non-display
+  C0 controls, replaces C1 controls (`0x80..0x9F`), bidi controls, and
+  `U+2028..U+2029` with `U+FFFD`, drops excess combining marks at the 64-byte
+  cell and 2048-byte buffer limits, and suppresses `CSI REP` after combined
+  cells before `@xterm/headless`, so arbitrary PTY output stays within the wire
+  subset without killing terminal capture.
+- **Additive `TerminalUnavailable` value `suspended`:** `hello_ack.terminalUnavailable`
+  adds `'suspended'` alongside `'off'`, `'not_captured'`, `'no_terminal'`,
+  `'no_place'`, `'storage_unavailable'`, and `'unsupported_screen'`. Because
+  older clients treat unknown reason codes as generic unavailability and
+  recover automatically when `terminal_view` returns on a subsequent
+  `hello_ack`, this change is strictly additive under protocol version 1.
+- **Recovery and LAN metadata refresh:** When a suspended capture recovers at a
+  verifiable full-viewport reset (ADR 0046), the daemon mints a fresh capture
+  context (retiring pre-suspension view leases and invalidating stale revisions
+  and history positions) and publishes a refreshed `hello_ack`. Eligible signed
+  direct and Relay routes re-advertise `terminal_view`; authenticated plain LAN
+  `ws://` peers receive a metadata-only `hello_ack` with `terminalUnavailable`
+  cleared and `terminal_view` strictly omitted. Permanent fail-closed faults
+  continue to report `'unsupported_screen'`.

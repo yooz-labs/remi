@@ -2,8 +2,17 @@ import { fullGC, heapStats } from 'bun:jsc';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
+import {
+  type SessionTerminalSnapshot,
+  type SessionTerminalStyledSnapshot,
+  decodeTerminalViewFrame,
+  encodeTerminalViewFrame,
+  generateId,
+  now,
+} from '@remi/shared';
 import type { Terminal } from '@xterm/headless';
 import { bundledPackages } from '../../../../scripts/third-party-notices';
+import { b64u } from '../../../shared/src/relay/bytes.ts';
 import { BoundedScreen, SCREEN_LIMITS, unicodeV6Width } from '../../src/terminal/screen';
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
@@ -246,7 +255,6 @@ describe('bounded read-only terminal screen (#1608)', () => {
       'expanded colon 256-color exceeding 32 params',
       `\x1b[${Array(11).fill('38:5:42').join(';')}m`,
     ],
-    ['repeated combined cells', `e\u0301\x1b[239b\r${'X'.repeat(240)}`],
     ['graphics', '\x1bPqgraphic\x1b\\'],
     ['unknown DCS + selector', '\x1bP+x123\x1b\\'],
     ['unknown DCS $ selector', '\x1bP$x123\x1b\\'],
@@ -301,11 +309,7 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['repeated alternate-mode work', `\x1b[?${'1049;'.repeat(8)}1049h`],
     ['amplified full-screen clears', '\x1b[2J'.repeat(64)],
     ['oversized metadata', `\x1b]0;${'a'.repeat(16385)}\x07`],
-    ['oversized cell', `e${'\u0301'.repeat(32)}`],
-    ['cumulative joining input', 'e\u0301'.repeat(SCREEN_LIMITS.combiningBytes / 2 + 1)],
     ['visible text quota', '\ue000'.repeat(12000)],
-    ['misleading display control', '\u202eowned'],
-    ['zero-width joiner', '👩\u200d💻'],
   ])('retires the observer for %s without returning a partial screen', async (_name, text) => {
     const model = new BoundedScreen(240, 60);
     model.observe(encode(text));
@@ -826,3 +830,311 @@ test('ADR 0046 T2 retained primitive fits 1 MiB with full viewport, history and 
   await Bun.sleep(10);
   await exercise(true);
 }, 20_000);
+
+function assertWireValid(model: BoundedScreen): void {
+  const snapshot = model.snapshot();
+  const picture = model.picture();
+  expect(snapshot).not.toBeNull();
+  expect(picture).not.toBeNull();
+  if (!snapshot || !picture) throw new Error('Expected non-null snapshot and picture');
+  const viewId = b64u(new Uint8Array(16).fill(0x33));
+  const sessionId = generateId();
+  const plain: SessionTerminalSnapshot = {
+    type: 'session_terminal_snapshot',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    requestId: generateId(),
+    viewId,
+    revision: 0,
+    ...snapshot,
+  };
+  expect(decodeTerminalViewFrame(encodeTerminalViewFrame(plain))).toEqual(plain);
+  const styled: SessionTerminalStyledSnapshot = {
+    type: 'session_terminal_styled_snapshot',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    requestId: generateId(),
+    viewId,
+    revision: 1,
+    columns: snapshot.columns,
+    rows: snapshot.rows,
+    cursor: snapshot.cursor,
+    history: model.historyPosition(),
+    lines: picture,
+  };
+  expect(decodeTerminalViewFrame(encodeTerminalViewFrame(styled))).toEqual(styled);
+}
+
+describe('T3 Unicode display-control sanitization, combining budget, and bounded recovery', () => {
+  test('sanitizes wire-banned Unicode controls deterministically and passes wire codec', async () => {
+    const model = new BoundedScreen(80, 6);
+    try {
+      // Dropped controls: ZWJ, VS15/VS16, non-bidi Cf, DEL, unexpected C0.
+      await write(
+        model,
+        'A\u200dB\ufe0eC\ufe0fD\u200bE\u200cF\u2060G\ufeffH\u00adI\x7fJ\x01\x06\x0e\x1a\x1c\x1fK\r\n',
+      );
+      expect(model.snapshot()?.lines[0]).toBe('ABCDEFGHIJK');
+
+      // Replaced controls: bidi, U+2028/U+2029, C1 (0x80..0x9F) -> U+FFFD.
+      await write(model, '1\u202e2\u200e3\u20284\u00855\u061c6\u20297\u20668\u009f9\r\n');
+      expect(model.snapshot()?.lines[1]).toBe(
+        '1\ufffd2\ufffd3\ufffd4\ufffd5\ufffd6\ufffd7\ufffd8\ufffd9',
+      );
+
+      // Replaced controls under SGR conceal redact to spaces (width 1) instead of U+FFFD.
+      await write(model, '\x1b[8m\u202e\u0085\u2028\x1b[28mX');
+      expect(model.snapshot()?.lines[2]).toBe('   X');
+
+      expect(model.available).toBe(true);
+      assertWireValid(model);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('bounds 5,000 emoji variation selectors and combining marks without retiring or amplifying REP', async () => {
+    const model = new BoundedScreen(240, 10);
+    try {
+      // 5,000 warning signs with VS16 drop VS16 and charge zero combining bytes.
+      const vsChunk = '\u26a0\ufe0f'.repeat(250);
+      for (let i = 0; i < 20; i++) await write(model, `\x1b[2J\x1b[H${vsChunk}`);
+      expect(model.available).toBe(true);
+      expect(Reflect.get(model, 'combiningBytes')).toBe(0);
+
+      // Oversized cell (> 64 B) drops excess combining marks cleanly.
+      await write(model, `\x1b[2J\x1b[He${'\u0301'.repeat(40)}Z`);
+      expect(model.available).toBe(true);
+      const cellLine = model.snapshot()?.lines[0] ?? '';
+      expect(cellLine.startsWith('e')).toBe(true);
+      expect(cellLine.endsWith('Z')).toBe(true);
+      expect(Buffer.byteLength(cellLine.slice(0, -1))).toBeLessThanOrEqual(SCREEN_LIMITS.cellBytes);
+
+      // 5,000 combining marks cap total combiningBytes at 2048 without retiring.
+      const combChunk = 'e\u0301'.repeat(200);
+      for (let i = 0; i < 25; i++) await write(model, `\x1b[2J\x1b[H${combChunk}`);
+      expect(model.available).toBe(true);
+      expect(Reflect.get(model, 'combiningBytes')).toBe(SCREEN_LIMITS.combiningBytes);
+
+      // Stripped controls never reset lastCharCombined; REP after combined cell is dropped,
+      // while REP after a fresh uncombined cell succeeds cleanly.
+      await write(model, '\x1bc');
+      expect(Reflect.get(model, 'combiningBytes')).toBe(0);
+      await write(model, 'e\u0301\x1b]0;stripped\x07\x1b[?2027h\u200d\ufe0f\x1b[4:3m\x1b[10b');
+      expect(model.available).toBe(true);
+      expect(model.snapshot()?.lines[0]).toBe('e\u0301');
+
+      await write(model, 'X\x1b[10b');
+      expect(model.snapshot()?.lines[0]).toBe(`e\u0301${'X'.repeat(11)}`);
+
+      // DECSTR and resize never reset normalCombiningBytes; fresh alt activation resets only alt.
+      const beforeDecstr = Reflect.get(model, 'combiningBytes') as number;
+      expect(beforeDecstr).toBe(2);
+      await write(model, '\x1b[!p');
+      expect(Reflect.get(model, 'combiningBytes')).toBe(2);
+      expect(model.resize(120, 10)).toBe(true);
+      await model.whenIdle();
+      expect(Reflect.get(model, 'combiningBytes')).toBe(2);
+
+      await write(model, `\x1b[?1049h\x1b[H${'a\u0301'.repeat(10)}`);
+      expect(Reflect.get(model, 'combiningBytes')).toBe(22);
+      // Re-sending ?1049h while already on alt does NOT reset altCombiningBytes.
+      await write(model, '\x1b[?1049h');
+      expect(Reflect.get(model, 'combiningBytes')).toBe(22);
+      // Leaving alt and entering a fresh alt resets altCombiningBytes back to 0.
+      await write(model, '\x1b[?1049l\x1b[?1049h');
+      expect(Reflect.get(model, 'combiningBytes')).toBe(2);
+      await write(model, '\x1b[?1049l');
+
+      assertWireValid(model);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('suspends on backpressure, rejects spoofed/partial resets, and recovers on verifiable full resets', async () => {
+    const events: string[] = [];
+    const model = new BoundedScreen(40, 6, {
+      onSuspend: (reason) => events.push(`suspend:${reason}`),
+      onRecover: () => events.push('recover'),
+    });
+    try {
+      await write(model, 'BEFORE');
+      expect(model.snapshot()?.lines[0]).toBe('BEFORE');
+
+      // Burst > 64 KiB triggers recoverable backpressure suspension.
+      expect(model.observe(encode('B'.repeat(SCREEN_LIMITS.queuedBytes + 1)))).toBe(false);
+      await model.whenIdle();
+      expect(model.state).toBe('suspended');
+      expect(model.available).toBe(false);
+      expect(model.reason).toBe('backpressure');
+      expect(Reflect.get(model, 'terminal')).toBeUndefined();
+      expect(model.snapshot()).toBeNull();
+      expect(events).toEqual(['suspend:backpressure']);
+
+      // Mid-UTF-8 continuation bytes after drop are skipped without false invalid UTF-8 retirement.
+      expect(model.observe(new Uint8Array([0x80, 0x94]))).toBe(false);
+      expect(model.state).toBe('suspended');
+
+      // Spoofed resets inside OSC/DCS/APC strings never trigger recovery.
+      expect(model.observe(encode('\x1b]0;title \x1bc\x07'))).toBe(false);
+      expect(model.observe(encode('\x1bP+q\x1bc\x1b\\'))).toBe(false);
+      expect(model.observe(encode('\x1b_G\x1b[0m\x1b[2J\x1b[H\x1b\\'))).toBe(false);
+      expect(model.state).toBe('suspended');
+
+      // Non-verifiable boundaries never recover: DECSTR, ?1049l, bare 2J+H without SGR reset,
+      // conceal re-enabled before 2J+H, or text written between 2J and H.
+      expect(model.observe(encode('\x1b[!pSTALE'))).toBe(false);
+      expect(model.observe(encode('\x1b[?1049lSTALE'))).toBe(false);
+      expect(model.observe(encode('\x1b[2J\x1b[HSTALE'))).toBe(false);
+      expect(model.observe(encode('\x1b[0m\x1b[8m\x1b[2J\x1b[HSTALE'))).toBe(false);
+      expect(model.observe(encode('\x1b[0m\x1b[2JSTALE\x1b[H'))).toBe(false);
+      expect(model.state).toBe('suspended');
+
+      // Verifiable reset (a): ESC c recovers cleanly.
+      expect(model.observe(encode('\x1bcAFTER_RIS'))).toBe(true);
+      await model.whenIdle();
+      expect(model.state).toBe('live');
+      expect(model.available).toBe(true);
+      expect(model.snapshot()?.lines[0]).toBe('AFTER_RIS');
+      expect(events).toEqual(['suspend:backpressure', 'recover']);
+
+      // Verifiable reset (b): explicit SGR reset + 2J + H (split 1-byte chunks, reverse order + 3J + sync).
+      model.suspend('backpressure');
+      expect(model.state).toBe('suspended');
+      const recoveryBytes = encode('\x1b[m\x1b[?2026h\x1b[1;1f\x1b[3J\x1b[2JREDRAWN\x1b[?2026l');
+      for (const byte of recoveryBytes) {
+        model.observe(new Uint8Array([byte]));
+        await model.whenIdle();
+      }
+      expect(model.state).toBe('live');
+      expect(model.snapshot()?.lines[0]).toBe('REDRAWN');
+
+      // Verifiable reset (c): explicit SGR reset + ?1049h recovers alt-only and re-suspends on ?1049l.
+      model.suspend('backpressure');
+      expect(model.observe(encode('\x1b[28m\x1b[?1049h\x1b[HALT_VIEW'))).toBe(true);
+      await model.whenIdle();
+      expect(model.state).toBe('live');
+      expect(model.snapshot()?.lines[0]).toBe('ALT_VIEW');
+
+      expect(model.observe(encode('\x1b[?1049lUNRECORDED_NORMAL'))).toBe(true);
+      await model.whenIdle();
+      expect(model.state).toBe('suspended');
+      expect(model.snapshot()).toBeNull();
+
+      // If ESC c arrives during alt-only recovery, later ?1049l stays live.
+      expect(model.observe(encode('\x1b[0m\x1b[?1049h\x1b[HALT2'))).toBe(true);
+      await model.whenIdle();
+      await write(model, '\x1bcFULL_NORMAL\x1b[?1049l');
+      expect(model.state).toBe('live');
+      expect(model.snapshot()?.lines[0]).toBe('FULL_NORMAL');
+      assertWireValid(model);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('suspends cleanly on oversized launch or resize and recovers when back in bounds', async () => {
+    const launchedBig = new BoundedScreen(240, 80);
+    try {
+      expect(launchedBig.state).toBe('suspended');
+      expect(launchedBig.available).toBe(false);
+      expect(launchedBig.reason).toBe('geometry');
+      // Bytes (including ESC c) are ignored in O(1) while geometry is out of bounds.
+      expect(launchedBig.observe(encode('\x1bcIGNORED'))).toBe(false);
+      expect(launchedBig.state).toBe('suspended');
+
+      // Resizing back inside 2..240 x 1..60 arms the scanner but does not fabricate a screen.
+      expect(launchedBig.resize(120, 40)).toBe(false);
+      expect(launchedBig.state).toBe('suspended');
+      expect(launchedBig.snapshot()).toBeNull();
+
+      // Full-viewport reset after returning to valid geometry recovers at 120x40.
+      expect(launchedBig.observe(encode('\x1b[0m\x1b[2J\x1b[HBACK_IN_BOUNDS'))).toBe(true);
+      await launchedBig.whenIdle();
+      expect(launchedBig.state).toBe('live');
+      expect(launchedBig.snapshot()?.columns).toBe(120);
+      expect(launchedBig.snapshot()?.rows).toBe(40);
+      expect(launchedBig.snapshot()?.lines[0]).toBe('BACK_IN_BOUNDS');
+
+      // Live resize out of bounds suspends, disposes terminal, and recovers again on return.
+      expect(launchedBig.resize(240, 80)).toBe(false);
+      expect(launchedBig.state).toBe('suspended');
+      expect(Reflect.get(launchedBig, 'terminal')).toBeUndefined();
+      expect(launchedBig.resize(80, 24)).toBe(false);
+      expect(launchedBig.observe(encode('\x1bcRESIZED_OK'))).toBe(true);
+      await launchedBig.whenIdle();
+      expect(launchedBig.snapshot()?.columns).toBe(80);
+      expect(launchedBig.snapshot()?.rows).toBe(24);
+      expect(launchedBig.snapshot()?.lines[0]).toBe('RESIZED_OK');
+    } finally {
+      launchedBig.retire();
+    }
+  });
+
+  test('permanent hard faults retire irreversibly and never recover on ESC c', async () => {
+    // Invalid UTF-8 after resync while suspended retires permanently.
+    const suspendedInvalidUtf8 = new BoundedScreen(40, 4);
+    suspendedInvalidUtf8.suspend('backpressure');
+    expect(suspendedInvalidUtf8.observe(new Uint8Array([0x80, 0x41, 0xc0, 0xaf]))).toBe(false);
+    expect(suspendedInvalidUtf8.state).toBe('retired');
+    expect(suspendedInvalidUtf8.reason).toBe('unsupported_screen');
+    expect(suspendedInvalidUtf8.unsupportedDetail).toBe('invalid UTF-8');
+    expect(suspendedInvalidUtf8.observe(encode('\x1bcNEVER'))).toBe(false);
+    expect(suspendedInvalidUtf8.state).toBe('retired');
+
+    // Malformed OSC terminator and slice work limit retire permanently.
+    for (const payload of ['\x1b]0;bad\x1b[H', '\x1b[2J'.repeat(64)]) {
+      const model = new BoundedScreen(240, 60);
+      model.observe(encode(payload));
+      await model.whenIdle();
+      expect(model.state).toBe('retired');
+      expect(model.reason).toBe('unsupported_screen');
+      expect(model.observe(encode('\x1bcNEVER'))).toBe(false);
+      expect(model.state).toBe('retired');
+    }
+  });
+
+  test('100-cycle suspend/recover loop stays within ADR 0046 1 MiB retained heap budget', async () => {
+    const heap = () => {
+      fullGC();
+      fullGC();
+      return heapStats().heapSize;
+    };
+    const warmup = new BoundedScreen(120, 40);
+    for (let i = 0; i < 5; i++) {
+      warmup.suspend('backpressure');
+      expect(warmup.observe(encode(`\x1bcwarmup-${i}`))).toBe(true);
+      await warmup.whenIdle();
+    }
+    warmup.retire();
+    await Bun.sleep(10);
+
+    const baseline = heap();
+    const model = new BoundedScreen(120, 40);
+    try {
+      for (let i = 0; i < 100; i++) {
+        if (i % 2 === 0) {
+          expect(model.observe(encode('X'.repeat(SCREEN_LIMITS.queuedBytes + 1)))).toBe(false);
+          expect(model.state).toBe('suspended');
+          expect(model.observe(encode(`\x1b[0m\x1b[2J\x1b[Hcycle-${i}`))).toBe(true);
+        } else {
+          expect(model.resize(240, 80)).toBe(false);
+          expect(model.state).toBe('suspended');
+          expect(model.resize(120, 40)).toBe(false);
+          expect(model.observe(encode(`\x1bccycle-${i}`))).toBe(true);
+        }
+        await model.whenIdle();
+      }
+      expect(model.snapshot()?.lines[0]).toBe('cycle-99');
+      const delta = heap() - baseline;
+      console.info('T3 100-cycle suspend/recover retained heap delta (bytes):', delta);
+      expect(delta).toBeLessThanOrEqual(1048576);
+    } finally {
+      model.retire();
+      await model.whenIdle();
+    }
+  }, 20_000);
+});
