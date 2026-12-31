@@ -4,6 +4,11 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Terminal view reliability and recovery (#2077, #2078, #2079, #2080):**
+  - Pre-xterm space redaction for `SGR conceal` (`\x1b[8m`), ISO 8613-6 colon SGR normalization, clamped O(1) cursor moves, bounded non-display OSC/DCS discard (`OSC 1337;File=` remains refused), and safe input/host DEC and `XTSAVE`/`XTRESTORE` handling prevent Claude Code and modern TUI sequences from permanently retiring capture.
+  - Wire-banned Unicode display controls (`U+200D`, variation selectors, format/C0/C1/bidi controls) are deterministically dropped or replaced with `U+FFFD` before xterm, and combining-mark / `CSI REP` bounds drop excess marks instead of killing long sessions.
+  - Transient backpressure and out-of-range viewport dimensions enter a zero-buffer `suspended` state and recover automatically on a verifiable full-viewport reset, with metadata-only LAN recovery refreshes that keep `terminal_view` disabled on unprotected LAN.
+  - Native iPhone and Mac apps decode `suspended` (`Terminal is paused` with automatic recovery across Direct, Relay chat, and sidecar Relay) and offer `Switch to Tailscale` when an unencrypted LAN connection has a configured Tailscale route without Relay (native TestFlight build 35).
 - **Homebrew upgrades:** New Claude Code and Antigravity hook registrations use a verified
   stable Homebrew path so they keep working when an upgrade removes the old keg.
 - **Read-only Terminal view over Tailscale and loopback:** When Terminal view is enabled,

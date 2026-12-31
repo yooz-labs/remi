@@ -43,6 +43,10 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
     case conversationChanged
     /// The view ended: its time was over, or no answer came.
     case stopped
+    /// Screen capture paused temporarily after heavy output or out-of-range window dimensions; resumes on a full-viewport reset.
+    case suspended
+    /// Chat is on an unencrypted non-Tailscale direct route and a permitted plain Tailscale route is configured.
+    case useTailscale
     case sessionEnded
     /// The computer gave no reason.
     case unavailable
@@ -54,6 +58,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case tryAgain
         case pairRelay
         case allowRelay
+        case useTailscale
         case copySetting
         case openChat
 
@@ -64,6 +69,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
             case .tryAgain: "Try again"
             case .pairRelay: "Pair over the relay"
             case .allowRelay: "Allow the relay"
+            case .useTailscale: "Switch to Tailscale"
             case .copySetting: "Copy the setting"
             case .openChat: "Open Chat"
             }
@@ -79,8 +85,9 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .approval: .checkApproval
         case .needsEncryption: .pairRelay
         case .relayNotAllowed: .allowRelay
+        case .useTailscale: .useTailscale
         case .viewingOff: .copySetting
-        case .relayUnreachable, .sessionUnreachable, .notStarted, .busy, .conversationChanged, .stopped: .tryAgain
+        case .relayUnreachable, .sessionUnreachable, .notStarted, .busy, .conversationChanged, .stopped, .suspended: .tryAgain
         case .machineOutdated, .sessionOutdated, .appOutdated, .notCaptured, .noTerminal,
              .allPlacesTaken, .storageUnavailable, .unsupportedScreen, .sessionEnded, .unavailable: .openChat
         }
@@ -97,6 +104,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .appOutdated: "Update this app"
         case .needsEncryption: "Terminal needs an encrypted connection"
         case .relayNotAllowed: "Terminal needs the relay"
+        case .useTailscale: "Switch to Tailscale for Terminal"
         case .relayUnreachable: "The relay did not reach \(machine)"
         case .sessionUnreachable: "This session does not answer"
         case .notStarted: "No conversation yet"
@@ -109,6 +117,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .unsupportedScreen: "This screen cannot be shown"
         case .conversationChanged: "The conversation changed"
         case .stopped: "Terminal stopped"
+        case .suspended: "Terminal is paused"
         case .sessionEnded: "This session has ended"
         }
     }
@@ -123,6 +132,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .appOutdated: "This version and \(machine) do not understand each other."
         case .needsEncryption: "Pair \(machine) over the relay to see it. Chat stays as it is."
         case .relayNotAllowed: "You chose to reach \(machine) without it."
+        case .useTailscale: "This direct connection is unencrypted, and \(machine) has a Tailscale address configured."
         case .relayUnreachable: "Check that the relay is on there."
         case .sessionUnreachable: "\(machine) is connected, but this session is not."
         case .notStarted: "The agent has not started one. It may be waiting for an answer on \(machine)."
@@ -135,6 +145,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .unsupportedScreen: "Open the terminal on \(machine) to see this screen."
         case .conversationChanged: "Open the terminal again for the new one."
         case .stopped: "No picture came for a while."
+        case .suspended: "Capture paused during heavy output or a window size limit and returns on the next full reset."
         case .sessionEnded: "Its terminal is gone. The conversation is in Chat."
         case .unavailable: "\(machine) did not say why."
         }
@@ -150,6 +161,7 @@ public enum TerminalUnavailable: String, Sendable, Equatable, CaseIterable {
     case noPlace = "no_place"
     case storageUnavailable = "storage_unavailable"
     case unsupportedScreen = "unsupported_screen"
+    case suspended
 }
 
 extension TerminalReason {
@@ -161,6 +173,7 @@ extension TerminalReason {
         case .noPlace: .allPlacesTaken
         case .storageUnavailable: .storageUnavailable
         case .unsupportedScreen: .unsupportedScreen
+        case .suspended: .suspended
         }
     }
 }

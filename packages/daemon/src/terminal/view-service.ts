@@ -386,11 +386,9 @@ export class TerminalViewService {
             // Open emits control only, but still requires a settled model and a real view.
             const frame = record.view.borrow();
             if (!frame) {
-              this.refuseRelay(
-                connection,
-                request,
-                authority.context.available ? 'busy' : 'unavailable',
-              );
+              const live = !record.view.retired && authority.context.available;
+              if (!live) this.retire(record);
+              this.refuseRelay(connection, request, live ? 'busy' : 'unavailable');
               return;
             }
             try {
@@ -482,9 +480,9 @@ export class TerminalViewService {
           }
           const frame = owned.view.borrow();
           if (!frame) {
-            // Lost quota ownership retires the capture; a live original context with
-            // no frame is temporary parser/model/ledger pressure, not a new authority.
-            if (owned.authority.context.available) {
+            // Lost quota ownership or suspension retires the view; a live unretired view
+            // and original context with no frame is temporary parser/model/ledger pressure.
+            if (!owned.view.retired && owned.authority.context.available) {
               answered = owned.authority.proxy !== null;
               this.hold(owned, ingress);
             } else {

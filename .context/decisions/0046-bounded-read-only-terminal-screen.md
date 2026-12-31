@@ -98,3 +98,120 @@ Styled projections drop color globally when the complete styled frame would
 exceed the existing limit. Every cell position still belongs to the complete
 viewport. History reads fit a suffix of up to 30 rows into a single bounded
 reply, and the borrowed projection uses the same send accounting as a snapshot.
+
+## Amendment: pre-xterm SGR conceal redaction and bounded OSC/DCS discard (2026-12-30, OJC-1 and OJC-3)
+
+Following owner decisions OJC-1 and OJC-3 (2026-12-30), this amendment
+supersedes the earlier "Refuse concealment" (Decision) and "continues to refuse
+concealment" (T2 amendment) clauses. The pre-xterm filter in `BoundedScreen`
+handles two non-fatal TUI sequence classes without retiring the screen or
+weakening memory or privacy bounds:
+
+- **SGR conceal (OJC-1):** The scanner tracks `concealed` state across normal
+  and alternate screen buffers (`CSI ? 47/1047/1048/1049 h/l` processed
+  left-to-right, `ESC 7`/`8`, `CSI s`/`u`, active-buffer `CSI ! p` DECSTR, and
+  full `ESC c` RIS) and never forwards SGR `8` to `@xterm/headless`. While
+  concealed, text scalars are redacted before xterm using deterministic
+  Unicode-6 cell widths (`0` dropped without charging `combiningBytes`, `1`
+  replaced with one space, `2` replaced with two spaces), and `CSI Ps b` (`REP`)
+  is space-substituted or suppressed so hidden bytes never enter emulator
+  memory, snapshots, history, or wire frames. `projectRow()` retains its
+  `cell.isInvisible()` rejection as defense-in-depth. Malformed or ambiguous
+  SGR parameters (including colon-SGR expansions exceeding 32 semicolon
+  parameters) still fail closed.
+- **Bounded non-display OSC and DCS queries (OJC-3):** Any syntactically valid
+  1-to-5 digit OSC selector (including valueless resets terminated by `BEL` or
+  `ST`) and DCS capability queries (`ESC P + q ... ST` `XTGETTCAP`,
+  `ESC P $ q ... ST` `DECRQSS`) are discarded in place under the existing 16 KiB
+  `ignoredOscBytes` limit without forwarding to `@xterm/headless`. `OSC 1337`
+  inline image draws (`File=`), unknown DCS selectors (such as Sixel), invalid
+  terminators, C0/C1 payload controls, and payloads exceeding 16 KiB still fail
+  closed.
+- **Private modes, graphics queries, and cursor clamping:** For `CSI ? ... h/l`,
+  the scanner strips `ignoredPrivateModes`, forwards `supported` modes
+  (including display/layout modes and the remaining `nonDisplayPrivateModes`),
+  and refuses unknown modes. `XTSMGRAPHICS` (`CSI ? Ps ; ... S`) is stripped
+  because Sixel/ReGIS are refused. For `XTSAVE`/`XTRESTORE` (`CSI ? ... s/r`),
+  the scanner strips non-empty lists of up to 32 `nonDisplayPrivateModes` and
+  refuses display/layout modes, unknown modes, empty lists, and lists exceeding
+  32 entries. Pure O(1) cursor-move CSI counts (`A`, `B`, `C`, `D`, `E`, `F`,
+  `G`, `H`, `d`, `f`) up to `999999` are clamped to `SCREEN_LIMITS` bounds
+  (60 rows / 240 columns) before forwarding, and `@xterm/headless` then clamps
+  those moves to the active viewport; `REP` and edit/scroll operations keep
+  strict `SCREEN_LIMITS.columns` refusal.
+
+## Amendment: three-tier filter policy, Unicode control sanitization, combining budget, and bounded suspend/recovery (2026-12-30, OJC-2 and OJC-4)
+
+Following owner decisions OJC-2 and OJC-4 (2026-12-30), this amendment
+supersedes the earlier clauses that permanently retired `BoundedScreen` on
+wire-banned Unicode controls, cumulative combining-mark overflow, `CSI REP`
+after joining input, transient backpressure, and out-of-range viewport geometry.
+All existing memory and frame bounds (240x60 max geometry, 64 KiB queue and
+frames, 64-byte cells, 2048-byte combining budget, 16 KiB ignored metadata, 1
+MiB primitive and 4 MiB/model stack budgets) remain unchanged.
+
+The pre-xterm filter and `BoundedScreen` lifecycle now follow a three-tier
+policy:
+
+- **Tier 1 (Render):** Safe Unicode text, C0 cursor/line controls (`0x08..0x0D`),
+  and allowlisted grid-mutating CSI/ESC sequences forwarded to `@xterm/headless`.
+- **Tier 2 (Bounded Redact, Sanitize, or Discard):**
+  - Pre-xterm SGR conceal redaction to exact-width spaces (OJC-1), ISO 8613-6
+    colon SGR normalization, clamped O(1) cursor moves, and bounded discard of
+    valid non-display OSC/DCS/APC/DEC metadata (OJC-3).
+  - **Wire-banned Unicode control sanitization (OJC-2):** Before `@xterm/headless`,
+    drop (`""`) Zero-Width Joiner (`U+200D`), Emoji Variation Selectors
+    (`U+FE0E`, `U+FE0F`), non-bidi `\p{Cf}` format controls (`U+200B`,
+    `U+200C`, `U+2060`, `U+FEFF`, `U+00AD`, and any other non-bidi `\p{Cf}`),
+    `DEL` (`0x7F`), and non-display C0 controls outside `{0x08..0x0D, 0x1B}`
+    (including `0x00` and `0x07` in `text` mode). Replace C1 controls
+    (`0x80..0x9F`), bidi display controls (`U+061C`, `U+200E..U+200F`,
+    `U+202A..U+202E`, `U+2066..U+2069`), and Unicode line/paragraph separators
+    (`U+2028..U+2029`) with `U+FFFD` (width 1, redacted to space while
+    concealed).
+  - **Combining-mark budget and `CSI REP` (C5/M2):** Identify zero-width
+    combining marks consistently with `unicodeV6Width(cp) === 0`. Track
+    `normalCombiningBytes` and `altCombiningBytes` separately, resetting both
+    only on `ESC c` or full `Terminal` rebuild and resetting `altCombiningBytes`
+    only on fresh alternate-buffer activation (`47h`/`1047h`/`1049h`; never on
+    `CSI ! p` or resize). Track `currentCellBytes` and `lastCharCombined` and
+    reset them only when non-empty output is actually emitted to
+    `@xterm/headless` (never on stripped controls or dropped characters). Drop
+    excess combining marks when `currentCellBytes + charBytes > 64` or total
+    `combiningBytes + charBytes > 2048` instead of retiring the session. Allow
+    bounded `CSI Ps b` (`REP <= 240`) when `!lastCharCombined` and drop `REP`
+    when `lastCharCombined` is true so `_combined` maps cannot grow uncharged.
+- **Tier 3 (Recoverable Suspend vs. Permanent Fail-Closed):**
+  - **Recoverable suspension (`suspended`, OJC-4):** Applies strictly to
+    transient `backpressure` (`observe()`, `ingest()`, or `resize` operation
+    queue overflow) and viewport geometry outside `2..240 x 1..60`. On entering
+    `suspended`, `BoundedScreen` immediately disposes its `@xterm/headless`
+    instance, clears queued bytes/operations, clears snapshots, increments
+    `historyGeneration`, and resets decoder/filter state so retained buffer
+    memory is O(1) while `pty.observeFromLaunch` remains attached and the
+    single model reservation slot is retained. Any open capture views are
+    retired. While geometry is out of range, output bytes are ignored in O(1)
+    until `resize` returns to valid bounds. While suspended with valid geometry,
+    a minimal O(1) string-aware boundary scanner (skipping at most three leading
+    UTF-8 continuation bytes after dropped input, preserving OSC/DCS/APC string
+    framing and staying resilient to malformed `ESC` + non-`\` terminators so
+    payload bytes cannot spoof resets while still exiting string mode on `CAN`
+    `0x18`, `SUB` `0x1A`, or 8-bit `ST` `0x9C`) recovers only on:
+    (a) `ESC c` (RIS), (b) `CSI 2J` + cursor home (`CSI H` / `CSI 1;1H` /
+    `CSI f`, in either order, allowing `CSI 3J`, `CSI 0m`/`CSI m`/`CSI 28m`, or
+    `CSI ?2026h` between them) after an explicit SGR conceal-off reset outside
+    any string, or (c) `CSI ?1049h` after an explicit SGR conceal-off reset
+    outside any string with mandatory re-suspension (`alt_exit`) on leaving the
+    alternate buffer (`?47l`/`?1047l`/`?1049l`) unless `ESC c` occurs first.
+    `CSI ! p` and `CSI ?1049l` never trigger recovery. On recovery,
+    `BoundedScreen` mounts a fresh `Terminal` at the latest valid size and
+    `TerminalCaptureHost` mints a fresh `capture.context` object so
+    pre-suspension views and history positions are invalidated.
+  - **Permanent fail-closed retirement (`unsupported_screen`):** Retained
+    strictly for integrity and safety faults, including invalid UTF-8 (after
+    continuation-byte resync), emulator write deadline exceeded, emulator
+    operation failures, unexpected Unicode version, slice work limit exceeded,
+    malformed OSC/DCS/APC terminators or control-byte injection in string
+    payloads, `OSC 1337;File=`, unrecognized CSI/ESC/mode/DCS/APC controls,
+    `validate()` buffer/cell invariant violations, and unrecoverable frame or
+    projection faults.

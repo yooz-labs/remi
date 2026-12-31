@@ -249,19 +249,47 @@ test('fragmented native maximum-text output keeps a complete bounded viewport', 
   );
 });
 
-test('unsupported initial geometry remains unavailable after later local resize', async () => {
+test('out-of-range initial geometry suspends cleanly and recovers after local resize + full reset', async () => {
   await fixture(
     async (f) => {
-      expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
+      let unavailableCalls = 0;
+      let availableCalls = 0;
+      expect(
+        await f.host.prepare(f.sessionId, f.pty, {
+          onUnavailable: () => {
+            unavailableCalls++;
+          },
+          onAvailable: () => {
+            availableCalls++;
+          },
+        }),
+      ).toBe(true);
       await f.pty.start();
       await f.ready();
       expect(f.host.contextFor(f.sessionId)).toBeNull();
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+      expect(unavailableCalls).toBe(1);
+      expect(ledgerRows(f.home)).toHaveLength(1);
+
+      // Resizing back inside bounds + bare 2J+H without SGR reset remains suspended.
       f.pty.resize({ cols: 20, rows: 4 });
       await f.command('output', '\x1b[2J\x1b[Hlater');
+      await Bun.sleep(20);
       expect(f.host.contextFor(f.sessionId)).toBeNull();
-      await until(() => ledgerRows(f.home).length === 0);
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+
+      // Verifiable full-viewport reset with explicit SGR reset recovers automatically.
+      await f.command('output', '\x1b[0m\x1b[2J\x1b[Hrecovered');
+      const frame = await take(f, 'recovered');
+      expect([frame.snapshot.columns, frame.snapshot.rows]).toEqual([20, 4]);
+      expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
+      expect(availableCalls).toBe(1);
+      expect(ledgerRows(f.home)).toHaveLength(1);
+      frame.release();
+
       expect(f.output.join('')).toContain('FIRST');
       await f.pty.close(1000);
+      await until(() => ledgerRows(f.home).length === 0);
       expect(f.inputReceipt().inputBytes).toBe(0);
     },
     'FIRST',
@@ -292,7 +320,7 @@ test('unsupported output retires capture while original PTY output continues', a
       expect(f.inputReceipt().inputBytes).toBe(0);
       const log = fs.readFileSync(logPath, 'utf8');
       expect(log.split('\n').filter((line) => line.includes('unsupported_screen'))).toEqual([
-        '[error] [terminal] unsupported_screen: unrecognized ESC final 0x50',
+        '[error] [terminal] unsupported_screen: unrecognized DCS selector',
       ]);
       expect(log).not.toContain('private state');
       expect(log).not.toContain('owned unsupported');
@@ -574,5 +602,223 @@ test('T2 a view reservation storage failure retires the live capture with its re
     } finally {
       fs.writeFileSync(ledger, original);
     }
+  });
+});
+
+test('T3 ingest backpressure suspends with diagnostic, keeps one model slot, and recovers with fresh context', async () => {
+  await fixture(async (f) => {
+    const logPath = join(f.home, 'remi-backpressure.log');
+    expect(startLogFileSession(logPath).fd).not.toBeNull();
+    configureLogger({ writeLog: writeToLog });
+    let unavailableCalls = 0;
+    let availableCalls = 0;
+    try {
+      expect(
+        await f.host.prepare(f.sessionId, f.pty, {
+          onUnavailable: () => {
+            unavailableCalls++;
+          },
+          onAvailable: () => {
+            availableCalls++;
+          },
+        }),
+      ).toBe(true);
+      await f.pty.start();
+      await f.ready();
+      (await take(f, 'FIRST')).release();
+      const oldContext = f.host.contextFor(f.sessionId);
+      if (!oldContext) throw new Error('Expected live pre-suspension context');
+      const oldView = oldContext.reserveView('a'.repeat(64), randomUUID());
+      expect(oldView.available).toBe(true);
+
+      const record = (
+        Reflect.get(f.host, 'captures') as Map<string, { screen: BoundedScreen }>
+      ).get(f.sessionId);
+      if (!record) throw new Error('Owned capture record absent');
+      const emulator = Reflect.get(record.screen, 'terminal') as {
+        write(data: string | Uint8Array, callback?: () => void): void;
+      };
+      const descriptor = Object.getOwnPropertyDescriptor(emulator, 'write');
+      const original = emulator.write;
+      let releaseWrite: (() => void) | undefined;
+      let blocked = false;
+      emulator.write = (data, callback) =>
+        original.call(emulator, data, () => {
+          if (!blocked && callback) {
+            blocked = true;
+            releaseWrite = callback;
+          } else {
+            callback?.();
+          }
+        });
+      try {
+        // Flood > 64 KiB while parser drain is held to trigger ingest() byte overflow.
+        const secretChunk = 'SECRET_BACKPRESSURE_PAYLOAD_'.repeat(3000);
+        await f.command('output', secretChunk);
+        await until(() => f.host.contextFor(f.sessionId) === null);
+      } finally {
+        releaseWrite?.();
+        if (descriptor) Object.defineProperty(emulator, 'write', descriptor);
+        else Reflect.deleteProperty(emulator, 'write');
+      }
+
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+      expect(unavailableCalls).toBe(1);
+      expect(oldView.available).toBe(false);
+      // One model reservation slot is retained while open view reservation releases.
+      await until(() => ledgerRows(f.home).length === 1);
+      await Bun.sleep(10);
+      const suspendedLog = fs.readFileSync(logPath, 'utf8');
+      expect(
+        suspendedLog.split('\n').filter((line) => line.includes('[terminal] suspended:')),
+      ).toEqual(['[error] [terminal] suspended: backpressure']);
+      expect(suspendedLog).not.toContain('SECRET_BACKPRESSURE_PAYLOAD');
+
+      // Recover via ESC c; host mints a brand-new context and preserves single model slot.
+      await f.command('output', '\x1bcRECOVERED');
+      const recovered = await take(f, 'RECOVERED');
+      const newContext = f.host.contextFor(f.sessionId);
+      expect(newContext).not.toBeNull();
+      expect(newContext).not.toBe(oldContext);
+      expect(oldContext.available).toBe(false);
+      expect(oldContext.borrow()).toBeNull();
+      expect(oldView.available).toBe(false);
+      expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
+      expect(availableCalls).toBe(1);
+      expect(ledgerRows(f.home)).toHaveLength(1);
+      recovered.release();
+
+      await Bun.sleep(10);
+      const recoveredLog = fs.readFileSync(logPath, 'utf8');
+      expect(
+        recoveredLog.split('\n').filter((line) => line.includes('[terminal] recovered')),
+      ).toEqual(['[terminal] recovered']);
+    } finally {
+      __resetLoggerForTests();
+      endLogFileSession();
+    }
+  });
+});
+
+test('T3 resize operation-queue overflow suspends cleanly and recovers on ESC c', async () => {
+  await fixture(async (f) => {
+    let unavailableCalls = 0;
+    let availableCalls = 0;
+    expect(
+      await f.host.prepare(f.sessionId, f.pty, {
+        onUnavailable: () => {
+          unavailableCalls++;
+        },
+        onAvailable: () => {
+          availableCalls++;
+        },
+      }),
+    ).toBe(true);
+    await f.pty.start();
+    await f.ready();
+    (await take(f, 'FIRST')).release();
+    const record = (Reflect.get(f.host, 'captures') as Map<string, { screen: BoundedScreen }>).get(
+      f.sessionId,
+    );
+    if (!record) throw new Error('Owned capture record absent');
+
+    // Fill the screen's 8 operation slots synchronously, then resize to overflow the queue.
+    const filler = new TextEncoder().encode('x');
+    for (let i = 0; i < 8; i++) expect(record.screen.observe(filler)).toBe(true);
+    f.pty.resize({ cols: 24, rows: 6 });
+
+    await until(() => f.host.whyMissing(f.sessionId) === 'suspended');
+    expect(f.host.contextFor(f.sessionId)).toBeNull();
+    expect(unavailableCalls).toBe(1);
+    expect(ledgerRows(f.home)).toHaveLength(1);
+
+    await f.command('output', '\x1bcAFTER_RESIZE_Q');
+    const frame = await take(f, 'AFTER_RESIZE_Q');
+    expect([frame.snapshot.columns, frame.snapshot.rows]).toEqual([24, 6]);
+    expect(f.host.whyMissing(f.sessionId)).toBeUndefined();
+    expect(availableCalls).toBe(1);
+    frame.release();
+  });
+});
+
+test('T3 recovery bursts that immediately re-suspend or synchronously retire preserve exact capture state', async () => {
+  await fixture(async (f) => {
+    const logPath = join(f.home, 'remi-alt-exit.log');
+    expect(startLogFileSession(logPath).fd).not.toBeNull();
+    configureLogger({ writeLog: writeToLog });
+    try {
+      expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
+      await f.pty.start();
+      await f.ready();
+      (await take(f, 'FIRST')).release();
+
+      const record = (
+        Reflect.get(f.host, 'captures') as Map<string, { screen: BoundedScreen }>
+      ).get(f.sessionId);
+      if (!record) throw new Error('Owned capture record absent');
+
+      // Suspend capture, then send a single burst that recovers alt-only and immediately exits alt.
+      record.screen.suspend('backpressure');
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+      await f.command('output', '\x1b[0m\x1b[?1049h\x1b[?1049l');
+      await until(() => record.screen.reason === 'alt_exit');
+      expect(f.host.contextFor(f.sessionId)).toBeNull();
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+      expect(ledgerRows(f.home)).toHaveLength(1);
+      await Bun.sleep(10);
+      const altLog = fs.readFileSync(logPath, 'utf8');
+      expect(altLog).toContain('[error] [terminal] suspended: alt_exit');
+
+      // Next, send a recovery burst that synchronously hits an unsupported mode followed by ESC c;
+      // capture must stay permanently retired and never resurrect.
+      await f.command('output', '\x1bc\x1b[?9999h\x1bcRESURRECTED');
+      await until(() => f.host.whyMissing(f.sessionId) === 'unsupported_screen');
+      expect(f.host.contextFor(f.sessionId)).toBeNull();
+      await until(() => ledgerRows(f.home).length === 0);
+      await Bun.sleep(10);
+      const retiredLog = fs.readFileSync(logPath, 'utf8');
+      expect(retiredLog).toContain(
+        '[error] [terminal] unsupported_screen: unsupported DEC mode 9999',
+      );
+      expect(retiredLog).not.toContain('RESURRECTED');
+    } finally {
+      __resetLoggerForTests();
+      endLogFileSession();
+    }
+  });
+});
+
+test('T1 normal ended shutdown and retireSession do not invoke onUnavailable', async () => {
+  await fixture(async (f) => {
+    let unavailableCalls = 0;
+    expect(
+      await f.host.prepare(f.sessionId, f.pty, {
+        onUnavailable: () => {
+          unavailableCalls++;
+        },
+      }),
+    ).toBe(true);
+    await f.pty.start();
+    await f.ready();
+    (await take(f, 'FIRST')).release();
+    await f.pty.close(1000);
+    await until(() => f.host.contextFor(f.sessionId) === null);
+    expect(unavailableCalls).toBe(0);
+  });
+
+  await fixture(async (f) => {
+    let unavailableCalls = 0;
+    expect(
+      await f.host.prepare(f.sessionId, f.pty, {
+        onUnavailable: () => {
+          unavailableCalls++;
+        },
+      }),
+    ).toBe(true);
+    await f.pty.start();
+    await f.ready();
+    (await take(f, 'FIRST')).release();
+    f.host.retireSession(f.sessionId);
+    expect(unavailableCalls).toBe(0);
   });
 });

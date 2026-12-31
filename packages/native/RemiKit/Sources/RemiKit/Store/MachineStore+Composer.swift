@@ -199,6 +199,13 @@ extension MachineStore {
         reconcileClearState(for: key, endpoint: endpoint, attachment: attachment)
         reconcileComposerModel(machineID: machineID, sessionID: sessionID)
         retireUnroutedComposerImage(key)
+        if let attachment, attachment.id != previousAttachmentID {
+            noteTerminalCapabilityChange(
+                for: key,
+                hadTerminal: previous.map { Self.offersTerminal($0.ack) },
+                hasTerminal: Self.offersTerminal(attachment.ack),
+                unavailable: attachment.terminalUnavailable)
+        }
         terminalFactsChanged(key)
     }
 

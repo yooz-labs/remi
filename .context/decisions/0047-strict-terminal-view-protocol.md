@@ -235,3 +235,59 @@ the same lease that controls viewport reads.
 A current attached session hello can explain a proved reservation storage
 failure or a parser refusal with `storage_unavailable` or `unsupported_screen`.
 Older apps and unknown reason codes use the generic explanation.
+
+## Amendment: pre-xterm SGR conceal redaction and bounded OSC/DCS discard (2026-12-30, OJC-1 and OJC-3)
+
+Following owner decisions OJC-1 and OJC-3 (2026-12-30), the wire shapes, bounds,
+and security invariants of protocol version 1 remain unchanged while the daemon
+producer in `BoundedScreen` stops treating SGR conceal (`\x1b[8m`), valid
+1-to-5 digit non-display OSC sequences (excluding `OSC 1337;File=`), and DCS
+`+q`/`$q` capability queries as fatal screen refusals:
+
+- Concealed terminal text is redacted to exact-width spaces before entering
+  `@xterm/headless`, so zero concealed scalars appear in `snapshot`,
+  `styled_snapshot`, or `history_page` frames.
+- Valid 1-to-5 digit non-display OSC sequences (excluding `OSC 1337;File=`
+  inline images) and DCS `+q`/`$q` capability queries are discarded before xterm
+  under the existing 16 KiB metadata budget without generating terminal replies
+  or affecting wire frames.
+- Authenticated direct LAN connections that are ineligible for `terminal_view`
+  may still receive `hello_ack` refreshes carrying `terminalUnavailable`
+  metadata when `whyUnavailable` reports a reason, while `terminal_view` remains
+  strictly excluded from their advertised capabilities.
+
+## Amendment: three-tier producer sanitization and additive `suspended` availability (2026-12-30, OJC-2 and OJC-4)
+
+Following owner decisions OJC-2 and OJC-4 (2026-12-30), protocol version 1,
+its wire message shapes, `unsafeText` validation, and frame ceilings remain
+unchanged, with two clarifications and one strictly additive `TerminalUnavailable`
+reason:
+
+- **Amendment to lines 52-54 (wire-banned Unicode controls and combining marks):**
+  The wire invariant ("Text contains no C0/C1/escape controls, row separators,
+  bidi display controls or zero-width joiner") stays strictly enforced by the
+  shared codec. However, the earlier producer rule ("A producer screen outside
+  this subset is unavailable, never truncated") is amended for Tier 2
+  sanitization: `BoundedScreen` deterministically drops `U+200D`, `U+FE0E`,
+  `U+FE0F`, non-bidi `\p{Cf}` format controls, `DEL`, and non-display C0
+  controls outside `{0x08..0x0D, 0x1B}` (including `0x00` and `0x07` in `text`
+  mode), replaces C1 controls (`0x80..0x9F`), bidi controls, and
+  `U+2028..U+2029` with `U+FFFD`, drops excess combining marks when
+  `currentCellBytes + charBytes > 64` or `combiningBytes + charBytes > 2048`,
+  and suppresses `CSI REP` after combined cells before `@xterm/headless`, so
+  arbitrary PTY output stays within the wire subset without killing terminal
+  capture.
+- **Additive `TerminalUnavailable` value `suspended`:** `hello_ack.terminalUnavailable`
+  adds `'suspended'` alongside `'off'`, `'not_captured'`, `'no_terminal'`,
+  `'no_place'`, `'storage_unavailable'`, and `'unsupported_screen'`. Because
+  older clients treat unknown reason codes as generic unavailability and
+  recover automatically when `terminal_view` returns on a subsequent
+  `hello_ack`, this change is strictly additive under protocol version 1.
+- **Recovery and LAN metadata refresh:** When a suspended capture recovers at a
+  verifiable full-viewport reset (ADR 0046), the daemon mints a fresh capture
+  context (retiring pre-suspension view leases and invalidating stale revisions
+  and history positions) and publishes a refreshed `hello_ack`. Eligible signed
+  direct and Relay routes re-advertise `terminal_view`; authenticated plain LAN
+  `ws://` peers receive a metadata-only `hello_ack` with `terminalUnavailable`
+  cleared and `terminal_view` strictly omitted. Permanent fail-closed faults
+  continue to report `'unsupported_screen'`.
