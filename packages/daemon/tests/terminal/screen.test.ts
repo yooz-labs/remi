@@ -984,12 +984,14 @@ describe('T3 Unicode display-control sanitization, combining budget, and bounded
       expect(model.observe(encode('\x1b_G\x1b[0m\x1b[2J\x1b[H\x1b\\'))).toBe(false);
       expect(model.state).toBe('suspended');
 
-      // Non-verifiable boundaries never recover: DECSTR, ?1049l, bare 2J+H without SGR reset,
-      // conceal re-enabled before 2J+H, or text written between 2J and H.
+      // Non-verifiable boundaries never recover: DECSTR, ?1049l, bare 2J+H or ?1049h without SGR reset,
+      // conceal re-enabled before 2J+H or ?1049h, or text written between 2J and H.
       expect(model.observe(encode('\x1b[!pSTALE'))).toBe(false);
       expect(model.observe(encode('\x1b[?1049lSTALE'))).toBe(false);
+      expect(model.observe(encode('\x1b[?1049hSTALE'))).toBe(false);
       expect(model.observe(encode('\x1b[2J\x1b[HSTALE'))).toBe(false);
       expect(model.observe(encode('\x1b[0m\x1b[8m\x1b[2J\x1b[HSTALE'))).toBe(false);
+      expect(model.observe(encode('\x1b[0m\x1b[8m\x1b[?1049hSTALE'))).toBe(false);
       expect(model.observe(encode('\x1b[0m\x1b[2JSTALE\x1b[H'))).toBe(false);
       expect(model.state).toBe('suspended');
 
@@ -1012,17 +1014,20 @@ describe('T3 Unicode display-control sanitization, combining budget, and bounded
       expect(model.state).toBe('live');
       expect(model.snapshot()?.lines[0]).toBe('REDRAWN');
 
-      // Verifiable reset (c): explicit SGR reset + ?1049h recovers alt-only and re-suspends on ?1049l.
-      model.suspend('backpressure');
-      expect(model.observe(encode('\x1b[28m\x1b[?1049h\x1b[HALT_VIEW'))).toBe(true);
-      await model.whenIdle();
-      expect(model.state).toBe('live');
-      expect(model.snapshot()?.lines[0]).toBe('ALT_VIEW');
+      // Verifiable reset (c): explicit SGR reset + ?1049h recovers alt-only and re-suspends on ?1049l/?1047l/?47l.
+      for (const exitSeq of ['\x1b[?1049l', '\x1b[?1047l', '\x1b[?47l']) {
+        model.suspend('backpressure');
+        expect(model.observe(encode('\x1b[28m\x1b[?1049h\x1b[HALT_VIEW'))).toBe(true);
+        await model.whenIdle();
+        expect(model.state).toBe('live');
+        expect(model.snapshot()?.lines[0]).toBe('ALT_VIEW');
 
-      expect(model.observe(encode('\x1b[?1049lUNRECORDED_NORMAL'))).toBe(true);
-      await model.whenIdle();
-      expect(model.state).toBe('suspended');
-      expect(model.snapshot()).toBeNull();
+        expect(model.observe(encode(`${exitSeq}UNRECORDED_NORMAL`))).toBe(true);
+        await model.whenIdle();
+        expect(model.state).toBe('suspended');
+        expect(model.reason).toBe('alt_exit');
+        expect(model.snapshot()).toBeNull();
+      }
 
       // If ESC c arrives during alt-only recovery, later ?1049l stays live.
       expect(model.observe(encode('\x1b[0m\x1b[?1049h\x1b[HALT2'))).toBe(true);
@@ -1033,6 +1038,77 @@ describe('T3 Unicode display-control sanitization, combining budget, and bounded
       assertWireValid(model);
     } finally {
       model.retire();
+    }
+  });
+
+  test('canonicalizes zero-padded recovery sequences, exits suspended strings on CAN/SUB/ST, and bounds continuation skips', async () => {
+    const events: string[] = [];
+    const model = new BoundedScreen(40, 6, {
+      onSuspend: (reason) => events.push(`suspend:${reason}`),
+      onRecover: () => events.push('recover'),
+    });
+    try {
+      // Zero-padded 2J, 3J, ?02026h, 1;1H stay canonical and do not exceed controlBytes.
+      model.suspend('backpressure');
+      const pad = '0'.repeat(100);
+      expect(
+        model.observe(
+          encode(
+            `\x1b[${pad}0m\x1b[${pad}2J\x1b[?${pad}2026h\x1b[${pad}3J\x1b[00001;00001HZERO_PAD\x1b[?2026l`,
+          ),
+        ),
+      ).toBe(true);
+      await model.whenIdle();
+      expect(model.state).toBe('live');
+      expect(model.snapshot()?.lines[0]).toBe('ZERO_PAD');
+
+      // CAN (0x18), SUB (0x1A), and 8-bit ST (0x9C) exit suspended string mode so capture never wedges.
+      for (const abort of ['\x18', '\x1a', '\u009c']) {
+        model.suspend('backpressure');
+        expect(model.observe(encode(`\x1b]0;title${abort}\x1bcOK`))).toBe(true);
+        await model.whenIdle();
+        expect(model.state).toBe('live');
+        expect(model.snapshot()?.lines[0]).toBe('OK');
+      }
+
+      // Exactly 3 leading continuation bytes are skipped cleanly before recovery.
+      model.suspend('backpressure');
+      expect(model.observe(new Uint8Array([0x80, 0x94, 0xbf, ...encode('\x1bcTHREE_OK')]))).toBe(
+        true,
+      );
+      await model.whenIdle();
+      expect(model.state).toBe('live');
+      expect(model.snapshot()?.lines[0]).toBe('THREE_OK');
+
+      // Recovery burst that immediately re-suspends fires onRecover BEFORE onSuspend('alt_exit').
+      events.length = 0;
+      model.suspend('backpressure');
+      expect(model.observe(encode('\x1b[0m\x1b[?1049h\x1b[?1049l'))).toBe(false);
+      await model.whenIdle();
+      expect(model.state).toBe('suspended');
+      expect(model.reason).toBe('alt_exit');
+      expect(events).toEqual(['suspend:backpressure', 'recover', 'suspend:alt_exit']);
+
+      // Recovery burst that synchronously retires fails closed and returns false.
+      expect(model.observe(encode('\x1bc\x1b[?9999h'))).toBe(false);
+      await model.whenIdle();
+      expect(model.state).toBe('retired');
+      expect(model.reason).toBe('unsupported_screen');
+      expect(model.unsupportedDetail).toBe('unsupported DEC mode 9999');
+    } finally {
+      model.retire();
+    }
+
+    // 4 consecutive leading continuation bytes fail closed permanently as invalid UTF-8.
+    const fourCont = new BoundedScreen(40, 4);
+    try {
+      fourCont.suspend('backpressure');
+      expect(fourCont.observe(new Uint8Array([0x80, 0x80, 0x80, 0x80]))).toBe(false);
+      expect(fourCont.state).toBe('retired');
+      expect(fourCont.reason).toBe('unsupported_screen');
+      expect(fourCont.unsupportedDetail).toBe('invalid UTF-8');
+    } finally {
+      fourCont.retire();
     }
   });
 

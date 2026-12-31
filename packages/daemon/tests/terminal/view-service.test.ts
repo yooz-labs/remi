@@ -3,10 +3,21 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { UUID } from '@remi/shared';
-import { createPing, encodeTerminalViewFrame, serialize } from '@remi/shared';
+import type { TerminalViewMessage, UUID } from '@remi/shared';
+import {
+  createHello,
+  createIdentity,
+  createPing,
+  decodeTerminalViewFrame,
+  encodeTerminalViewFrame,
+  serialize,
+} from '@remi/shared';
+import { WebSocketAdapter } from '../../src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
+import { CAPABILITY_HEADER } from '../../src/auth/capability-token.ts';
 import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
+import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
+import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import {
   InterprocessFileLockError,
   withInterprocessFileLockNonblocking,
@@ -19,6 +30,7 @@ import {
   terminalServiceFixture,
   until,
 } from '../helpers/terminal-service-fixture.ts';
+import { findTestPort } from '../integration/hub-test-utils.ts';
 
 const fixtures: TerminalServiceFixture[] = [];
 async function fixture(options: Parameters<typeof terminalServiceFixture>[0] = {}) {
@@ -1406,7 +1418,59 @@ test('T3 suspension transitions whyUnavailable, retires pre-suspension views via
   expect(freshSnap.lines[0]).toBe('RECOVERED_VIEW');
 });
 
-test('T3 retired capture view is refused as unavailable rather than held as busy', async () => {
+test('T3 post-recovery read without mid-suspension read retires stale record via sameActor context check', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const preRecord = records(f).get(peer.connection() as object) as
+    | { slot: { busy: boolean } }
+    | undefined;
+  await until(() => !preRecord?.slot.busy, 'initial Open settles');
+  const preContext = f.capture.contextFor(f.sessionId);
+  expect(preContext).not.toBeNull();
+
+  // Suspend and recover rapidly without any read while suspended so the old Record stays in service.records.
+  f.pty.resize({ cols: 240, rows: 80 });
+  await until(() => f.service.whyUnavailable(f.sessionId) === 'suspended', 'suspended');
+  f.pty.resize({ cols: 40, rows: 4 });
+  fs.writeFileSync(
+    `${f.prefix}.next`,
+    JSON.stringify({
+      sequence: 1,
+      kind: 'output',
+      output: Buffer.from('\x1bcFRESH_CTX').toString('base64'),
+    }),
+  );
+  fs.renameSync(`${f.prefix}.next`, `${f.prefix}.command`);
+  await until(() => {
+    const ctx = f.capture.contextFor(f.sessionId);
+    if (!ctx || ctx === preContext) return false;
+    const frame = ctx.borrow();
+    if (!frame) return false;
+    const ok = frame.snapshot.lines[0] === 'FRESH_CTX';
+    frame.release();
+    return ok;
+  }, 'recovered with fresh capture.context');
+
+  // Even if maintenance has not run yet, reading with the old viewId retires the stale record via sameActor.
+  const staleRead = peer.read(opened.viewId);
+  peer.ws.send(encodeTerminalViewFrame(staleRead));
+  await until(() => records(f).size === 0 && views(f).length === 0, 'stale record retired');
+  expect(
+    peer.frames.some(
+      (frame) => frame.type === 'session_terminal_snapshot' && frame.requestId === staleRead.id,
+    ),
+  ).toBe(false);
+
+  const reopened = await peer.submit(peer.open());
+  assert(reopened.type === 'session_terminal_opened');
+  const snap = await peer.submit(peer.read(reopened.viewId));
+  assert(snap.type === 'session_terminal_snapshot');
+  expect(snap.lines[0]).toBe('FRESH_CTX');
+});
+
+test('T3 direct retired capture view silently retires record without holding as busy', async () => {
   const f = await fixture();
   const peer = await f.client();
   const opened = await peer.submit(peer.open());
@@ -1424,11 +1488,159 @@ test('T3 retired capture view is refused as unavailable rather than held as busy
 
   const read = peer.read(opened.viewId);
   peer.ws.send(encodeTerminalViewFrame(read));
-  await until(() => records(f).size === 0, 'service retires record when view.available is false');
+  await until(() => records(f).size === 0, 'service retires record when view is retired');
   expect(record.intent).toBeNull();
   expect(
     peer.frames.some(
       (frame) => frame.type === 'session_terminal_snapshot' && frame.requestId === read.id,
     ),
   ).toBe(false);
+});
+
+test('T3 Relay child retired capture view refuses both open and read with unavailable and retires record', async () => {
+  const f = await fixture();
+  const device = await createIdentity();
+  await f.trust.addAuthorizedKey(device.publicKey, 'relay-retired-view');
+  await new RelayDeviceStore(f.files.home, f.trust).add(device.publicKey, 'relay-retired-view');
+  const relayAuthority = new SecurePushStore(f.files.home, f.trust);
+  const authority = relayAuthority.captureAuthority(device.publicKey);
+  if (!authority) throw new Error('Expected enrolled Relay authority');
+
+  const token = randomBytes(32).toString('hex');
+  const port = await findTestPort();
+  let relayConnectionId: string | undefined;
+  let relayService: TerminalViewService | undefined;
+  const relayAdapter = new WebSocketAdapter(
+    {
+      port,
+      host: '127.0.0.1',
+      capabilityToken: token,
+    },
+    {
+      onConnect(id) {
+        relayConnectionId = id;
+        f.registry.attachConnection(f.sessionId, id);
+      },
+      onDisconnect(id) {
+        f.registry.detachConnection(id);
+        relayService?.forgetConnection(id);
+      },
+      onTerminalView(id, ingress) {
+        relayService?.handle(id, ingress);
+      },
+    },
+  );
+  const stableRuntime = {};
+  relayService = new TerminalViewService({
+    identityStore: f.trust,
+    relayAuthority,
+    sessions: f.registry,
+    bindings: f.bindings,
+    capture: f.capture,
+    directAdapter: () => relayAdapter,
+    runtimeFor: (id) => (id === f.sessionId ? stableRuntime : undefined),
+  });
+  const relayRecords = () =>
+    Reflect.get(relayService as TerminalViewService, 'records') as Map<
+      object,
+      { view: { available: boolean; retire(): void }; slot: { busy: boolean } }
+    >;
+  await relayAdapter.start();
+
+  const descriptor = Buffer.from(JSON.stringify(authority)).toString('base64url');
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+    headers: { 'x-remi-relay-chat': descriptor, [CAPABILITY_HEADER]: token },
+  } as never);
+  const frames: TerminalViewMessage[] = [];
+  ws.onmessage = (event) => {
+    const decoded = decodeTerminalViewFrame(String(event.data));
+    if (decoded) frames.push(decoded);
+  };
+  try {
+    await until(() => ws.readyState === WebSocket.OPEN, 'Relay child websocket open');
+    ws.send(serialize(createHello(randomUUID(), 'relay-child-test')));
+    await until(() => relayConnectionId !== undefined, 'Relay child attached');
+    const connId = relayConnectionId as string;
+    const binding = f.bindings.getIdentity(f.sessionId);
+    if (!binding?.harnessSessionId) throw new Error('Expected session binding');
+    const viewBinding = {
+      harness: binding.harness as 'claude' | 'codex' | 'agy',
+      harnessSessionId: binding.harnessSessionId,
+    };
+
+    const submitRelay = async (request: Parameters<typeof encodeTerminalViewFrame>[0]) => {
+      ws.send(encodeTerminalViewFrame(request));
+      await until(
+        () => frames.some((frame) => 'requestId' in frame && frame.requestId === request.id),
+        `Relay reply for ${request.type}`,
+      );
+      const reply = frames.find((frame) => 'requestId' in frame && frame.requestId === request.id);
+      if (!reply) throw new Error('Missing Relay reply');
+      return reply;
+    };
+
+    // Case 1: session_terminal_open with retired view while context remains available.
+    const firstOpen = await submitRelay({
+      type: 'session_terminal_open',
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      binding: viewBinding,
+    });
+    assert(firstOpen.type === 'session_terminal_opened');
+    const conn = relayAdapter.getDirectConnection(connId);
+    if (!conn) throw new Error('Expected Relay connection');
+    const openRecord = relayRecords().get(conn);
+    if (!openRecord) throw new Error('Expected admitted Relay record');
+    openRecord.view.retire();
+    expect(f.capture.contextFor(f.sessionId)?.available).toBe(true);
+
+    const openRefused = await submitRelay({
+      type: 'session_terminal_open',
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      binding: viewBinding,
+    });
+    expect(openRefused).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_open',
+      code: 'unavailable',
+    });
+    await until(() => relayRecords().size === 0, 'Relay open retires record on retired view');
+
+    // Case 2: session_terminal_read with retired view while context remains available.
+    const secondOpen = await submitRelay({
+      type: 'session_terminal_open',
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      binding: viewBinding,
+    });
+    assert(secondOpen.type === 'session_terminal_opened');
+    const readRecord = relayRecords().get(conn);
+    if (!readRecord) throw new Error('Expected re-admitted Relay record');
+    await until(() => !readRecord.slot.busy, 'Relay second Open settles');
+    readRecord.view.retire();
+    expect(f.capture.contextFor(f.sessionId)?.available).toBe(true);
+
+    const readRefused = await submitRelay({
+      type: 'session_terminal_read',
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      viewId: secondOpen.viewId,
+      afterRevision: null,
+    });
+    expect(readRefused).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_read',
+      code: 'unavailable',
+    });
+    await until(() => relayRecords().size === 0, 'Relay read retires record on retired view');
+  } finally {
+    ws.close();
+    relayService.close();
+    await relayAdapter.stop();
+  }
 });

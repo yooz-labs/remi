@@ -591,7 +591,9 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           const capabilities = capabilitiesForConnection(id, {
             ...(feature === 'terminal_view' && {
               terminalView:
-                !terminalFailure && Boolean(terminalViewService.current?.isAvailable(id, epoch)),
+                !terminalMetadataOnly &&
+                !terminalFailure &&
+                Boolean(terminalViewService.current?.isAvailable(id, epoch)),
             }),
             fileDownload:
               deps.endpoints.fileDownloadSessionHost?.service?.isAvailable(id, epoch) ?? false,

@@ -172,8 +172,9 @@ export class TerminalCaptureHost {
           return;
         }
         if (screen.state === 'suspended') {
-          if (screen.observe(bytes)) this.monitor(capture);
-          else if (this.screenRetired(screen)) this.retire(capture);
+          const recovered = screen.observe(bytes);
+          if (this.screenRetired(screen)) this.retire(capture);
+          else if (recovered) this.monitor(capture);
           return;
         }
         if (!this.ingest(capture, bytes)) {
@@ -259,7 +260,12 @@ export class TerminalCaptureHost {
   }
 
   private handleRecovered(capture: Capture): void {
-    if (capture.retired || this.captures.get(capture.sessionId) !== capture) return;
+    if (
+      capture.retired ||
+      this.captures.get(capture.sessionId) !== capture ||
+      capture.screen?.state !== 'live'
+    )
+      return;
     this.mintContext(capture);
     this.missing.delete(capture.sessionId);
     capture.recovered = true;

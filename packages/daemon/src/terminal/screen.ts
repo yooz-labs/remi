@@ -53,7 +53,7 @@ export type ScreenScanMode =
   | 'string'
   | 'string-escape';
 export type BoundedScreenState = 'live' | 'suspended' | 'retired';
-export type BoundedScreenSuspendReason = 'backpressure' | 'geometry';
+export type BoundedScreenSuspendReason = 'backpressure' | 'geometry' | 'alt_exit';
 export interface BoundedScreenOptions {
   readonly onSuspend?: (reason: BoundedScreenSuspendReason) => void;
   readonly onRecover?: () => void;
@@ -1108,6 +1108,7 @@ interface RecoveryScannerState {
   seenClear2J: boolean;
   seenCursorHome: boolean;
   bridge: string;
+  bridgeHasSyncStart: boolean;
   inSyncOutput: boolean;
 }
 
@@ -1123,6 +1124,7 @@ function createRecoveryScannerState(): RecoveryScannerState {
     seenClear2J: false,
     seenCursorHome: false,
     bridge: '',
+    bridgeHasSyncStart: false,
     inSyncOutput: false,
   };
 }
@@ -1131,6 +1133,7 @@ function resetRecoveryBridge(state: RecoveryScannerState): void {
   state.seenClear2J = false;
   state.seenCursorHome = false;
   state.bridge = '';
+  state.bridgeHasSyncStart = false;
 }
 
 function isRecoveryCursorHome(final: string, parameters: string): boolean {
@@ -1386,9 +1389,10 @@ export class BoundedScreen {
     this.queuedBytes = combined.byteLength;
     this.queuedOperations = 1;
     this.queue.push({ kind: 'output', bytes: combined });
-    this.start();
     this.onRecover?.();
-    return true;
+    if (this.screenState !== 'live') return false;
+    this.start();
+    return this.screenState === 'live';
   }
 
   private scanSuspendedAndRecover(bytes: Uint8Array): boolean {
@@ -1431,7 +1435,10 @@ export class BoundedScreen {
           s.mode === 'str' ||
           s.mode === 'string-escape'
         ) {
-          if (s.mode === 'string-escape') {
+          if (code === 0x18 || code === 0x1a || code === 0x9c) {
+            resetRecoveryBridge(s);
+            s.mode = 'text';
+          } else if (s.mode === 'string-escape') {
             if (character === '\\') s.mode = 'text';
             else if (code !== 27) s.mode = s.stringKind;
           } else if (code === 7 && s.stringKind === 'osc') {
@@ -1521,7 +1528,7 @@ export class BoundedScreen {
                 isRecoveryBridgeSgrReset('m', params) &&
                 s.bridge.length <= 96
               ) {
-                s.bridge += `\x1b[${params}m`;
+                s.bridge += Number(params) === 28 ? '\x1b[28m' : '\x1b[0m';
               } else {
                 resetRecoveryBridge(s);
               }
@@ -1546,7 +1553,7 @@ export class BoundedScreen {
           if (character === 'h' && /^\?[0-9]+(?:;[0-9]+)*$/u.test(params)) {
             const modes = params.slice(1).split(';').map(Number);
             if (modes.includes(2026)) s.inSyncOutput = true;
-            if (params === '?1049' && s.sawExplicitSgrReset) {
+            if (modes.length === 1 && modes[0] === 1049 && s.sawExplicitSgrReset) {
               resetRecoveryBridge(s);
               const prefix = `${s.inSyncOutput ? '\x1b[?2026h' : ''}\x1b[?1049h`;
               if (this.tryRecover(prefix, bytes.subarray(offset + bytePos), true)) return true;
@@ -1557,7 +1564,10 @@ export class BoundedScreen {
               isRecoverySyncStart('h', params) &&
               s.bridge.length <= 96
             ) {
-              s.bridge += `\x1b[${params}h`;
+              if (!s.bridgeHasSyncStart) {
+                s.bridge += '\x1b[?2026h';
+                s.bridgeHasSyncStart = true;
+              }
               continue;
             }
             resetRecoveryBridge(s);
@@ -1566,36 +1576,38 @@ export class BoundedScreen {
 
           if (isRecoveryClear2J(character, params)) {
             if (s.seenCursorHome) {
-              const seq = `${s.bridge}\x1b[${params}J`;
+              const seq = `${s.bridge}\x1b[2J`;
+              const hasSync = s.bridgeHasSyncStart;
               resetRecoveryBridge(s);
               if (s.sawExplicitSgrReset) {
-                const syncPrefix =
-                  s.inSyncOutput && !seq.includes('\x1b[?2026h') ? '\x1b[?2026h' : '';
+                const syncPrefix = s.inSyncOutput && !hasSync ? '\x1b[?2026h' : '';
                 if (this.tryRecover(syncPrefix + seq, bytes.subarray(offset + bytePos), false))
                   return true;
               }
             } else {
               s.seenClear2J = true;
               s.seenCursorHome = false;
-              s.bridge = `\x1b[${params}J`;
+              s.bridge = '\x1b[2J';
+              s.bridgeHasSyncStart = false;
             }
             continue;
           }
 
           if (isRecoveryCursorHome(character, params)) {
             if (s.seenClear2J) {
-              const seq = `${s.bridge}\x1b[${params}${character}`;
+              const seq = `${s.bridge}\x1b[H`;
+              const hasSync = s.bridgeHasSyncStart;
               resetRecoveryBridge(s);
               if (s.sawExplicitSgrReset) {
-                const syncPrefix =
-                  s.inSyncOutput && !seq.includes('\x1b[?2026h') ? '\x1b[?2026h' : '';
+                const syncPrefix = s.inSyncOutput && !hasSync ? '\x1b[?2026h' : '';
                 if (this.tryRecover(syncPrefix + seq, bytes.subarray(offset + bytePos), false))
                   return true;
               }
             } else {
               s.seenCursorHome = true;
               s.seenClear2J = false;
-              s.bridge = `\x1b[${params}${character}`;
+              s.bridge = '\x1b[H';
+              s.bridgeHasSyncStart = false;
             }
             continue;
           }
@@ -1605,7 +1617,7 @@ export class BoundedScreen {
             isRecoveryClear3J(character, params) &&
             s.bridge.length <= 96
           ) {
-            s.bridge += `\x1b[${params}J`;
+            s.bridge += '\x1b[3J';
             continue;
           }
 
@@ -1918,7 +1930,7 @@ export class BoundedScreen {
       },
       onLeaveAltBuffer: () => {
         if (!this.recoveringAltOnly) return false;
-        this.suspend('backpressure');
+        this.suspend('alt_exit');
         return true;
       },
     });

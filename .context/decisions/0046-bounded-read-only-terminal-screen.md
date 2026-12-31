@@ -163,11 +163,12 @@ policy:
     drop (`""`) Zero-Width Joiner (`U+200D`), Emoji Variation Selectors
     (`U+FE0E`, `U+FE0F`), non-bidi `\p{Cf}` format controls (`U+200B`,
     `U+200C`, `U+2060`, `U+FEFF`, `U+00AD`, and any other non-bidi `\p{Cf}`),
-    `DEL` (`0x7F`), and unexpected non-display C0 controls outside
-    `{0x00, 0x07, 0x08..0x0D, 0x1B}`. Replace C1 controls (`0x80..0x9F`), bidi
-    display controls (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`,
-    `U+2066..U+2069`), and Unicode line/paragraph separators (`U+2028..U+2029`)
-    with `U+FFFD` (width 1, redacted to space while concealed).
+    `DEL` (`0x7F`), and non-display C0 controls outside `{0x08..0x0D, 0x1B}`
+    (including `0x00` and `0x07` in `text` mode). Replace C1 controls
+    (`0x80..0x9F`), bidi display controls (`U+061C`, `U+200E..U+200F`,
+    `U+202A..U+202E`, `U+2066..U+2069`), and Unicode line/paragraph separators
+    (`U+2028..U+2029`) with `U+FFFD` (width 1, redacted to space while
+    concealed).
   - **Combining-mark budget and `CSI REP` (C5/M2):** Identify zero-width
     combining marks consistently with `unicodeV6Width(cp) === 0`. Track
     `normalCombiningBytes` and `altCombiningBytes` separately, resetting both
@@ -176,10 +177,10 @@ policy:
     `CSI ! p` or resize). Track `currentCellBytes` and `lastCharCombined` and
     reset them only when non-empty output is actually emitted to
     `@xterm/headless` (never on stripped controls or dropped characters). Drop
-    excess combining marks when `currentCellBytes > 64` or total
-    `combiningBytes > 2048` instead of retiring the session. Allow bounded
-    `CSI Ps b` (`REP <= 240`) when `!lastCharCombined` and drop `REP` when
-    `lastCharCombined` is true so `_combined` maps cannot grow uncharged.
+    excess combining marks when `currentCellBytes + charBytes > 64` or total
+    `combiningBytes + charBytes > 2048` instead of retiring the session. Allow
+    bounded `CSI Ps b` (`REP <= 240`) when `!lastCharCombined` and drop `REP`
+    when `lastCharCombined` is true so `_combined` maps cannot grow uncharged.
 - **Tier 3 (Recoverable Suspend vs. Permanent Fail-Closed):**
   - **Recoverable suspension (`suspended`, OJC-4):** Applies strictly to
     transient `backpressure` (`observe()`, `ingest()`, or `resize` operation
@@ -189,21 +190,23 @@ policy:
     `historyGeneration`, and resets decoder/filter state so retained buffer
     memory is O(1) while `pty.observeFromLaunch` remains attached and the
     single model reservation slot is retained. Any open capture views are
-    retired. While oversized, output bytes are ignored in O(1) until `resize`
-    returns to valid bounds. While suspended with valid geometry, a minimal
-    O(1) string-aware boundary scanner (skipping at most three leading UTF-8
-    continuation bytes after dropped input and preserving OSC/DCS/APC string
-    framing so payload bytes cannot spoof resets) recovers only on:
+    retired. While geometry is out of range, output bytes are ignored in O(1)
+    until `resize` returns to valid bounds. While suspended with valid geometry,
+    a minimal O(1) string-aware boundary scanner (skipping at most three leading
+    UTF-8 continuation bytes after dropped input, preserving OSC/DCS/APC string
+    framing and staying resilient to malformed `ESC` + non-`\` terminators so
+    payload bytes cannot spoof resets while still exiting string mode on `CAN`
+    `0x18`, `SUB` `0x1A`, or 8-bit `ST` `0x9C`) recovers only on:
     (a) `ESC c` (RIS), (b) `CSI 2J` + cursor home (`CSI H` / `CSI 1;1H` /
     `CSI f`, in either order, allowing `CSI 3J`, `CSI 0m`/`CSI m`/`CSI 28m`, or
     `CSI ?2026h` between them) after an explicit SGR conceal-off reset outside
     any string, or (c) `CSI ?1049h` after an explicit SGR conceal-off reset
-    outside any string with mandatory re-suspension on leaving the alternate
-    buffer (`?47l`/`?1047l`/`?1049l`) unless `ESC c` occurs first. `CSI ! p`
-    and `CSI ?1049l` never trigger recovery. On recovery, `BoundedScreen` mounts
-    a fresh `Terminal` at the latest valid size and `TerminalCaptureHost` mints
-    a fresh `capture.context` object so pre-suspension views and history
-    positions are invalidated.
+    outside any string with mandatory re-suspension (`alt_exit`) on leaving the
+    alternate buffer (`?47l`/`?1047l`/`?1049l`) unless `ESC c` occurs first.
+    `CSI ! p` and `CSI ?1049l` never trigger recovery. On recovery,
+    `BoundedScreen` mounts a fresh `Terminal` at the latest valid size and
+    `TerminalCaptureHost` mints a fresh `capture.context` object so
+    pre-suspension views and history positions are invalidated.
   - **Permanent fail-closed retirement (`unsupported_screen`):** Retained
     strictly for integrity and safety faults, including invalid UTF-8 (after
     continuation-byte resync), emulator write deadline exceeded, emulator

@@ -741,6 +741,51 @@ test('T3 resize operation-queue overflow suspends cleanly and recovers on ESC c'
   });
 });
 
+test('T3 recovery bursts that immediately re-suspend or synchronously retire preserve exact capture state', async () => {
+  await fixture(async (f) => {
+    const logPath = join(f.home, 'remi-alt-exit.log');
+    expect(startLogFileSession(logPath).fd).not.toBeNull();
+    configureLogger({ writeLog: writeToLog });
+    try {
+      expect(await f.host.prepare(f.sessionId, f.pty)).toBe(true);
+      await f.pty.start();
+      await f.ready();
+      (await take(f, 'FIRST')).release();
+
+      const record = (
+        Reflect.get(f.host, 'captures') as Map<string, { screen: BoundedScreen }>
+      ).get(f.sessionId);
+      if (!record) throw new Error('Owned capture record absent');
+
+      // Suspend capture, then send a single burst that recovers alt-only and immediately exits alt.
+      record.screen.suspend('backpressure');
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+      await f.command('output', '\x1b[0m\x1b[?1049h\x1b[?1049l');
+      await until(() => record.screen.reason === 'alt_exit');
+      expect(f.host.contextFor(f.sessionId)).toBeNull();
+      expect(f.host.whyMissing(f.sessionId)).toBe('suspended');
+      expect(ledgerRows(f.home)).toHaveLength(1);
+      await Bun.sleep(10);
+      const altLog = fs.readFileSync(logPath, 'utf8');
+      expect(altLog).toContain('[error] [terminal] suspended: alt_exit');
+
+      // Next, send a recovery burst that synchronously hits an unsupported mode and retires permanently.
+      await f.command('output', '\x1bc\x1b[?9999h');
+      await until(() => f.host.whyMissing(f.sessionId) === 'unsupported_screen');
+      expect(f.host.contextFor(f.sessionId)).toBeNull();
+      await until(() => ledgerRows(f.home).length === 0);
+      await Bun.sleep(10);
+      const retiredLog = fs.readFileSync(logPath, 'utf8');
+      expect(retiredLog).toContain(
+        '[error] [terminal] unsupported_screen: unsupported DEC mode 9999',
+      );
+    } finally {
+      __resetLoggerForTests();
+      endLogFileSession();
+    }
+  });
+});
+
 test('T1 normal ended shutdown and retireSession do not invoke onUnavailable', async () => {
   await fixture(async (f) => {
     let unavailableCalls = 0;
