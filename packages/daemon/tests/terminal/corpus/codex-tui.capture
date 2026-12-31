@@ -1,0 +1,8 @@
+# Sanitized Codex TUI fixture (zero secrets, zero real paths)
+OUT 1700000002000 sanitized "\u001b[?1049h\u001b[?2004h\u001b[?1000h\u001b[?1006h\u001b[?25l"
+OUT 1700000002010 sanitized "\u001bP+q544e\u001b\\\u001bP$q m\u001b\\"
+OUT 1700000002020 sanitized "\u001b[?2026h\u001b[2J\u001b[H\u001b[1;32mCodex Demo\u001b[0m \u001b[2m(sandbox)\u001b[0m\r\n"
+OUT 1700000002030 sanitized "\u001b[38;5;214mstep 1:\u001b[0m check build\r\n\u001b[38;5;39mstep 2:\u001b[0m run tests\r\n"
+OUT 1700000002040 sanitized "line 3: ok\r\nline 4: ok\r\nline 5: done\r\n"
+OUT 1700000002050 sanitized "\u001b[10;1H\u001b[7m status: idle \u001b[0m\u001b[?2026l"
+OUT 1700000002060 sanitized "\u001b[?2026h\u001b[?1006l\u001b[?1000l\u001b[?2004l\u001b[?1049l\u001b[2K\rCodex finished\u001b[?25h\u001b[?2026l"

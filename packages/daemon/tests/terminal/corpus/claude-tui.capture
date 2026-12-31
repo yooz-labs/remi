@@ -1,0 +1,8 @@
+# Sanitized Claude Code / Ink TUI fixture (zero secrets, zero real paths)
+OUT 1700000001000 sanitized "\u001b[?2027h\u001b[?2048h\u001b_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA\u001b\\\u001b[?u\u001b[>1u"
+OUT 1700000001010 sanitized "\u001b]0;Remi Demo Session\u0007\u001b]9;4;1;60\u0007\u001b]110\u0007"
+OUT 1700000001020 sanitized "\u001b[?2026h\u001b[2J\u001b[H\u001b[?25l"
+OUT 1700000001030 sanitized "\u001b[38;2;120;180;255;48:5:236m Claude Demo \u001b[0m \u001b[4:3mstatus\u001b[0m"
+OUT 1700000001040 sanitized "\r\n\u001b[38:2::200:120:90m\u001b[58:2::255:100:50mReading \u001b]8;;https://example.invalid/docs\u001b\\docs\u001b]8;;\u001b\\\u001b[0m"
+OUT 1700000001050 sanitized "\r\n\u001b[8mPAD_MASK\u001b[28mvisible output\u001b[999C!\u001b[1000D\r\n\u001b[2K> ready"
+OUT 1700000001060 sanitized "\u001b[?25h\u001b[?2026l\u001b[<u\u001b[?2048l\u001b[?2027l"
