@@ -1367,7 +1367,12 @@ export class BoundedScreen {
     if (wasLive) this.onSuspend?.(reason);
   }
 
+  private currentState(): BoundedScreenState {
+    return this.screenState;
+  }
+
   private tryRecover(prefix: string, tail: Uint8Array, altOnly: boolean): boolean {
+    if (this.currentState() !== 'suspended') return false;
     const prefixBytes = recoveryEncoder.encode(prefix);
     const totalLength = prefixBytes.byteLength + tail.byteLength;
     if (totalLength > SCREEN_LIMITS.queuedBytes) return false;
@@ -1390,9 +1395,9 @@ export class BoundedScreen {
     this.queuedOperations = 1;
     this.queue.push({ kind: 'output', bytes: combined });
     this.onRecover?.();
-    if (this.screenState !== 'live') return false;
+    if (this.currentState() !== 'live') return false;
     this.start();
-    return this.screenState === 'live';
+    return this.currentState() === 'live';
   }
 
   private scanSuspendedAndRecover(bytes: Uint8Array): boolean {
@@ -1483,6 +1488,7 @@ export class BoundedScreen {
             s.mode = 'text';
             resetRecoveryBridge(s);
             if (this.tryRecover('\x1bc', bytes.subarray(offset + bytePos), false)) return true;
+            if (this.currentState() !== 'suspended' || this.recoveryScanner !== s) return false;
             // Tail exceeded queuedBytes; keep scanning for a later reset inside the burst.
             s.sawExplicitSgrReset = true;
             s.inSyncOutput = false;
@@ -1557,6 +1563,7 @@ export class BoundedScreen {
               resetRecoveryBridge(s);
               const prefix = `${s.inSyncOutput ? '\x1b[?2026h' : ''}\x1b[?1049h`;
               if (this.tryRecover(prefix, bytes.subarray(offset + bytePos), true)) return true;
+              if (this.currentState() !== 'suspended' || this.recoveryScanner !== s) return false;
               continue;
             }
             if (
@@ -1583,6 +1590,7 @@ export class BoundedScreen {
                 const syncPrefix = s.inSyncOutput && !hasSync ? '\x1b[?2026h' : '';
                 if (this.tryRecover(syncPrefix + seq, bytes.subarray(offset + bytePos), false))
                   return true;
+                if (this.currentState() !== 'suspended' || this.recoveryScanner !== s) return false;
               }
             } else {
               s.seenClear2J = true;
@@ -1602,6 +1610,7 @@ export class BoundedScreen {
                 const syncPrefix = s.inSyncOutput && !hasSync ? '\x1b[?2026h' : '';
                 if (this.tryRecover(syncPrefix + seq, bytes.subarray(offset + bytePos), false))
                   return true;
+                if (this.currentState() !== 'suspended' || this.recoveryScanner !== s) return false;
               }
             } else {
               s.seenCursorHome = true;

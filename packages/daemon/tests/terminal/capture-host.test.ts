@@ -769,8 +769,9 @@ test('T3 recovery bursts that immediately re-suspend or synchronously retire pre
       const altLog = fs.readFileSync(logPath, 'utf8');
       expect(altLog).toContain('[error] [terminal] suspended: alt_exit');
 
-      // Next, send a recovery burst that synchronously hits an unsupported mode and retires permanently.
-      await f.command('output', '\x1bc\x1b[?9999h');
+      // Next, send a recovery burst that synchronously hits an unsupported mode followed by ESC c;
+      // capture must stay permanently retired and never resurrect.
+      await f.command('output', '\x1bc\x1b[?9999h\x1bcRESURRECTED');
       await until(() => f.host.whyMissing(f.sessionId) === 'unsupported_screen');
       expect(f.host.contextFor(f.sessionId)).toBeNull();
       await until(() => ledgerRows(f.home).length === 0);
@@ -779,6 +780,7 @@ test('T3 recovery bursts that immediately re-suspend or synchronously retire pre
       expect(retiredLog).toContain(
         '[error] [terminal] unsupported_screen: unsupported DEC mode 9999',
       );
+      expect(retiredLog).not.toContain('RESURRECTED');
     } finally {
       __resetLoggerForTests();
       endLogFileSession();

@@ -1089,12 +1089,22 @@ describe('T3 Unicode display-control sanitization, combining budget, and bounded
       expect(model.reason).toBe('alt_exit');
       expect(events).toEqual(['suspend:backpressure', 'recover', 'suspend:alt_exit']);
 
-      // Recovery burst that synchronously retires fails closed and returns false.
-      expect(model.observe(encode('\x1bc\x1b[?9999h'))).toBe(false);
+      // Recovery burst that immediately re-suspends must not reuse stale scanner state s
+      // to bypass the explicit SGR reset gate on a trailing ?1049h in the same burst.
+      model.suspend('backpressure');
+      expect(model.observe(encode('\x1b[0m\x1b[?1049h\x1b[?47l\x1b[?1049hBYPASS'))).toBe(false);
+      await model.whenIdle();
+      expect(model.state).toBe('suspended');
+      expect(model.reason).toBe('alt_exit');
+      expect(model.snapshot()).toBeNull();
+
+      // Recovery burst that synchronously retires fails closed and never resurrects on trailing ESC c.
+      expect(model.observe(encode('\x1bc\x1b[?9999h\x1bcRESURRECTED'))).toBe(false);
       await model.whenIdle();
       expect(model.state).toBe('retired');
       expect(model.reason).toBe('unsupported_screen');
       expect(model.unsupportedDetail).toBe('unsupported DEC mode 9999');
+      expect(model.snapshot()).toBeNull();
     } finally {
       model.retire();
     }
