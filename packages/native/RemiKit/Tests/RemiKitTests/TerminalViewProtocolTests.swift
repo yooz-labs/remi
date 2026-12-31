@@ -46,7 +46,7 @@ struct TerminalViewProtocolTests {
     }
 
     @Test func terminalResizeIsNotATerminalViewFrame() throws {
-        // The legacy raw-PTY resize stays outside this family (ADR 0047: no input or resize).
+        // The legacy raw-PTY resize stays outside this family (ADR 0047: resize remains excluded).
         expectShapeRefusal {
             try TerminalViewMessage.decode(FixtureConformanceTests.fixture("terminal_resize"))
         }
@@ -288,5 +288,26 @@ struct TerminalViewProtocolTests {
         #expect(SessionTerminalInput.decodeInputData("YQ") == Data([0x61]))
         #expect(SessionTerminalInput.decodeInputData("YR") == nil)
         #expect(SessionTerminalInput.decodeInputData("YQ==") == nil)
+    }
+
+    @Test func encodingInvalidTerminalInputOrResultFramesIsRefused() {
+        let header = WireHeader(
+            id: "00000000-0000-4000-8000-000000000001", timestamp: "2026-12-31T00:00:00.000Z",
+            sessionId: "00000000-0000-4000-8000-000000000003")
+        let viewId = "AAECAwQFBgcICQoLDA0ODw"
+
+        for badData in ["", "YR", "YQ==", "YQBi", "wps", "__4"] {
+            let badInput = SessionTerminalInput(header: header, viewId: viewId, data: badData)
+            expectShapeRefusal("input data \(badData)") {
+                try TerminalViewMessage.input(badInput).encodedFrame()
+            }
+        }
+        for badBytes in [-1, 0, 257] {
+            let badResult = SessionTerminalInputResult(
+                header: header, requestId: header.id, viewId: viewId, acceptedBytes: badBytes)
+            expectShapeRefusal("acceptedBytes \(badBytes)") {
+                try TerminalViewMessage.inputResult(badResult).encodedFrame()
+            }
+        }
     }
 }

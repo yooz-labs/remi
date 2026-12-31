@@ -274,6 +274,13 @@ struct RemiTerminalPaneContent: View {
             headerRow(snapshot: snapshot, staleSince: staleSince)
             if inputActive {
                 cautionBanner
+            } else if staleSince == nil, let notice = inputState.notice, !notice.isEmpty {
+                Text(verbatim: notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.bottom, RemiTheme.Spacing.xs)
             }
             terminalScreenContainer(snapshot: snapshot, staleSince: staleSince)
             if inputActive {
@@ -383,7 +390,7 @@ struct RemiTerminalPaneContent: View {
     private var cautionBannerMessage: some View {
         HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(RemiTheme.Color.caution)
                 .accessibilityHidden(true)
             Text(verbatim: Self.cautionCopy)
                 .font(.footnote)
@@ -509,12 +516,13 @@ struct RemiTerminalPaneContent: View {
     private func handleMacKeyPress(_ press: KeyPress) -> KeyPress.Result {
         guard inputActive else { return .ignored }
         if press.modifiers.contains(.command) { return .ignored }
-        guard let bytes = RemiTerminalKeyEncoder.encodeKeyPress(
+        let chunks = RemiTerminalKeyEncoder.encodeKeyPressChunks(
             key: press.key, characters: press.characters, modifiers: press.modifiers
-        ) else {
-            return .ignored
+        )
+        guard !chunks.isEmpty else { return .ignored }
+        for chunk in chunks {
+            _ = sendInput(chunk)
         }
-        _ = sendInput(bytes)
         return .handled
     }
     #endif
@@ -617,7 +625,7 @@ struct RemiTerminalInputSink: UIViewRepresentable {
                 }
             } else if isFirstResponder {
                 Task { @MainActor [weak self] in
-                    guard let self, self.isFirstResponder else { return }
+                    guard let self, self.isFirstResponder, !(self.isInputActive && self.wantsFocus) else { return }
                     _ = self.resignFirstResponder()
                 }
             }

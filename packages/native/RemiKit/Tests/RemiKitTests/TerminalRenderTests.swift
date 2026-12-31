@@ -682,13 +682,10 @@ struct TerminalRenderTests {
     }
 
     @Test func interactiveTerminalUnlockBannerSpecialKeysAndLock() async throws {
-        let defaults = UserDefaults.standard
-        let previousGlobal = defaults.object(forKey: RemiTerminalInputPreference.key)
+        let suite = "TerminalRenderTests.unlock.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(false, forKey: RemiTerminalInputPreference.key)
-        defer {
-            if let previousGlobal { defaults.set(previousGlobal, forKey: RemiTerminalInputPreference.key) }
-            else { defaults.removeObject(forKey: RemiTerminalInputPreference.key) }
-        }
 
         // 1. Without terminal_input support: no Enable input button, no banner, no special keys.
         let unsupported = render(
@@ -699,7 +696,7 @@ struct TerminalRenderTests {
                 inputState: TerminalInputState(supportsInput: false),
                 canUseInput: false,
                 inputActive: false
-            ),
+            ).defaultAppStorage(defaults),
             .light, CGSize(width: 700, height: 520)
         )
         try await unsupported.settle()
@@ -711,7 +708,7 @@ struct TerminalRenderTests {
         // 2. With terminal_input support (global Off): Enable input -> banner + Lock + special keys -> Lock.
         let box = InteractiveTerminalBox(), uses = Uses()
         let view = render(
-            InteractiveEscapeSession(box: box, uses: uses),
+            InteractiveEscapeSession(box: box, uses: uses).defaultAppStorage(defaults),
             .light, CGSize(width: 760, height: 560)
         )
         defer { view.close() }
@@ -747,17 +744,14 @@ struct TerminalRenderTests {
     }
 
     @Test func inlineConfirmationStillCancelsAheadOfInteractiveTerminalEscape() async throws {
-        let defaults = UserDefaults.standard
-        let previousGlobal = defaults.object(forKey: RemiTerminalInputPreference.key)
+        let suite = "TerminalRenderTests.confirm.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(false, forKey: RemiTerminalInputPreference.key)
-        defer {
-            if let previousGlobal { defaults.set(previousGlobal, forKey: RemiTerminalInputPreference.key) }
-            else { defaults.removeObject(forKey: RemiTerminalInputPreference.key) }
-        }
 
         let box = InteractiveTerminalBox(), uses = Uses()
         let view = render(
-            InteractiveEscapeSession(box: box, uses: uses, inlineConfirm: true),
+            InteractiveEscapeSession(box: box, uses: uses, inlineConfirm: true).defaultAppStorage(defaults),
             .light, CGSize(width: 760, height: 560)
         )
         defer { view.close() }
@@ -774,16 +768,15 @@ struct TerminalRenderTests {
 
     @Test(arguments: Look.allCases)
     func globalTerminalInputBannerShowsAlwaysOnIndicator(_ look: Look) async throws {
+        let suite = "TerminalRenderTests.global.\(look.rawValue).\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemiTerminalInputPreference.key)
+
+        let box = InteractiveTerminalBox(), uses = Uses()
+        box.state = TerminalInputState(supportsInput: true, temporarilyUnlocked: false, notice: "Terminal input is busy.")
         let view = render(
-            RemiTerminalPaneContent(
-                pane: .picture(Self.screen, staleSince: nil),
-                machineName: "Studio",
-                act: { _ in },
-                inputState: TerminalInputState(supportsInput: true, temporarilyUnlocked: false, notice: "Terminal input is busy."),
-                globalInputEnabled: true,
-                canUseInput: true,
-                inputActive: true
-            ),
+            InteractiveEscapeSession(box: box, uses: uses).defaultAppStorage(defaults),
             look, CGSize(width: 390, height: 640)
         )
         defer { view.close() }

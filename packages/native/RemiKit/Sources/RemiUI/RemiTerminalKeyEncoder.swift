@@ -161,54 +161,62 @@ public enum RemiTerminalKeyEncoder {
         }
     }
 
-    /// Encodes a SwiftUI `KeyPress` into terminal bytes. Returns nil for Command shortcuts and
-    /// unmapped keys so app and system shortcuts remain intact.
+    /// Encodes a SwiftUI `KeyPress` into terminal bytes (first chunk). Returns nil for Command
+    /// shortcuts and unmapped keys so app and system shortcuts remain intact.
     public static func encodeKeyPress(
         key: KeyEquivalent, characters: String, modifiers: EventModifiers
     ) -> Data? {
-        if modifiers.contains(.command) { return nil }
+        encodeKeyPressChunks(key: key, characters: characters, modifiers: modifiers).first
+    }
+
+    /// Encodes a SwiftUI `KeyPress` into one or more bounded (<= 256 B) terminal byte chunks.
+    /// Returns an empty array for Command shortcuts and unmapped keys.
+    public static func encodeKeyPressChunks(
+        key: KeyEquivalent, characters: String, modifiers: EventModifiers
+    ) -> [Data] {
+        if modifiers.contains(.command) { return [] }
 
         if modifiers.contains(.control) {
             if let mapped = encodeControlCharacter(key.character) {
-                return mapped
+                return [mapped]
             }
             if let first = characters.first, let mapped = encodeControlCharacter(first) {
-                return mapped
+                return [mapped]
             }
-            return nil
+            return []
         }
 
         if (key == .tab && modifiers.contains(.shift)) || characters == "\u{19}" {
-            return SpecialKey.shiftTab.bytes
+            return [SpecialKey.shiftTab.bytes]
         }
 
         switch key {
-        case .return: return SpecialKey.enter.bytes
-        case .escape: return SpecialKey.escape.bytes
-        case .tab: return SpecialKey.tab.bytes
-        case .delete: return SpecialKey.backspace.bytes
-        case .upArrow: return SpecialKey.up.bytes
-        case .downArrow: return SpecialKey.down.bytes
-        case .leftArrow: return SpecialKey.left.bytes
-        case .rightArrow: return SpecialKey.right.bytes
-        case .home: return SpecialKey.home.bytes
-        case .end: return SpecialKey.end.bytes
-        case .pageUp: return SpecialKey.pageUp.bytes
-        case .pageDown: return SpecialKey.pageDown.bytes
+        case .return: return [SpecialKey.enter.bytes]
+        case .escape: return [SpecialKey.escape.bytes]
+        case .tab: return [SpecialKey.tab.bytes]
+        case .delete: return [SpecialKey.backspace.bytes]
+        case .upArrow: return [SpecialKey.up.bytes]
+        case .downArrow: return [SpecialKey.down.bytes]
+        case .leftArrow: return [SpecialKey.left.bytes]
+        case .rightArrow: return [SpecialKey.right.bytes]
+        case .home: return [SpecialKey.home.bytes]
+        case .end: return [SpecialKey.end.bytes]
+        case .pageUp: return [SpecialKey.pageUp.bytes]
+        case .pageDown: return [SpecialKey.pageDown.bytes]
         default: break
         }
 
         if key == .space && characters.isEmpty {
-            return Data([0x20])
+            return [Data([0x20])]
         }
-        guard !characters.isEmpty else { return nil }
+        guard !characters.isEmpty else { return [] }
         // Ignore AppKit private-use function key scalars (F1-F35, Help, etc.).
         if characters.unicodeScalars.count == 1,
            let scalar = characters.unicodeScalars.first,
            (0xF700...0xF8FF).contains(scalar.value) {
-            return nil
+            return []
         }
-        return encodeText(characters).first
+        return encodeText(characters)
     }
 
     #if os(iOS)

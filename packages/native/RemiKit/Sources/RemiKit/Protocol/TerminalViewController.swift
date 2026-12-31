@@ -44,7 +44,8 @@ public struct TerminalHistoryDisplay: Sendable, Equatable {
 /// - `busy` is not an outcome at first: the same request goes out again after 0.3, 0.6 and 1.2 seconds
 ///   (a view that has just been closed is one reason for it), and only then is the view refused. An
 ///   answer starts the count over;
-/// - there is no operation for input or resize: a terminal view only reads (ADR 0046).
+/// - this controller owns only view lifecycle and reads; interactive input (`session_terminal_input`)
+///   is sent outside its single-request read loop, and resize remains excluded (ADR 0047/0048).
 ///
 /// The client's clock grants no authority: the host's `expired` refusal is the truth, and the
 /// clock only lets the app reopen before asking would fail.
@@ -270,8 +271,8 @@ public struct TerminalViewController: Sendable, Equatable {
     /// The picture may not be shown any more, and nothing here needs it.
     mutating func forgetScreen() { screen = nil }
 
-    /// Pulls the next read forward after accepted terminal input so echoed keystrokes render
-    /// promptly without violating host pacing or overlapping an in-flight request.
+    /// Pulls `nextReadAt` earlier after accepted terminal input so echoed keystrokes render
+    /// promptly, without overlapping an in-flight request.
     public mutating func schedulePromptRefresh(now: TimeInterval, delay: TimeInterval) {
         guard case .open = state, pending == nil else { return }
         nextReadAt = min(nextReadAt, now + max(0, delay))

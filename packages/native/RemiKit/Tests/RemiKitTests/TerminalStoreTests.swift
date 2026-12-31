@@ -1289,6 +1289,24 @@ struct TerminalStoreTests {
             #expect(!home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
         }
 
+        // Relay where only hub lists terminal_input (child lacks it): supportsInput stays false.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view"]])
+            try home.answerOpen()
+            try home.answerRead("ALPHA")
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).supportsInput)
+            #expect(!home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+        }
+
+        // Unopened session: sendTerminalInput returns false and does not leak terminalInputStates.
+        try with(home()) { home in
+            #expect(!home.store.sendTerminalInput(Data("a".utf8), machineID: home.machineID, sessionID: Self.session))
+            #expect(home.store.terminalInputStates.isEmpty)
+        }
+
         // Relay where both hub and child list terminal_input: supportsInput is true and input sends.
         try with(home()) { home in
             home.open()
@@ -1328,9 +1346,12 @@ struct TerminalStoreTests {
             let readScheduledAt = try #require(home.store.terminalViews[home.key]?.nextReadAt)
             #expect(abs(readScheduledAt - (home.clock.now + TerminalViewController.readInterval)) < 0.001)
 
-            // Accepted input pulls the next read forward to 0.15s on direct routes.
+            // Accepted input pulls the next read forward to 0.15s on direct routes without advancing lastHostAnswer.
+            let lastAnswerBefore = home.store.terminalWatches[home.key]?.lastHostAnswer
+            home.clock.now += 0.2
             try home.deliver(.terminalView(.inputResult(SessionTerminalInputResult(
                 header: Self.header(), requestId: duringRead.header.id, viewId: Self.view, acceptedBytes: 1))), from: child)
+            #expect(home.store.terminalWatches[home.key]?.lastHostAnswer == lastAnswerBefore)
             let accelerated = try #require(home.store.terminalViews[home.key]?.nextReadAt)
             #expect(abs(accelerated - (home.clock.now + 0.15)) < 0.001)
             #expect(home.store.terminalWatches[home.key]?.pendingInputRequests.isEmpty == true)
@@ -1338,6 +1359,44 @@ struct TerminalStoreTests {
             // Advancing 0.2s issues the follow-up read promptly (well before 1.0s readInterval).
             home.wait(0.2)
             guard case .read? = home.requests.last else { Issue.record("expected prompt refresh read"); return }
+        }
+    }
+
+    @Test func inputRepliesRejectUnknownRequestIdMismatchedViewIdAndWrongAcceptedBytes() throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.sendTerminalInput(Data("ab".utf8), machineID: home.machineID, sessionID: Self.session))
+            guard case .input(let sent)? = home.requests.last else { Issue.record("no input"); return }
+            let scheduledBefore = try #require(home.store.terminalViews[home.key]?.nextReadAt)
+
+            // Unknown requestId on .inputResult and .refused(.input) is ignored completely.
+            let unknownReq = "00000000-0000-4000-8000-0000000000ff"
+            try #require(home.link).deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: unknownReq, viewId: Self.view, acceptedBytes: 2))))
+            try #require(home.link).deliver(.terminalView(.refused(SessionTerminalRefused(
+                header: Self.header(), requestId: unknownReq, operation: .input, code: .expired))))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests[sent.header.id] != nil)
+            #expect(home.store.terminalViews[home.key]?.nextReadAt == scheduledBefore)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+
+            // Mismatched viewId on .inputResult is ignored without retiring the active pending request.
+            let otherView = "BAECAwQFBgcICQoLDA0ODw"
+            try #require(home.link).deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: sent.header.id, viewId: otherView, acceptedBytes: 2))))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests[sent.header.id] != nil)
+            #expect(home.store.terminalViews[home.key]?.nextReadAt == scheduledBefore)
+
+            // Matching requestId and viewId with mismatched acceptedBytes retires pending without accelerating read.
+            try #require(home.link).deliver(.terminalView(.inputResult(SessionTerminalInputResult(
+                header: Self.header(), requestId: sent.header.id, viewId: Self.view, acceptedBytes: 1))))
+            #expect(home.store.terminalWatches[home.key]?.pendingInputRequests.isEmpty == true)
+            #expect(home.store.terminalViews[home.key]?.nextReadAt == scheduledBefore)
         }
     }
 
@@ -1380,11 +1439,14 @@ struct TerminalStoreTests {
             let state = home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session)
             #expect(state.notice == "Terminal view expired.")
             #expect(!state.temporarilyUnlocked)
-            guard case .open? = home.requests.last else { Issue.record("expected reopen after expired"); return }
+            guard case .open(let reopened)? = home.requests.last else { Issue.record("expected reopen after expired"); return }
             #expect(home.requests.filter { if case .input = $0 { true } else { false } }.count == 1)
+            // Once the fresh view opens, the stale expired notice clears automatically.
+            try home.answer(reopened, view: "BAECAwQFBgcICQoLDA0ODw")
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).notice == nil)
         }
 
-        // 3. bindingChanged clears temporary unlock, marks conversationChanged, and requests sessions.
+        // 3. bindingChanged clears temporary unlock, marks conversationChanged, and sets unavailable notice without replaying.
         try with(home()) { home in
             home.open()
             try home.admitLink(
@@ -1484,6 +1546,22 @@ struct TerminalStoreTests {
 
             try #require(home.link).deliver(.retrying(attempt: 1, delaySeconds: 1))
             #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+        }
+
+        // 3. retireAllTerminals clears temporary unlock and all terminal input state.
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(
+                hub: ["capabilities": ["terminal_view_relay", "terminal_input"]],
+                child: ["capabilities": ["terminal_view", "terminal_input"]])
+            try home.answerOpen()
+            try home.answerRead("LIVE")
+            home.store.setTerminalTemporarilyUnlocked(true, machineID: home.machineID, sessionID: Self.session)
+            #expect(home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+
+            _ = home.store.retireAllTerminals()
+            #expect(!home.store.terminalInputState(machineID: home.machineID, sessionID: Self.session).temporarilyUnlocked)
+            #expect(home.store.terminalInputStates.isEmpty)
         }
     }
 }

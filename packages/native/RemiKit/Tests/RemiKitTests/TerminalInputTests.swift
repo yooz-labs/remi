@@ -68,6 +68,15 @@ struct TerminalInputTests {
         #expect(RemiTerminalKeyEncoder.encodeKeyPress(key: KeyEquivalent("a"), characters: "a", modifiers: []) == Data("a".utf8))
         #expect(RemiTerminalKeyEncoder.encodeKeyPress(key: KeyEquivalent("é"), characters: "é", modifiers: []) == Data("é".utf8))
         #expect(RemiTerminalKeyEncoder.encodeKeyPress(key: KeyEquivalent("\u{F704}"), characters: "\u{F704}", modifiers: []) == nil)
+
+        // Multi-chunk KeyPress (> 256 UTF-8 bytes) preserves every scalar across bounded chunks.
+        let large = String(repeating: "界", count: 100)
+        let chunks = RemiTerminalKeyEncoder.encodeKeyPressChunks(
+            key: KeyEquivalent("界"), characters: large, modifiers: [])
+        #expect(chunks.count == 2)
+        #expect(chunks.allSatisfy { (1...TerminalViewLimits.inputBytes).contains($0.count) })
+        let joined = chunks.compactMap { String(validating: [UInt8]($0), as: UTF8.self) }.joined()
+        #expect(joined == large)
     }
 
     @Test func specialKeyBarAndPreferenceDefaults() {
@@ -137,4 +146,111 @@ struct TerminalInputTests {
             try await connection.sendEncodedFrame(frame)
         }
     }
+
+    #if DEBUG
+    private actor InboundRecorder {
+        var terminals: [TerminalViewMessage] = []
+        var unsupportedTypes: [String] = []
+
+        func record(_ event: RemiInboundEvent) {
+            switch event {
+            case .terminalView(let message): terminals.append(message)
+            case .unsupported(let type): unsupportedTypes.append(type)
+            default: break
+            }
+        }
+    }
+
+    private static func directSessionAck(sessionId: String, capabilities: [String]) throws -> HelloAckMessage {
+        let payload: [String: Any] = [
+            "type": "hello_ack",
+            "id": "00000000-0000-4000-8000-000000000099",
+            "timestamp": "2026-12-31T00:00:00.000Z",
+            "serverVersion": "1.0.0",
+            "protocolVersion": 1,
+            "capabilities": capabilities,
+            "sessionId": sessionId,
+            "harness": "claude",
+            "harnessSessionId": "conv-1",
+            "attachState": "attached",
+        ]
+        return try JSONDecoder().decode(HelloAckMessage.self, from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    @Test func admittedConnectionEnforcesTerminalInputCapabilityAndLanCarrierFence() async throws {
+        let sessionId = "00000000-0000-4000-8000-000000000101"
+        let header = WireHeader(id: sessionId, timestamp: "2026-12-31T00:00:00.000Z", sessionId: sessionId)
+        let inputFrame = try TerminalViewMessage.input(
+            SessionTerminalInput(header: header, viewId: "AAECAwQFBgcICQoLDA0ODw", data: "YQ")
+        ).encodedFrame()
+        let resultFrame = try TerminalViewMessage.inputResult(
+            SessionTerminalInputResult(
+                header: header, requestId: sessionId, viewId: "AAECAwQFBgcICQoLDA0ODw", acceptedBytes: 1)
+        ).encodedFrame()
+        let serverKey = Data(repeating: 7, count: 32)
+
+        // 1. Admitted loopback WITHOUT `terminal_input` blocks both outgoing `.input` and inbound `.inputResult`.
+        let noCapRecorder = InboundRecorder()
+        let noCap = RemiConnection(
+            configuration: .init(
+                url: try #require(URL(string: "ws://127.0.0.1:18765/ws")),
+                clientVersion: "test", clientId: "loopback-nocap"
+            ),
+            identity: ClientIdentity(), stateHandler: { _ in },
+            eventHandler: { event in Task { await noCapRecorder.record(event) } }
+        )
+        await noCap.ownedAdmitDirectHelloForTesting(
+            serverPublicKey: serverKey,
+            hello: try Self.directSessionAck(sessionId: sessionId, capabilities: ["terminal_view"])
+        )
+        await #expect(throws: PaneTransportBlocked(reason: "This session does not offer its terminal on this connection.")) {
+            try await noCap.sendEncodedFrame(inputFrame)
+        }
+        try await noCap.ownedDeliverInboundForTesting(Data(resultFrame.utf8))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(await noCapRecorder.terminals.isEmpty)
+        #expect(await noCapRecorder.unsupportedTypes == ["session_terminal_input_result"])
+
+        // 2. Admitted loopback WITH `terminal_input` admits inbound `.inputResult`.
+        let capRecorder = InboundRecorder()
+        let withCap = RemiConnection(
+            configuration: .init(
+                url: try #require(URL(string: "ws://127.0.0.1:18765/ws")),
+                clientVersion: "test", clientId: "loopback-cap"
+            ),
+            identity: ClientIdentity(), stateHandler: { _ in },
+            eventHandler: { event in Task { await capRecorder.record(event) } }
+        )
+        await withCap.ownedAdmitDirectHelloForTesting(
+            serverPublicKey: serverKey,
+            hello: try Self.directSessionAck(sessionId: sessionId, capabilities: ["terminal_view", "terminal_input"])
+        )
+        try await withCap.ownedDeliverInboundForTesting(Data(resultFrame.utf8))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(await capRecorder.terminals.count == 1)
+        #expect(await capRecorder.unsupportedTypes.isEmpty)
+
+        // 3. Admitted plain LAN `ws://` blocks outgoing `.input` and inbound `.inputResult` even WITH `terminal_input`.
+        let lanRecorder = InboundRecorder()
+        let lan = RemiConnection(
+            configuration: .init(
+                url: try #require(URL(string: "ws://192.168.1.5:18765/ws")),
+                clientVersion: "test", clientId: "lan-admitted"
+            ),
+            identity: ClientIdentity(), stateHandler: { _ in },
+            eventHandler: { event in Task { await lanRecorder.record(event) } }
+        )
+        await lan.ownedAdmitDirectHelloForTesting(
+            serverPublicKey: serverKey,
+            hello: try Self.directSessionAck(sessionId: sessionId, capabilities: ["terminal_view", "terminal_input"])
+        )
+        await #expect(throws: PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)) {
+            try await lan.sendEncodedFrame(inputFrame)
+        }
+        try await lan.ownedDeliverInboundForTesting(Data(resultFrame.utf8))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(await lanRecorder.terminals.isEmpty)
+        #expect(await lanRecorder.unsupportedTypes == ["session_terminal_input_result"])
+    }
+    #endif
 }

@@ -551,6 +551,20 @@ public actor RemiConnection {
         guard !shouldRun else { throw RelayFailure.state }
         self.session = session
     }
+    /// Owned unit tests only: seeds an admitted direct `hello_ack` with an unstarted WebSocket task
+    /// so tests can exercise `sendEncodedFrame`, `admitsTerminalExtension`, and `handle(_:on:)`.
+    func ownedAdmitDirectHelloForTesting(serverPublicKey: Data, hello: HelloAckMessage) {
+        let task = session.webSocketTask(with: configuration.url)
+        socket = task
+        authenticatedServerPublicKey = serverPublicKey
+        admittedHello = hello
+        applicationAdmitted = true
+    }
+    /// Owned unit tests only: delivers raw inbound bytes through `handle(_:on:)` on the seeded task.
+    func ownedDeliverInboundForTesting(_ data: Data) async throws {
+        guard let task = socket else { throw RelayFailure.closed }
+        try await handle(data, on: task)
+    }
     /// Test-only loopback WSS fixture; no app caller or release build can enable this seam.
     func enableOwnedImageFixture() throws {
         guard !shouldRun, configuration.relayPin == nil, configuration.url.scheme == "wss",

@@ -24,6 +24,7 @@ public struct TerminalInputState: Sendable, Equatable {
 struct PendingTerminalInput: Equatable {
     let viewId: String
     let sentAt: TimeInterval
+    let byteCount: Int
 }
 
 /// Per-session record of the last attachment observed on a sidecar `TerminalRelayLink`.
@@ -198,7 +199,8 @@ extension MachineStore {
         let message = TerminalViewMessage.input(SessionTerminalInput(header: header, viewId: viewId, data: encoded))
         guard let frame = try? message.encodedFrame() else { return false }
 
-        watch.pendingInputRequests[requestId] = PendingTerminalInput(viewId: viewId, sentAt: now)
+        watch.pendingInputRequests[requestId] = PendingTerminalInput(
+            viewId: viewId, sentAt: now, byteCount: bytes.count)
         terminalWatches[key] = watch
         setTerminalInputNotice(nil, for: key)
 
@@ -209,11 +211,21 @@ extension MachineStore {
         let policy = paneTransportPolicy, connection = route.connection, epoch = watch.epoch, prior = paneSendTails[key]
         paneSendTails[key] = Task { [weak self] in
             await prior?.value
-            guard !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled,
+                  self.terminalWatches[key]?.epoch == epoch,
+                  case .ready(let current) = self.terminalRoute(key), current.id == opened,
+                  case .open(let activeViewId, _) = self.terminalViews[key]?.state,
+                  WireGuards.same(activeViewId, viewId)
+            else {
+                if let self, self.terminalWatches[key]?.epoch == epoch {
+                    self.terminalWatches[key]?.pendingInputRequests.removeValue(forKey: requestId)
+                }
+                return
+            }
             do {
                 try await connection.sendEncodedFrame(frame, policy: policy)
             } catch {
-                guard !Task.isCancelled, let self, self.terminalWatches[key]?.epoch == epoch else { return }
+                guard !Task.isCancelled, self.terminalWatches[key]?.epoch == epoch else { return }
                 self.terminalWatches[key]?.pendingInputRequests.removeValue(forKey: requestId)
                 self.setTerminalInputNotice("Could not send terminal input.", for: key)
             }
@@ -480,6 +492,7 @@ extension MachineStore {
     }
 
     private func setTerminalInputNotice(_ notice: String?, for key: MachineSessionKey) {
+        guard terminalWatches[key]?.viewers.isEmpty == false else { return }
         var state = terminalInputStates[key] ?? TerminalInputState()
         state.notice = notice
         storeTerminalInputState(state, for: key)
@@ -1044,16 +1057,17 @@ extension MachineStore {
         let now = terminalClock()
         if case .inputResult(let res) = message {
             if let pending = terminalWatches[key]?.pendingInputRequests[res.requestId],
-               case .open(let activeViewId, _) = controller.state,
-               WireGuards.same(pending.viewId, activeViewId),
-               WireGuards.same(res.viewId, activeViewId) {
+               WireGuards.same(pending.viewId, res.viewId) {
                 terminalWatches[key]?.pendingInputRequests.removeValue(forKey: res.requestId)
-                terminalWatches[key]?.lastHostAnswer = now
-                setTerminalInputNotice(nil, for: key)
-                controller.schedulePromptRefresh(now: now, delay: opened.endpoint.relayPin == nil ? 0.15 : 0.35)
-                setTerminalView(key, controller)
-                syncTerminalInputState(key)
-                advanceTerminal(key)
+                if case .open(let activeViewId, _) = controller.state,
+                   WireGuards.same(activeViewId, res.viewId),
+                   res.acceptedBytes == pending.byteCount {
+                    setTerminalInputNotice(nil, for: key)
+                    controller.schedulePromptRefresh(now: now, delay: opened.endpoint.relayPin == nil ? 0.15 : 0.35)
+                    setTerminalView(key, controller)
+                    syncTerminalInputState(key)
+                    advanceTerminal(key)
+                }
             }
             return
         }
@@ -1080,8 +1094,12 @@ extension MachineStore {
             return
         }
         let date = Date(), wasActive = controller.isActive
+        let wasOpening = controller.state == .opening
         let actions = controller.handle(.message(message), now: now, date: date)
         setTerminalView(key, controller)
+        if wasOpening, case .open = controller.state, terminalInputStates[key]?.notice != nil {
+            setTerminalInputNotice(nil, for: key)
+        }
         if controller.tookReadAnswer || controller.tookPageAnswer {
             terminalWatches[key]?.lastHostAnswer = now
         }
