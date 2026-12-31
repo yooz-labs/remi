@@ -235,13 +235,7 @@ export function auditTerminalStream(
         const decoded = fatalDecoder.decode(slice, { stream: true });
         if (!bomChecked && leadingBytes.byteLength >= 3) {
           bomChecked = true;
-          if (
-            decoded &&
-            leadingBytes[0] === 0xef &&
-            leadingBytes[1] === 0xbb &&
-            leadingBytes[2] === 0xbf &&
-            !decoded.startsWith('\ufeff')
-          ) {
+          if (leadingBytes[0] === 0xef && leadingBytes[1] === 0xbb && leadingBytes[2] === 0xbf) {
             decodedByteOffset += 3;
           }
         }
@@ -253,6 +247,8 @@ export function auditTerminalStream(
       } catch {
         const combined = concatTwo(pending, slice);
         const baseOffset = decodedByteOffset;
+        let rawInput = combined;
+        let rawOffset = baseOffset;
         if (!bomChecked && leadingBytes.byteLength >= 3) {
           bomChecked = true;
           if (
@@ -263,22 +259,18 @@ export function auditTerminalStream(
             combined.byteLength >= 3
           ) {
             // Strip leading UTF-8 BOM matching default TextDecoder behavior.
-            decodedByteOffset = 3;
-            pending = scanRawUtf8(combined.subarray(3), 3, scanValid, (byteOffset) =>
-              record('invalid UTF-8', byteOffset),
-            );
-            decodedByteOffset = totalBytes - pending.byteLength;
-            fatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-            continue;
+            rawInput = combined.subarray(3);
+            rawOffset = 3;
           }
         } else if (!bomChecked) {
           bomChecked = true;
         }
-        pending = scanRawUtf8(combined, baseOffset, scanValid, (byteOffset) =>
+        pending = scanRawUtf8(rawInput, rawOffset, scanValid, (byteOffset) =>
           record('invalid UTF-8', byteOffset),
         );
         decodedByteOffset = totalBytes - pending.byteLength;
         fatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+        if (pending.byteLength > 0) fatalDecoder.decode(pending, { stream: true });
       }
     }
   }

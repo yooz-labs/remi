@@ -203,6 +203,45 @@ describe('one-pass non-retiring auditTerminalStream', () => {
     const eofReport = auditTerminalStream([new Uint8Array([0x61, 0xe2])], { cols: 80, rows: 24 });
     expect(eofReport.unsupportedCounts).toEqual({ 'invalid UTF-8': 1 });
     expect(eofReport.firstByteOffset['invalid UTF-8']).toBe(1);
+
+    const primedFailReport = auditTerminalStream(
+      [new Uint8Array([0xff, 0xe2]), new Uint8Array([0x41])],
+      { cols: 80, rows: 24 },
+    );
+    expect(primedFailReport.unsupportedCounts).toEqual({ 'invalid UTF-8': 2 });
+    expect(primedFailReport.firstByteOffset['invalid UTF-8']).toBe(0);
+
+    const bomPrimedFailReport = auditTerminalStream(
+      [new Uint8Array([0xef, 0xbb, 0xbf, 0xff, 0xe2]), new Uint8Array([0x41])],
+      { cols: 80, rows: 24 },
+    );
+    expect(bomPrimedFailReport.unsupportedCounts).toEqual({ 'invalid UTF-8': 2 });
+    expect(bomPrimedFailReport.firstByteOffset['invalid UTF-8']).toBe(3);
+
+    const standaloneBomValidReport = auditTerminalStream(
+      [new Uint8Array([0xef, 0xbb, 0xbf]), new Uint8Array([0xe2, 0x80, 0x8d])],
+      { cols: 80, rows: 24 },
+    );
+    expect(standaloneBomValidReport.unsupportedCounts).toEqual({
+      'unsupported display control U+200d': 1,
+    });
+    expect(standaloneBomValidReport.firstByteOffset['unsupported display control U+200d']).toBe(3);
+
+    const standaloneBomInvalidReport = auditTerminalStream(
+      [new Uint8Array([0xef, 0xbb, 0xbf]), new Uint8Array([0xff])],
+      { cols: 80, rows: 24 },
+    );
+    expect(standaloneBomInvalidReport.unsupportedCounts).toEqual({ 'invalid UTF-8': 1 });
+    expect(standaloneBomInvalidReport.firstByteOffset['invalid UTF-8']).toBe(3);
+
+    const doubleBomReport = auditTerminalStream(
+      [new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0xe2, 0x80, 0x8d])],
+      { cols: 80, rows: 24 },
+    );
+    expect(doubleBomReport.unsupportedCounts).toEqual({
+      'unsupported display control U+200d': 1,
+    });
+    expect(doubleBomReport.firstByteOffset['unsupported display control U+200d']).toBe(6);
   });
 
   test('recovers cleanly from aborted selectors, string-escape, and charset sequences', () => {
