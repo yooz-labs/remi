@@ -38,19 +38,29 @@ public extension View {
     /// view's own width, so the column is centered again as soon as the window turns or a
     /// sidebar opens, not at the next scroll.
     func remiReadableScrollColumn() -> some View {
-        frame(maxWidth: RemiTheme.Size.readableContentWidth)
-            .modifier(RemiScrollColumnWidth())
+        modifier(RemiScrollColumnWidth())
     }
 }
 
-/// The scroll view's width, as the container gives it. Beside another pane the Mac gives the width of
-/// the window instead, so `RemiSessionPanes` says its own there.
+/// Caps and centers scroll-view content. When `RemiSessionPanes` passes an explicit pane width,
+/// `minWidth: 0, maxWidth: .infinity` avoids `containerRelativeFrame` retaining a stale width
+/// across `Both -> Chat`, window shrinking, or when the `.remiChatMedia` side viewer narrows
+/// the scroll view, while `idealWidth` updates centering when the pane resizes (#1239).
+/// Standalone callers with a nil width keep `containerRelativeFrame`.
 private struct RemiScrollColumnWidth: ViewModifier {
     @Environment(\.remiScrollColumnWidth) private var width
 
     func body(content: Content) -> some View {
-        content
-            .containerRelativeFrame(.horizontal, alignment: .center) { container, _ in width ?? container }
+        if let width {
+            let cap = width > 0 ? min(RemiTheme.Size.readableContentWidth, width) : RemiTheme.Size.readableContentWidth
+            content
+                .frame(maxWidth: cap)
+                .frame(minWidth: 0, idealWidth: width > 0 ? width : nil, maxWidth: .infinity, alignment: .center)
+        } else {
+            content
+                .frame(maxWidth: RemiTheme.Size.readableContentWidth)
+                .containerRelativeFrame(.horizontal, alignment: .center) { container, _ in container }
+        }
     }
 }
 

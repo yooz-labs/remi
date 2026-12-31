@@ -101,13 +101,15 @@ public struct RemiSessionPanes<Chat: View, Terminal: View>: View {
     public var body: some View {
         HStack(spacing: 0) {
             chat
-                .environment(\.remiScrollColumnWidth, shown == .both ? width.chatWidth : nil)
+                .environment(\.remiScrollColumnWidth, shown == .both ? width.chatWidth : width.width)
                 .frame(width: shown == .both ? width.chatWidth : nil)
+                .frame(maxWidth: shown == .both ? width.chatWidth : .infinity, maxHeight: .infinity)
             if shown == .both {
                 Divider()
                 terminal.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -123,6 +125,7 @@ public extension View {
                 terminal().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// One line above the message box while a question waits and the conversation is not on screen. The
