@@ -18,6 +18,7 @@ import { SESSION_CONTROLS_CAPABILITY, forSessionControlsClient } from '@remi/sha
 import {
   MessageIdTracker,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
+  TERMINAL_VIEW_LIMITS,
   chatMediaCorrelation,
   createAck,
   createAnswerResult,
@@ -794,6 +795,22 @@ export class Connection {
       this.events.onTerminalView(ingress);
     } catch {
       // The domain owner retains any entered native ownership; never retry here.
+    }
+  }
+
+  /** Send one bounded terminal control frame on an eligible protected direct or Relay child socket. */
+  sendTerminalControl(raw: string): boolean {
+    if (
+      !this.isConnected ||
+      (!isProtectedDirectTerminalTransport(this) && !this.terminalRelayChild) ||
+      this.ws.readyState !== WebSocket.OPEN ||
+      Buffer.byteLength(raw) > TERMINAL_VIEW_LIMITS.frameBytes
+    )
+      return false;
+    try {
+      return this.ws.send(raw) !== 0;
+    } catch {
+      return false;
     }
   }
 

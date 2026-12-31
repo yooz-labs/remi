@@ -30,6 +30,7 @@ export function terminalRefusal(request: TerminalCorrelation, code: TerminalView
 
 const READ_DEADLINE_MS = 15000;
 const CONTROL_LIMIT = 8;
+const CONTROL_YIELD_THRESHOLD = 4;
 /** How long a challenge may be out before a read that needs the lane has it asked again. */
 const CHALLENGE_AGAIN_MS = 1500;
 const CHALLENGES = 4;
@@ -74,6 +75,7 @@ export class RelayTerminalView {
   private readonly controls: Control[] = [];
   private readonly pending = new Map<string, PendingControl>();
   private sendingControl = false;
+  private controlsSinceFrame = 0;
   private readonly lastReply = new WeakMap<WebSocket, number>();
 
   constructor(
@@ -88,12 +90,22 @@ export class RelayTerminalView {
     return !!this.read || !!this.prefix;
   }
 
+  private frameWaiting(clock: number): boolean {
+    const { prefix, read } = this;
+    if (prefix) return prefix.emitted && !prefix.pingStarted;
+    return Boolean(read?.frame && !this.resting(read.socket, clock));
+  }
+
+  private shouldYieldToFrame(clock: number): boolean {
+    return this.controlsSinceFrame >= CONTROL_YIELD_THRESHOLD && this.frameWaiting(clock);
+  }
+
   /** What would go out in an idle channel, for the lane that takes turns with this one. */
   get waiting(): 'control' | 'frame' | null {
+    const clock = performance.now();
+    if (this.shouldYieldToFrame(clock)) return 'frame';
     if (this.controls.length > 0) return 'control';
-    const { prefix, read } = this;
-    if (prefix) return prefix.emitted && !prefix.pingStarted ? 'frame' : null;
-    return read?.frame && !this.resting(read.socket, performance.now()) ? 'frame' : null;
+    return this.frameWaiting(clock) ? 'frame' : null;
   }
 
   private resting(socket: WebSocket, clock: number): boolean {
@@ -120,6 +132,7 @@ export class RelayTerminalView {
     if (
       message.type === 'session_terminal_opened' ||
       message.type === 'session_terminal_closed' ||
+      message.type === 'session_terminal_input_result' ||
       (message.type === 'session_terminal_refused' && !isTerminalRead(message.operation))
     ) {
       const pending = this.pending.get(message.requestId);
@@ -139,10 +152,16 @@ export class RelayTerminalView {
         pending.request.operation !== 'session_terminal_close'
       )
         return;
+      if (
+        message.type === 'session_terminal_input_result' &&
+        pending.request.operation !== 'session_terminal_input'
+      )
+        return;
       this.pending.delete(message.requestId);
       this.control(
         original,
-        message.type === 'session_terminal_opened'
+        message.type === 'session_terminal_opened' ||
+          message.type === 'session_terminal_input_result'
           ? { request: pending.request, current }
           : undefined,
       );
@@ -253,6 +272,7 @@ export class RelayTerminalView {
   clear(): void {
     this.read = undefined;
     this.prefix = undefined;
+    this.controlsSinceFrame = 0;
     if (this.controls.length || this.pending.size) this.log('unavailable');
     this.pending.clear();
     this.controls.length = 0;
@@ -295,9 +315,16 @@ export class RelayTerminalView {
       const sent = this.send(original);
       if (!sent) return;
       this.sendingControl = true;
+      this.controlsSinceFrame += 1;
       void sent.then(
-        () => finish(),
-        () => finish('unavailable'),
+        () => {
+          finish();
+          this.advance(performance.now());
+        },
+        () => {
+          finish('unavailable');
+          this.advance(performance.now());
+        },
       );
     } catch {
       finish('unavailable');
@@ -305,7 +332,8 @@ export class RelayTerminalView {
   }
 
   private advance(clock: number): void {
-    this.advanceControl();
+    const yieldToFrame = this.shouldYieldToFrame(clock);
+    if (!yieldToFrame) this.advanceControl();
     const read = this.read;
     for (const pending of this.pending.values()) {
       const closed = pending.socket.readyState !== WebSocket.OPEN;
@@ -325,11 +353,20 @@ export class RelayTerminalView {
       prefix.deadline = undefined;
       this.log('expired');
     }
-    if (!this.idle() || this.controls.length) return;
+    const activeYield = yieldToFrame && Boolean(this.prefix || this.read);
+    if (yieldToFrame && !activeYield && this.controls.length > 0) {
+      this.advanceControl();
+    }
+    if (!this.idle() || this.sendingControl || (this.controls.length && !activeYield)) return;
     if (prefix) {
       if (!prefix.emitted || prefix.pingStarted) {
         // Only a matching pong or actual channel closure can release an assigned prefix.
-        if (prefix.pingEmitted && prefix.deadline === undefined && !this.pending.size)
+        if (
+          prefix.pingEmitted &&
+          prefix.deadline === undefined &&
+          !this.pending.size &&
+          !this.controls.length
+        )
           this.stopTick();
         return;
       }
@@ -338,6 +375,7 @@ export class RelayTerminalView {
         const sent = this.send(original);
         if (!sent) return;
         prefix.pingStarted = true;
+        this.controlsSinceFrame = 0;
         void sent.then(
           () => {
             prefix.challenges.set(id, true);
@@ -353,7 +391,7 @@ export class RelayTerminalView {
       return;
     }
     if (!this.read) {
-      if (!this.pending.size) this.stopTick();
+      if (!this.pending.size && !this.controls.length) this.stopTick();
       return;
     }
     const frame = read?.frame;
@@ -362,6 +400,7 @@ export class RelayTerminalView {
       const sent = this.send(frame.original, frame.current);
       if (!sent) return;
       this.read = undefined; // The assigned response owns the request's outcome.
+      this.controlsSinceFrame = 0;
       if (!frame.snapshot) {
         void sent.then(
           () => {

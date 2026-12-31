@@ -445,6 +445,41 @@ export class PTYSession {
   }
 
   /**
+   * Write interactive terminal bytes only while `commit` holds current authority.
+   * Always serializes through `enqueueWrite` so remote input never interleaves
+   * with `submitInput` or `clearBox`, and observes written bytes under `origin`.
+   */
+  writeCommitted(
+    data: Uint8Array,
+    commit: (write: () => void) => boolean,
+    origin: TerminalInputOrigin,
+  ): Promise<'written' | 'aborted'> {
+    if (this.state !== 'running' || !this.process?.terminal) {
+      return Promise.resolve('aborted');
+    }
+    return this.enqueueWrite<'written' | 'aborted'>(() => {
+      if (this.state !== 'running' || !this.process?.terminal) {
+        return 'aborted';
+      }
+      let written = false;
+      let open = true;
+      const write = (): void => {
+        if (!open) throw new Error('Terminal input commit may write once');
+        open = false;
+        this.termWrite(data);
+        written = true;
+        this.isolate(() => this.input.observeWrite(data, origin));
+      };
+      try {
+        const committed = commit(write);
+        return committed && written ? 'written' : 'aborted';
+      } finally {
+        open = false;
+      }
+    });
+  }
+
+  /**
    * Insert literal text without submitting a turn (#1170). The required guard
    * runs at the serialized write, after earlier input has settled. A true result
    * confirms the terminal write only; it does not establish harness consumption.

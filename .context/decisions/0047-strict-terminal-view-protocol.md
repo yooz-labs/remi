@@ -291,3 +291,53 @@ reason:
   `ws://` peers receive a metadata-only `hello_ack` with `terminalUnavailable`
   cleared and `terminal_view` strictly omitted. Permanent fail-closed faults
   continue to report `'unsupported_screen'`.
+
+## Amendment: strict bounded interactive terminal input (2026-12-31)
+
+This amends the read-only restriction in ADR 0047 under protocol version 1 by
+adding two strictly bounded wire shapes in `packages/shared/src/terminal-view.ts`
+and one additive capability `terminal_input`, without adding remote terminal
+resize (`session_terminal_resize` remains strictly rejected):
+
+| Type suffix | Direction | Additional fields |
+|---|---|---|
+| `input` | Client to daemon | `viewId`, `data` |
+| `input_result` | Daemon to client | `viewId`, `acceptedBytes` |
+
+- **Capability and route eligibility:** An attached session daemon advertises
+  `terminal_input` alongside `terminal_view`, `terminal_view_styled`, and
+  `terminal_view_history` whenever `[daemon.panes].terminal_view = true` and the
+  route is eligible (`TerminalViewService.isAvailable`: signed direct WSS,
+  signed direct WS on loopback or Tailscale, or enrolled Relay child).
+  Unprotected LAN `ws://` and unauthenticated connections never advertise or
+  admit `terminal_input`. Hubs list `terminal_input` in `HUB_CAPABILITIES` as a
+  Relay routing capability, and `ChildProxy` strips `terminal_input` on
+  `detach_session_ack`.
+- **Payload bounds and encoding:** `data` is canonical, unpadded base64url
+  decoding to 1..256 bytes (`TERMINAL_VIEW_LIMITS.inputBytes = 256`). Decoded
+  bytes must be valid UTF-8, must contain zero `NUL` (`0x00`) bytes, and must
+  contain zero C1 control scalars (`U+0080..U+009F`). Printable Unicode scalars,
+  C0 control keys (`0x01..0x1F`, including `Ctrl+C`, `Tab`, `CR`, and `Esc`),
+  `DEL` (`0x7F`), and 7-bit ANSI escape sequences are accepted.
+  `acceptedBytes` is a safe integer in `1..256`. Refusals use
+  `session_terminal_refused` with `operation: 'session_terminal_input'` and the
+  existing closed refusal code set.
+- **Per-view authority, concurrency, and rate bounds:** Interactive input
+  requires an existing open view on the connection (never auto-admitting a view)
+  and never waits behind the 500 ms snapshot read throttle or borrows a capture
+  frame. Each view is bounded to at most 4 concurrent in-flight PTY writes, a
+  32-frame burst bucket refilling at 30 frames/s, and a 4,096-byte burst bucket
+  refilling at 4,096 bytes/s; exhausting any bound refuses `busy` without
+  retiring the view.
+- **Atomic ADR 0055 PTY commit and unauthorized silence:** Writes serialize
+  through `PTYSession.writeCommitted` (never bypassing `enqueueWrite` even while
+  clearing the box) and observe written bytes with `origin = 'attach'` in
+  `InputArbitrator`. Inside the serialized write step, `TerminalViewService`
+  acquires the nonblocking grant lock, re-verifies original grant, enrollment,
+  attachment, runtime, binding, open view lease, view retirement, and capture
+  context availability, writes the bytes synchronously, and emits
+  `session_terminal_input_result` inside that same grant lock. Unauthenticated
+  or revoked direct peers remain silent and zero bytes are written; enrolled
+  Relay children receive correlated `unavailable` refusals.
+- **No resize:** Remote terminal resize is explicitly excluded from this
+  amendment.
