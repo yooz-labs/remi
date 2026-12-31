@@ -52,6 +52,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     @ScaledMetric(relativeTo: .body) private var controlSize: CGFloat = RemiTheme.Size.minimumTapTarget
     @Environment(\.remiComposerFocusRequest) private var focusRequest
     @Environment(\.remiComposerDismissRequest) private var dismissRequest
+    @AppStorage(RemiComposerSendShortcut.preferenceKey)
+    private var sendShortcutRaw = RemiComposerSendShortcut.defaultValue.rawValue
     @FocusState private var isFocused: Bool
     @Binding private var text: String
     private let promptWaiting: Bool
@@ -127,6 +129,22 @@ public struct RemiComposer<LeadingAccessory: View>: View {
                             reduceTransparency: reduceTransparency
                         ))
                         .disabled(promptWaiting || isSending)
+                        .onKeyPress(.return, phases: [.down, .repeat]) { press in
+                            let action = RemiComposerReturnKey.action(
+                                modifiers: press.modifiers,
+                                canSend: canSend,
+                                isComposing: RemiComposerReturnKey.isComposingText,
+                                shortcut: sendShortcut
+                            )
+                            switch action {
+                            case .send:
+                                // Holding Return sends once: a repeat is taken and does nothing.
+                                if press.phase == .down { onSend() }
+                                return .handled
+                            case .ignore: return .handled
+                            case .passThrough: return .ignored
+                            }
+                        }
                         #if os(macOS)
                         // Explicit Command-V checks eligibility and advertised NSPasteboard types
                         // without materializing image bytes, routing to direct Claude image staging
@@ -141,24 +159,14 @@ public struct RemiComposer<LeadingAccessory: View>: View {
                             }
                             return handling == .handled ? .handled : .ignored
                         }
-                        // Return sends and Shift+Return is a new line, as in a chat app.
-                        .onKeyPress(.return, phases: [.down, .repeat]) { press in
-                            let action = RemiComposerReturnKey.action(
-                                modifiers: press.modifiers, canSend: canSend, isComposing: isComposingText)
-                            switch action {
-                            case .send:
-                                // Holding Return sends once: a repeat is taken and does nothing.
-                                if press.phase == .down { onSend() }
-                                return .handled
-                            case .ignore: return .handled
-                            case .passThrough: return .ignored
-                            }
-                        }
                         // The same rule if the field takes Return for itself and submits. Submit
                         // carries no modifiers, so it reads the keys held at that moment.
                         .onSubmit {
                             if RemiComposerReturnKey.action(
-                                modifiers: Self.heldModifiers, canSend: canSend, isComposing: isComposingText
+                                modifiers: RemiComposerReturnKey.heldModifiers,
+                                canSend: canSend,
+                                isComposing: RemiComposerReturnKey.isComposingText,
+                                shortcut: sendShortcut
                             ) == .send { onSend() }
                         }
                         // After a send the field is disabled for a moment; it takes the keyboard back,
@@ -181,26 +189,9 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         .onChange(of: dismissRequest) { _, _ in isFocused = false }
     }
 
-    #if os(macOS)
-    /// Whether the field is holding text an input method has not committed yet. Any text input
-    /// responder is asked, not only an `NSTextView`, since the field editor's class is the
-    /// system's to change.
-    private var isComposingText: Bool {
-        let responder = (NSApp.keyWindow ?? NSApp.mainWindow)?.firstResponder
-        return (responder as? NSTextInputClient)?.hasMarkedText() ?? false
+    private var sendShortcut: RemiComposerSendShortcut {
+        .resolve(rawValue: sendShortcutRaw)
     }
-
-    /// The modifier keys held now, for a handler (`onSubmit`) that is not given them.
-    private static var heldModifiers: EventModifiers {
-        let flags = NSEvent.modifierFlags
-        var modifiers: EventModifiers = []
-        if flags.contains(.shift) { modifiers.insert(.shift) }
-        if flags.contains(.option) { modifiers.insert(.option) }
-        if flags.contains(.command) { modifiers.insert(.command) }
-        if flags.contains(.control) { modifiers.insert(.control) }
-        return modifiers
-    }
-    #endif
 
     private var canSend: Bool {
         !isSending && !promptWaiting && !sendDisabled
