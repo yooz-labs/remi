@@ -6,7 +6,8 @@ import UIKit
 import AppKit
 #endif
 
-/// A read-only picture of a terminal screen (ADR 0046, #1639).
+/// A picture of a terminal screen (ADR 0046/0047, #1639; defaults to read-only, with opt-in
+/// interactive input wired through `RemiTerminalPaneView` and no resize).
 ///
 /// - The text is 13 points, and down to 11 when that makes every column fit. Beyond that the screen
 ///   scrolls sideways; a row is never wrapped. Blank rows at the end are left out.

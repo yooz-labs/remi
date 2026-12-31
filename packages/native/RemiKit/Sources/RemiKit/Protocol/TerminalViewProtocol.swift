@@ -31,7 +31,8 @@ public enum TerminalViewRefusalCode: String, Sendable, Equatable, CaseIterable {
     case unsupportedScreen = "unsupported_screen"
 }
 
-/// Client to daemon: start a read-only view of the attached session's terminal.
+/// Client to daemon: start a terminal view of the attached session (defaults to read-only;
+/// bounded `session_terminal_input` is permitted when `terminal_input` is advertised, no resize).
 public struct SessionTerminalOpen: Sendable, Equatable {
     public let header: WireHeader
     public let binding: AttachedBinding
