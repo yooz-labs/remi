@@ -2765,7 +2765,8 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
 
   if (obj['type'] === 'session_controls_update_request') {
     if (!isWireId(obj['id']) || !isWireId(obj['sessionId'])) return false;
-    if (obj['timestamp'].length === 0 || obj['timestamp'].length > 64) return false;
+    if (typeof obj['timestamp'] !== 'string' || !CONFIG_ISO_TIME.test(obj['timestamp']))
+      return false;
     for (const key of Object.keys(obj)) {
       if (
         key !== 'type' &&
@@ -2788,7 +2789,8 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   if (obj['type'] === 'session_controls_update_result') {
     if (!isWireId(obj['id']) || !isWireId(obj['requestId']) || !isWireId(obj['sessionId']))
       return false;
-    if (obj['timestamp'].length === 0 || obj['timestamp'].length > 64) return false;
+    if (typeof obj['timestamp'] !== 'string' || !CONFIG_ISO_TIME.test(obj['timestamp']))
+      return false;
     if (
       typeof obj['outcome'] !== 'string' ||
       !(SESSION_CONTROLS_UPDATE_OUTCOMES as readonly string[]).includes(obj['outcome'])

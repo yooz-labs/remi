@@ -169,6 +169,24 @@ describe('createClaudeControlsMod security and IPC invariants', () => {
         clearEffort: true,
       });
 
+      // Switching to a different model with effort omitted resets clearEffort and drops stale effort.
+      expect(mod.writeControl({ model: 'sonnet' })).toBe(true);
+      expect(JSON.parse(readFileSync(ctrlPath, 'utf8'))).toEqual({
+        nonce: mod.nonce,
+        model: 'sonnet',
+      });
+      expect(mod.writeControl({ effort: 'high' })).toBe(true);
+      expect(JSON.parse(readFileSync(ctrlPath, 'utf8'))).toEqual({
+        nonce: mod.nonce,
+        model: 'sonnet',
+        effort: 'high',
+      });
+      expect(mod.writeControl({ model: 'opus' })).toBe(true);
+      expect(JSON.parse(readFileSync(ctrlPath, 'utf8'))).toEqual({
+        nonce: mod.nonce,
+        model: 'opus',
+      });
+
       // observed.json with valid nonce triggers onObserved; bad nonce ignored.
       writeFileSync(
         join(mod.ipcDir, 'observed.json'),
@@ -219,118 +237,131 @@ describe('createClaudeControlsMod security and IPC invariants', () => {
     }
   });
 
-  test('mod register() runs session.start, turn.start, turn.step with subagent isolation and effort clearing', async () => {
+  test('createClaudeControlsMod refuses symlinked sessionDir without deleting target and tightens hooksDir to 0700', () => {
+    const root = mkdtempSync(join(tmpdir(), 'p2-claude-symlink-'));
+    const hooksDir = join(root, 'hooks');
+    const victimDir = join(root, 'victim');
+    mkdirSync(hooksDir, { mode: 0o755 });
+    mkdirSync(victimDir, { mode: 0o700 });
+    writeFileSync(join(victimDir, 'keep.txt'), 'safe');
+    const sid = generateId();
+    symlinkSync(victimDir, join(hooksDir, `claude-mod-${sid}`));
+    try {
+      const mod = createClaudeControlsMod({ hooksDir, sessionId: sid });
+      expect(mod).toBeNull();
+      expect(statSync(hooksDir).mode & 0o777).toBe(0o700);
+      expect(existsSync(join(victimDir, 'keep.txt'))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('mod register() runs session.start, turn.start, turn.step with subagent isolation and effort clearing', () => {
     const root = mkdtempSync(join(tmpdir(), 'p2-claude-mod-exec-'));
     const nonce = 'a'.repeat(64);
     const modPath = join(root, 'mod.mjs');
     writeFileSync(modPath, buildClaudeControlsModSource(root, nonce));
     try {
-      const imported = (await import(modPath)) as {
-        register: (on: (event: string, fn: (...args: unknown[]) => unknown) => void) => void;
+      // Execute the generated mod.mjs inside a child Bun process so bun test --coverage
+      // never records a /tmp SF: path outside the repository root in LCOV output.
+      const runner = `
+        import { pathToFileURL } from 'node:url';
+        import { join } from 'node:path';
+        const [modPath, root, nonce] = process.argv.slice(1);
+        const imported = await import(pathToFileURL(modPath).href);
+        const hooks = new Map();
+        imported.register((event, fn) => hooks.set(event, fn));
+        const files = new Map();
+        const statuses = [];
+        const $ = {
+          session: { model: async () => 'claude-sonnet-5-6' },
+          config: { list: async () => [{ key: 'model', options: ['default', 'sonnet', 'opus', 'haiku'] }] },
+          fs: {
+            write: async (p, data) => { files.set(p, data); },
+            rename: async (from, to) => {
+              const val = files.get(from);
+              if (val !== undefined) { files.set(to, val); files.delete(from); }
+            },
+            read: async (p) => {
+              const val = files.get(p);
+              if (val === undefined) throw new Error('ENOENT');
+              return val;
+            },
+          },
+          ui: { status: async (text) => { statuses.push(text); } },
+        };
+        await hooks.get('session.start')($, {}, (e) => e);
+        const ready = JSON.parse(files.get(join(root, 'ready.json')) ?? '{}');
+        files.set(join(root, 'control.json'), JSON.stringify({ nonce, model: 'haiku', clearEffort: true }));
+        await hooks.get('turn.start')($, { turnId: 'turn-1' }, (e) => e);
+        let subagentPassed;
+        const subGen = hooks.get('turn.step')(
+          $,
+          { turnId: 'turn-1', agentId: 'sub-1', model: 'claude-sonnet-5-6', effort: 'high' },
+          async function* (passed) {
+            subagentPassed = passed;
+            yield { type: 'chunk' };
+            return { usage: { model: passed.model } };
+          },
+        );
+        while (!(await subGen.next()).done) {}
+        let mainPassed;
+        const mainGen = hooks.get('turn.step')(
+          $,
+          { turnId: 'turn-1', model: 'claude-sonnet-5-6', effort: 'high' },
+          async function* (passed) {
+            mainPassed = passed;
+            yield { type: 'chunk' };
+            return { usage: { model: 'claude-haiku-4-5-20251001' } };
+          },
+        );
+        while (!(await mainGen.next()).done) {}
+        const observed = JSON.parse(files.get(join(root, 'observed.json')) ?? '{}');
+        console.log(JSON.stringify({
+          hookNames: [...hooks.keys()].sort(),
+          ready,
+          subagentPassed,
+          mainPassed,
+          mainHasEffort: 'effort' in (mainPassed ?? {}),
+          observed,
+          statuses,
+        }));
+      `;
+      const proc = Bun.spawnSync([process.execPath, '-e', runner, modPath, root, nonce], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      const out = JSON.parse(proc.stdout.toString()) as {
+        hookNames: string[];
+        ready: Record<string, unknown>;
+        subagentPassed: Record<string, unknown>;
+        mainPassed: Record<string, unknown>;
+        mainHasEffort: boolean;
+        observed: Record<string, unknown>;
+        statuses: string[];
       };
-      const hooks = new Map<string, (...args: unknown[]) => unknown>();
-      imported.register((event, fn) => hooks.set(event, fn));
-      expect([...hooks.keys()].sort()).toEqual(['session.start', 'turn.start', 'turn.step']);
-
-      const files = new Map<string, string>();
-      const statuses: string[] = [];
-      const $ = {
-        session: { model: async () => 'claude-sonnet-5-6' },
-        config: {
-          list: async () => [{ key: 'model', options: ['default', 'sonnet', 'opus', 'haiku'] }],
-        },
-        fs: {
-          write: async (p: string, data: string) => {
-            files.set(p, data);
-          },
-          rename: async (from: string, to: string) => {
-            const val = files.get(from);
-            if (val !== undefined) {
-              files.set(to, val);
-              files.delete(from);
-            }
-          },
-          read: async (p: string) => {
-            const val = files.get(p);
-            if (val === undefined) throw new Error('ENOENT');
-            return val;
-          },
-        },
-        ui: {
-          status: async (text: string) => {
-            statuses.push(text);
-          },
-        },
-      };
-
-      // session.start writes ready.json
-      await hooks.get('session.start')?.($, {}, (e: unknown) => e);
-      const ready = JSON.parse(files.get(join(root, 'ready.json')) ?? '{}') as Record<
-        string,
-        unknown
-      >;
-      expect(ready).toEqual({
+      expect(out.hookNames).toEqual(['session.start', 'turn.start', 'turn.step']);
+      expect(out.ready).toEqual({
         nonce,
         initialModel: 'claude-sonnet-5-6',
         availableModels: ['default', 'sonnet', 'opus', 'haiku'],
       });
-
-      // Set control.json with clearEffort: true (for effort-less model).
-      files.set(
-        join(root, 'control.json'),
-        JSON.stringify({ nonce, model: 'haiku', clearEffort: true }),
-      );
-      await hooks.get('turn.start')?.($, { turnId: 'turn-1' }, (e: unknown) => e);
-
-      // Subagent turn.step must NOT be modified.
-      let subagentPassed: Record<string, unknown> | undefined;
-      const stepHook = hooks.get('turn.step') as (
-        $: unknown,
-        e: Record<string, unknown>,
-        next: (e: Record<string, unknown>) => AsyncGenerator<unknown, unknown>,
-      ) => AsyncGenerator<unknown, unknown>;
-      const subGen = stepHook(
-        $,
-        { turnId: 'turn-1', agentId: 'sub-1', model: 'claude-sonnet-5-6', effort: 'high' },
-        async function* (passed) {
-          subagentPassed = passed;
-          yield { type: 'chunk' };
-          return { usage: { model: passed['model'] } };
-        },
-      );
-      while (!(await subGen.next()).done) {
-        // drain
-      }
-      expect(subagentPassed).toEqual({
+      expect(out.subagentPassed).toEqual({
         turnId: 'turn-1',
         agentId: 'sub-1',
         model: 'claude-sonnet-5-6',
         effort: 'high',
       });
-
-      // Main turn.step deletes effort (never passes null) and switches model.
-      let mainPassed: Record<string, unknown> | undefined;
-      const mainGen = stepHook(
-        $,
-        { turnId: 'turn-1', model: 'claude-sonnet-5-6', effort: 'high' },
-        async function* (passed) {
-          mainPassed = passed;
-          yield { type: 'chunk' };
-          return { usage: { model: 'claude-haiku-4-5-20251001' } };
-        },
-      );
-      while (!(await mainGen.next()).done) {
-        // drain
-      }
-      expect(mainPassed?.['model']).toBe('haiku');
-      expect('effort' in (mainPassed ?? {})).toBe(false);
-      expect(JSON.parse(files.get(join(root, 'observed.json')) ?? '{}')).toEqual({
+      expect(out.mainPassed['model']).toBe('haiku');
+      expect(out.mainHasEffort).toBe(false);
+      expect(out.observed).toEqual({
         nonce,
         turnId: 'turn-1',
         model: 'claude-haiku-4-5-20251001',
         effort: null,
       });
-      expect(statuses).toEqual(['haiku']);
+      expect(out.statuses).toEqual(['haiku']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

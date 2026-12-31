@@ -249,7 +249,7 @@ describe('daemon launch of Claude (black-box characterization, #1164)', () => {
     const entry = liveEntry(d);
     if (!entry) throw new Error('no live-sessions entry');
 
-    // argv: `--session-id <uuid> -n remi:<port>`, nothing else.
+    // argv: `--session-id <uuid> -n remi:<port> --plugin-dir <hooksDir>/claude-mod-<id>`.
     const argv = read(path.join(d.fakeDir, 'argv'));
     const match = /^--session-id (\S+) -n remi:(\d+) --plugin-dir \S+\/claude-mod-\S+$/.exec(argv);
     expect(match).not.toBeNull();

@@ -94,7 +94,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function isOwnedPrivateDir(dirPath: string): boolean {
+function isOwnedDir(dirPath: string): boolean {
   try {
     const stat = lstatSync(dirPath);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
@@ -103,6 +103,36 @@ function isOwnedPrivateDir(dirPath: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function isOwnedPrivateDir(dirPath: string): boolean {
+  try {
+    const stat = lstatSync(dirPath);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    if ((stat.mode & 0o077) !== 0) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined && stat.uid !== uid) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove `dirPath` recursively only if it is absent or an actual directory owned by this user
+ * (never follows symlinks and never deletes non-directories or foreign-owned directories).
+ */
+function safeRemoveOwnedDir(dirPath: string): boolean {
+  try {
+    const stat = lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined && stat.uid !== uid) return false;
+    rmSync(dirPath, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
 
@@ -142,14 +172,14 @@ export function sweepStaleClaudeControlsMods(hooksDir: string): void {
       } catch {
         // If pid file is missing and dir is older than 60s, clean it up.
         if (Date.now() - stat.mtimeMs > 60_000) {
-          rmSync(dir, { recursive: true, force: true });
+          safeRemoveOwnedDir(dir);
         }
         continue;
       }
       if (pidText === null) continue;
       const pid = Number(pidText);
       if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) {
-        rmSync(dir, { recursive: true, force: true });
+        safeRemoveOwnedDir(dir);
       }
     } catch {
       // Best-effort sweep; ignore transient races with sibling sessions.
@@ -260,9 +290,7 @@ export function buildClaudeControlsModSource(ipcDir: string, nonce: string): str
     '  try {',
     '    await $.fs.write(tmp, body);',
     '    await $.fs.rename(tmp, dst);',
-    '  } catch {',
-    '    try { await $.fs.write(dst, body); } catch {}',
-    '  }',
+    '  } catch {}',
     '}',
     'async function readControl($) {',
     '  try {',
@@ -370,6 +398,8 @@ export function createClaudeControlsMod(
 
   try {
     mkdirSync(deps.hooksDir, { recursive: true, mode: 0o700 });
+    if (!isOwnedDir(deps.hooksDir)) return null;
+    chmodSync(deps.hooksDir, 0o700);
     if (!isOwnedPrivateDir(deps.hooksDir)) return null;
   } catch {
     return null;
@@ -383,7 +413,7 @@ export function createClaudeControlsMod(
   const nonce = randomBytes(32).toString('hex');
 
   try {
-    rmSync(sessionDir, { recursive: true, force: true });
+    if (!safeRemoveOwnedDir(sessionDir)) return null;
     mkdirSync(sessionDir, { mode: 0o700 });
     chmodSync(sessionDir, 0o700);
     if (!isOwnedPrivateDir(sessionDir)) return null;
@@ -422,11 +452,7 @@ export function createClaudeControlsMod(
       3,
     );
   } catch {
-    try {
-      rmSync(sessionDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
-    }
+    safeRemoveOwnedDir(sessionDir);
     return null;
   }
 
@@ -508,18 +534,23 @@ export function createClaudeControlsMod(
 
   function writeControl(update: ClaudeControlsModState): boolean {
     if (disposed || ready === null) return false;
+    const modelChanged = update.model !== undefined && update.model !== controlState?.model;
     const nextModel = update.model !== undefined ? update.model : controlState?.model;
     const clearEffort =
       update.clearEffort === true || update.effort === null
         ? true
         : update.effort !== undefined
           ? false
-          : controlState?.clearEffort === true;
+          : modelChanged
+            ? false
+            : controlState?.clearEffort === true;
     const nextEffort = clearEffort
       ? undefined
       : update.effort !== undefined
         ? update.effort
-        : controlState?.effort;
+        : modelChanged
+          ? undefined
+          : controlState?.effort;
     const payload: Record<string, unknown> = { nonce };
     if (nextModel !== undefined) payload['model'] = nextModel;
     if (clearEffort) payload['clearEffort'] = true;
@@ -562,11 +593,7 @@ export function createClaudeControlsMod(
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    try {
-      rmSync(sessionDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
-    }
+    safeRemoveOwnedDir(sessionDir);
   }
 
   return {

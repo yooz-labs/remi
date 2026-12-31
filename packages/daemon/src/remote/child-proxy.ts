@@ -905,9 +905,18 @@ export class ChildProxy {
               const changedBinding =
                 !!row?.harnessSessionId && child.hello.harnessSessionId !== row.harnessSessionId;
               if (changedBinding) this.forgetSession(sessionId, 'binding_changed');
-              const { controls: _saved, contextUsage: _usage, ...hello } = child.hello;
+              const {
+                controls: _saved,
+                contextUsage: _usage,
+                composerModelSelection: savedSelection,
+                ...hello
+              } = child.hello;
               child.hello = {
                 ...hello,
+                ...(!changedBinding &&
+                  savedSelection !== undefined && {
+                    composerModelSelection: savedSelection,
+                  }),
                 ...(changedBinding && {
                   capabilities: hello.capabilities?.filter(
                     (name) =>

@@ -177,6 +177,7 @@ export function codexSessionControls(deps: {
     }
     updating = true;
     const startedOn = link;
+    const priorReported = lastReported;
     const activeAtSend = isTurnActive();
     let written = false;
     let rpc: Promise<unknown> | undefined;
@@ -230,19 +231,21 @@ export function codexSessionControls(deps: {
 
       await rpc;
       const appliedOn = activeAtSend || isTurnActive() ? 'next_turn' : 'immediate';
-      const targetModel = request.model ?? lastReported?.model.id;
+      const stillCurrent = !closed && binding === target && link === startedOn;
+      const targetModel = request.model ?? priorReported?.model.id;
       const targetEffort =
         request.effort === null
           ? undefined
           : request.effort !== undefined
             ? request.effort
-            : lastReported?.effort;
-      const controls: SessionControls | undefined = targetModel
-        ? {
-            model: { id: targetModel },
-            ...(targetEffort !== undefined && { effort: targetEffort }),
-          }
-        : undefined;
+            : priorReported?.effort;
+      const controls: SessionControls | undefined =
+        stillCurrent && targetModel
+          ? {
+              model: { id: targetModel },
+              ...(targetEffort !== undefined && { effort: targetEffort }),
+            }
+          : undefined;
       return {
         outcome: 'accepted',
         appliedOn,

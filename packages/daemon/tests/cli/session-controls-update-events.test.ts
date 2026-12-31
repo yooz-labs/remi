@@ -473,12 +473,29 @@ describe('session_controls_update_events handler', () => {
         send: (data: string) => sent.push(JSON.parse(data) as Record<string, unknown>),
         close: () => {},
       };
+      let markEntered!: () => void;
+      let markThrew!: () => void;
+      let markErrorObserved!: (err: Error) => void;
+      const entered = new Promise<void>((r) => {
+        markEntered = r;
+      });
+      const threw = new Promise<void>((r) => {
+        markThrew = r;
+      });
+      const errorObserved = new Promise<Error>((r) => {
+        markErrorObserved = r;
+      });
       const conn = new Connection(
         transport,
         {
           onSessionControlsUpdate: async () => {
+            markEntered();
             store.removeAuthorizedKey(unlocked.fingerprint);
+            markThrew();
             throw new Error('simulated failure after revocation');
+          },
+          onError: (err) => {
+            markErrorObserved(err);
           },
         },
         {
@@ -506,10 +523,52 @@ describe('session_controls_update_events handler', () => {
       );
       const req = createSessionControlsUpdateRequest(generateId(), { model: 'sonnet' });
       conn.handleMessage(serialize(req));
-      await Bun.sleep(60);
+      await entered;
+      await threw;
+      const observedError = await errorObserved;
+      expect(observedError.message).toBe('simulated failure after revocation');
       expect(sent.some((m) => m['type'] === 'session_controls_update_result')).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('handler suppresses replies silently when capture returns suppress or throws', async () => {
+    const sent: ProtocolMessage[] = [];
+    const sessionId = generateId();
+    const connId = generateId();
+    const registry = new SessionRegistry();
+    const store = new SessionStore(
+      path.join(os.tmpdir(), `p2-suppress-${sessionId.slice(0, 6)}.json`),
+    );
+    const bindings = new SessionBindingStore(store);
+
+    const suppressed = createSessionControlsUpdateHandlers({
+      sessionRegistry: registry,
+      bindingStore: bindings,
+      harnessSessionFor: () => undefined,
+      capture: () => ({ kind: 'suppress' }),
+      send: (_cid, msg) => sent.push(msg),
+    });
+    await suppressed.onSessionControlsUpdate(
+      connId,
+      createSessionControlsUpdateRequest(sessionId, { model: 'sonnet' }),
+    );
+    expect(sent).toEqual([]);
+
+    const throwing = createSessionControlsUpdateHandlers({
+      sessionRegistry: registry,
+      bindingStore: bindings,
+      harnessSessionFor: () => undefined,
+      capture: () => {
+        throw new Error('store unreadable');
+      },
+      send: (_cid, msg) => sent.push(msg),
+    });
+    await throwing.onSessionControlsUpdate(
+      connId,
+      createSessionControlsUpdateRequest(sessionId, { model: 'sonnet' }),
+    );
+    expect(sent).toEqual([]);
   });
 });

@@ -944,9 +944,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),
         capture: (connection, session) =>
           deps.endpoints.composerService?.captureControlsUpdate(connection, session) ?? {
-            kind: 'refused',
-            code: 'unsupported',
-            reason: 'Session controls updates are unavailable.',
+            kind: 'suppress',
           },
         send: sendToConnection,
       })

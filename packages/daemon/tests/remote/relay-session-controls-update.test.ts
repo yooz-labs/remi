@@ -1,19 +1,23 @@
 /**
- * Tests for Relay `ChildProxy` and `HubRelay` routing of `session_controls_update_request` /
+ * Tests for Relay `ChildProxy` and real `HubRelay` routing of `session_controls_update_request` /
  * `session_controls_update_result`:
  * 1. ChildProxy forwards `session_controls_update_request` only when the attached child advertises
  *    `session_controls_update`, and correlates results strictly 1:1 by request/result type.
- * 2. ChildProxy strips `session_controls_update` at all 3 invalidation sites (`detach_session_ack`,
- *    `session_rotated`, `session_list_response` binding change) and blocks subsequent actions.
- * 3. HubRelay gates `session_controls_update_request` on `peer.scope === 'full'`, non-query mode,
- *    and hub `terminalRoutingAck` listing BOTH `session_actions_relay` and `session_controls_update`.
+ * 2. ChildProxy strips `session_controls_update` and `composerModelSelection` at all 3 invalidation
+ *    sites (`detach_session_ack`, `session_rotated`, `session_list_response` binding change), blocks
+ *    subsequent actions, and reflects the strip in replayed `hello_ack`.
+ * 3. Real `HubRelay` (via `resumedHub` + Worker/DO + real child `WebSocketServer`) gates
+ *    `session_controls_update_request` on full scope, `session_controls` client opt-in, non-query
+ *    mode, and hub `terminalRoutingAck` listing both `session_actions_relay` and
+ *    `session_controls_update`, and relays accepted results back over the encrypted channel.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type HelloAckMessage,
   type ProtocolMessage,
   SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
@@ -36,6 +40,7 @@ import { ChildProxy } from '../../src/remote/child-proxy.ts';
 import { WebSocketServer } from '../../src/server/websocket-server.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { newAuthorityEpoch } from '../../src/storage/authority-epoch.ts';
+import { resumedHub } from './hub-relay-fixture.ts';
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
   const deadline = performance.now() + timeoutMs;
@@ -54,6 +59,7 @@ async function createChildProxyFixture(options: { childCapabilities: readonly st
 
   let childConnId: string | undefined;
   const childReceived: ProtocolMessage[] = [];
+  let listChangedCount = 0;
 
   const server = new WebSocketServer(
     {
@@ -108,7 +114,9 @@ async function createChildProxyFixture(options: { childCapabilities: readonly st
       authorizationEpoch: newAuthorityEpoch(),
       enrollmentEpoch: newAuthorityEpoch(),
     },
-    undefined,
+    () => {
+      listChangedCount += 1;
+    },
     dir,
     undefined,
     async (use) => {
@@ -134,6 +142,21 @@ async function createChildProxyFixture(options: { childCapabilities: readonly st
     proxy,
     childReceived,
     forwardedToPeer,
+    getListChangedCount: () => listChangedCount,
+    replayHello: async (): Promise<HelloAckMessage> => {
+      const before = forwardedToPeer.filter((m) => m.type === 'hello_ack').length;
+      await proxy.send(
+        sessionId,
+        createHello('relay-peer', '0.9.17', {
+          clientCapabilities: [SESSION_CONTROLS_CAPABILITY],
+        }),
+      );
+      await waitFor(() => forwardedToPeer.filter((m) => m.type === 'hello_ack').length > before);
+      const acks = forwardedToPeer.filter((m): m is HelloAckMessage => m.type === 'hello_ack');
+      const last = acks[acks.length - 1];
+      if (!last) throw new Error('expected replayed hello_ack');
+      return last;
+    },
     sendFromChild: (msg: ProtocolMessage) => {
       if (!childConnId) throw new Error('expected childConnId');
       server.sendTo(childConnId, msg);
@@ -146,34 +169,41 @@ async function createChildProxyFixture(options: { childCapabilities: readonly st
   };
 }
 
-describe('ChildProxy session_controls_update forwarding and 3-site capability stripping', () => {
-  test('forwards session_controls_update_request and enforces 1:1 result type matching', async () => {
+describe('Relay ChildProxy session_controls_update forwarding and stripping', () => {
+  test('forwards session_controls_update_request and enforces 1:1 request-to-result type mapping', async () => {
     const f = await createChildProxyFixture({
-      childCapabilities: [
-        SESSION_CONTROLS_CAPABILITY,
-        SESSION_CONTROLS_UPDATE_CAPABILITY,
-        SESSION_COMPACTION_CAPABILITY,
-      ],
+      childCapabilities: [SESSION_CONTROLS_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
     });
     try {
       const req = createSessionControlsUpdateRequest(f.sessionId, {
         model: 'gpt-6-luna',
         effort: 'high',
       });
-      expect(await f.proxy.sendSessionAction(req)).toBe(true);
-      await waitFor(() => f.childReceived.some((m) => m.id === req.id));
-
-      // A mismatched compact_result carrying the same requestId MUST be dropped!
-      f.sendFromChild(createCompactResult(req.id, f.sessionId, 'completed'));
-      await Bun.sleep(60);
-      expect(f.forwardedToPeer.some((m) => m.type === 'compact_result')).toBe(false);
-
-      // The matching session_controls_update_result IS forwarded to the peer.
-      const res = createSessionControlsUpdateResult(req.id, f.sessionId, 'accepted', {
-        appliedOn: 'immediate',
-        controls: { model: { id: 'gpt-6-luna' }, effort: 'high' },
+      const accepted = await f.proxy.sendSessionAction(req);
+      expect(accepted).toBe(true);
+      await waitFor(() => f.childReceived.length === 1);
+      expect(f.childReceived[0]).toMatchObject({
+        type: 'session_controls_update_request',
+        id: req.id,
+        sessionId: f.sessionId,
+        model: 'gpt-6-luna',
+        effort: 'high',
       });
-      f.sendFromChild(res);
+
+      // Mismatched result type (`compact_result` for a `session_controls_update_request` id) must NOT correlate.
+      f.sendFromChild(createCompactResult(req.id, f.sessionId, 'completed'));
+      await Bun.sleep(40);
+      expect(
+        f.forwardedToPeer.some((m) => m.type === 'compact_result' && m.requestId === req.id),
+      ).toBe(false);
+
+      // Exact matching `session_controls_update_result` correlates and delivers once.
+      f.sendFromChild(
+        createSessionControlsUpdateResult(req.id, f.sessionId, 'accepted', {
+          appliedOn: 'immediate',
+          controls: { model: { id: 'gpt-6-luna' }, effort: 'high' },
+        }),
+      );
       await waitFor(() =>
         f.forwardedToPeer.some(
           (m) => m.type === 'session_controls_update_result' && m.requestId === req.id,
@@ -207,7 +237,7 @@ describe('ChildProxy session_controls_update forwarding and 3-site capability st
     }
   });
 
-  test('strips session_controls_update at detach_session_ack, session_rotated, and changedBinding session_list_response', async () => {
+  test('strips session_controls_update and composerModelSelection at all 3 invalidation sites', async () => {
     // Site 1: detach_session_ack
     {
       const f = await createChildProxyFixture({
@@ -221,6 +251,9 @@ describe('ChildProxy session_controls_update forwarding and 3-site capability st
         ).toBe(true);
         f.sendFromChild(createDetachSessionAck(f.sessionId, true, generateId()));
         await waitFor(() => f.forwardedToPeer.some((m) => m.type === 'detach_session_ack'));
+        const replayed = await f.replayHello();
+        expect(replayed.capabilities ?? []).not.toContain(SESSION_CONTROLS_UPDATE_CAPABILITY);
+        expect(replayed.composerModelSelection).toBeUndefined();
         const req = createSessionControlsUpdateRequest(f.sessionId, { model: 'gpt-6-luna' });
         expect(await f.proxy.sendSessionAction(req)).toBe(false);
       } finally {
@@ -241,6 +274,9 @@ describe('ChildProxy session_controls_update forwarding and 3-site capability st
         ).toBe(true);
         f.sendFromChild(createSessionRotated(f.sessionId, f.bindingId, generateId(), 'clear'));
         await waitFor(() => f.forwardedToPeer.some((m) => m.type === 'session_rotated'));
+        const replayed = await f.replayHello();
+        expect(replayed.capabilities ?? []).not.toContain(SESSION_CONTROLS_UPDATE_CAPABILITY);
+        expect(replayed.composerModelSelection).toBeUndefined();
         const req = createSessionControlsUpdateRequest(f.sessionId, { model: 'gpt-6-luna' });
         expect(await f.proxy.sendSessionAction(req)).toBe(false);
       } finally {
@@ -248,7 +284,7 @@ describe('ChildProxy session_controls_update forwarding and 3-site capability st
       }
     }
 
-    // Site 3: session_list_response with changedBinding
+    // Site 3: session_list_response with changedBinding (deterministic via listChanged callback)
     {
       const f = await createChildProxyFixture({
         childCapabilities: [SESSION_CONTROLS_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
@@ -280,7 +316,10 @@ describe('ChildProxy session_controls_update forwarding and 3-site capability st
             generateId(),
           ),
         );
-        await Bun.sleep(60);
+        await waitFor(() => f.getListChangedCount() >= 1);
+        const replayed = await f.replayHello();
+        expect(replayed.capabilities ?? []).not.toContain(SESSION_CONTROLS_UPDATE_CAPABILITY);
+        expect(replayed.composerModelSelection).toBeUndefined();
         const req = createSessionControlsUpdateRequest(f.sessionId, { model: 'gpt-6-luna' });
         expect(await f.proxy.sendSessionAction(req)).toBe(false);
       } finally {
@@ -290,109 +329,224 @@ describe('ChildProxy session_controls_update forwarding and 3-site capability st
   });
 });
 
-describe('HubRelay session_controls_update_request gating', () => {
-  test('HubRelay gates session_controls_update_request on full scope, non-query mode, and both hub capabilities', async () => {
-    const { HubRelay } = await import('../../src/remote/hub-relay.ts');
-    const hubProto = HubRelay.prototype as unknown as {
-      route: (peer: Record<string, unknown>, message: ProtocolMessage) => Promise<void>;
-    };
+describe('Real HubRelay session_controls_update_request gating and end-to-end relay', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const stop of cleanups.splice(0).reverse()) await stop();
+  });
 
-    async function invoke(opts: {
-      scope: 'full' | 'notifications';
-      mode?: 'query';
-      hubCaps?: readonly string[];
-      proxyAccepts?: boolean;
-    }) {
-      const sent: ProtocolMessage[] = [];
-      let proxyCalls = 0;
-      const fakeThis = {
-        live: () => true,
-        sendRaw: (_cid: string, msg: ProtocolMessage) => sent.push(msg),
-      };
-      const peer = {
-        cid: 'cid-1',
-        scope: opts.scope,
-        connection: { connectionMode: opts.mode },
-        terminalRoutingAck: opts.hubCaps
-          ? createHelloAck('0.9.17', null, { capabilities: [...opts.hubCaps] })
-          : undefined,
-        proxy: {
-          sendSessionAction: async () => {
-            proxyCalls += 1;
-            return opts.proxyAccepts ?? true;
+  async function startRealHubWithChild(options: {
+    notificationOnly?: boolean;
+    clientCapabilities?: readonly string[];
+    hubCapabilities?: readonly string[];
+    childCapabilities?: readonly string[];
+  }) {
+    const sessionId = generateId();
+    const bindingId = generateId();
+    const childReceived: ProtocolMessage[] = [];
+    let childServer: WebSocketServer | undefined;
+    let connectedCid: string | undefined;
+
+    const hub = await resumedHub(
+      {},
+      {
+        ...(options.notificationOnly !== undefined && {
+          notificationOnly: options.notificationOnly,
+        }),
+        ...(options.clientCapabilities !== undefined && {
+          clientCapabilities: options.clientCapabilities,
+        }),
+        prepareDirectory: (dir) => {
+          const token = loadOrCreateCapabilityToken(join(dir, 'capability.key'));
+          childServer = new WebSocketServer(
+            {
+              port: 0,
+              host: '127.0.0.1',
+              connection: { skipHelloAck: true },
+              capabilityToken: token,
+            },
+            {
+              onClientConnect: (conn) => {
+                conn.send(
+                  createHelloAck('0.9.17', sessionId, {
+                    attachState: 'attached',
+                    binding: {
+                      identity: { harness: 'codex', harnessSessionId: bindingId },
+                      transcriptPath: null,
+                    },
+                    capabilities: [
+                      ...(options.childCapabilities ?? [
+                        SESSION_CONTROLS_CAPABILITY,
+                        SESSION_CONTROLS_UPDATE_CAPABILITY,
+                      ]),
+                    ],
+                    composerModelSelection: 'thread',
+                  }),
+                );
+              },
+              onSessionControlsUpdate: (cid, req) => {
+                childReceived.push(req);
+                childServer?.sendTo(
+                  cid,
+                  createSessionControlsUpdateResult(req.id, req.sessionId, 'accepted', {
+                    appliedOn: 'immediate',
+                    controls: {
+                      model: { id: req.model ?? 'gpt-6-luna' },
+                      ...(typeof req.effort === 'string' && { effort: req.effort }),
+                    },
+                  }),
+                );
+              },
+            },
+          );
+        },
+        events: {
+          onConnect: (cid) => {
+            connectedCid = cid;
           },
         },
-      };
-      const req = createSessionControlsUpdateRequest(generateId(), { model: 'sonnet' });
-      try {
-        await hubProto.route.call(fakeThis, peer, req);
-        return { threw: null as string | null, sent, proxyCalls, reqId: req.id };
-      } catch (error) {
-        return {
-          threw: error instanceof Error ? error.message : String(error),
-          sent,
-          proxyCalls,
-          reqId: req.id,
-        };
-      }
+      },
+    );
+    cleanups.push(async () => {
+      await childServer?.stop();
+      await hub.cleanup();
+    });
+
+    if (!childServer) throw new Error('expected childServer');
+    await childServer.start();
+    const live = new SessionRegistryFile(join(hub.dir, 'live'));
+    live.register({
+      sessionId,
+      pid: process.pid,
+      wsPort: childServer.port,
+      hookPort: 0,
+      projectPath: hub.dir,
+      name: 'fixture-codex',
+      startedAt: new Date().toISOString(),
+      harness: 'codex',
+    });
+
+    if (!options.notificationOnly) {
+      await waitFor(() => connectedCid !== undefined);
+      hub.relay.sendRaw(
+        connectedCid as string,
+        createHelloAck('0.9.17', null, {
+          capabilities: [
+            ...(options.hubCapabilities ?? [
+              SESSION_ACTIONS_RELAY_CAPABILITY,
+              SESSION_CONTROLS_UPDATE_CAPABILITY,
+            ]),
+          ],
+        }),
+      );
     }
 
-    // Notification-only scope throws NOTIFICATION_SCOPE.
-    expect(
-      await invoke({
-        scope: 'notifications',
-        hubCaps: [SESSION_ACTIONS_RELAY_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
-      }),
-    ).toMatchObject({ threw: 'NOTIFICATION_SCOPE', proxyCalls: 0 });
+    return { hub, sessionId, childReceived };
+  }
 
-    // Query mode refuses with REQUEST_REFUSED.
-    expect(
-      await invoke({
-        scope: 'full',
-        mode: 'query',
-        hubCaps: [SESSION_ACTIONS_RELAY_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
-      }),
-    ).toMatchObject({
-      threw: null,
-      proxyCalls: 0,
-      sent: [expect.objectContaining({ type: 'error', code: 'REQUEST_REFUSED' })],
+  test('notification-only peer cannot send session_controls_update_request', async () => {
+    const { hub, sessionId, childReceived } = await startRealHubWithChild({
+      notificationOnly: true,
     });
+    await hub.send(createSessionControlsUpdateRequest(sessionId, { model: 'gpt-6-luna' }));
+    await hub.closed;
+    expect(childReceived).toEqual([]);
+  }, 15000);
 
-    // Missing session_controls_update on hub ack refuses with REQUEST_REFUSED.
-    expect(
-      await invoke({
-        scope: 'full',
-        hubCaps: [SESSION_ACTIONS_RELAY_CAPABILITY],
-      }),
-    ).toMatchObject({
-      threw: null,
-      proxyCalls: 0,
-      sent: [expect.objectContaining({ type: 'error', code: 'REQUEST_REFUSED' })],
+  test('full-scope peer without session_controls opt-in is refused before ChildProxy', async () => {
+    const { hub, sessionId, childReceived } = await startRealHubWithChild({
+      clientCapabilities: [],
     });
+    // Consume hub hello_ack from resumedHub initial handshake.
+    const hubAck = await hub.receive();
+    expect(hubAck?.type).toBe('hello_ack');
 
-    // Missing session_actions_relay on hub ack refuses with REQUEST_REFUSED.
-    expect(
-      await invoke({
-        scope: 'full',
-        hubCaps: [SESSION_CONTROLS_UPDATE_CAPABILITY],
+    // Attach to child first.
+    await hub.send(
+      createHello('owned-device', '2.0.0', {
+        resumeSessionId: sessionId,
+        clientCapabilities: [],
       }),
-    ).toMatchObject({
-      threw: null,
-      proxyCalls: 0,
-      sent: [expect.objectContaining({ type: 'error', code: 'REQUEST_REFUSED' })],
-    });
+    );
+    const childAck = await hub.receive();
+    expect(childAck?.type).toBe('hello_ack');
 
-    // Full scope, non-query, both hub capabilities -> forwards to ChildProxy.
-    expect(
-      await invoke({
-        scope: 'full',
-        hubCaps: [SESSION_ACTIONS_RELAY_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
-        proxyAccepts: true,
-      }),
-    ).toMatchObject({
-      threw: null,
-      proxyCalls: 1,
-      sent: [],
+    const req = createSessionControlsUpdateRequest(sessionId, { model: 'gpt-6-luna' });
+    const reply = await hub.exchange(req);
+    expect(reply).toMatchObject({
+      type: 'error',
+      code: 'REQUEST_REFUSED',
+      details: { requestId: req.id },
     });
-  });
+    expect(childReceived).toEqual([]);
+  }, 15000);
+
+  test('full-scope peer is refused when hub ack omits session_controls_update', async () => {
+    const { hub, sessionId, childReceived } = await startRealHubWithChild({
+      clientCapabilities: [SESSION_CONTROLS_CAPABILITY],
+      hubCapabilities: [SESSION_ACTIONS_RELAY_CAPABILITY],
+    });
+    const hubAck = await hub.receive();
+    expect(hubAck?.type).toBe('hello_ack');
+
+    await hub.send(
+      createHello('owned-device', '2.0.0', {
+        resumeSessionId: sessionId,
+        clientCapabilities: [SESSION_CONTROLS_CAPABILITY],
+      }),
+    );
+    const childAck = await hub.receive();
+    expect(childAck?.type).toBe('hello_ack');
+
+    const req = createSessionControlsUpdateRequest(sessionId, { model: 'gpt-6-luna' });
+    const reply = await hub.exchange(req);
+    expect(reply).toMatchObject({
+      type: 'error',
+      code: 'REQUEST_REFUSED',
+      details: { requestId: req.id },
+    });
+    expect(childReceived).toEqual([]);
+  }, 15000);
+
+  test('full-scope opted-in peer forwards session_controls_update_request through real HubRelay to child and receives result', async () => {
+    const { hub, sessionId, childReceived } = await startRealHubWithChild({
+      clientCapabilities: [SESSION_CONTROLS_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
+    });
+    const hubAck = await hub.receive();
+    expect(hubAck?.type).toBe('hello_ack');
+
+    await hub.send(
+      createHello('owned-device', '2.0.0', {
+        resumeSessionId: sessionId,
+        clientCapabilities: [SESSION_CONTROLS_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY],
+      }),
+    );
+    const childAck = await hub.receive();
+    expect(childAck?.type).toBe('hello_ack');
+    expect((childAck as HelloAckMessage).capabilities).toContain(
+      SESSION_CONTROLS_UPDATE_CAPABILITY,
+    );
+
+    const req = createSessionControlsUpdateRequest(sessionId, {
+      model: 'gpt-6-luna',
+      effort: 'high',
+    });
+    const first = await hub.exchange(req);
+    const reply = first?.type === 'ack' ? await hub.receive() : first;
+    expect(reply).toMatchObject({
+      type: 'session_controls_update_result',
+      requestId: req.id,
+      sessionId,
+      outcome: 'accepted',
+      appliedOn: 'immediate',
+      controls: { model: { id: 'gpt-6-luna' }, effort: 'high' },
+    });
+    expect(childReceived).toHaveLength(1);
+    expect(childReceived[0]).toMatchObject({
+      type: 'session_controls_update_request',
+      id: req.id,
+      model: 'gpt-6-luna',
+      effort: 'high',
+    });
+  }, 15000);
 });

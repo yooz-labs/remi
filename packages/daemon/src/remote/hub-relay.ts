@@ -1569,9 +1569,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         message.type === 'session_controls_update_request'
           ? [SESSION_ACTIONS_RELAY_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY]
           : [SESSION_ACTIONS_RELAY_CAPABILITY];
+      const controlsOptedIn =
+        message.type !== 'session_controls_update_request' ||
+        peer.connection?.connectionClientCapabilities.includes(SESSION_CONTROLS_CAPABILITY) ===
+          true;
       if (
         peer.scope === 'full' &&
         peer.connection?.connectionMode !== 'query' &&
+        controlsOptedIn &&
         peer.terminalRoutingAck &&
         hubSupport(peer.terminalRoutingAck, requiredHubCapabilities).supported &&
         (await peer.proxy?.sendSessionAction(message))

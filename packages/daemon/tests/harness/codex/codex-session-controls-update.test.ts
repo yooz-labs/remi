@@ -340,4 +340,26 @@ describe('Codex standalone mid-session controls update', () => {
       f.server.received.filter(({ frame }) => frame['method'] === 'thread/settings/update'),
     ).toHaveLength(countBeforeDrop + 1);
   });
+
+  test('sending { model, effort: null } passes effort: null to thread/settings/update and omits effort from controls', async () => {
+    const f = await bootCodexSession();
+    const res = await f.session.updateSessionControls?.(
+      { model: 'gpt-6-luna', effort: null },
+      () => true,
+    );
+    expect(res).toEqual({
+      outcome: 'accepted',
+      appliedOn: 'immediate',
+      controls: { model: { id: 'gpt-6-luna' } },
+    });
+    const updateCalls = f.server.received.filter(
+      ({ frame }) => frame['method'] === 'thread/settings/update',
+    );
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0]?.frame['params']).toEqual({
+      threadId: f.threadId,
+      model: 'gpt-6-luna',
+      effort: null,
+    });
+  });
 });

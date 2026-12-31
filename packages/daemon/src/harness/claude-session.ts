@@ -890,9 +890,18 @@ export async function createClaudeSession(
             session?.currentStatus === 'waiting';
           const appliedOn = isTurnActive ? 'next_turn' : 'immediate';
 
+          const prevModel =
+            mod.currentControl()?.model ??
+            session?.controls?.model.id ??
+            mod.readyInfo()?.initialModel ??
+            undefined;
+          const modelChanged = request.model !== undefined && request.model !== prevModel;
+
+          let attemptedWrite = false;
           let written = false;
           const perform = () => {
             if (disposed || !ptySession.isRunning || !mod.isReady() || !guard()) return;
+            attemptedWrite = true;
             written = mod.writeControl({
               model: request.model,
               effort: request.effort,
@@ -909,6 +918,13 @@ export async function createClaudeSession(
             }
           } else {
             perform();
+          }
+          if (!attemptedWrite) {
+            return {
+              outcome: 'refused',
+              code: 'binding_changed',
+              reason: 'Session state or readiness changed before applying the update.',
+            };
           }
           if (!written) {
             return {
@@ -929,9 +945,11 @@ export async function createClaudeSession(
               ? undefined
               : request.effort !== undefined
                 ? request.effort
-                : currentState?.clearEffort
+                : modelChanged
                   ? undefined
-                  : (currentState?.effort ?? session?.controls?.effort);
+                  : currentState?.clearEffort
+                    ? undefined
+                    : (currentState?.effort ?? session?.controls?.effort);
           const controls: SessionControls | undefined = targetModel
             ? {
                 model: { id: targetModel },

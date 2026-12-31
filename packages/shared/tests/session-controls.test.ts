@@ -173,6 +173,26 @@ describe('session_controls_update golden vectors and legacy suppression', () => 
     expect(deserialize(raw)).toBeNull();
   });
 
+  test('rejects non-ISO-8601 timestamps on session_controls_update messages', () => {
+    const badReq = JSON.stringify({
+      type: 'session_controls_update_request',
+      id: '00000000-0000-4000-8000-000000000001',
+      timestamp: 'not-a-timestamp',
+      sessionId: '00000000-0000-4000-8000-000000000002',
+      model: 'sonnet',
+    });
+    const badRes = JSON.stringify({
+      type: 'session_controls_update_result',
+      id: '00000000-0000-4000-8000-000000000003',
+      timestamp: '2026-12-31 00:00:00',
+      requestId: '00000000-0000-4000-8000-000000000001',
+      sessionId: '00000000-0000-4000-8000-000000000002',
+      outcome: 'accepted',
+    });
+    expect(deserialize(badReq)).toBeNull();
+    expect(deserialize(badRes)).toBeNull();
+  });
+
   test('forSessionControlsClient suppresses session_controls_update_result without session_controls', () => {
     const result = FIXTURE_BUILDERS.session_controls_update_result();
     expect(forSessionControlsClient(result, [])).toBeUndefined();

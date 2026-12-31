@@ -96,7 +96,6 @@ export function createSessionControlsUpdateHandlers(
 
       const send = (message: ProtocolMessage): void => {
         if (commit) commit(() => deps.send(connectionId, message));
-        else deps.send(connectionId, message);
       };
       const replyRefused = (code: SessionControlsUpdateCode, reason: string): void => {
         send(createSessionControlsUpdateResult(requestId, sessionId, 'refused', { code, reason }));
@@ -108,8 +107,15 @@ export function createSessionControlsUpdateHandlers(
       };
 
       try {
-        const captured = deps.capture(connectionId, sessionId);
+        let captured: ControlsUpdateCaptureResult;
+        try {
+          captured = deps.capture(connectionId, sessionId);
+        } catch {
+          return;
+        }
+        if (captured.kind === 'suppress') return;
         if (captured.kind === 'refused') {
+          commit = captured.commit;
           replyRefused(captured.code, captured.reason);
           return;
         }
@@ -233,10 +239,17 @@ export function createSessionControlsUpdateHandlers(
             return;
           }
 
+          const effectiveEffort =
+            request.effort !== undefined
+              ? request.effort
+              : listed.efforts.length === 0
+                ? null
+                : undefined;
+
           const result = await harnessSession.updateSessionControls(
             {
               model: request.model,
-              effort: request.effort,
+              effort: effectiveEffort,
               commit: captured.authority.commit,
             },
             guard,
@@ -252,13 +265,20 @@ export function createSessionControlsUpdateHandlers(
         } finally {
           inFlight.delete(sessionId);
         }
-      } catch {
-        send(
-          createSessionControlsUpdateResult(requestId, sessionId, 'failed', {
-            code: 'failed',
-            reason: 'Session controls update failed unexpectedly.',
-          }),
-        );
+      } catch (error) {
+        if (commit) {
+          commit(() =>
+            deps.send(
+              connectionId,
+              createSessionControlsUpdateResult(requestId, sessionId, 'failed', {
+                code: 'failed',
+                reason: 'Session controls update failed unexpectedly.',
+              }),
+            ),
+          );
+          return;
+        }
+        throw error;
       }
     },
   };

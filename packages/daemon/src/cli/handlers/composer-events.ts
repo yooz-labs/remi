@@ -100,6 +100,10 @@ export type ControlsUpdateCaptureResult =
       readonly kind: 'refused';
       readonly code: 'not_attached' | 'unsupported';
       readonly reason: string;
+      readonly commit: (effect: () => void) => boolean;
+    }
+  | {
+      readonly kind: 'suppress';
     };
 
 /** `signed`: a device over its own socket. `relay`: a hub's proved child socket. `local`: no auth. */
@@ -243,18 +247,30 @@ export class SessionComposerService {
   captureControlsUpdate(connectionId: UUID, sessionId: UUID): ControlsUpdateCaptureResult {
     const connection = this.connection(connectionId);
     const route = connection && this.route(connection);
+    if (!connection || !route) return { kind: 'suppress' };
+    const isAuthorized = (): boolean => {
+      if (!connection.isConnected) return false;
+      if (route === 'local') return true;
+      const epoch = readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
+      return epoch !== null && connectionDeviceIdentity(connection, epoch) !== null;
+    };
+    if (!isAuthorized()) return { kind: 'suppress' };
+    const authCommit = (effect: () => void): boolean => {
+      if (!isAuthorized()) return false;
+      effect();
+      return true;
+    };
     const session = this.host.sessions.getSessionForConnection(connectionId);
-    if (
-      !connection ||
-      !route ||
-      connection.connectionMode === 'query' ||
-      !session ||
-      session.sessionId !== sessionId
-    ) {
+    if (connection.connectionMode === 'query' || !session || session.sessionId !== sessionId) {
       return {
         kind: 'refused',
         code: 'not_attached',
         reason: 'This connection is not attached to the requested session.',
+        commit: authCommit,
       };
     }
     if (
@@ -266,14 +282,17 @@ export class SessionComposerService {
         kind: 'refused',
         code: 'unsupported',
         reason: 'Session model updates require an authenticated session-controls connection.',
+        commit: authCommit,
       };
     }
     const authority = this.captureSessionAction(connectionId, sessionId);
     if (!authority) {
+      if (!isAuthorized()) return { kind: 'suppress' };
       return {
         kind: 'refused',
         code: 'not_attached',
         reason: 'The current attachment is unavailable.',
+        commit: authCommit,
       };
     }
     const identity = this.host.bindings.getIdentity(sessionId);
@@ -282,6 +301,7 @@ export class SessionComposerService {
         kind: 'refused',
         code: 'not_attached',
         reason: 'The session binding is not ready.',
+        commit: authority.commit,
       };
     }
     const catalog = this.host.modelCatalog;
@@ -290,6 +310,7 @@ export class SessionComposerService {
         kind: 'refused',
         code: 'unsupported',
         reason: 'Model catalog is unavailable for this session.',
+        commit: authority.commit,
       };
     }
     const harness = identity.harness;
@@ -305,6 +326,7 @@ export class SessionComposerService {
         kind: 'refused',
         code: 'unsupported',
         reason: 'Model catalog owner is unavailable for this session.',
+        commit: authority.commit,
       };
     }
     return {
