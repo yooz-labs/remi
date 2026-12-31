@@ -185,10 +185,19 @@ import AppKit
         #expect(sends == 1)
     }
 
-    @Test func inputMethodCompositionInRealRemiComposerBlocksSend() async throws {
+    @Test func fieldEditorMarkedTextIsDetectedByCompositionHelperAndUnmarkedReturnSends() async throws {
         // Offscreen NSWindow instances never become NSApp.keyWindow without ordering on screen,
         // so this checks the exact NSTextInputClient inspection helper against the composer's
         // live field editor and feeds that result into RemiComposerReturnKey.action.
+        let defaults = UserDefaults.standard
+        let key = RemiComposerSendShortcut.preferenceKey
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        defaults.set(RemiComposerSendShortcut.returnKey.rawValue, forKey: key)
+
         var sends = 0
         let view = OffscreenComposer(ComposerHarness { sends += 1 })
         defer { view.close() }
