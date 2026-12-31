@@ -44,6 +44,14 @@ describe('REMI_PTY_CAPTURE parser', () => {
       expect(message).not.toContain(secret);
       expect(message).toContain('Unrecognized REMI_PTY_CAPTURE record');
     }
+    try {
+      parsePtyCapture(`OUT 1700000000001 live {"secret":"${secret}"}`);
+      throw new Error('Expected parse failure');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      expect(message).not.toContain(secret);
+      expect(message).toContain('Non-string payload in REMI_PTY_CAPTURE OUT line');
+    }
   });
 });
 
@@ -82,11 +90,24 @@ describe('one-pass non-retiring auditTerminalStream', () => {
     expect(report.maxControlBytes).toBeGreaterThanOrEqual('\x1b[38:2:10:20m'.length);
     expect(report.maxStringBytes).toBeGreaterThanOrEqual(secretDcs.length);
 
-    // Every offset must be a valid ascending position within the stream.
-    for (const [detail, offset] of Object.entries(report.firstByteOffset)) {
+    // Every offset must be strictly ascending in stream order.
+    const expectedOrder = [
+      'invalid OSC selector',
+      'unrecognized DCS selector',
+      'invalid or unsupported SGR parameters',
+      'unsupported display control U+202e',
+      'unsupported display control U+200d',
+      'invalid OSC terminator',
+      'cumulative joining byte limit exceeded',
+    ] as const;
+    let previousOffset = -1;
+    for (const detail of expectedOrder) {
+      const offset = report.firstByteOffset[detail];
       expect(Object.hasOwn(report.unsupportedCounts, detail)).toBe(true);
-      expect(offset).toBeGreaterThanOrEqual(0);
-      expect(offset).toBeLessThan(stream.byteLength);
+      expect(offset).toBeDefined();
+      expect(offset ?? -1).toBeGreaterThan(previousOffset);
+      expect(offset ?? -1).toBeLessThan(stream.byteLength);
+      previousOffset = offset ?? -1;
     }
 
     const serialized = JSON.stringify(report);
@@ -140,13 +161,100 @@ describe('one-pass non-retiring auditTerminalStream', () => {
 
     expect(report.chunkCount).toBe(4);
     expect(report.unsupportedCounts).toEqual({
-      'invalid UTF-8': 1,
+      'invalid UTF-8': 2,
       'OSC byte limit exceeded': 1,
       'CSI byte limit exceeded': 1,
       'unsupported display control U+200d': 1,
     });
     expect(report.maxStringBytes).toBe(SCREEN_LIMITS.ignoredOscBytes + 51);
     expect(report.maxControlBytes).toBe(oversizedCsi.length);
+  });
+
+  test('preserves exact byte offsets across invalid UTF-8, split tails, BOM, and EOF truncation', () => {
+    const sameChunk = new Uint8Array([0xc0, 0xaf, 0xe2, 0x80, 0x8d]);
+    const sameReport = auditTerminalStream([sameChunk], { cols: 80, rows: 24 });
+    expect(sameReport.unsupportedCounts).toEqual({
+      'invalid UTF-8': 2,
+      'unsupported display control U+200d': 1,
+    });
+    expect(sameReport.firstByteOffset['invalid UTF-8']).toBe(0);
+    expect(sameReport.firstByteOffset['unsupported display control U+200d']).toBe(2);
+
+    const splitReport = auditTerminalStream(
+      [new Uint8Array([0xff, 0xe2]), new Uint8Array([0x80, 0x8d])],
+      { cols: 80, rows: 24 },
+    );
+    expect(splitReport.unsupportedCounts).toEqual({
+      'invalid UTF-8': 1,
+      'unsupported display control U+200d': 1,
+    });
+    expect(splitReport.firstByteOffset['invalid UTF-8']).toBe(0);
+    expect(splitReport.firstByteOffset['unsupported display control U+200d']).toBe(1);
+
+    const bomReport = auditTerminalStream(
+      [new Uint8Array([0xef, 0xbb]), new Uint8Array([0xbf, 0xe2, 0x80, 0x8d])],
+      { cols: 80, rows: 24 },
+    );
+    expect(bomReport.unsupportedCounts).toEqual({
+      'unsupported display control U+200d': 1,
+    });
+    expect(bomReport.firstByteOffset['unsupported display control U+200d']).toBe(3);
+
+    const eofReport = auditTerminalStream([new Uint8Array([0x61, 0xe2])], { cols: 80, rows: 24 });
+    expect(eofReport.unsupportedCounts).toEqual({ 'invalid UTF-8': 1 });
+    expect(eofReport.firstByteOffset['invalid UTF-8']).toBe(1);
+  });
+
+  test('recovers cleanly from aborted selectors, string-escape, and charset sequences', () => {
+    const cases: readonly { readonly input: string; readonly expected: Record<string, number> }[] =
+      [
+        {
+          input: '\x1b_\x1b\\hello\u200d',
+          expected: {
+            'unrecognized APC selector': 1,
+            'unsupported display control U+200d': 1,
+          },
+        },
+        {
+          input: '\x1bP\x1b\\hello\u200d',
+          expected: {
+            'unrecognized DCS selector': 1,
+            'unsupported display control U+200d': 1,
+          },
+        },
+        {
+          input: '\x1bP+\x1b\\hello\u200d',
+          expected: {
+            'unrecognized DCS selector': 1,
+            'unsupported display control U+200d': 1,
+          },
+        },
+        {
+          input: '\x1b]\x9chello\u200d',
+          expected: {
+            'invalid OSC selector': 1,
+            'unsupported display control U+200d': 1,
+          },
+        },
+        {
+          input: '\x1b]7501;state\x1b]1337;File=inline\x07',
+          expected: {
+            'invalid OSC terminator': 1,
+            'unsupported OSC 1337 File': 1,
+          },
+        },
+        {
+          input: '\x1b(\x1b[?2028h',
+          expected: {
+            'invalid ESC charset final': 1,
+            'unsupported DEC mode 2028': 1,
+          },
+        },
+      ];
+    for (const item of cases) {
+      const report = auditTerminalStream([encode(item.input)], { cols: 80, rows: 24 });
+      expect(report.unsupportedCounts).toEqual(item.expected);
+    }
   });
 
   test('reports exact byte offsets across split multi-byte UTF-8 chunks', () => {

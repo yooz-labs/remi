@@ -61,16 +61,18 @@ function splitRandom(bytes: Uint8Array, seed: number): Uint8Array[] {
 
 function assertNoInvisibleCells(screen: BoundedScreen): void {
   const terminal = Reflect.get(screen, 'terminal') as Terminal | undefined;
-  if (!terminal) return;
-  const active = terminal.buffer.active;
-  for (let row = 0; row < terminal.rows; row++) {
-    const line = active.getLine(active.viewportY + row);
-    if (!line) throw new Error('Missing terminal row during invisibility check');
-    let cell = line.getCell(0);
-    for (let col = 0; col < terminal.cols; col++) {
-      cell = line.getCell(col, cell);
-      if (!cell) throw new Error('Missing terminal cell during invisibility check');
-      expect(cell.isInvisible()).toBeFalsy();
+  expect(terminal).toBeDefined();
+  if (!terminal) throw new Error('Expected live terminal during invisibility check');
+  for (const buffer of [terminal.buffer.normal, terminal.buffer.alternate]) {
+    for (let row = buffer.baseY; row < buffer.length; row++) {
+      const line = buffer.getLine(row);
+      if (!line) throw new Error('Missing terminal row during invisibility check');
+      let cell = line.getCell(0);
+      for (let col = 0; col < terminal.cols; col++) {
+        cell = line.getCell(col, cell);
+        if (!cell) throw new Error('Missing terminal cell during invisibility check');
+        expect(cell.isInvisible()).toBeFalsy();
+      }
     }
   }
 }
@@ -282,6 +284,10 @@ describe('deterministic BoundedScreen fuzzing', () => {
     const viewId = b64u(new Uint8Array(16).fill(0x55));
     const sessionId = generateId();
 
+    let plainRoundTrips = 0;
+    let styledRoundTrips = 0;
+    let retiredCount = 0;
+
     for (let caseIndex = 0; caseIndex < 200; caseIndex++) {
       const includeInvalid = caseIndex % 3 === 0;
       const parts: string[] = [];
@@ -308,6 +314,7 @@ describe('deterministic BoundedScreen fuzzing', () => {
           await screen.whenIdle();
         }
         if (screen.available) {
+          expect(report.unsupportedCounts).toEqual({});
           assertNoInvisibleCells(screen);
           const snapshot = screen.snapshot();
           if (snapshot) {
@@ -322,6 +329,7 @@ describe('deterministic BoundedScreen fuzzing', () => {
               ...snapshot,
             };
             expect(decodeTerminalViewFrame(encodeTerminalViewFrame(plain))).toEqual(plain);
+            plainRoundTrips++;
           }
           const picture = screen.picture();
           if (snapshot && picture) {
@@ -340,8 +348,15 @@ describe('deterministic BoundedScreen fuzzing', () => {
               lines: picture,
             };
             expect(decodeTerminalViewFrame(encodeTerminalViewFrame(styled))).toEqual(styled);
+            styledRoundTrips++;
           }
         } else {
+          retiredCount++;
+          expect(screen.reason).toBe('unsupported_screen');
+          expect(screen.unsupportedDetail).toBeDefined();
+          expect(Object.hasOwn(report.unsupportedCounts, screen.unsupportedDetail ?? '')).toBe(
+            true,
+          );
           expect(screen.snapshot()).toBeNull();
           expect(screen.picture()).toBeNull();
         }
@@ -349,5 +364,8 @@ describe('deterministic BoundedScreen fuzzing', () => {
         screen.retire();
       }
     }
+    expect(plainRoundTrips).toBeGreaterThan(0);
+    expect(styledRoundTrips).toBeGreaterThan(0);
+    expect(retiredCount).toBeGreaterThan(0);
   }, 5000);
 });

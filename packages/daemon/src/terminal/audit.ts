@@ -23,6 +23,112 @@ export interface TerminalAuditReport {
 
 const encoder = new TextEncoder();
 
+function expectedUtf8Length(b0: number): 0 | 2 | 3 | 4 {
+  if (b0 >= 0xc2 && b0 <= 0xdf) return 2;
+  if (b0 >= 0xe0 && b0 <= 0xef) return 3;
+  if (b0 >= 0xf0 && b0 <= 0xf4) return 4;
+  return 0;
+}
+
+function isValidUtf8Continuation(b0: number, b1: number, index: number): boolean {
+  if (b1 < 0x80 || b1 > 0xbf) return false;
+  if (index === 1) {
+    if (b0 === 0xe0 && b1 < 0xa0) return false;
+    if (b0 === 0xed && b1 > 0x9f) return false;
+    if (b0 === 0xf0 && b1 < 0x90) return false;
+    if (b0 === 0xf4 && b1 > 0x8f) return false;
+  }
+  return true;
+}
+
+function concatTwo(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (!a.byteLength) return b;
+  if (!b.byteLength) return a;
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+/** Return the 0..3-byte valid incomplete UTF-8 prefix at the end of a byte slice. */
+function trailingIncompleteUtf8(bytes: Uint8Array): Uint8Array {
+  const limit = Math.min(3, bytes.byteLength);
+  for (let len = 1; len <= limit; len++) {
+    const start = bytes.byteLength - len;
+    const b0 = bytes[start] ?? 0;
+    const expected = expectedUtf8Length(b0);
+    if (expected === 0 || len >= expected) continue;
+    let valid = true;
+    for (let j = 1; j < len; j++) {
+      if (!isValidUtf8Continuation(b0, bytes[start + j] ?? 0, j)) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) return bytes.slice(start);
+  }
+  return new Uint8Array(0);
+}
+
+/**
+ * Raw UTF-8 slow path for slices containing invalid sequences. Records each
+ * invalid byte at its exact raw stream offset, preserves any valid trailing
+ * incomplete UTF-8 prefix for the next slice, and yields valid decoded runs
+ * with their exact starting raw byte offset.
+ */
+function scanRawUtf8(
+  bytes: Uint8Array,
+  baseOffset: number,
+  onValid: (text: string, byteOffset: number) => void,
+  onInvalid: (byteOffset: number) => void,
+): Uint8Array {
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let i = 0;
+  let validStart = -1;
+  const flushValid = (end: number) => {
+    if (validStart !== -1 && end > validStart) {
+      onValid(decoder.decode(bytes.subarray(validStart, end)), baseOffset + validStart);
+      validStart = -1;
+    }
+  };
+  while (i < bytes.byteLength) {
+    const b0 = bytes[i] ?? 0;
+    if (b0 < 0x80) {
+      if (validStart === -1) validStart = i;
+      i++;
+      continue;
+    }
+    const len = expectedUtf8Length(b0);
+    if (len === 0) {
+      flushValid(i);
+      onInvalid(baseOffset + i);
+      i++;
+      continue;
+    }
+    let valid = true;
+    for (let j = 1; j < len; j++) {
+      if (i + j >= bytes.byteLength) {
+        flushValid(i);
+        return bytes.slice(i);
+      }
+      if (!isValidUtf8Continuation(b0, bytes[i + j] ?? 0, j)) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) {
+      flushValid(i);
+      onInvalid(baseOffset + i);
+      i++;
+      continue;
+    }
+    if (validStart === -1) validStart = i;
+    i += len;
+  }
+  flushValid(bytes.byteLength);
+  return new Uint8Array(0);
+}
+
 /**
  * Parse a REMI_PTY_CAPTURE transcript (`OUT <ms> <provenance> <json-string>`).
  * Ignores blank lines, `#` comments, and all `IN` lines so keystrokes and
@@ -98,55 +204,94 @@ export function auditTerminalStream(
 
   const state = createScreenFilterState();
   let fatalDecoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = new Uint8Array(0);
   let totalBytes = 0;
   let chunkCount = 0;
   let decodedByteOffset = 0;
+  let bomChecked = false;
+  let leadingBytes = new Uint8Array(0);
+
+  const scanValid = (text: string, byteOffset: number): void => {
+    if (!text) return;
+    scanScreenText(state, text, size.cols, size.rows, {
+      emitOutput: false,
+      startByteOffset: byteOffset,
+      metrics,
+      onUnsupported: record,
+    });
+  };
 
   for (const chunk of chunks) {
     chunkCount++;
     for (let offset = 0; offset < chunk.byteLength; offset += SCREEN_LIMITS.sliceBytes) {
       const end = Math.min(offset + SCREEN_LIMITS.sliceBytes, chunk.byteLength);
       const slice = chunk.subarray(offset, end);
-      const sliceStart = totalBytes;
       totalBytes += slice.byteLength;
-      let decoded: string;
-      let startOffset = decodedByteOffset;
-      let usedReplacement = false;
-      try {
-        decoded = fatalDecoder.decode(slice, { stream: true });
-      } catch {
-        record('invalid UTF-8', sliceStart);
-        usedReplacement = true;
-        fatalDecoder = new TextDecoder('utf-8', { fatal: true });
-        decoded = new TextDecoder('utf-8', { fatal: false }).decode(slice);
-        startOffset = sliceStart;
+      if (!bomChecked && leadingBytes.byteLength < 3) {
+        const take = Math.min(3 - leadingBytes.byteLength, slice.byteLength);
+        leadingBytes = concatTwo(leadingBytes, slice.subarray(0, take));
       }
-      scanScreenText(state, decoded, size.cols, size.rows, {
-        emitOutput: false,
-        startByteOffset: startOffset,
-        metrics,
-        onUnsupported: record,
-      });
-      if (usedReplacement) {
-        decodedByteOffset = totalBytes;
-      } else {
+      try {
+        const decoded = fatalDecoder.decode(slice, { stream: true });
+        if (!bomChecked && leadingBytes.byteLength >= 3) {
+          bomChecked = true;
+          if (
+            decoded &&
+            leadingBytes[0] === 0xef &&
+            leadingBytes[1] === 0xbb &&
+            leadingBytes[2] === 0xbf &&
+            !decoded.startsWith('\ufeff')
+          ) {
+            decodedByteOffset += 3;
+          }
+        }
+        scanValid(decoded, decodedByteOffset);
         decodedByteOffset += Buffer.byteLength(decoded);
+        const tailSource =
+          slice.byteLength >= 3 ? slice.subarray(slice.byteLength - 3) : concatTwo(pending, slice);
+        pending = trailingIncompleteUtf8(tailSource);
+      } catch {
+        const combined = concatTwo(pending, slice);
+        const baseOffset = decodedByteOffset;
+        if (!bomChecked && leadingBytes.byteLength >= 3) {
+          bomChecked = true;
+          if (
+            leadingBytes[0] === 0xef &&
+            leadingBytes[1] === 0xbb &&
+            leadingBytes[2] === 0xbf &&
+            baseOffset === 0 &&
+            combined.byteLength >= 3
+          ) {
+            // Strip leading UTF-8 BOM matching default TextDecoder behavior.
+            decodedByteOffset = 3;
+            pending = scanRawUtf8(combined.subarray(3), 3, scanValid, (byteOffset) =>
+              record('invalid UTF-8', byteOffset),
+            );
+            decodedByteOffset = totalBytes - pending.byteLength;
+            fatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+            continue;
+          }
+        } else if (!bomChecked) {
+          bomChecked = true;
+        }
+        pending = scanRawUtf8(combined, baseOffset, scanValid, (byteOffset) =>
+          record('invalid UTF-8', byteOffset),
+        );
+        decodedByteOffset = totalBytes - pending.byteLength;
+        fatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
       }
     }
   }
 
-  try {
-    const tail = fatalDecoder.decode();
-    if (tail) {
-      scanScreenText(state, tail, size.cols, size.rows, {
-        emitOutput: false,
-        startByteOffset: decodedByteOffset,
-        metrics,
-        onUnsupported: record,
-      });
+  if (pending.byteLength > 0) {
+    record('invalid UTF-8', totalBytes - pending.byteLength);
+  } else {
+    try {
+      const tail = fatalDecoder.decode();
+      scanValid(tail, decodedByteOffset);
+    } catch {
+      record('invalid UTF-8', totalBytes);
     }
-  } catch {
-    record('invalid UTF-8', totalBytes);
   }
 
   return {

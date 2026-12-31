@@ -142,6 +142,29 @@ function resetCsiState(state: ScreenFilterState): void {
   state.scanMode = 'text';
 }
 
+function recoverStringSelector(
+  state: ScreenFilterState,
+  code: number,
+  allowBel: boolean,
+  metrics?: ScreenScanMetrics,
+): void {
+  state.control = '';
+  state.controlLength = 0;
+  state.oscCheck1337File = false;
+  state.osc1337Prefix = '';
+  if ((allowBel && code === 7) || code === 0x18 || code === 0x1a || code === 0x9c) {
+    state.scanMode = 'text';
+  } else if (code === 27) {
+    state.stringBytes = 1;
+    state.stringLimitReported = false;
+    if (metrics && state.stringBytes > metrics.maxStringBytes)
+      metrics.maxStringBytes = state.stringBytes;
+    state.scanMode = 'string-escape';
+  } else {
+    state.scanMode = 'string';
+  }
+}
+
 // Input and host-only non-layout DEC private modes are stripped before xterm.
 // Alternate scroll, grapheme clustering, color-scheme and resize notifications
 // are handled by the host. The snapshot keeps the pinned Unicode-6 cell widths.
@@ -519,39 +542,39 @@ export function scanScreenText(
           if (onUnsupported(`invalid ${state.stringKind} terminator`, currentOffset)) return '';
           state.oscCheck1337File = false;
           state.osc1337Prefix = '';
-          if (character === '[') {
-            state.scanMode = 'csi';
-            state.control = '\x1b[';
-            state.controlLength = 2;
-            state.csiLimitReported = false;
-            if (metrics && state.controlLength > metrics.maxControlBytes)
-              metrics.maxControlBytes = state.controlLength;
-          } else if (code === 27) {
+          if (code === 27 || '[]_P()*+#78cDEHM=>'.includes(character)) {
             state.scanMode = 'escape';
-            state.control = character;
+            state.control = '\x1b';
             state.controlLength = 1;
+            if (code === 27) continue;
           } else {
             state.scanMode = 'text';
             state.control = '';
             state.controlLength = 0;
+            continue;
           }
+        } else {
+          state.oscCheck1337File = false;
+          state.osc1337Prefix = '';
+          state.scanMode = 'text';
           continue;
         }
-        state.oscCheck1337File = false;
-        state.osc1337Prefix = '';
-        state.scanMode = 'text';
       } else if (code === 7 && state.stringKind === 'OSC') {
         state.oscCheck1337File = false;
         state.osc1337Prefix = '';
         state.scanMode = 'text';
-      } else if (code === 27) state.scanMode = 'string-escape';
-      else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+        continue;
+      } else if (code === 27) {
+        state.scanMode = 'string-escape';
+        continue;
+      } else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
         if (onUnsupported(`control code in ${state.stringKind} payload`, currentOffset)) return '';
         if (code === 0x18 || code === 0x1a || code === 0x9c) {
           state.oscCheck1337File = false;
           state.osc1337Prefix = '';
           state.scanMode = 'text';
         }
+        continue;
       } else if (state.oscCheck1337File) {
         state.osc1337Prefix += character;
         if (state.osc1337Prefix === 'File=') {
@@ -562,12 +585,16 @@ export function scanScreenText(
           state.oscCheck1337File = false;
           state.osc1337Prefix = '';
         }
+        continue;
+      } else {
+        continue;
       }
-      continue;
     }
     if (state.scanMode === 'apc-code') {
       if (character !== 'G') {
         if (onUnsupported('unrecognized APC selector', currentOffset)) return '';
+        recoverStringSelector(state, code, false, metrics);
+        continue;
       }
       state.scanMode = 'string';
       continue;
@@ -579,12 +606,13 @@ export function scanScreenText(
           continue;
         }
         if (onUnsupported('unrecognized DCS selector', currentOffset)) return '';
-        state.control = '';
-        state.scanMode = 'string';
+        recoverStringSelector(state, code, false, metrics);
         continue;
       }
       if (character !== 'q') {
         if (onUnsupported('unrecognized DCS selector', currentOffset)) return '';
+        recoverStringSelector(state, code, false, metrics);
+        continue;
       }
       state.control = '';
       state.scanMode = 'string';
@@ -616,19 +644,7 @@ export function scanScreenText(
       }
       if (!/[0-9]/u.test(character) || state.control.length >= 5) {
         if (onUnsupported('invalid OSC selector', currentOffset)) return '';
-        state.control = '';
-        state.oscCheck1337File = false;
-        state.osc1337Prefix = '';
-        if (code === 7) state.scanMode = 'text';
-        else if (code === 27) {
-          state.stringBytes = 1;
-          state.stringLimitReported = false;
-          if (metrics && state.stringBytes > metrics.maxStringBytes)
-            metrics.maxStringBytes = state.stringBytes;
-          state.scanMode = 'string-escape';
-        } else {
-          state.scanMode = 'string';
-        }
+        recoverStringSelector(state, code, true, metrics);
         continue;
       }
       state.control += character;
@@ -695,9 +711,15 @@ export function scanScreenText(
     if (state.scanMode === 'charset') {
       if (code < 0x30 || code > 0x7e) {
         if (onUnsupported('invalid ESC charset final', currentOffset)) return '';
-        state.control = '';
-        state.controlLength = 0;
-        state.scanMode = 'text';
+        if (code === 27) {
+          state.scanMode = 'escape';
+          state.control = character;
+          state.controlLength = 1;
+        } else {
+          state.control = '';
+          state.controlLength = 0;
+          state.scanMode = 'text';
+        }
         continue;
       }
       if (state.control === '\x1b#' ? character !== '8' : !'0AB'.includes(character)) {
@@ -720,9 +742,6 @@ export function scanScreenText(
           if (onUnsupported('CSI byte limit exceeded', currentOffset)) return '';
           state.csiLimitReported = true;
         }
-        state.controlLength++;
-        if (metrics && state.controlLength > metrics.maxControlBytes)
-          metrics.maxControlBytes = state.controlLength;
         if (code < 0x20 || code > 0x7e) {
           if (onUnsupported('invalid byte in CSI', currentOffset)) return '';
           if (code === 27) {
@@ -733,8 +752,11 @@ export function scanScreenText(
           } else {
             resetCsiState(state);
           }
-        } else if (code >= 0x40) {
-          resetCsiState(state);
+        } else {
+          state.controlLength++;
+          if (metrics && state.controlLength > metrics.maxControlBytes)
+            metrics.maxControlBytes = state.controlLength;
+          if (code >= 0x40) resetCsiState(state);
         }
         continue;
       }
