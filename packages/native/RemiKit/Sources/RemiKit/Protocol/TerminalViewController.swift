@@ -14,10 +14,10 @@ public struct TerminalHistoryDisplay: Sendable, Equatable {
     public var loading = false
 }
 
-/// The client side of one read-only terminal view (ADR 0047) as a pure value: no sockets, no
+/// The client side of one terminal view's read/lease cycle (ADR 0047, amended 2026-12-31) as a pure value: no sockets, no
 /// timers, no clock reads. A caller feeds it the person's intents and the host's messages with
 /// the current time, and sends the actions it returns (it builds each frame from the action's
-/// request id and its own header fields).
+/// request id and its own header fields); bounded `session_terminal_input` is sent outside this read loop.
 ///
 /// The rules:
 /// - one request is outstanding at a time; a response is accepted only for the session this

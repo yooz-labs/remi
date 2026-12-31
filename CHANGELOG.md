@@ -4,6 +4,10 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Interactive Terminal input and iPad UX (#2083, #2084, #2085):**
+  - Added strict, bounded, grant-checked interactive terminal input (`session_terminal_input` / `session_terminal_input_result`, additive `terminal_input` capability under `protocolVersion = 1`) on protected routes (signed WSS, signed loopback/Tailscale WS, and enrolled Relay; unprotected LAN `ws://` stays blocked and resize remains excluded), amending ADR 0047 and ADR 0048.
+  - Native iPhone, iPad, and Mac apps keep Terminal read-only by default (global `Allow terminal input` setting off by default in Preferences) with a per-session `Enable input` unlock that displays a persistent orange caution banner, 1-tap `Lock`, hardware and UIKit keyboard typing, compact special-keys bar (`Esc`, `Tab`, `Ctrl+C`, arrows, `Enter`), and macOS Escape priority (native TestFlight build 36).
+  - Fixed iPad landscape `Both` -> `Chat` column width and header blur recovery, and added a persisted hardware-keyboard Send setting (`Return` sends with `Shift+Return` newline by default; `Command+Return` option in Preferences) across iPhone, iPad, and Mac.
 - **Terminal view reliability and recovery (#2077, #2078, #2079, #2080):**
   - Pre-xterm space redaction for `SGR conceal` (`\x1b[8m`), ISO 8613-6 colon SGR normalization, clamped O(1) cursor moves, bounded non-display OSC/DCS discard (`OSC 1337;File=` remains refused), and safe input/host DEC and `XTSAVE`/`XTRESTORE` handling prevent Claude Code and modern TUI sequences from permanently retiring capture.
   - Wire-banned Unicode display controls (`U+200D`, variation selectors, format/C0/C1/bidi controls) are deterministically dropped or replaced with `U+FFFD` before xterm, and combining-mark / `CSI REP` bounds drop excess marks instead of killing long sessions.
@@ -11,8 +15,9 @@ All notable changes to Remi are documented here.
   - Native iPhone and Mac apps decode `suspended` (`Terminal is paused` with automatic recovery across Direct, Relay chat, and sidecar Relay) and offer `Switch to Tailscale` when an unencrypted LAN connection has a configured Tailscale route without Relay (native TestFlight build 35).
 - **Homebrew upgrades:** New Claude Code and Antigravity hook registrations use a verified
   stable Homebrew path so they keep working when an upgrade removes the old keg.
-- **Read-only Terminal view over Tailscale and loopback:** When Terminal view is enabled,
-  signed direct `ws://` connections from these peers can show the live screen.
+- **Terminal view over Tailscale and loopback:** When Terminal view is enabled,
+  signed direct `ws://` connections from these peers can show the live screen and carry
+  opt-in interactive terminal input (`terminal_input`).
   Other direct peers still require `wss://` or an enrolled Relay route.
 - **Antigravity remote Send:** Messages can send as soon as the main turn ends, even while
   Antigravity reports background tasks or subagents as working.
