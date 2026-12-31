@@ -761,3 +761,115 @@ test('authenticated LAN direct connection receives terminalUnavailable hello_ack
     await f.close();
   }
 });
+
+test('authenticated LAN direct connection receives suspended and metadata-only recovery hello_ack without terminal_view', async () => {
+  const f = await terminalServiceFixture({ tls: false, auth: true });
+  try {
+    const lanPeer = await f.client();
+    const lanConnection = lanPeer.connection();
+    const protectedPeer = await f.client(true);
+    const identity = f.bindings.getIdentity(f.sessionId);
+    if (!lanConnection || !identity) throw new Error('Expected attached session with binding');
+    expect(Reflect.set(lanConnection, '_peerAddress', '192.168.1.20')).toBe(true);
+
+    const registry = new AdapterRegistry();
+    registry.register(f.adapter);
+    const readiness = createReadinessPublisher({
+      authEnabled: true,
+      bindingStore: f.bindings,
+      capabilitiesForConnection: (_id, options) =>
+        options?.terminalView
+          ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history']
+          : [],
+      currentOwnedSession: () => ({
+        sessionId: f.sessionId,
+        claudeSessionId: identity.harnessSessionId,
+        transcriptPath: null,
+        identity,
+      }),
+      daemonTls: undefined,
+      harnessRegistry: new HarnessRegistry({}),
+      machineDescriptor: () => undefined,
+      pendingHarnessBindingPush: new Map(),
+      registry,
+      relayChildAuthority: new SecurePushStore(join(f.files.home, 'push'), f.trust),
+      relayTrust: f.trust,
+      REMI_VERSION: 'test',
+      sendToConnection: (id, message) => f.server.sendTo(id, message),
+      serveMode: false,
+      sessionAcceptsChat: () => undefined,
+      sessionChatModeFor: () => undefined,
+      sessionRegistry: f.registry,
+      subagentBoardFor: () => undefined,
+      terminalCaptureHost: f.capture,
+      terminalViewEnabled: true,
+      terminalViewService: { current: f.service },
+      endpoints: {
+        composerService: undefined,
+        browserSessionHost: undefined,
+        fileDownloadSessionHost: undefined,
+      },
+    });
+
+    // Suspend capture via out-of-range geometry resize on the real PTY.
+    f.pty.resize({ cols: 240, rows: 80 });
+    await until(
+      () => f.service.whyUnavailable(f.sessionId) === 'suspended',
+      'real capture suspends on out-of-range geometry',
+    );
+    readiness.publishSessionReadiness(f.sessionId, 'terminal_view');
+    await until(
+      () =>
+        lanPeer.received.filter((message) => message.type === 'hello_ack').length === 1 &&
+        protectedPeer.received.filter((message) => message.type === 'hello_ack').length === 1,
+      'both LAN and protected peers receive suspended hello_ack metadata',
+    );
+    const suspendedLanAck = lanPeer.received.find((message) => message.type === 'hello_ack');
+    expect(suspendedLanAck?.['terminalUnavailable']).toBe('suspended');
+    expect(suspendedLanAck?.['capabilities']).not.toContain('terminal_view');
+    const suspendedProtectedAck = protectedPeer.received.find(
+      (message) => message.type === 'hello_ack',
+    );
+    expect(suspendedProtectedAck?.['terminalUnavailable']).toBe('suspended');
+    expect(suspendedProtectedAck?.['capabilities']).not.toContain('terminal_view');
+
+    // Recover capture via resize back to valid geometry + ESC c full reset.
+    f.pty.resize({ cols: 40, rows: 4 });
+    fs.writeFileSync(
+      `${f.prefix}.next`,
+      JSON.stringify({
+        sequence: 1,
+        kind: 'output',
+        output: Buffer.from('\x1bcLAN_RECOVERED').toString('base64'),
+      }),
+    );
+    fs.renameSync(`${f.prefix}.next`, `${f.prefix}.command`);
+    await until(
+      () =>
+        f.service.whyUnavailable(f.sessionId) === undefined &&
+        f.capture.contextFor(f.sessionId) !== null,
+      'real capture recovers after valid resize + ESC c',
+    );
+
+    readiness.publishSessionReadiness(f.sessionId, 'terminal_view');
+    await until(
+      () =>
+        lanPeer.received.filter((message) => message.type === 'hello_ack').length === 2 &&
+        protectedPeer.received.filter((message) => message.type === 'hello_ack').length === 2,
+      'LAN peer clears terminalUnavailable and protected peer re-advertises terminal_view',
+    );
+    const recoveryLanAck = lanPeer.received.filter((message) => message.type === 'hello_ack')[1];
+    expect(recoveryLanAck).not.toHaveProperty('terminalUnavailable');
+    expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_view');
+    expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_view_styled');
+    expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_view_history');
+
+    const recoveryProtectedAck = protectedPeer.received.filter(
+      (message) => message.type === 'hello_ack',
+    )[1];
+    expect(recoveryProtectedAck).not.toHaveProperty('terminalUnavailable');
+    expect(recoveryProtectedAck?.['capabilities']).toContain('terminal_view');
+  } finally {
+    await f.close();
+  }
+});

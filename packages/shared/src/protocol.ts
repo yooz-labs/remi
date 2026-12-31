@@ -586,7 +586,10 @@ export interface HelloMessage {
 /**
  * Why a session shows no terminal: `off` (`[daemon.panes].terminal_view` is not set), `not_captured`
  * (its screen was not recorded in full), `no_terminal` (the agent runs without one), `no_place` (every
- * place for a recorded screen in this home was taken when it started).
+ * place for a recorded screen in this home was taken when it started), `storage_unavailable` (the
+ * reservation ledger could not be verified), `unsupported_screen` (an unrecoverable screen or protocol
+ * fault permanently retired capture), or `suspended` (capture is temporarily paused after transient
+ * backpressure or out-of-range geometry and resumes on the next verifiable full-viewport reset).
  */
 export type TerminalUnavailable =
   | 'off'
@@ -594,7 +597,8 @@ export type TerminalUnavailable =
   | 'no_terminal'
   | 'no_place'
   | 'storage_unavailable'
-  | 'unsupported_screen';
+  | 'unsupported_screen'
+  | 'suspended';
 
 /** Server hello ack - confirms connection */
 export interface HelloAckMessage {

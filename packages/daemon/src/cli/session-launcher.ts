@@ -292,6 +292,7 @@ export function createSessionLauncher(deps: CreateSessionLauncherDeps) {
           await terminalCaptureHost.prepare(sessionId, session.terminal, {
             disabled: !terminalViewEnabled,
             onUnavailable: () => deps.scheduleTerminalReadiness(sessionId),
+            onAvailable: () => deps.scheduleTerminalReadiness(sessionId),
           });
         }
       } catch {
@@ -508,6 +509,10 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
       feature === 'terminal_view' && !context
         ? terminalViewService.current?.whyUnavailable(sessionId)
         : undefined;
+    const terminalRecovered =
+      feature === 'terminal_view' &&
+      Boolean(context) &&
+      terminalCaptureHost.hasRecovered(sessionId);
     const session = sessionRegistry.getSession(sessionId);
     const adapter = registry.getAdapter('websocket');
     if (
@@ -527,7 +532,9 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
         const transportAllowed =
           connection.structuredChatProxyAuthority ||
           (feature === 'terminal_view'
-            ? terminalFailure !== undefined || isProtectedDirectTerminalTransport(connection)
+            ? terminalFailure !== undefined ||
+              terminalRecovered ||
+              isProtectedDirectTerminalTransport(connection)
             : connection.connectionListenerTransport === 'public-tls');
         if (!transportAllowed || !key || !attachment) continue;
         const grant = readConnectionAuthorizationEpoch(
@@ -544,6 +551,12 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           current?.sessionId !== sessionId
         )
           continue;
+        const terminalMetadataOnly =
+          feature === 'terminal_view' &&
+          (terminalFailure !== undefined ||
+            (terminalRecovered &&
+              !connection.structuredChatProxyAuthority &&
+              !isProtectedDirectTerminalTransport(connection)));
         const sendReadiness = (epoch: string | null) => {
           const identity = bindingStore.getIdentity(sessionId);
           const actor = connectionDeviceIdentityInsideLock(
@@ -568,7 +581,9 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             (feature === 'terminal_view' &&
               (terminalFailure
                 ? terminalViewService.current?.whyUnavailable(sessionId) !== terminalFailure
-                : !terminalViewService.current?.isAvailable(id, epoch)))
+                : terminalMetadataOnly
+                  ? terminalViewService.current?.whyUnavailable(sessionId) !== undefined
+                  : !terminalViewService.current?.isAvailable(id, epoch)))
           )
             return;
           const latest = currentOwnedSession();
@@ -576,12 +591,14 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           const capabilities = capabilitiesForConnection(id, {
             ...(feature === 'terminal_view' && {
               terminalView:
-                !terminalFailure && Boolean(terminalViewService.current?.isAvailable(id, epoch)),
+                !terminalMetadataOnly &&
+                !terminalFailure &&
+                Boolean(terminalViewService.current?.isAvailable(id, epoch)),
             }),
             fileDownload:
               deps.endpoints.fileDownloadSessionHost?.service?.isAvailable(id, epoch) ?? false,
           });
-          if (!terminalFailure && !capabilities.includes(feature)) return;
+          if (!terminalFailure && !terminalMetadataOnly && !capabilities.includes(feature)) return;
           const message = createConnectionHello(
             {
               machine: machineDescriptor,
