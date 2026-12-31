@@ -1,12 +1,14 @@
 /** Read-only views on eligible signed direct routes and verified Relay children. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import type {
-  TerminalHistoryPosition,
-  TerminalUnavailable,
-  TerminalViewBinding,
-  TerminalViewMessage,
-  TerminalViewRefusalCode,
-  TerminalViewRequest,
+import {
+  type TerminalHistoryPosition,
+  type TerminalUnavailable,
+  type TerminalViewBinding,
+  type TerminalViewMessage,
+  type TerminalViewRefusalCode,
+  type TerminalViewRequest,
+  decodeTerminalInputData,
+  encodeTerminalViewFrame,
 } from '@remi/shared';
 import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
 import type { IdentityStore } from '../auth/identity-store.ts';
@@ -76,10 +78,19 @@ interface Record {
   previousPage?: TerminalHistoryPosition | undefined;
   intent: TerminalIngress | null;
   borrowing: boolean;
+  inputPending: number;
+  inputFrameTokens: number;
+  inputByteTokens: number;
+  inputTokenAt: number;
   state: 'open' | 'receipt' | 'retired';
   reason: TerminalViewRefusalCode | 'closed';
 }
 type Response = Exclude<TerminalViewMessage, TerminalViewRequest>;
+const INPUT_PENDING_LIMIT = 4;
+const INPUT_FRAME_CAPACITY = 32;
+const INPUT_FRAME_REFILL_PER_SEC = 30;
+const INPUT_BYTE_CAPACITY = 4096;
+const INPUT_BYTE_REFILL_PER_SEC = 4096;
 const grantWasBusy = (error: unknown, entered: boolean): boolean =>
   !entered && error instanceof InterprocessFileLockError && error.retryable;
 const sameBinding = (a: TerminalViewBinding, b: TerminalViewBinding) =>
@@ -270,6 +281,10 @@ export class TerminalViewService {
       lastRead: Number.NEGATIVE_INFINITY,
       intent: null,
       borrowing: false,
+      inputPending: 0,
+      inputFrameTokens: INPUT_FRAME_CAPACITY,
+      inputByteTokens: INPUT_BYTE_CAPACITY,
+      inputTokenAt: performance.now(),
       state: 'receipt',
       reason: 'unavailable',
     };
@@ -297,6 +312,315 @@ export class TerminalViewService {
     return record;
   }
 
+  private sendControl(connection: Connection, message: Response): boolean {
+    return connection.sendTerminalControl(encodeTerminalViewFrame(message));
+  }
+
+  private consumeInputBudget(record: Record, byteLength: number, nowMs: number): boolean {
+    const elapsedSec = Math.max(0, (nowMs - record.inputTokenAt) / 1000);
+    record.inputFrameTokens = Math.min(
+      INPUT_FRAME_CAPACITY,
+      record.inputFrameTokens + elapsedSec * INPUT_FRAME_REFILL_PER_SEC,
+    );
+    record.inputByteTokens = Math.min(
+      INPUT_BYTE_CAPACITY,
+      record.inputByteTokens + elapsedSec * INPUT_BYTE_REFILL_PER_SEC,
+    );
+    record.inputTokenAt = nowMs;
+    if (
+      record.inputPending >= INPUT_PENDING_LIMIT ||
+      record.inputFrameTokens < 1 ||
+      record.inputByteTokens < byteLength
+    )
+      return false;
+    record.inputFrameTokens -= 1;
+    record.inputByteTokens -= byteLength;
+    record.inputPending += 1;
+    return true;
+  }
+
+  private hasDirectGrant(record: Record): boolean {
+    try {
+      const a = record.authority;
+      if (
+        !this.isEnabled ||
+        !a.connection.isConnected ||
+        this.direct(a.connection.id) !== a.connection
+      )
+        return false;
+      const epoch = readConnectionAuthorizationEpoch(
+        a.connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
+      if (!epoch || epoch !== a.epoch) return false;
+      const identity = connectionDeviceIdentity(a.connection, epoch);
+      return (
+        identity !== null &&
+        identity.publicKey === a.publicKey &&
+        identity.fingerprint === a.fingerprint &&
+        !identity.proxy &&
+        isProtectedDirectTerminalTransport(a.connection)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private handleInput(
+    connection: Connection,
+    key: string,
+    ingress: TerminalIngress,
+    request: TerminalCorrelation,
+  ): void {
+    const record = this.records.get(connection);
+    const sendInputRefusal = (code: TerminalViewRefusalCode): void => {
+      this.sendControl(connection, {
+        ...envelope(request),
+        type: 'session_terminal_refused',
+        operation: request.operation,
+        code,
+      });
+    };
+    let grantEntered = false;
+    let queued:
+      | {
+          readonly record: Record;
+          readonly authority: Authority;
+          readonly bytes: Uint8Array;
+          readonly viewId: string;
+        }
+      | undefined;
+    try {
+      this.grant(key, (epoch) => {
+        grantEntered = true;
+        const authority = this.actor(connection, request.sessionId, epoch);
+        if (!authority) {
+          if (record) this.retire(record);
+          this.refuseRelay(connection, request, 'unavailable');
+          return;
+        }
+        if (ingress.kind === 'malformed') {
+          if (connection.terminalRelayChild) {
+            this.refuseRelay(connection, request, 'malformed');
+          } else if (record && record.state === 'open' && sameActor(record.authority, authority)) {
+            sendInputRefusal('malformed');
+          }
+          return;
+        }
+        if (!record) {
+          sendInputRefusal('unavailable');
+          return;
+        }
+        if (record.state === 'retired' || !sameActor(record.authority, authority)) {
+          this.retire(record);
+          this.refuseRelay(connection, request, 'busy');
+          return;
+        }
+        const message = ingress.request;
+        if (message.type !== 'session_terminal_input') return;
+        if (record.viewId === '' || message.viewId !== record.viewId) {
+          sendInputRefusal('unavailable');
+          return;
+        }
+        if (!sameBinding(record.authority.binding, authority.binding)) {
+          this.receipt(record, 'binding_changed');
+          sendInputRefusal('binding_changed');
+          return;
+        }
+        if (record.view.retired || !record.authority.context.available) {
+          this.retire(record);
+          sendInputRefusal('unavailable');
+          return;
+        }
+        const nowMs = performance.now();
+        if (record.state === 'open' && nowMs >= record.until) {
+          this.receipt(record, 'expired');
+        }
+        if (record.state === 'receipt') {
+          sendInputRefusal(record.reason === 'closed' ? 'unavailable' : record.reason);
+          return;
+        }
+        const bytes = decodeTerminalInputData(message.data);
+        if (bytes === null) {
+          sendInputRefusal('malformed');
+          return;
+        }
+        if (!this.consumeInputBudget(record, bytes.byteLength, nowMs)) {
+          sendInputRefusal('busy');
+          return;
+        }
+        queued = { record, authority, bytes, viewId: message.viewId };
+      });
+    } catch (error) {
+      if (grantWasBusy(error, grantEntered)) {
+        if (connection.terminalRelayChild) {
+          this.refuseRelay(connection, request, 'busy');
+        } else if (record && record.state === 'open') {
+          const lookEpoch = readConnectionAuthorizationEpoch(
+            connection,
+            this.host.identityStore,
+            this.host.relayAuthority,
+          );
+          if (this.current(record, lookEpoch, true) === null) sendInputRefusal('busy');
+        }
+        return;
+      }
+      if (record) this.retire(record);
+      this.refuseRelay(connection, request, 'unavailable');
+      return;
+    }
+    if (!queued) return;
+    this.commitInput(queued.record, queued.authority, request, queued.viewId, queued.bytes);
+  }
+
+  private commitInput(
+    record: Record,
+    authority: Authority,
+    request: TerminalCorrelation,
+    viewId: string,
+    bytes: Uint8Array,
+  ): void {
+    const connection = authority.connection;
+    const sendInputRefusal = (code: TerminalViewRefusalCode): void => {
+      this.sendControl(connection, {
+        ...envelope(request),
+        type: 'session_terminal_refused',
+        operation: request.operation,
+        code,
+      });
+    };
+    let enteredCommit = false;
+    let replied = false;
+    const releasePending = () => {
+      record.inputPending = Math.max(0, record.inputPending - 1);
+    };
+    let pending: Promise<'written' | 'aborted'>;
+    try {
+      pending = authority.terminal.writeCommitted(
+        bytes,
+        (write) => {
+          enteredCommit = true;
+          let grantEntered = false;
+          let wrote = false;
+          try {
+            return this.grant(authority.publicKey, (commitEpoch) => {
+              grantEntered = true;
+              const fault = this.current(record, commitEpoch);
+              if (record.state === 'retired' || fault === 'unavailable') {
+                this.retire(record);
+                this.refuseRelay(connection, request, 'unavailable');
+                replied = true;
+                return false;
+              }
+              if (fault === 'binding_changed') {
+                this.receipt(record, 'binding_changed');
+                sendInputRefusal('binding_changed');
+                replied = true;
+                return false;
+              }
+              if (record.viewId === '' || record.viewId !== viewId) {
+                sendInputRefusal('unavailable');
+                replied = true;
+                return false;
+              }
+              if (record.view.retired || !record.authority.context.available) {
+                this.retire(record);
+                sendInputRefusal('unavailable');
+                replied = true;
+                return false;
+              }
+              const nowMs = performance.now();
+              if (record.state === 'open' && nowMs >= record.until) {
+                this.receipt(record, 'expired');
+              }
+              if (record.state === 'receipt') {
+                sendInputRefusal(record.reason === 'closed' ? 'unavailable' : record.reason);
+                replied = true;
+                return false;
+              }
+              write();
+              wrote = true;
+              this.sendControl(connection, {
+                ...envelope(request),
+                type: 'session_terminal_input_result',
+                viewId,
+                acceptedBytes: bytes.byteLength,
+              });
+              replied = true;
+              return true;
+            });
+          } catch (error) {
+            if (wrote) {
+              replied = true;
+              return true;
+            }
+            if (grantWasBusy(error, grantEntered)) {
+              if (connection.terminalRelayChild) {
+                this.refuseRelay(connection, request, 'busy');
+              } else {
+                const lookEpoch = readConnectionAuthorizationEpoch(
+                  connection,
+                  this.host.identityStore,
+                  this.host.relayAuthority,
+                );
+                if (this.current(record, lookEpoch, true) === null) sendInputRefusal('busy');
+              }
+              replied = true;
+              return false;
+            }
+            const runtimeEnded = !authority.sessionRuntime.isRunning;
+            if (runtimeEnded || !grantEntered) this.retire(record);
+            if (connection.terminalRelayChild) {
+              this.refuseRelay(connection, request, 'unavailable');
+            } else if (grantEntered) {
+              sendInputRefusal('unavailable');
+            }
+            replied = true;
+            return false;
+          }
+        },
+        'attach',
+      );
+    } catch {
+      releasePending();
+      const runtimeEnded = !authority.sessionRuntime.isRunning;
+      if (runtimeEnded) this.retire(record);
+      if (connection.terminalRelayChild) {
+        this.refuseRelay(connection, request, 'unavailable');
+      } else if (this.hasDirectGrant(record)) {
+        sendInputRefusal('unavailable');
+      }
+      return;
+    }
+    void pending
+      .then(
+        (outcome) => {
+          if (outcome === 'aborted' && !enteredCommit && !replied) {
+            const runtimeEnded = !authority.sessionRuntime.isRunning;
+            if (runtimeEnded) this.retire(record);
+            if (connection.terminalRelayChild) {
+              this.refuseRelay(connection, request, 'unavailable');
+            } else if (this.hasDirectGrant(record)) {
+              sendInputRefusal('unavailable');
+            }
+          }
+        },
+        () => {
+          if (!replied) {
+            const runtimeEnded = !authority.sessionRuntime.isRunning;
+            if (runtimeEnded) this.retire(record);
+            if (connection.terminalRelayChild) {
+              this.refuseRelay(connection, request, 'unavailable');
+            } else if (this.hasDirectGrant(record)) {
+              sendInputRefusal('unavailable');
+            }
+          }
+        },
+      )
+      .finally(releasePending);
+  }
+
   private refuseRelay(
     connection: Connection,
     request: TerminalCorrelation,
@@ -315,6 +639,10 @@ export class TerminalViewService {
         const existing = this.records.get(connection);
         if (existing) this.retire(existing);
       }
+      return;
+    }
+    if (request.operation === 'session_terminal_input') {
+      this.handleInput(connection, key, ingress, request);
       return;
     }
     let record = this.records.get(connection);
@@ -614,6 +942,7 @@ export class TerminalViewService {
       this.receipt(record, 'closed');
       return { ...header, type: 'session_terminal_closed', viewId: record.viewId };
     }
+    if (message.type === 'session_terminal_input') return refuse('unavailable');
     if (!record.authority.proxy && time - record.lastRead < 500) return refuse('busy');
     record.lastRead = time;
     const { revision, snapshot } = frame;

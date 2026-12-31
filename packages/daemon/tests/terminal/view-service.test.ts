@@ -3,27 +3,41 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { TerminalViewMessage, UUID } from '@remi/shared';
+import type { SessionTerminalInput, TerminalViewMessage, UUID } from '@remi/shared';
 import {
+  createAuthResponse,
   createHello,
   createIdentity,
   createPing,
+  createPong,
   decodeTerminalViewFrame,
   encodeTerminalViewFrame,
+  fromBase64,
   serialize,
+  sign,
+  unlockIdentity,
 } from '@remi/shared';
 import { WebSocketAdapter } from '../../src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
+import { Authenticator } from '../../src/auth/authenticator.ts';
 import { CAPABILITY_HEADER } from '../../src/auth/capability-token.ts';
+import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { createConnectionHello } from '../../src/cli/handlers/connection-events.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
+import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
+import type { WebSocketServer } from '../../src/server/websocket-server.ts';
+import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
+import { SessionRegistry } from '../../src/session/session-registry.ts';
+import { SessionStore } from '../../src/session/session-store.ts';
 import {
   InterprocessFileLockError,
   withInterprocessFileLockNonblocking,
 } from '../../src/storage/interprocess-file-lock.ts';
+import { TerminalCaptureHost } from '../../src/terminal/capture-host.ts';
 import type { TerminalSendSlot } from '../../src/terminal/send-slot.ts';
 import { TerminalViewService } from '../../src/terminal/view-service.ts';
+import { directTlsFixture } from '../helpers/direct-tls-fixture.ts';
 import { headlessLaunch } from '../helpers/headless-launch.ts';
 import {
   type TerminalServiceFixture,
@@ -1638,6 +1652,690 @@ test('T3 Relay child retired capture view refuses both open and read with unavai
       code: 'unavailable',
     });
     await until(() => relayRecords().size === 0, 'Relay read retires record on retired view');
+  } finally {
+    ws.close();
+    relayService.close();
+    await relayAdapter.stop();
+  }
+});
+
+async function interactiveWssFixture() {
+  const files = directTlsFixture();
+  const sessionId = randomUUID();
+  const binding = { harness: 'claude' as const, harnessSessionId: randomUUID() };
+  const stdinPath = join(files.home, 'stdin.bin');
+  const readyPath = join(files.home, 'ready');
+  const registry = new SessionRegistry();
+  const bindings = new SessionBindingStore(new SessionStore(join(files.home, 'sessions.json')));
+  const capture = new TerminalCaptureHost(files.home);
+  const pty = new PTYSession(
+    {
+      command: process.execPath,
+      args: [
+        '--no-env-file',
+        '-e',
+        `const fs = require('node:fs');
+process.stdin.setRawMode(true);
+process.stdin.on('data', (chunk) => fs.appendFileSync(${JSON.stringify(stdinPath)}, chunk));
+process.stdin.resume();
+process.stdout.write('INTERACTIVE_WSS_READY', () => fs.writeFileSync(${JSON.stringify(readyPath)}, 'ok'));
+process.on('SIGTERM', () => process.exit(0));
+setInterval(() => {}, 1000);`,
+      ],
+      cwd: files.work,
+      env: files.env,
+      size: { cols: 40, rows: 4 },
+    },
+    {},
+  );
+  const trust = new IdentityStore(join(files.home, 'auth'));
+  await trust.generate();
+  const authenticator = new Authenticator({
+    identity: await trust.unlock(),
+    identityStore: trust,
+  });
+  assert(await capture.prepare(sessionId, pty));
+  await pty.start();
+  await until(() => fs.existsSync(readyPath), 'interactive WSS child ready');
+  registry.registerSession(sessionId, files.work, pty, new MessageAPI({ sessionId }), true);
+  bindings.preAssign({
+    remiSessionId: sessionId,
+    harness: binding.harness,
+    claudeSessionId: binding.harnessSessionId,
+    projectPath: files.work,
+    port: 1,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    exitedAt: null,
+    exitCode: null,
+  });
+  await until(() => {
+    const frame = capture.contextFor(sessionId)?.borrow();
+    frame?.release();
+    return Boolean(frame);
+  }, 'interactive WSS snapshot ready');
+
+  const connectionIds: string[] = [];
+  const adapter = new WebSocketAdapter(
+    { port: 0, host: '127.0.0.1', authenticator, tls: files.tls },
+    {
+      onConnect(id) {
+        registry.attachConnection(sessionId, id);
+        connectionIds.push(id);
+      },
+      onDisconnect(id) {
+        registry.detachConnection(id);
+        service.forgetConnection(id);
+      },
+      onTerminalView(id, ingress) {
+        service.handle(id, ingress);
+      },
+    },
+  );
+  const runtime = {};
+  const service = new TerminalViewService({
+    identityStore: trust,
+    sessions: registry,
+    bindings,
+    capture,
+    directAdapter: () => adapter,
+    runtimeFor: (id) => (id === sessionId ? runtime : undefined),
+  });
+  await adapter.start();
+  const server = Reflect.get(adapter, 'server') as WebSocketServer;
+  const clientIdentity = await unlockIdentity(await createIdentity());
+  await trust.addAuthorizedKey(clientIdentity.publicKeyRaw, 'interactive-wss-peer');
+  const ws = new WebSocket(`wss://127.0.0.1:${server.port}/ws`, {
+    tls: { ca: files.ca },
+  } as never);
+  const frames: TerminalViewMessage[] = [];
+  const waiters = new Map<string, (frame: TerminalViewMessage) => void>();
+  let helloAcked = false;
+  let helloId = '';
+  ws.onmessage = async (event) => {
+    const text = String(event.data);
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const terminal = decodeTerminalViewFrame(text);
+    if (terminal) {
+      frames.push(terminal);
+      if ('requestId' in terminal) {
+        const waiter = waiters.get(terminal.requestId);
+        if (waiter) {
+          waiters.delete(terminal.requestId);
+          waiter(terminal);
+        }
+      }
+    }
+    if (parsed['type'] === 'auth_challenge') {
+      ws.send(
+        serialize(
+          createAuthResponse(
+            clientIdentity.publicKeyRaw,
+            await sign(clientIdentity.privateKey, fromBase64(String(parsed['challenge']))),
+            clientIdentity.fingerprint,
+          ),
+        ),
+      );
+    } else if (parsed['type'] === 'auth_result' && parsed['success']) {
+      const hello = createHello(randomUUID(), 'interactive-wss-client');
+      helloId = hello.id;
+      ws.send(serialize(hello));
+    } else if (
+      parsed['type'] === 'ack' &&
+      (parsed['ack'] as { messageId?: string } | undefined)?.messageId === helloId
+    ) {
+      helloAcked = true;
+    } else if (parsed['type'] === 'ping') {
+      ws.send(serialize(createPong(String(parsed['id']))));
+    }
+  };
+  await until(() => helloAcked && connectionIds.length === 1, 'interactive WSS peer ready');
+  const connId = connectionIds[0] as string;
+  const submit = async (request: Parameters<typeof encodeTerminalViewFrame>[0]) => {
+    const reply = new Promise<TerminalViewMessage>((resolve) => {
+      waiters.set(request.id, resolve);
+    });
+    ws.send(encodeTerminalViewFrame(request));
+    return reply;
+  };
+  const makeInput = (viewId: string, bytes: Uint8Array): SessionTerminalInput => ({
+    type: 'session_terminal_input',
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    sessionId,
+    viewId,
+    data: Buffer.from(bytes).toString('base64url'),
+  });
+  return {
+    files,
+    sessionId,
+    binding,
+    stdinPath,
+    pty,
+    trust,
+    capture,
+    adapter,
+    service,
+    ws,
+    frames,
+    connId,
+    connection: () => adapter.getDirectConnection(connId),
+    record: () =>
+      (
+        Reflect.get(service as TerminalViewService, 'records') as Map<
+          object,
+          {
+            state: string;
+            reason: string;
+            until: number;
+            slot: { busy: boolean };
+            inputPending: number;
+            inputFrameTokens: number;
+            inputByteTokens: number;
+            inputTokenAt: number;
+          }
+        >
+      ).get(adapter.getDirectConnection(connId) as object),
+    submit,
+    makeInput,
+    readStdin: () => (fs.existsSync(stdinPath) ? fs.readFileSync(stdinPath) : Buffer.alloc(0)),
+    async close() {
+      ws.close();
+      service?.close();
+      await adapter.stop();
+      await pty.close(1000);
+      await capture.closeAll();
+      files.cleanup();
+    },
+  };
+}
+
+test('signed WSS session_terminal_input writes exact bytes with origin attach and bypasses read throttle and frame borrow', async () => {
+  const f = await interactiveWssFixture();
+  try {
+    const bareEscapes: string[] = [];
+    const removeEscape = f.pty.input.onBareEscape((origin) => bareEscapes.push(origin));
+    try {
+      const opened = await f.submit({
+        type: 'session_terminal_open',
+        id: randomUUID(),
+        timestamp: new Date().toISOString(),
+        sessionId: f.sessionId,
+        binding: f.binding,
+      });
+      assert(opened.type === 'session_terminal_opened');
+
+      // Take a snapshot to arm the 500ms read throttle.
+      const snap = await f.submit({
+        type: 'session_terminal_read',
+        id: randomUUID(),
+        timestamp: new Date().toISOString(),
+        sessionId: f.sessionId,
+        viewId: opened.viewId,
+        afterRevision: null,
+      });
+      assert(snap.type === 'session_terminal_snapshot');
+      await until(() => !f.record()?.slot.busy, 'snapshot native receipt settles');
+
+      // Hold the single capture frame borrow so any snapshot read would be blocked.
+      const borrowed = f.capture.contextFor(f.sessionId)?.borrow();
+      assert(borrowed);
+      expect(f.capture.contextFor(f.sessionId)?.borrow()).toBeNull();
+      try {
+        const chunks = [
+          Buffer.from('hello 界é\u{10330}', 'utf8'),
+          Buffer.from('\x1b', 'utf8'),
+          Buffer.from('\x1b[A\r', 'utf8'),
+        ];
+        for (const chunk of chunks) {
+          const result = await f.submit(f.makeInput(opened.viewId, chunk));
+          expect(result).toMatchObject({
+            type: 'session_terminal_input_result',
+            viewId: opened.viewId,
+            acceptedBytes: chunk.byteLength,
+          });
+        }
+        const expected = Buffer.concat(chunks);
+        await until(
+          () => f.readStdin().byteLength >= expected.byteLength,
+          'all interactive WSS bytes reach PTY',
+        );
+        expect(f.readStdin()).toEqual(expected);
+        expect(bareEscapes).toEqual(['attach']);
+        expect(f.pty.input.state).toBe('draft');
+        expect(f.record()?.inputPending).toBe(0);
+      } finally {
+        borrowed.release();
+      }
+    } finally {
+      removeEscape();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('session_terminal_input enforces 32-frame, 4096-byte and 4-pending burst limits without retiring view', async () => {
+  const f = await interactiveWssFixture();
+  try {
+    const opened = await f.submit({
+      type: 'session_terminal_open',
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      binding: f.binding,
+    });
+    assert(opened.type === 'session_terminal_opened');
+
+    // 1. Concurrency cap: > 4 in-flight PTY writes refuses busy without leaking inputPending or tokens.
+    let releaseQueue: (() => void) | undefined;
+    const blocker = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    const prevChain = Reflect.get(f.pty, 'writeChain') as Promise<void>;
+    Reflect.set(
+      f.pty,
+      'writeChain',
+      prevChain.then(() => blocker),
+    );
+    const queuedIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const req = f.makeInput(opened.viewId, Buffer.from('x'));
+      queuedIds.push(req.id);
+      f.ws.send(encodeTerminalViewFrame(req));
+    }
+    await until(() => f.record()?.inputPending === 4, 'four concurrent input writes queued');
+    const tokensBeforeOverflow = f.record()?.inputFrameTokens;
+    const overflow = await f.submit(f.makeInput(opened.viewId, Buffer.from('y')));
+    expect(overflow).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_input',
+      code: 'busy',
+    });
+    expect(f.record()?.inputPending).toBe(4);
+    expect(f.record()?.state).toBe('open');
+    expect(f.record()?.inputFrameTokens).toBeGreaterThanOrEqual(tokensBeforeOverflow ?? 0);
+    releaseQueue?.();
+    await until(
+      () =>
+        queuedIds.every((id) =>
+          f.frames.some(
+            (frame) => frame.type === 'session_terminal_input_result' && frame.requestId === id,
+          ),
+        ),
+      'all four queued writes settled',
+    );
+    await until(() => f.record()?.inputPending === 0, 'inputPending returns to zero');
+
+    // 2. Frame token cap: burst frames faster than 30/sec refill -> refuses busy while keeping view open.
+    const rec = f.record();
+    assert(rec);
+    rec.inputFrameTokens = 32;
+    rec.inputByteTokens = 4096;
+    rec.inputTokenAt = performance.now();
+    let frameAccepted = 0;
+    let frameRefused: TerminalViewMessage | undefined;
+    for (let i = 0; i < 64 && !frameRefused; i++) {
+      const reply = await f.submit(f.makeInput(opened.viewId, Buffer.from('a')));
+      if (reply.type === 'session_terminal_input_result') frameAccepted += 1;
+      else frameRefused = reply;
+    }
+    expect(frameAccepted).toBeGreaterThanOrEqual(32);
+    expect(frameRefused).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_input',
+      code: 'busy',
+    });
+    expect(rec.inputFrameTokens).toBeLessThan(1);
+    expect(rec.state).toBe('open');
+    await until(() => rec.inputPending === 0, 'frame burst inputPending settles');
+
+    // 3. Byte token cap: burst 256-byte frames faster than 4096 bytes/sec -> refuses busy while keeping view open.
+    rec.inputFrameTokens = 32;
+    rec.inputByteTokens = 4096;
+    rec.inputTokenAt = performance.now();
+    const maxChunk = Buffer.alloc(256, 0x62);
+    let byteAccepted = 0;
+    let byteRefused: TerminalViewMessage | undefined;
+    for (let i = 0; i < 24 && !byteRefused; i++) {
+      const reply = await f.submit(f.makeInput(opened.viewId, maxChunk));
+      if (reply.type === 'session_terminal_input_result') {
+        expect(reply.acceptedBytes).toBe(256);
+        byteAccepted += 1;
+      } else {
+        byteRefused = reply;
+      }
+    }
+    expect(byteAccepted).toBeGreaterThanOrEqual(16);
+    expect(byteRefused).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_input',
+      code: 'busy',
+    });
+    expect(rec.inputByteTokens).toBeLessThan(256);
+    expect(rec.state).toBe('open');
+    await until(() => rec.inputPending === 0, 'byte burst inputPending settles');
+  } finally {
+    await f.close();
+  }
+});
+
+test('session_terminal_input refuses no-view, unknown viewId, malformed, closed, expired, binding_changed and suspended with 0 PTY bytes', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  const makeInput = (viewId: string, data = Buffer.from('x').toString('base64url')) => ({
+    type: 'session_terminal_input' as const,
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    sessionId: f.sessionId,
+    viewId,
+    data,
+  });
+
+  // 1. Authorized peer with no open view: refuses unavailable, does not auto-admit.
+  const noView = await peer.submit(makeInput('AAAAAAAAAAAAAAAAAAAAAA'));
+  expect(noView).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'unavailable',
+  });
+  expect(records(f).size).toBe(0);
+  expect(views(f)).toHaveLength(0);
+
+  // Open a real view.
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const rec = records(f).get(peer.connection() as object) as {
+    state: string;
+    reason: string;
+    until: number;
+    inputPending: number;
+    inputFrameTokens: number;
+    slot: { busy: boolean };
+  };
+  await until(() => !rec.slot.busy, 'Open receipt settles');
+
+  // 2. Unknown viewId refuses unavailable and leaves view open.
+  const wrongView = await peer.submit(makeInput(randomBytes(16).toString('base64url')));
+  expect(wrongView).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'unavailable',
+  });
+  expect(rec.state).toBe('open');
+  expect(rec.inputPending).toBe(0);
+
+  // 3. Malformed payload (NUL byte) refuses malformed without decrementing tokens or leaking inputPending.
+  const tokensBeforeMalformed = rec.inputFrameTokens;
+  const malformedId = randomUUID();
+  peer.ws.send(
+    JSON.stringify({
+      type: 'session_terminal_input',
+      id: malformedId,
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      viewId: opened.viewId,
+      data: 'YQBi',
+    }),
+  );
+  await until(
+    () =>
+      peer.frames.some(
+        (frame) => frame.type === 'session_terminal_refused' && frame.requestId === malformedId,
+      ),
+    'malformed input refused',
+  );
+  expect(
+    peer.frames.find((frame) => 'requestId' in frame && frame.requestId === malformedId),
+  ).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'malformed',
+  });
+  expect(rec.inputFrameTokens).toBe(tokensBeforeMalformed);
+  expect(rec.inputPending).toBe(0);
+
+  // 4. Expired receipt state maps explicitly to expired.
+  rec.state = 'receipt';
+  rec.reason = 'expired';
+  const expiredReceipt = await peer.submit(makeInput(opened.viewId));
+  expect(expiredReceipt).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'expired',
+  });
+  expect(rec.inputPending).toBe(0);
+
+  // 5. Open view past deadline transitions to expired receipt and refuses expired.
+  rec.state = 'open';
+  rec.until = performance.now() - 1;
+  const expiredOpen = await peer.submit(makeInput(opened.viewId));
+  expect(expiredOpen).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'expired',
+  });
+  expect(rec.state).toBe('receipt');
+  expect(rec.reason).toBe('expired');
+  expect(rec.inputPending).toBe(0);
+
+  // 6. Closed view maps to unavailable.
+  const reopened = await peer.submit(peer.open());
+  assert(reopened.type === 'session_terminal_opened');
+  await until(() => !rec.slot.busy, 'reopen settles');
+  const closed = await peer.submit(peer.finish(reopened.viewId));
+  assert(closed.type === 'session_terminal_closed');
+  await until(() => !rec.slot.busy, 'close settles');
+  const afterClose = await peer.submit(makeInput(reopened.viewId));
+  expect(afterClose).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'unavailable',
+  });
+  expect(rec.inputPending).toBe(0);
+
+  // 7. binding_changed refuses binding_changed.
+  const reopened2 = await peer.submit(peer.open());
+  assert(reopened2.type === 'session_terminal_opened');
+  await until(() => !rec.slot.busy, 'reopen2 settles');
+  f.rotateBinding();
+  const afterBinding = await peer.submit(makeInput(reopened2.viewId));
+  expect(afterBinding).toMatchObject({
+    type: 'session_terminal_refused',
+    operation: 'session_terminal_input',
+    code: 'binding_changed',
+  });
+  expect(rec.inputPending).toBe(0);
+  await until(() => records(f).size === 0, 'binding_changed record retired before fresh open');
+
+  // 8. Suspended capture context retires view silently on direct and writes 0 bytes.
+  const reopened3 = await peer.submit(peer.open());
+  assert(reopened3.type === 'session_terminal_opened');
+  const rec3 = records(f).get(peer.connection() as object) as {
+    inputPending: number;
+    slot: { busy: boolean };
+  };
+  await until(() => !rec3.slot.busy, 'reopen3 settles');
+  f.pty.resize({ cols: 240, rows: 80 });
+  await until(() => f.capture.contextFor(f.sessionId) === null, 'capture suspended');
+  const suspendedReq = makeInput(reopened3.viewId);
+  peer.ws.send(encodeTerminalViewFrame(suspendedReq));
+  const ping = createPing();
+  peer.ws.send(serialize(ping));
+  await until(
+    () => peer.received.some((m) => m.type === 'pong' && m['pingId'] === ping.id),
+    'ping after suspended input',
+  );
+  expect(
+    peer.frames.some((frame) => 'requestId' in frame && frame.requestId === suspendedReq.id),
+  ).toBe(false);
+  expect(records(f).size).toBe(0);
+  expect(rec3.inputPending).toBe(0);
+});
+
+test('revoked grant between enqueue and PTY write writes 0 bytes, stays silent on direct, and refuses unavailable on Relay child', async () => {
+  // Part A: Direct WSS peer stays silent when grant is revoked before commit runs.
+  const f = await fixture();
+  const peer = await f.client();
+  const opened = await peer.submit(peer.open());
+  assert(opened.type === 'session_terminal_opened');
+  const directRec = records(f).get(peer.connection() as object) as {
+    inputPending: number;
+    slot: { busy: boolean };
+  };
+  await until(() => !directRec.slot.busy, 'direct Open settles');
+
+  let releaseDirectQueue: (() => void) | undefined;
+  const directBlocker = new Promise<void>((resolve) => {
+    releaseDirectQueue = resolve;
+  });
+  const directPrev = Reflect.get(f.pty, 'writeChain') as Promise<void>;
+  Reflect.set(
+    f.pty,
+    'writeChain',
+    directPrev.then(() => directBlocker),
+  );
+  const directInputId = randomUUID();
+  peer.ws.send(
+    encodeTerminalViewFrame({
+      type: 'session_terminal_input',
+      id: directInputId,
+      timestamp: new Date().toISOString(),
+      sessionId: f.sessionId,
+      viewId: opened.viewId,
+      data: Buffer.from('secret').toString('base64url'),
+    }),
+  );
+  await until(() => directRec.inputPending === 1, 'direct input enqueued before revocation');
+  await f.trust.removeAuthorizedKey(peer.identity.fingerprint);
+  releaseDirectQueue?.();
+  await until(() => directRec.inputPending === 0, 'direct inputPending released after revocation');
+  const ping = createPing();
+  peer.ws.send(serialize(ping));
+  await Bun.sleep(40);
+  expect(
+    peer.frames.some((frame) => 'requestId' in frame && frame.requestId === directInputId),
+  ).toBe(false);
+
+  // Part B: Relay child receives unavailable when grant is revoked before commit runs.
+  const device = await createIdentity();
+  await f.trust.addAuthorizedKey(device.publicKey, 'relay-revoke-input');
+  await new RelayDeviceStore(f.files.home, f.trust).add(device.publicKey, 'relay-revoke-input');
+  const relayAuthority = new SecurePushStore(f.files.home, f.trust);
+  const authority = relayAuthority.captureAuthority(device.publicKey);
+  assert(authority);
+
+  const token = randomBytes(32).toString('hex');
+  const port = await findTestPort();
+  let relayConnectionId: string | undefined;
+  let relayService: TerminalViewService | undefined;
+  const relayAdapter = new WebSocketAdapter(
+    { port, host: '127.0.0.1', capabilityToken: token },
+    {
+      onConnect(id) {
+        relayConnectionId = id;
+        f.registry.attachConnection(f.sessionId, id);
+      },
+      onDisconnect(id) {
+        f.registry.detachConnection(id);
+        relayService?.forgetConnection(id);
+      },
+      onTerminalView(id, ingress) {
+        relayService?.handle(id, ingress);
+      },
+    },
+  );
+  const stableRuntime = {};
+  relayService = new TerminalViewService({
+    identityStore: f.trust,
+    relayAuthority,
+    sessions: f.registry,
+    bindings: f.bindings,
+    capture: f.capture,
+    directAdapter: () => relayAdapter,
+    runtimeFor: (id) => (id === f.sessionId ? stableRuntime : undefined),
+  });
+  await relayAdapter.start();
+  const descriptor = Buffer.from(JSON.stringify(authority)).toString('base64url');
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+    headers: { 'x-remi-relay-chat': descriptor, [CAPABILITY_HEADER]: token },
+  } as never);
+  const relayFrames: TerminalViewMessage[] = [];
+  ws.onmessage = (event) => {
+    const decoded = decodeTerminalViewFrame(String(event.data));
+    if (decoded) relayFrames.push(decoded);
+  };
+  try {
+    await until(() => ws.readyState === WebSocket.OPEN, 'relay revoke test socket open');
+    ws.send(serialize(createHello(randomUUID(), 'relay-revoke-peer')));
+    await until(() => relayConnectionId !== undefined, 'relay revoke test peer attached');
+    const relayOpenId = randomUUID();
+    ws.send(
+      encodeTerminalViewFrame({
+        type: 'session_terminal_open',
+        id: relayOpenId,
+        timestamp: new Date().toISOString(),
+        sessionId: f.sessionId,
+        binding: f.binding(),
+      }),
+    );
+    await until(
+      () =>
+        relayFrames.some(
+          (frame) => frame.type === 'session_terminal_opened' && frame.requestId === relayOpenId,
+        ),
+      'relay revoke test opened',
+    );
+    const relayOpened = relayFrames.find(
+      (frame) => frame.type === 'session_terminal_opened' && frame.requestId === relayOpenId,
+    );
+    assert(relayOpened?.type === 'session_terminal_opened');
+    const relayConn = relayAdapter.getDirectConnection(relayConnectionId as string);
+    assert(relayConn);
+    const relayRec = (
+      Reflect.get(relayService, 'records') as Map<object, { inputPending: number }>
+    ).get(relayConn);
+    assert(relayRec);
+
+    let releaseRelayQueue: (() => void) | undefined;
+    const relayBlocker = new Promise<void>((resolve) => {
+      releaseRelayQueue = resolve;
+    });
+    const relayPrev = Reflect.get(f.pty, 'writeChain') as Promise<void>;
+    Reflect.set(
+      f.pty,
+      'writeChain',
+      relayPrev.then(() => relayBlocker),
+    );
+    const relayInputId = randomUUID();
+    ws.send(
+      encodeTerminalViewFrame({
+        type: 'session_terminal_input',
+        id: relayInputId,
+        timestamp: new Date().toISOString(),
+        sessionId: f.sessionId,
+        viewId: relayOpened.viewId,
+        data: Buffer.from('secret').toString('base64url'),
+      }),
+    );
+    await until(() => relayRec.inputPending === 1, 'relay input enqueued before revocation');
+    await f.trust.removeAuthorizedKey(device.fingerprint);
+    releaseRelayQueue?.();
+    await until(
+      () =>
+        relayFrames.some(
+          (frame) => frame.type === 'session_terminal_refused' && frame.requestId === relayInputId,
+        ),
+      'relay child receives unavailable refusal after revocation',
+    );
+    expect(
+      relayFrames.find((frame) => 'requestId' in frame && frame.requestId === relayInputId),
+    ).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_input',
+      code: 'unavailable',
+    });
+    await until(() => relayRec.inputPending === 0, 'relay inputPending released');
   } finally {
     ws.close();
     relayService.close();

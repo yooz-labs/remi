@@ -109,6 +109,7 @@ test.each(['claude', 'codex'] as const)(
       expect(peer.hello().capabilities).not.toContain('terminal_view');
       expect(peer.hello().capabilities).not.toContain('terminal_view_styled');
       expect(peer.hello().capabilities).not.toContain('terminal_view_history');
+      expect(peer.hello().capabilities).not.toContain('terminal_input');
       expect(peer.hello().terminalUnavailable).toBe('off');
       const requestIds: string[] = [];
       const submit = (request: TerminalViewRequest) => {
@@ -230,6 +231,7 @@ test.each([
       if (harness === 'codex') {
         expect(bindingId).toBeNull();
         expect(peer.hello().capabilities).not.toContain('terminal_view');
+        expect(peer.hello().capabilities).not.toContain('terminal_input');
         const prematureId = randomUUID();
         peer.ws.send(
           encodeTerminalViewFrame({
@@ -258,6 +260,7 @@ test.each([
 
       if (!bindingId) throw new Error('Expected committed harnessSessionId');
       expect(peer.hello().capabilities).toContain('terminal_view');
+      expect(peer.hello().capabilities).toContain('terminal_input');
       if (!tls) {
         expect(peer.hello().capabilities).not.toContain('file_download');
         expect(peer.hello().capabilities).not.toContain('browser_links');
@@ -513,6 +516,7 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
     const p1 = await boot(true);
     const peer1 = await connectPeer();
     expect(peer1.ack.capabilities).toContain('terminal_view');
+    expect(peer1.ack.capabilities).toContain('terminal_input');
     const sessionId = peer1.ack.sessionId as string;
     const harnessSessionId = peer1.ack.harnessSessionId as string;
     const openId = randomUUID();
@@ -543,6 +547,7 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
     const p2 = await boot(false);
     const peer2 = await connectPeer();
     expect(peer2.ack.capabilities).not.toContain('terminal_view');
+    expect(peer2.ack.capabilities).not.toContain('terminal_input');
     peer2.ws.send(
       encodeTerminalViewFrame({
         type: 'session_terminal_read',
@@ -646,6 +651,7 @@ test('--no-auth with TLS and [daemon.panes].terminal_view = true refuses termina
     const p = await boot(true);
     const peer = await connectPeer({ auth: false });
     expect(peer.ack.capabilities).not.toContain('terminal_view');
+    expect(peer.ack.capabilities).not.toContain('terminal_input');
     peer.ws.send(
       encodeTerminalViewFrame({
         type: 'session_terminal_open',
@@ -690,7 +696,7 @@ test('authenticated LAN direct connection receives terminalUnavailable hello_ack
       bindingStore: f.bindings,
       capabilitiesForConnection: (_id, options) =>
         options?.terminalView
-          ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history']
+          ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history', 'terminal_input']
           : [],
       currentOwnedSession: () => ({
         sessionId: f.sessionId,
@@ -757,6 +763,7 @@ test('authenticated LAN direct connection receives terminalUnavailable hello_ack
     expect(ack?.['capabilities']).not.toContain('terminal_view');
     expect(ack?.['capabilities']).not.toContain('terminal_view_styled');
     expect(ack?.['capabilities']).not.toContain('terminal_view_history');
+    expect(ack?.['capabilities']).not.toContain('terminal_input');
   } finally {
     await f.close();
   }
@@ -779,7 +786,7 @@ test('authenticated LAN direct connection receives suspended and metadata-only r
       bindingStore: f.bindings,
       capabilitiesForConnection: (_id, options) =>
         options?.terminalView
-          ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history']
+          ? ['terminal_view', 'terminal_view_styled', 'terminal_view_history', 'terminal_input']
           : [],
       currentOwnedSession: () => ({
         sessionId: f.sessionId,
@@ -827,11 +834,13 @@ test('authenticated LAN direct connection receives suspended and metadata-only r
     const suspendedLanAck = lanPeer.received.find((message) => message.type === 'hello_ack');
     expect(suspendedLanAck?.['terminalUnavailable']).toBe('suspended');
     expect(suspendedLanAck?.['capabilities']).not.toContain('terminal_view');
+    expect(suspendedLanAck?.['capabilities']).not.toContain('terminal_input');
     const suspendedProtectedAck = protectedPeer.received.find(
       (message) => message.type === 'hello_ack',
     );
     expect(suspendedProtectedAck?.['terminalUnavailable']).toBe('suspended');
     expect(suspendedProtectedAck?.['capabilities']).not.toContain('terminal_view');
+    expect(suspendedProtectedAck?.['capabilities']).not.toContain('terminal_input');
 
     // Recover capture via resize back to valid geometry + ESC c full reset.
     f.pty.resize({ cols: 40, rows: 4 });
@@ -863,12 +872,14 @@ test('authenticated LAN direct connection receives suspended and metadata-only r
     expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_view');
     expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_view_styled');
     expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_view_history');
+    expect(recoveryLanAck?.['capabilities']).not.toContain('terminal_input');
 
     const recoveryProtectedAck = protectedPeer.received.filter(
       (message) => message.type === 'hello_ack',
     )[1];
     expect(recoveryProtectedAck).not.toHaveProperty('terminalUnavailable');
     expect(recoveryProtectedAck?.['capabilities']).toContain('terminal_view');
+    expect(recoveryProtectedAck?.['capabilities']).toContain('terminal_input');
   } finally {
     await f.close();
   }

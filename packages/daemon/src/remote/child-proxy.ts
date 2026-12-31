@@ -15,6 +15,7 @@ import {
   type ProtocolMessage,
   SESSION_COMPACTION_CAPABILITY,
   type SessionListResponseMessage,
+  TERMINAL_INPUT_CAPABILITY,
   type TerminalReadRequest,
   type TerminalViewRequest,
   UNIFIED_COMPOSER_CAPABILITY,
@@ -33,6 +34,7 @@ import {
   relayV2,
   sanitizeClientCapabilities,
   serialize,
+  terminalOperationCapabilities,
   terminalReadCapabilities,
   terminalReadMatches,
 } from '@remi/shared';
@@ -431,15 +433,16 @@ export class ChildProxy {
   }
 
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
-  sendTerminal(request: TerminalViewRequest, original: string): WebSocket | null {
+  sendTerminal(request: TerminalViewRequest, original: string): WebSocket | 'busy' | 'unavailable' {
     const child =
       this.terminal &&
       this.attachedChild(
         request.sessionId,
         'terminal_view',
-        ...terminalReadCapabilities(request.type),
+        ...terminalOperationCapabilities(request.type),
       );
-    if (!child || child.ws.bufferedAmount !== 0) return null;
+    if (!child) return 'unavailable';
+    if (child.ws.bufferedAmount !== 0) return 'busy';
     child.ws.send(original);
     if (isTerminalRead(request.type)) child.receipt.read = request as TerminalReadRequest;
     return child.ws;
@@ -682,7 +685,9 @@ export class ChildProxy {
               read &&
               (message.type === 'session_terminal_closed'
                 ? message.viewId === read.viewId
-                : message.type !== 'session_terminal_opened' && terminalReadMatches(read, message))
+                : message.type !== 'session_terminal_opened' &&
+                  message.type !== 'session_terminal_input_result' &&
+                  terminalReadMatches(read, message))
             ) {
               receipt.read = undefined;
               if (isTerminalPicture(message.type) || message.type === 'session_terminal_unchanged')
@@ -694,7 +699,12 @@ export class ChildProxy {
               ws,
               message,
               original,
-              stillAttached('terminal_view', ...(read ? terminalReadCapabilities(read.type) : [])),
+              message.type === 'session_terminal_input_result'
+                ? stillAttached('terminal_view', TERMINAL_INPUT_CAPABILITY)
+                : stillAttached(
+                    'terminal_view',
+                    ...(read ? terminalReadCapabilities(read.type) : []),
+                  ),
             );
             return;
           }
@@ -831,6 +841,7 @@ export class ChildProxy {
                 capabilities: child.hello.capabilities?.filter(
                   (name) =>
                     name !== 'terminal_view' &&
+                    name !== TERMINAL_INPUT_CAPABILITY &&
                     !terminalReadCapabilities('session_terminal_read_history').includes(name) &&
                     name !== CHAT_MEDIA_CAPABILITY &&
                     name !== SESSION_COMPACTION_CAPABILITY &&

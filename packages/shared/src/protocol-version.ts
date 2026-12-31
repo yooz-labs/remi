@@ -112,6 +112,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   terminal_view_styled: 'read terminal colors and cell positions',
   terminal_view_history: 'page terminal history',
   terminal_view_relay: 'route terminal views through Relay',
+  terminal_input: 'type into the terminal of the attached session',
   /**
    * ADR 0054: announce and serve the images of the attached session's history. A session lists it
    * where it serves them, and a hub because it routes them; over the relay a client needs both.

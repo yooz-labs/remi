@@ -3,6 +3,7 @@ import {
   COMPOSER_CLEAR_CAPABILITY,
   SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_CONTROLS_CAPABILITY,
+  TERMINAL_INPUT_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
 } from '@remi/shared';
 
@@ -49,6 +50,7 @@ export const HUB_CAPABILITIES: readonly string[] = [
   'terminal_view_relay',
   'terminal_view_styled',
   'terminal_view_history',
+  TERMINAL_INPUT_CAPABILITY,
   COMPOSER_CLEAR_CAPABILITY,
   // The hub has no image. It carries the frames of a session behind it (ADR 0054).
   CHAT_MEDIA_CAPABILITY,
