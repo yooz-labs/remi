@@ -404,12 +404,19 @@ its hook is held (verified live), so the gate takes a required
   multi-turn post-subagent re-entry remain unverified live. See "Antigravity
   (`agy`) cards" in [harnesses-and-codex.md](harnesses-and-codex.md).
   For main-session Antigravity prompts, `LiveHold` permission hooks use the shared
-  `permissionHoldPolicy` (90 s wrapper / 3540 s daemon and hub). `AgyDecisions`
-  `terminalPrompts` (`ask_question` and `handback`) have no 90 s TTL: they stay
-  open and pinned in `QuestionStore` (`AgyDecisions.isPinned`) until cleared by
-  `PostToolUse`, main-session `PreInvocation`, `Stop`, OSC 7501 `idle` outside the
-  alternate screen, bare Escape via `pty.input.onBareEscape`, or `forceRelease`
-  (with a 24-hour leak-stop safety cap), leaving `LiveHold` entries untouched.
+  `permissionHoldPolicy` (default 90 s via `[prompts] hold_seconds` in wrapper
+  mode, and default 3540 s via `[prompts] daemon_hold_seconds` in daemon and hub
+  mode). `AgyDecisions` `terminalPrompts` (`ask_question` and `handback`) have no
+  90 s TTL and clear on `PostToolUse`, main-session `PreInvocation`, `Stop`,
+  OSC 7501 `idle` outside the alternate screen, bare Escape via
+  `pty.input.onBareEscape`, or `forceRelease` (with a 24-hour leak-stop safety
+  cap). `ask_question` presents a `terminalOnly` card pinned in `QuestionStore`
+  via `AgyDecisions.isPinned` until dismissed, cancelled, or retired; `handback`
+  removes its card at handback (`questionId: null`) and stays tracked only for
+  `hasOpenHookPrompt()` and `hasWaitingPrompt()`. `PreInvocation`, OSC 7501
+  `idle` outside the alternate screen, and bare Escape leave `LiveHold` entries
+  untouched, whereas `Stop`, `forceRelease`, and `dispose` settle `LiveHold`
+  with `{ decision: 'ask' }`.
 - **Codex (`remi codex`) eviction pinning:** `CodexDecisions.isPinned` pins every
   `state === 'live'` approval card in `QuestionStore` (both actionable command
   approvals and `terminalOnly` cards such as `requestUserInput`, `fileChange`,

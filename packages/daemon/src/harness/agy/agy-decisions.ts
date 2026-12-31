@@ -191,7 +191,8 @@ export class AgyDecisions implements DecisionChannel {
   /**
    * Present an informational `terminalOnly` card for `ask_question` and return `allow`
    * immediately so `agy`'s interactive prompt renders at the terminal while `hasOpenHookPrompt()`
-   * stays true until `PostToolUse` or `Stop` clears it.
+   * stays true until `PostToolUse`, main `PreInvocation`, `Stop`, OSC 7501 `idle`,
+   * `noteTerminalEscape`, `forceRelease`, or the 24-hour leak-stop clears it.
    */
   presentAskQuestion(input: AgyPreToolUseInput): AgyPreToolDecision {
     if (this.disposed) return { decision: 'allow' };

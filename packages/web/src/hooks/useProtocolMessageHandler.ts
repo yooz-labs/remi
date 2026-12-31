@@ -454,7 +454,7 @@ export function useProtocolMessageHandler({
         resyncSurvivorsRef.current.set(sid as UUID, [...existing, ...freshSurvivors]);
       }
       setMessages((prev) => prev.filter((m) => m.sessionId !== sid));
-      setQuestions((prev) => clearSessionQuestions(prev, sid));
+      commitQuestionsIfChanged(clearSessionQuestions(questionsRef.current, sid), sid);
       loadedTranscriptsRef.current.delete(sid);
       if (resyncSurvivorsRef.current.has(sid as UUID)) {
         scheduleResyncFlush(sid as UUID);
@@ -634,7 +634,10 @@ export function useProtocolMessageHandler({
           if (oldSession?.connectionId === connectionId) {
             setActiveSessionId(evictIfActive(activeSessionIdRef.current, oldActive));
             setMessages((prev) => prev.filter((m) => m.sessionId !== oldActive));
-            setQuestions((prev) => clearSessionQuestions(prev, oldActive));
+            commitQuestionsIfChanged(
+              clearSessionQuestions(questionsRef.current, oldActive),
+              oldActive,
+            );
             setCodexNotices((prev) =>
               evictCodexNoticesForSessions(prev, new Set([oldActive]), connectionId),
             );
@@ -737,7 +740,10 @@ export function useProtocolMessageHandler({
         // statusClearsMainQuestion for the rationale. A freshness gate (#652)
         // additionally protects a just-arrived card from a status update racing
         // it in the same burst (the cause of the "flash and vanish" flicker).
-        setQuestions((prev) => clearMainQuestionOnStatus(prev, sessionData.id, sessionData.status));
+        commitQuestionsIfChanged(
+          clearMainQuestionOnStatus(questionsRef.current, sessionData.id, sessionData.status),
+          sessionData.id,
+        );
         break;
       }
 
@@ -899,8 +905,9 @@ export function useProtocolMessageHandler({
         // already removed above, and an answered/absent card owns its own removal.
         if (fade) {
           setTimeout(() => {
-            setQuestions((prev) =>
-              removeQuestionById(prev, resolvedSessionId, resolvedQuestionId),
+            commitQuestionsIfChanged(
+              removeQuestionById(questionsRef.current, resolvedSessionId, resolvedQuestionId),
+              resolvedSessionId,
             );
           }, RESOLVED_TRACE_LINGER_MS);
         }
@@ -1386,17 +1393,25 @@ export function useProtocolMessageHandler({
           const details = (message as { details?: Record<string, unknown> }).details;
           const failedQid = asNonEmptyString(details?.['questionId']);
           if (failedQid) {
-            setQuestions((prev) => {
-              let changed = false;
-              const next = new Map(prev);
-              for (const [k, q] of prev) {
-                if (q.id === failedQid) {
-                  next.set(k, { ...q, submitting: false, autoAnswerFailed: true });
-                  changed = true;
-                }
+            const prev = questionsRef.current;
+            let changed = false;
+            let failedSessionId: string | undefined;
+            const next = new Map(prev);
+            for (const [k, q] of prev) {
+              if (q.id === failedQid) {
+                next.set(k, { ...q, submitting: false, autoAnswerFailed: true });
+                failedSessionId = q.sessionId;
+                changed = true;
               }
-              return changed ? next : prev;
-            });
+            }
+            if (changed) {
+              if (failedSessionId) {
+                commitQuestionsIfChanged(next, failedSessionId);
+              } else {
+                questionsRef.current = next;
+                setQuestions(next);
+              }
+            }
           }
           break;
         }
@@ -1618,21 +1633,20 @@ export function useProtocolMessageHandler({
             // user can retry against the new binding (#434 review).
             // Without this the QuestionCard stays collapsed showing
             // the rejected answer and the user has no retry path.
-            setQuestions((prev) => {
-              // Un-answer any optimistically-collapsed question for the refused
-              // session (across agents) so the user can retry (#434 review).
-              let changed = false;
-              const next = new Map(prev);
-              for (const [key, q] of prev) {
-                if (q.sessionId === refusedSessionId && q.answeredWith !== undefined) {
-                  const restored = { ...q };
-                  delete (restored as { answeredWith?: string }).answeredWith;
-                  next.set(key, restored);
-                  changed = true;
-                }
+            const prev = questionsRef.current;
+            let changed = false;
+            const next = new Map(prev);
+            for (const [key, q] of prev) {
+              if (q.sessionId === refusedSessionId && q.answeredWith !== undefined) {
+                const restored = { ...q };
+                delete (restored as { answeredWith?: string }).answeredWith;
+                next.set(key, restored);
+                changed = true;
               }
-              return changed ? next : prev;
-            });
+            }
+            if (changed) {
+              commitQuestionsIfChanged(next, refusedSessionId);
+            }
           }
           console.warn(
             '[App] STALE_BINDING: server-side binding rotated; re-keying. Detail:',

@@ -55,7 +55,7 @@ import { SecurePushTransport } from '../../src/notifications/secure-push-transpo
 import { createTurnEventSink } from '../../src/notifications/turn-events.ts';
 import { TurnTimer } from '../../src/notifications/turn-timer.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
-import { SubagentAlerter } from '../../src/permission-relay/index.ts';
+import { PermissionRelayGate, SubagentAlerter } from '../../src/permission-relay/index.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
@@ -1683,7 +1683,7 @@ describe('ClaudeHarness.createSession', () => {
     expect(escapeCallsAfterDispose).toBe(0);
 
     // 5. Constructor/setup failure catch path also unsubscribes the bare-Escape listener.
-    let capturedPty: HarnessSession['pty'] | null = null;
+    const capturedPty: { current: HarnessSession['pty'] | null } = { current: null };
     hookServer = newHookServer();
     const failingHarness = new ClaudeHarness(new TranscriptDiscovery({ projectsDir: tmpDir }), {
       ...buildDeps(),
@@ -1691,7 +1691,7 @@ describe('ClaudeHarness.createSession', () => {
         browserPath: '/tmp/fake-browser',
         check: () => {},
         attach: (pty) => {
-          capturedPty = pty;
+          capturedPty.current = pty;
           throw new Error('attach failure during setup');
         },
         starting: () => {},
@@ -1726,9 +1726,20 @@ describe('ClaudeHarness.createSession', () => {
         sendMessage: () => {},
       }),
     ).rejects.toThrow('attach failure during setup');
-    expect(capturedPty).not.toBeNull();
-    // Listener was unsubscribed in catch; firing bare Escape does not throw or leak.
-    expect(() => capturedPty?.input.observeWrite('\x1b', 'local')).not.toThrow();
+    expect(capturedPty.current).not.toBeNull();
+    // Listener was unsubscribed in catch; firing bare Escape must not reach PermissionRelayGate.
+    let escapeCallsAfterSetupFailure = 0;
+    const originalGateEscape = PermissionRelayGate.prototype.noteTerminalEscape;
+    PermissionRelayGate.prototype.noteTerminalEscape = function (...args) {
+      escapeCallsAfterSetupFailure += 1;
+      return originalGateEscape.apply(this, args);
+    };
+    try {
+      capturedPty.current?.input.observeWrite('\x1b', 'local');
+      expect(escapeCallsAfterSetupFailure).toBe(0);
+    } finally {
+      PermissionRelayGate.prototype.noteTerminalEscape = originalGateEscape;
+    }
   });
 
   test('a session with no hook server reads as nothing held', async () => {

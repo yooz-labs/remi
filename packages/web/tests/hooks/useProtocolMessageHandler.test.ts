@@ -304,4 +304,37 @@ describe('useProtocolMessageHandler question persistence and same-tick reconcili
       'resolved trace card faded after linger window',
     );
   });
+
+  test('same-tick hello_ack old-active eviction followed by live question does not resurrect evicted card', async () => {
+    const h = await mountProtocolHandler();
+    const connId = 'direct:ws://127.0.0.1:18799/ws' as ConnectionId;
+    const oldSessionId = generateId();
+    const newSessionId = generateId();
+    const oldQid = generateId();
+    const newQid = generateId();
+
+    h.dispatch(connId, createHelloAck('1.0.0', oldSessionId));
+    await h.until(
+      () => h.current().getSessions().some((s) => s.id === oldSessionId),
+      'old session registered',
+    );
+    h.current().session.activeSessionIdRef.current = oldSessionId;
+    h.current().session.setActiveSessionId(oldSessionId);
+    h.dispatch(connId, createQuestion(makeQuestion(oldQid, 'Old session prompt'), oldSessionId));
+    await h.until(
+      () => getSessionQuestions(h.current().getQuestions(), oldSessionId).some((q) => q.id === oldQid),
+      'old session question present',
+    );
+
+    // Same-tick reconnect to a different session id on the same direct connection:
+    // hello_ack evicts oldSessionId's questions synchronously before live question for newSessionId runs.
+    h.dispatch(connId, createHelloAck('1.0.0', newSessionId));
+    h.dispatch(connId, createQuestion(makeQuestion(newQid, 'New session prompt'), newSessionId));
+
+    await h.flush();
+    expect(getSessionQuestions(h.current().getQuestions(), oldSessionId)).toEqual([]);
+    expect(getSessionQuestions(h.current().getQuestions(), newSessionId).map((q) => q.id)).toEqual([
+      newQid,
+    ]);
+  });
 });

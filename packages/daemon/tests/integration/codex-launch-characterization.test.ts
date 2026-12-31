@@ -1150,7 +1150,7 @@ describe('remi codex approvals (daemon, black-box characterization, #1178)', () 
     }
   }, 60000);
 
-  test("the registry's cap-eviction warning, reached by a flood of cards nobody pins, names no card text (#1178)", async () => {
+  test("the registry's cap-eviction warning evicts a retired unpinned card without naming card text while live terminalOnly cards stay pinned (#1178)", async () => {
     const a = await attachedDaemon();
     try {
       // Deliver one file-change card, then drop the app-server link and resolve it while

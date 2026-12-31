@@ -613,14 +613,19 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     // Once OSC leaves working/blocked (rest, error, clear, or unknown), a later working report needs new hook evidence.
     if (report.state !== 'working' && report.state !== 'blocked') mainTurnStopped = false;
     if (report.state !== 'idle' || pty.modes.alternateScreen) return;
-    decisions.handleIdle();
     // The driver's listener runs first and decides whether this report ended its turn.
-    if (input.turn() === 'idle') {
+    // Update `baseStatus` before `decisions.handleIdle()` so clearing a waiting terminal prompt
+    // transitions directly from `'waiting'` to `'idle'` without an intermediate `'thinking'`.
+    const turnIdle = input.turn() === 'idle';
+    if (turnIdle) {
       idleReported = true;
       // Stop can still follow a normal OSC idle report and needs the old turn's elapsed time.
       idleTurnStartedAtMs = turnStartedAtMs ?? idleTurnStartedAtMs;
       turnStartedAtMs = null;
       baseStatus = 'idle';
+    }
+    decisions.handleIdle();
+    if (turnIdle) {
       publishStatus();
     }
   });

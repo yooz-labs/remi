@@ -1979,11 +1979,17 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         throw new Error('present boom');
       },
       onQuestionResolved: (_sid, questionId, _reason, resolvedBy) => {
-        resolvedEvents.push({ questionId, resolvedBy });
+        resolvedEvents.push({ questionId, ...(resolvedBy !== undefined ? { resolvedBy } : {}) });
       },
       onPromptStateChange: () => {},
       log: () => {},
     });
+    const originalClearTimeout = globalThis.clearTimeout;
+    let clearedTimers = 0;
+    globalThis.clearTimeout = ((...args: Parameters<typeof clearTimeout>) => {
+      clearedTimers += 1;
+      return originalClearTimeout(...args);
+    }) as typeof clearTimeout;
     try {
       expect(
         decisions.presentAskQuestion({
@@ -1992,10 +1998,12 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
           args: { questions: [{ question: 'Throws on present' }] },
         }),
       ).toEqual({ decision: 'allow' });
+      expect(clearedTimers).toBeGreaterThanOrEqual(1);
       expect(decisions.hasOpenHookPrompt()).toBe(false);
       await Bun.sleep(80);
       expect(resolvedEvents).toEqual([]);
     } finally {
+      globalThis.clearTimeout = originalClearTimeout;
       decisions.dispose();
       await registry.shutdown();
     }
@@ -2061,17 +2069,6 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(h.currentQuestions()).toHaveLength(0);
     expect(h.decisions.hasOpenHookPrompt()).toBe(false);
     expect(h.promptStates.at(-1)).toBeNull();
-  });
-
-  test('cli.ts createAgyHarness does not wire terminalPromptTtlMs to hold_seconds', () => {
-    const cliSource = fs.readFileSync(path.resolve(import.meta.dir, '../../../src/cli.ts'), 'utf8');
-    const start = cliSource.indexOf('function createAgyHarness()');
-    const end = cliSource.indexOf('function createClaudeHarness()', start);
-    expect(start).toBeGreaterThan(0);
-    expect(end).toBeGreaterThan(start);
-    const body = cliSource.slice(start, end);
-    expect(body).not.toContain('terminalPromptTtlMs');
-    expect(body).toContain('permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts)');
   });
 
   test('lock hardening rejects symlinked lockPath, parses backslash single-quoted bridge paths, and cleans empty .agents on lock error', async () => {

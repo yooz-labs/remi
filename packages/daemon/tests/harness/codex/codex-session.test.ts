@@ -739,7 +739,9 @@ describe('CodexHarness', () => {
         const remaining = [
           ...(deps.sessionRegistry.getSession(sessionId)?.currentQuestions.values() ?? []),
         ];
+        expect(remaining).toHaveLength(8);
         expect(remaining.some((q) => q.id === terminalOnly.id)).toBe(true);
+        expect(remaining.some((q) => q.text === 'unpinned filler 0')).toBe(false);
       } finally {
         console.warn = warn;
       }

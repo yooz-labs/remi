@@ -1,5 +1,5 @@
 /**
- * Cross-harness waiting-question and prompt persistence integration tests (Card P1, Gate G1).
+ * Antigravity (`agy`) waiting-question persistence and signal-clearing integration tests (Card P1, Gate G1).
  *
  * Exercises real `AgyHarness` sessions (real PTY + real `AgyHooksBridge` + real `SessionRegistry`),
  * real Direct WebSocket connections (`WebSocketAdapter` + `createConnectionHandlers`), and real
@@ -264,9 +264,12 @@ describe('cross-harness prompt persistence integration (P1)', () => {
           isAnswered: false,
         });
       }
-      expect(agy.currentQuestions().some((q) => q.id === askCard.id)).toBe(true);
+      const afterFlood = agy.currentQuestions();
+      expect(afterFlood).toHaveLength(8);
+      expect(afterFlood.some((q) => q.id === askCard.id)).toBe(true);
+      expect(afterFlood.some((q) => q.text === 'unpinned filler 0')).toBe(false);
       // Clean up filler cards so only askCard remains.
-      for (const q of agy.currentQuestions()) {
+      for (const q of afterFlood) {
         if (q.id !== askCard.id) registry.removeQuestion(agy.sessionId, q.id, 'test_cleanup');
       }
     } finally {
@@ -299,6 +302,34 @@ describe('cross-harness prompt persistence integration (P1)', () => {
     agy.print('\x1b]7501;state=idle:app=antigravity\x1b\\');
     await pollUntil(() => agy.statuses.at(-1) === 'idle', 5000, 'status recovered to idle');
 
+    // Direct waiting -> idle transition on OSC 7501 idle (without an intermediate 'thinking' flash).
+    agy.print('\x1b]7501;state=working:app=antigravity\x1b\\');
+    await pollUntil(() => agy.session.pty.agentState.state === 'working', 5000, 'OSC working 2');
+    await agy.runHook(agy.preInvCmd, {
+      hookEventName: 'PreInvocation',
+      conversationId: CONVERSATION,
+      rootConversationId: CONVERSATION,
+      invocationNum: 0,
+      lastUserInput: 'second turn',
+    });
+    expect(agy.statuses.at(-1)).toBe('thinking');
+    await agy.runHook(agy.askQuestionCmd, {
+      hookEventName: 'PreToolUse',
+      conversationId: CONVERSATION,
+      rootConversationId: CONVERSATION,
+      toolCall: {
+        id: 'ask-direct-idle',
+        name: 'ask_question',
+        args: { questions: [{ question: 'Direct idle transition?' }] },
+      },
+    });
+    await pollUntil(() => agy.statuses.at(-1) === 'waiting', 5000, 'waiting before direct idle');
+    const statusIndexBeforeIdle = agy.statuses.length;
+    agy.print('\x1b]7501;state=idle:app=antigravity\x1b\\');
+    await pollUntil(() => agy.statuses.at(-1) === 'idle', 5000, 'direct waiting -> idle');
+    expect(agy.statuses.slice(statusIndexBeforeIdle)).toEqual(['idle']);
+    expect(agy.currentQuestions()).toHaveLength(0);
+
     // LiveHold must remain untouched by bare Escape, PreInvocation, and OSC 7501 idle while ask_question clears.
     if (!agy.sideEffectCmd) throw new Error('missing side-effect command');
     const holdPromise = agy.runHook(agy.sideEffectCmd, {
@@ -316,21 +347,85 @@ describe('cross-harness prompt persistence integration (P1)', () => {
     if (!holdCard) throw new Error('missing LiveHold card');
     expect(agy.session.decisions.isHeld(holdCard.id)).toBe(true);
 
+    // 1) Bare Escape clears ask_question but leaves LiveHold alive.
     await agy.runHook(agy.askQuestionCmd, {
       hookEventName: 'PreToolUse',
       conversationId: CONVERSATION,
       rootConversationId: CONVERSATION,
       toolCall: {
-        id: 'ask-beside-hold',
+        id: 'ask-beside-hold-esc',
         name: 'ask_question',
-        args: { questions: [{ question: 'Beside hold?' }] },
+        args: { questions: [{ question: 'Beside hold (Escape)?' }] },
       },
     });
-    await pollUntil(() => agy.currentQuestions().length === 2, 5000, 'ask_question beside hold');
-
-    // Bare Escape clears ask_question but leaves LiveHold alive.
+    await pollUntil(
+      () => agy.currentQuestions().length === 2,
+      5000,
+      'ask_question beside hold (esc)',
+    );
     await agy.session.pty.write('\x1b', undefined, 'local');
-    await pollUntil(() => agy.currentQuestions().length === 1, 5000, 'ask cleared, hold kept');
+    await pollUntil(
+      () => agy.currentQuestions().length === 1,
+      5000,
+      'ask cleared on Escape, hold kept',
+    );
+    expect(agy.currentQuestions()[0]?.id).toBe(holdCard.id);
+    expect(agy.session.decisions.isHeld(holdCard.id)).toBe(true);
+
+    // 2) Main PreInvocation clears ask_question but leaves LiveHold alive.
+    await agy.runHook(agy.askQuestionCmd, {
+      hookEventName: 'PreToolUse',
+      conversationId: CONVERSATION,
+      rootConversationId: CONVERSATION,
+      toolCall: {
+        id: 'ask-beside-hold-preinv',
+        name: 'ask_question',
+        args: { questions: [{ question: 'Beside hold (PreInvocation)?' }] },
+      },
+    });
+    await pollUntil(
+      () => agy.currentQuestions().length === 2,
+      5000,
+      'ask_question beside hold (preinv)',
+    );
+    await agy.runHook(agy.preInvCmd, {
+      hookEventName: 'PreInvocation',
+      conversationId: CONVERSATION,
+      rootConversationId: CONVERSATION,
+      invocationNum: 1,
+    });
+    await pollUntil(
+      () => agy.currentQuestions().length === 1,
+      5000,
+      'ask cleared on PreInvocation, hold kept',
+    );
+    expect(agy.currentQuestions()[0]?.id).toBe(holdCard.id);
+    expect(agy.session.decisions.isHeld(holdCard.id)).toBe(true);
+
+    // 3) OSC 7501 idle clears ask_question but leaves LiveHold alive.
+    await agy.runHook(agy.askQuestionCmd, {
+      hookEventName: 'PreToolUse',
+      conversationId: CONVERSATION,
+      rootConversationId: CONVERSATION,
+      toolCall: {
+        id: 'ask-beside-hold-idle',
+        name: 'ask_question',
+        args: { questions: [{ question: 'Beside hold (OSC idle)?' }] },
+      },
+    });
+    await pollUntil(
+      () => agy.currentQuestions().length === 2,
+      5000,
+      'ask_question beside hold (idle)',
+    );
+    agy.print(
+      '\x1b]7501;state=working:app=antigravity\x1b\\\x1b]7501;state=idle:app=antigravity\x1b\\',
+    );
+    await pollUntil(
+      () => agy.currentQuestions().length === 1,
+      5000,
+      'ask cleared on OSC idle, hold kept',
+    );
     expect(agy.currentQuestions()[0]?.id).toBe(holdCard.id);
     expect(agy.session.decisions.isHeld(holdCard.id)).toBe(true);
 
@@ -430,7 +525,6 @@ describe('cross-harness prompt persistence integration (P1)', () => {
       projectPath: agy.work,
       name: 'agy-p1-test',
       startedAt: new Date().toISOString(),
-      status: 'waiting',
       pendingQuestions: [],
     });
 
