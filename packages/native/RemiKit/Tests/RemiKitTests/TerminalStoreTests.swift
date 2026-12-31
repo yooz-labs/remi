@@ -149,14 +149,16 @@ struct TerminalStoreTests {
 
     /// By default the direct child has no Terminal capability, as on an older daemon.
     private func home(relay: Bool = true, host: String = "192.0.2.50", preference: MachineConnectionPreference = .automatic,
-                      hub: [String: Any] = [:], child: [String: Any]? = [:], rows: [[String: Any]]? = nil) throws -> Home {
+                      hub: [String: Any] = [:], child: [String: Any]? = [:], rows: [[String: Any]]? = nil,
+                      extraRoutes: [MachineEndpoint] = []) throws -> Home {
         let raw = Self.key.base64EncodedString()
         let direct = MachineEndpoint(host: host, port: 28050, expectedPublicKey: raw)
         let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Self.key))
         let relayRoute = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
         let store = MachineStore(
             profiles: [MachineRouteProfile(
-                machineID: try MachineIdentityVerifier.machineID(forPublicKey: Self.key), routes: relay ? [direct, relayRoute] : [direct],
+                machineID: try MachineIdentityVerifier.machineID(forPublicKey: Self.key),
+                routes: [direct] + extraRoutes + (relay ? [relayRoute] : []),
                 displayName: "Studio", connectionPreference: preference, machinePublicKey: RelayCrypto.b64(Self.key))],
             identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         let clock = Clock(), sent = Sent()
@@ -894,6 +896,232 @@ struct TerminalStoreTests {
         #expect(home.store.terminalLinks.isEmpty && home.store.terminalPanes.isEmpty && home.store.terminalViews.isEmpty
             && home.store.terminalWatches.isEmpty)
         home.store.stop()
+    }
+
+    // MARK: Suspension recovery and Tailscale routing
+
+    private func relayChatHome() throws -> (store: MachineStore, relay: MachineEndpoint, machineID: String, sent: Sent) {
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Self.key))
+        let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let store = MachineStore(
+            profiles: [MachineRouteProfile(
+                machineID: try MachineIdentityVerifier.machineID(forPublicKey: Self.key), routes: [relay],
+                displayName: "Studio", connectionPreference: .automatic, machinePublicKey: RelayCrypto.b64(Self.key))],
+            identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        let sent = Sent()
+        store.paneFrameSender = { sent.frames.append($0) }
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        let generation = try #require(store.connectionGenerations[relay])
+        let socket = UUID()
+        store.receive(.hello(try Self.hubAck(), authorityPublicKey: Self.key), from: relay, generation: generation)
+        store.receive(.composerAdmission(socket: socket, hub: HubSupportAck(try Self.hubAck()), reconnect: nil),
+                      from: relay, generation: generation)
+        store.receive(.connected(sessionId: nil), from: relay, generation: generation)
+        store.receive(.sessions(try Self.list([Self.row()])), from: relay, generation: generation)
+        let machine = try #require(store.machines.first)
+        return (store, relay, machine.id, sent)
+    }
+
+    @Test func directSuspendedSessionRecoversWhenCapabilityReturns() throws {
+        try with(home(relay: false, host: "100.64.0.1", child: ["capabilities": ["terminal_view"]])) { home in
+            #expect(home.open() == .started)
+            let child = try #require(home.store.routeBySession[home.key])
+            let suspended = try Self.sessionAck(Self.session, ["capabilities": [String](), "terminalUnavailable": "suspended"])
+            try home.deliver(.hello(suspended, authorityPublicKey: Self.key), from: child)
+            #expect(home.reason == .suspended && home.reason?.action == .tryAgain)
+
+            let before = home.requests.count
+            let restored = try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]])
+            try home.deliver(.hello(restored, authorityPublicKey: Self.key), from: child)
+            #expect(home.reason == nil && home.requests.count == before + 1)
+            guard case .open? = home.requests.last else { Issue.record("expected direct reopen"); return }
+        }
+    }
+
+    @Test func sidecarRelaySuspendedSessionRecoversAndIgnoresSiblingUpdates() throws {
+        try with(home()) { home in
+            try home.show()
+            try home.answer(child: ["capabilities": [String](), "terminalUnavailable": "suspended"])
+            #expect(home.reason == .suspended && home.reason?.action == .tryAgain)
+
+            let before = home.requests.count
+            try home.answer(child: ["capabilities": ["terminal_view"]], session: Self.other)
+            #expect(home.reason == .suspended && home.requests.count == before)
+
+            try home.answer(child: ["capabilities": ["terminal_view"]])
+            #expect(home.reason == nil && home.requests.count == before + 1)
+            try home.answerOpen()
+            try home.answerRead("RESUMED")
+            #expect(home.picture == ["RESUMED"])
+        }
+    }
+
+    @Test func relayChatSuspendedSessionRecoversWhenCapabilityReturns() throws {
+        let f = try relayChatHome()
+        defer { f.store.stop() }
+        let generation = try #require(f.store.connectionGenerations[f.relay])
+        let socket = try #require(f.store.composerRoutes[f.relay]?.controller.socket)
+        let key = f.store.sessionKey(machineID: f.machineID, sessionID: Self.session)
+
+        func deliverAttachment(_ changes: [String: Any]) throws {
+            let attachment = ComposerAttachment(try Self.sessionAck(Self.session, changes))
+            f.store.receive(.composerAttachment(sessionID: Self.session, attachment, socket: socket),
+                            from: f.relay, generation: generation)
+        }
+
+        _ = f.store.openTerminal(machineID: f.machineID, sessionID: Self.session)
+        try deliverAttachment(["capabilities": ["terminal_view"]])
+        #expect(f.store.terminalViews[key]?.isActive == true)
+
+        try deliverAttachment(["capabilities": [String](), "terminalUnavailable": "suspended"])
+        #expect(f.store.terminalPane(machineID: f.machineID, sessionID: Self.session) == .reason(.suspended))
+
+        let before = f.sent.frames.count
+        try deliverAttachment(["capabilities": ["terminal_view"]])
+        #expect(f.store.terminalViews[key]?.isActive == true && f.sent.frames.count == before + 1)
+    }
+
+    @Test(arguments: [TerminalReason.busy, .stopped, .unsupportedScreen])
+    func repeatedHealthyHelloDoesNotClearNonSuspendedRefusals(_ issue: TerminalReason) throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            home.store.terminalWatches[home.key]?.issue = issue
+            try home.answer(child: ["capabilities": ["terminal_view"]])
+            #expect(home.reason == issue)
+            try home.answer(child: ["capabilities": ["terminal_view"]], session: Self.other)
+            #expect(home.reason == issue)
+        }
+
+        try with(home(relay: false, host: "100.64.0.1", child: ["capabilities": ["terminal_view"]])) { home in
+            #expect(home.open() == .started)
+            let child = try #require(home.store.routeBySession[home.key])
+            home.store.terminalWatches[home.key]?.issue = issue
+            let healthy = try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]])
+            try home.deliver(.hello(healthy, authorityPublicKey: Self.key), from: child)
+            #expect(home.store.terminalWatches[home.key]?.issue == issue)
+        }
+
+        let f = try relayChatHome()
+        defer { f.store.stop() }
+        let generation = try #require(f.store.connectionGenerations[f.relay])
+        let socket = try #require(f.store.composerRoutes[f.relay]?.controller.socket)
+        let key = f.store.sessionKey(machineID: f.machineID, sessionID: Self.session)
+        _ = f.store.openTerminal(machineID: f.machineID, sessionID: Self.session)
+        let first = ComposerAttachment(try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]]))
+        f.store.receive(.composerAttachment(sessionID: Self.session, first, socket: socket),
+                        from: f.relay, generation: generation)
+        f.store.terminalWatches[key]?.issue = issue
+        let second = ComposerAttachment(try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]]))
+        f.store.receive(.composerAttachment(sessionID: Self.session, second, socket: socket),
+                        from: f.relay, generation: generation)
+        #expect(f.store.terminalWatches[key]?.issue == issue)
+    }
+
+    @Test(arguments: [TerminalReason.suspended, .unavailable])
+    func freshHealthyHelloClearsRecoverableIssuesAcrossPaths(_ issue: TerminalReason) throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink()
+            home.store.terminalWatches[home.key]?.issue = issue
+            let before = home.requests.count
+            try home.answer(child: ["capabilities": ["terminal_view"]], session: Self.other)
+            #expect(home.store.terminalWatches[home.key]?.issue == issue && home.requests.count == before)
+            try home.answer(child: ["capabilities": ["terminal_view"]])
+            #expect(home.store.terminalWatches[home.key]?.issue == nil)
+        }
+
+        try with(home(relay: false, host: "100.64.0.1", child: ["capabilities": ["terminal_view"]])) { home in
+            #expect(home.open() == .started)
+            let child = try #require(home.store.routeBySession[home.key])
+            home.store.terminalWatches[home.key]?.issue = issue
+            let healthy = try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]])
+            try home.deliver(.hello(healthy, authorityPublicKey: Self.key), from: child)
+            #expect(home.store.terminalWatches[home.key]?.issue == nil)
+        }
+
+        let f = try relayChatHome()
+        defer { f.store.stop() }
+        let generation = try #require(f.store.connectionGenerations[f.relay])
+        let socket = try #require(f.store.composerRoutes[f.relay]?.controller.socket)
+        let key = f.store.sessionKey(machineID: f.machineID, sessionID: Self.session)
+        _ = f.store.openTerminal(machineID: f.machineID, sessionID: Self.session)
+        let first = ComposerAttachment(try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]]))
+        f.store.receive(.composerAttachment(sessionID: Self.session, first, socket: socket),
+                        from: f.relay, generation: generation)
+        f.store.terminalWatches[key]?.issue = issue
+        let second = ComposerAttachment(try Self.sessionAck(Self.session, ["capabilities": ["terminal_view"]]))
+        f.store.receive(.composerAttachment(sessionID: Self.session, second, socket: socket),
+                        from: f.relay, generation: generation)
+        #expect(f.store.terminalWatches[key]?.issue == nil)
+    }
+
+    @Test(arguments: [TerminalReason.busy, .stopped, .unsupportedScreen])
+    func absentToPresentTransitionClearsTransientIssues(_ issue: TerminalReason) throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(child: ["capabilities": [String]()])
+            home.store.terminalWatches[home.key]?.issue = issue
+            try home.answer(child: ["capabilities": ["terminal_view"]])
+            #expect(home.store.terminalWatches[home.key]?.issue == nil)
+        }
+    }
+
+    @Test(arguments: [TerminalReason.identityChanged, .approval, .needsEncryption, .relayNotAllowed, .useTailscale])
+    func securityIssuesAreNeverClearedAutomatically(_ issue: TerminalReason) throws {
+        try with(home()) { home in
+            home.open()
+            try home.admitLink(child: ["capabilities": [String]()])
+            home.store.terminalWatches[home.key]?.issue = issue
+            try home.answer(child: ["capabilities": ["terminal_view"]])
+            #expect(home.store.terminalWatches[home.key]?.issue == issue)
+        }
+    }
+
+    @Test func lanWithoutRelayOffersTailscaleWhenConfiguredAndExcludesLoopback() throws {
+        let raw = Self.key.base64EncodedString()
+        let tailscale = MachineEndpoint(host: "100.64.0.1", port: 28050, expectedPublicKey: raw)
+        let loopback = MachineEndpoint(host: "localhost", port: 28050, expectedPublicKey: raw)
+
+        try with(home(relay: false, extraRoutes: [tailscale])) { home in
+            #expect(home.open() == .blocked(.useTailscale) && home.reason == .useTailscale)
+            #expect(home.reason?.action == .useTailscale)
+            #expect(home.requests.isEmpty)
+        }
+
+        try with(home(relay: false, extraRoutes: [loopback])) { home in
+            #expect(home.open() == .blocked(.needsEncryption) && home.reason == .needsEncryption)
+        }
+
+        try with(home(relay: false, preference: .localOnly, extraRoutes: [tailscale])) { home in
+            #expect(home.open() == .blocked(.needsEncryption) && home.reason == .needsEncryption)
+        }
+    }
+
+    @Test func switchingToTailscalePreservesKeyPinning() throws {
+        let raw = Self.key.base64EncodedString()
+        let tailscale = MachineEndpoint(host: "100.64.0.1", port: 28050, expectedPublicKey: raw)
+        try with(home(relay: false, extraRoutes: [tailscale])) { home in
+            #expect(home.open() == .blocked(.useTailscale))
+            home.store.setConnectionPreference(.tailscaleOnly, for: home.direct)
+            let machine = try #require(home.store.machines.first)
+            #expect(machine.connectionPreference == .tailscaleOnly)
+            #expect(machine.endpoint == tailscale)
+            #expect(machine.endpoint.expectedPublicKey == raw)
+            #expect(machine.durableMachinePublicKey == RelayCrypto.b64(Self.key))
+            #expect(machine.status == .connecting)
+            #expect(home.reason != .useTailscale && home.reason != .needsEncryption)
+
+            // Switching does not weaken pinning: a mismatched key fails closed.
+            let wrongKey = Data(repeating: 3, count: 32)
+            let generation = try #require(home.store.connectionGenerations[tailscale])
+            home.store.ownedObserveParentHello(tailscale, key: wrongKey)
+            home.store.receive(.hello(try Self.hubAck(), authorityPublicKey: wrongKey), from: tailscale, generation: generation)
+            let afterMismatch = try #require(home.store.machines.first)
+            #expect(afterMismatch.status != .connected)
+            #expect(afterMismatch.durableMachinePublicKey == RelayCrypto.b64(Self.key))
+        }
     }
 }
 #endif

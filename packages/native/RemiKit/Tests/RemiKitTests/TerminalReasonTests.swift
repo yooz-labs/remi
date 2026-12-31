@@ -31,6 +31,16 @@ struct TerminalReasonTests {
         #expect(TerminalReason.notCaptured.sentence(machine: "Studio").hasPrefix("Start a new session"))
         #expect(TerminalReason.unsupportedScreen.sentence(machine: "Studio").hasPrefix("Open the terminal on Studio"))
         #expect(TerminalReason.unsupportedScreen.action == .openChat)
+        #expect(TerminalReason.suspended.title(machine: "Studio") == "Terminal is paused")
+        #expect(TerminalReason.suspended.sentence(machine: "Studio")
+            == "Capture paused during heavy output or a wide window and returns on the next redraw.")
+        #expect(TerminalReason.suspended.action == .tryAgain)
+        #expect(TerminalReason.suspended.action.title == "Try again")
+        #expect(TerminalReason.useTailscale.title(machine: "Studio") == "Switch to Tailscale for Terminal")
+        #expect(TerminalReason.useTailscale.sentence(machine: "Studio")
+            == "Local Wi-Fi is unencrypted, and Studio has a Tailscale address ready.")
+        #expect(TerminalReason.useTailscale.action == .useTailscale)
+        #expect(TerminalReason.useTailscale.action.title == "Switch to Tailscale")
     }
 
     @Test func theSessionsOwnReasonsAreAClosedList() throws {
@@ -43,6 +53,7 @@ struct TerminalReasonTests {
         #expect(try reason("no_terminal") == .noTerminal && reason("no_place") == .noPlace)
         #expect(try reason("storage_unavailable") == .storageUnavailable)
         #expect(try reason("unsupported_screen") == .unsupportedScreen)
+        #expect(try reason("suspended") == .suspended)
         #expect(try reason(nil) == nil && reason("a_newer_reason") == nil && reason("Off") == nil)
         #expect(Set(TerminalUnavailable.allCases.map { TerminalReason($0) }).count == TerminalUnavailable.allCases.count)
     }

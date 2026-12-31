@@ -1243,7 +1243,18 @@ public final class MachineStore {
             // The session itself can name another conversation before the list does.
             if let sessionID = acknowledgment.sessionId {
                 noteSessionControls(acknowledgment.controls, machineIndex: index, sessionID: sessionID)
-                terminalFactsChanged(MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
+                let key = MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)
+                if !acknowledgment.isSessionlessHub {
+                    let hadTerminal = previousHello.flatMap {
+                        $0.generation == generation ? Self.offersTerminal($0.ack) : nil
+                    }
+                    noteTerminalCapabilityChange(
+                        for: key,
+                        hadTerminal: hadTerminal,
+                        hasTerminal: supportsTerminal,
+                        unavailable: acknowledgment.terminalUnavailable)
+                }
+                terminalFactsChanged(key)
             }
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
             // A Hello does not settle a takeover in flight (M2): the daemon sends another

@@ -8,6 +8,13 @@ public enum TerminalPane: Sendable, Equatable {
     case reason(TerminalReason)
 }
 
+/// Per-session record of the last attachment observed on a sidecar `TerminalRelayLink`.
+struct ObservedLinkAttachment: Equatable {
+    let linkID: UUID
+    let attachmentID: UUID
+    let offersTerminal: Bool
+}
+
 /// Everything about one look at a session's terminal that is not in its `TerminalViewController`.
 struct TerminalWatch: Equatable {
     var viewers: Set<UUID> = []
@@ -25,6 +32,8 @@ struct TerminalWatch: Equatable {
     var askedAgainAfterMalformed = false
     var picture: TerminalPicture?
     var lastHostAnswer: TimeInterval?
+    /// Last sidecar relay attachment observed for this session so sibling updates do not look fresh.
+    var observedLinkAttachment: ObservedLinkAttachment?
 }
 
 /// The last picture, with what it is a picture of. Only `MachineStore.shownPicture` shows it.
@@ -414,6 +423,37 @@ extension MachineStore {
         if terminalWatches[key] != nil { advanceTerminal(key) }
     }
 
+    /// Clears recoverable terminal issues when a fresh session `hello_ack` restores viewing.
+    /// Security and authority issues are never cleared automatically.
+    func noteTerminalCapabilityChange(
+        for key: MachineSessionKey,
+        hadTerminal: Bool?,
+        hasTerminal: Bool,
+        unavailable: TerminalUnavailable?
+    ) {
+        guard hasTerminal, unavailable == nil,
+              var watch = terminalWatches[key], !watch.viewers.isEmpty,
+              let issue = watch.issue else { return }
+        let transitionedFromAbsent = hadTerminal == false
+        let shouldClear: Bool = switch issue {
+        case .suspended, .unavailable:
+            true
+        case .busy, .stopped, .unsupportedScreen:
+            transitionedFromAbsent
+        case .offline, .approval, .identityChanged, .machineOutdated, .sessionOutdated,
+             .appOutdated, .needsEncryption, .relayNotAllowed, .useTailscale,
+             .relayUnreachable, .sessionUnreachable, .notStarted, .viewingOff,
+             .notCaptured, .noTerminal, .allPlacesTaken, .storageUnavailable,
+             .conversationChanged, .sessionEnded:
+            false
+        }
+        guard shouldClear else { return }
+        watch.issue = nil
+        watch.askedAgainAfterMalformed = false
+        watch.mayOpenAt = 0
+        terminalWatches[key] = watch
+    }
+
     private func forgetSettledTerminal(_ key: MachineSessionKey) {
         guard terminalWatches[key]?.viewers.isEmpty == true, terminalViews[key]?.isSettled != false else { return }
         terminalWatches[key] = nil
@@ -538,7 +578,10 @@ extension MachineStore {
            Self.currentTerminalEvidence(hello, binding: attachedBinding(of: machine, sessionID: key.sessionID)) {
             return .blocked(TerminalReason(reason))
         }
-        guard let relay = chatIsOnRelay ? machine.endpoint : pairedRelay(of: machine) else { return .blocked(.needsEncryption) }
+        guard let relay = chatIsOnRelay ? machine.endpoint : pairedRelay(of: machine) else {
+            return .blocked(!chatIsOnRelay && hasPermittedTailscaleDirectRoute(of: machine)
+                ? .useTailscale : .needsEncryption)
+        }
         guard machine.connectionPreference.permits(relay) else { return .blocked(.relayNotAllowed) }
         guard paneTransportPolicy.reason(for: relay, needs: .terminalView) == nil else { return .blocked(.needsEncryption) }
 
@@ -607,7 +650,18 @@ extension MachineStore {
         return .machineOutdated
     }
 
-    private static func offersTerminal(_ ack: HubSupportAck) -> Bool { outdated(ack, needs: .terminalView) == nil }
+    private func hasPermittedTailscaleDirectRoute(of machine: MachineState) -> Bool {
+        guard !machine.isSecureProfile,
+              machine.applicableConnectionPreferences.contains(.tailscaleOnly) else { return false }
+        return machine.routes.contains { route in
+            route.connectionLayer == .tailscale
+                && !route.secure
+                && machine.connectionPreference.permits(route)
+                && paneTransportPolicy.reason(for: route, needs: .terminalView) == nil
+        }
+    }
+
+    static func offersTerminal(_ ack: HubSupportAck) -> Bool { outdated(ack, needs: .terminalView) == nil }
 
     /// Why this session's own ack offers no terminal. Only what it says itself is named. Without a word it
     /// may still come: a session offers its terminal once its conversation has a name, a moment after that.
@@ -675,7 +729,25 @@ extension MachineStore {
     private func terminalLinkChanged(_ link: TerminalRelayLink, machineID: String) {
         guard terminalLinks[machineID] === link else { return }
         if link.phase == .stopped { terminalLinks[machineID] = nil }
-        for key in Array(terminalWatches.keys) where key.machineID == machineID { advanceTerminal(key) }
+        for key in Array(terminalWatches.keys) where key.machineID == machineID {
+            let current = link.phase == .stopped ? nil : link.children[key.sessionID]
+            let previous = terminalWatches[key]?.observedLinkAttachment
+            if let current {
+                let isSameAttachment = previous?.linkID == link.id && previous?.attachmentID == current.id
+                let offers = Self.offersTerminal(current.ack)
+                terminalWatches[key]?.observedLinkAttachment = ObservedLinkAttachment(
+                    linkID: link.id, attachmentID: current.id, offersTerminal: offers)
+                if !isSameAttachment {
+                    let hadTerminal = previous?.linkID == link.id ? previous?.offersTerminal : nil
+                    noteTerminalCapabilityChange(
+                        for: key, hadTerminal: hadTerminal, hasTerminal: offers,
+                        unavailable: current.terminalUnavailable)
+                }
+            } else {
+                terminalWatches[key]?.observedLinkAttachment = nil
+            }
+            advanceTerminal(key)
+        }
     }
 
     func stopTerminalLink(_ machineID: String) {
