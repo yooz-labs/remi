@@ -662,10 +662,10 @@ export function createCodexSession(
     terminal: words,
     ...deps.decisions,
   });
-  // A card whose request is pending is not evicted by the pending-question cap.
+  // A card whose request is pending (actionable or terminalOnly) is not evicted by the pending-question cap.
   deps.sessionRegistry.setQuestionEvictionGuard(
     sessionId,
-    (id) => decisions.isHeld(id) || link.asyncQuestions?.isHeld(id) === true,
+    (id) => decisions.isPinned(id) || link.asyncQuestions?.isHeld(id) === true,
   );
   // The session's chat: its history is read from the app-server on a client's request
   // (`HarnessSession.chat`), and each item that completes on its thread goes to every client.

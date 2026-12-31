@@ -6,8 +6,8 @@
  *   the hook client aborts, or `forceRelease` / `dispose` ends the hold (`{"decision":"ask"}`).
  * - `ask_question` emits a `terminalOnly` (`answerPath: 'none'`, `cancelDismissesOnly: true`)
  *   notification card and immediately returns `{"decision":"allow"}` while staying tracked
- *   open in `hasOpenHookPrompt()` until `PostToolUse`, `Stop`, `noteTerminalEscape`, or
- *   `forceRelease` clears it.
+ *   open in `hasOpenHookPrompt()` until `PostToolUse`, main `PreInvocation`, `Stop`,
+ *   OSC 7501 `idle`, `noteTerminalEscape`, `forceRelease`, or the 24-hour leak-stop clears it.
  * - A side-effect call that is not held is `observed`: answered `ask` at once, with no card, push or
  *   status. So is a held call that the phone answered Yes, because agy 1.6.3 was seen to prompt for
  *   it all the same. While one is open, agy's own dialog may be on screen, so `hasOpenHookPrompt()`
@@ -66,7 +66,7 @@ export interface AgyDecisionsDeps {
 const DENY_REASON_MAX = 500;
 const CLOSED_MEMORY_MAX = 256;
 const OPEN_TERMINAL_MAX = 64;
-const DEFAULT_TERMINAL_PROMPT_TTL_MS = 90_000;
+const DEFAULT_TERMINAL_PROMPT_LEAK_STOP_MS = 24 * 60 * 60 * 1000;
 
 interface LiveHold {
   readonly kind: 'held';
@@ -223,7 +223,11 @@ export class AgyDecisions implements DecisionChannel {
     try {
       this.deps.present(question, { held: false, answerPath: 'none' });
     } catch (error) {
-      this.terminalPrompts.delete(key);
+      const entry = this.terminalPrompts.get(key);
+      if (entry !== undefined) {
+        clearTimeout(entry.timer);
+        this.terminalPrompts.delete(key);
+      }
       this.terminalQuestionToKey.delete(questionId);
       this.deps.log(
         `[Agy] could not present ask_question card (${error instanceof Error ? error.name : typeof error})`,
@@ -299,6 +303,11 @@ export class AgyDecisions implements DecisionChannel {
     return hold !== undefined && !hold.settled;
   }
 
+  /** True for any live hold or presented terminal prompt that QuestionStore must not evict. */
+  isPinned(questionId: UUID): boolean {
+    return this.isHeld(questionId) || this.terminalQuestionToKey.has(questionId);
+  }
+
   hasMainHold(): boolean {
     return this.liveHolds.size > 0;
   }
@@ -327,6 +336,22 @@ export class AgyDecisions implements DecisionChannel {
   /** The turn moved on or ended, so no observed call can still have a dialog open. */
   endObserved(): void {
     this.observed.clear();
+  }
+
+  /** Main-session `PreInvocation` proves prior observed/terminal prompts finished without affecting live holds. */
+  handlePreInvocation(): void {
+    this.endObserved();
+    if (this.terminalPrompts.size === 0) return;
+    this.dismissTerminalCards('cancelled', 'harness', 'pre_invocation');
+    this.syncWaitingState();
+  }
+
+  /** OSC 7501 `idle` outside alternate screen clears observed/terminal prompts without affecting live holds. */
+  handleIdle(): void {
+    this.endObserved();
+    if (this.terminalPrompts.size === 0) return;
+    this.dismissTerminalCards('cancelled', 'harness', 'agent_idle');
+    this.syncWaitingState();
   }
 
   noteTerminalEscape(): void {
@@ -445,11 +470,15 @@ export class AgyDecisions implements DecisionChannel {
     return 1;
   }
 
-  private dismissTerminalCards(reason: 'answered' | 'cancelled', resolvedBy?: ResolvedBy): number {
+  private dismissTerminalCards(
+    reason: 'answered' | 'cancelled',
+    resolvedBy?: ResolvedBy,
+    removeSignal = 'terminal_prompt_cleared',
+  ): number {
     let dismissed = 0;
     for (const [key, entry] of [...this.terminalPrompts.entries()]) {
       this.terminalPrompts.delete(key);
-      dismissed += this.cleanupTerminalEntry(entry, reason, resolvedBy, 'terminal_prompt_cleared');
+      dismissed += this.cleanupTerminalEntry(entry, reason, resolvedBy, removeSignal);
     }
     return dismissed;
   }
@@ -469,9 +498,7 @@ export class AgyDecisions implements DecisionChannel {
       this.terminalPrompts.delete(key);
       this.cleanupTerminalEntry(previous, 'cancelled', undefined, 'terminal_prompt_replaced');
     }
-    const rawTtl =
-      this.deps.terminalPromptTtlMs ??
-      Math.max(DEFAULT_TERMINAL_PROMPT_TTL_MS, this.deps.holdMsForTool(spec.toolName));
+    const rawTtl = this.deps.terminalPromptTtlMs ?? DEFAULT_TERMINAL_PROMPT_LEAK_STOP_MS;
     const ttlMs = Math.max(10, rawTtl);
     const timer = setTimeout(() => {
       this.expireTerminalPrompt(key);

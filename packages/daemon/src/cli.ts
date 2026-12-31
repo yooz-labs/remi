@@ -1116,7 +1116,6 @@ function createAgyHarness(): AgyHarness {
       ),
     holdMsForTool: (hasLocalTerminal, toolName) =>
       permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
-    terminalPromptTtlMs: () => remiConfig.prompts.hold_seconds * 1000,
     maxBulletLength: () => MAX_BULLET_LENGTH,
     onQuestionResolved,
     legacyWriters,

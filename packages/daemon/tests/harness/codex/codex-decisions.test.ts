@@ -1092,6 +1092,67 @@ describe('CodexDecisions', () => {
       expect(decisions.blocksStructuredChat()).toBe(false);
     });
 
+    test('isPinned covers both live actionable and live terminalOnly cards while keeping isHeld/hasMainHold/hasOpenHookPrompt unchanged', () => {
+      expect(decisions.isPinned(crypto.randomUUID() as UUID)).toBe(false);
+
+      // Live actionable main command approval: both held and pinned.
+      request(10, 'touch main-cmd', MAIN);
+      const mainCmd = only();
+      expect(decisions.isHeld(mainCmd.id)).toBe(true);
+      expect(decisions.isPinned(mainCmd.id)).toBe(true);
+
+      // Live terminalOnly subagent approval: NOT held, IS pinned.
+      request(11, 'touch sub-cmd', SUB);
+      const subCmd = pending().find((q) => q.id !== mainCmd.id) as Question;
+      expect(subCmd.terminalOnly).toBe(true);
+      expect(decisions.isHeld(subCmd.id)).toBe(false);
+      expect(decisions.isPinned(subCmd.id)).toBe(true);
+
+      // Live terminalOnly fileChange approval: NOT held, IS pinned.
+      const fc = fileChangeRequest(MAIN, 'edit config');
+      decisions.handleServerRequest({ id: 12, method: fc.method, params: fc.params });
+      const fileCard = pending().find((q) => q.id !== mainCmd.id && q.id !== subCmd.id) as Question;
+      expect(fileCard.terminalOnly).toBe(true);
+      expect(decisions.isHeld(fileCard.id)).toBe(false);
+      expect(decisions.isPinned(fileCard.id)).toBe(true);
+
+      // Live terminalOnly permissions, requestUserInput, and elicitation cards: NOT held, ALL pinned.
+      decisions.handleServerRequest({
+        id: 13,
+        method: 'item/permissions/requestApproval',
+        params: { threadId: MAIN, reason: 'network access' },
+      });
+      decisions.handleServerRequest({
+        id: 14,
+        method: 'item/tool/requestUserInput',
+        params: {
+          threadId: MAIN,
+          questions: [
+            { id: 'q1', question: 'Pick one', options: [{ label: 'A', description: 'Option A' }] },
+          ],
+        },
+      });
+      decisions.handleServerRequest({
+        id: 15,
+        method: 'mcpServer/elicitation/request',
+        params: { threadId: MAIN, serverName: 'demo', message: 'Provide token' },
+      });
+      expect(pending()).toHaveLength(6);
+      for (const q of pending()) {
+        expect(decisions.isPinned(q.id)).toBe(true);
+      }
+      expect(decisions.hasMainHold()).toBe(false);
+      expect(decisions.hasOpenHookPrompt()).toBe(false);
+
+      // Answering unpins the answered card; resolving unpins a terminalOnly card; disconnect retires (unpins) remaining cards.
+      expect(decisions.answerHeld(mainCmd.id, optionNamed(mainCmd, 'Yes'))).toBe('resolved');
+      expect(decisions.isPinned(mainCmd.id)).toBe(false);
+      decisions.handleResolved({ threadId: MAIN, requestId: 12 });
+      expect(decisions.isPinned(fileCard.id)).toBe(false);
+      decisions.handleDisconnected();
+      expect(decisions.isPinned(subCmd.id)).toBe(false);
+    });
+
     test('the chat guard and Stop read nothing held, whatever is shown: phone chat is refused earlier and a Stop force-closes', () => {
       request(5);
       request(6, 'touch sub', SUB);

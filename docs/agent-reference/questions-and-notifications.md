@@ -313,10 +313,11 @@ force-closes instead of typing `/exit` (kept by lead decision: a forced close
 is always safe) and chat is refused. Ways out: an answer a hook sees (the tool
 runs, `Stop`, a new prompt; a subagent's next tool call or `SubagentStop`), a
 bare Esc sent through remi (web Esc button, Telegram `/interrupt`, an attach
-Esc key), which clears the MAIN agent's entries (`noteTerminalEscape`,
-#1155), and `remi unstick`. An Esc typed at a wrapper session's own terminal
-does not pass through remi and cannot clear a terminal entry directly; for a live held request Claude closes the request, which the gate
-handles as an abort (measured on Claude Code 2.1.287). The opposite direction:
+Esc key, or a wrapper local terminal / Interactive Terminal View bare Esc
+observed via `ptySession.input.onBareEscape`), which clears the MAIN agent's
+entries (`noteTerminalEscape`, #1155), and `remi unstick`. For a live held
+request Claude closes the request on Escape, which the gate handles as an abort
+(measured on Claude Code 2.1.287). The opposite direction:
 once an entry ages out, a dialog still on screen whose parse a text status cleared is
 no longer guarded (chat would be typed into it, Stop would type `/exit`).
 
@@ -402,6 +403,18 @@ its hook is held (verified live), so the gate takes a required
   (`ask`/`ask_question`), `-r` resume with a differing `rootConversationId`, and
   multi-turn post-subagent re-entry remain unverified live. See "Antigravity
   (`agy`) cards" in [harnesses-and-codex.md](harnesses-and-codex.md).
+  For main-session Antigravity prompts, `LiveHold` permission hooks use the shared
+  `permissionHoldPolicy` (90 s wrapper / 3540 s daemon and hub). `AgyDecisions`
+  `terminalPrompts` (`ask_question` and `handback`) have no 90 s TTL: they stay
+  open and pinned in `QuestionStore` (`AgyDecisions.isPinned`) until cleared by
+  `PostToolUse`, main-session `PreInvocation`, `Stop`, OSC 7501 `idle` outside the
+  alternate screen, bare Escape via `pty.input.onBareEscape`, or `forceRelease`
+  (with a 24-hour leak-stop safety cap), leaving `LiveHold` entries untouched.
+- **Codex (`remi codex`) eviction pinning:** `CodexDecisions.isPinned` pins every
+  `state === 'live'` approval card in `QuestionStore` (both actionable command
+  approvals and `terminalOnly` cards such as `requestUserInput`, `fileChange`,
+  `permissions`, `elicitation`, and subagent approvals), alongside
+  `CodexAsyncQuestions.isHeld`.
 
 **`subagent_alert` covers what never prompts** (#807, #1155;
 `permission-relay/subagent-alert.ts`, patterns in `[notifications]

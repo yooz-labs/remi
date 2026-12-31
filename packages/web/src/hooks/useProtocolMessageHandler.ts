@@ -125,8 +125,6 @@ export function useProtocolRefs() {
     ((connId: ConnectionId, sessionId: string) => void) | null
   >(null);
 
-  const lastQuestionIdRef = useRef<string | null>(null);
-
   const requestSessionListRef = useRef<UseConnectionManagerReturn['requestSessionList'] | null>(
     null,
   );
@@ -172,7 +170,6 @@ export function useProtocolRefs() {
     loadedTranscriptsRef,
     getSessionIdRef,
     requestTranscriptLoadRef,
-    lastQuestionIdRef,
     requestSessionListRef,
     connectionModeRef,
     directConnectionUrlRef,
@@ -276,7 +273,6 @@ export function useProtocolMessageHandler({
     | 'connectionModeRef'
     | 'directConnectionUrlRef'
     | 'connectionsRef'
-    | 'lastQuestionIdRef'
     | 'getSessionIdRef'
     | 'connectDirectRef'
     | 'requestSessionListRef'
@@ -332,7 +328,6 @@ export function useProtocolMessageHandler({
     connectionModeRef,
     directConnectionUrlRef,
     connectionsRef,
-    lastQuestionIdRef,
     getSessionIdRef,
     connectDirectRef,
     requestSessionListRef,
@@ -820,18 +815,8 @@ export function useProtocolMessageHandler({
         // #798 (mirrors the terminal client's #753 fix): replayed history is
         // not trustworthy for pendingness -- `question_resolved` is
         // broadcast-only and never recorded, so an already-answered question
-        // replays indistinguishably from a pending one. Skip BEFORE touching
-        // lastQuestionIdRef too: poisoning it with a replayed id would dedupe
-        // away the daemon's live resend of the SAME id that immediately
-        // follows the replay batch (pending-question-resend.ts), leaving no
-        // card at all for a genuinely still-pending question.
+        // replays indistinguishably from a pending one.
         if (inReplay) break;
-        const q = message.question;
-        // Dedup: skip if we already have this question (can arrive from multiple connections or hook+PTY)
-        if (q.id === lastQuestionIdRef.current) {
-          break;
-        }
-        lastQuestionIdRef.current = q.id;
 
         // sessionId is mandatory on the wire now (#437); never fall back to
         // the active session (that cross-contaminated when another session or
@@ -841,6 +826,18 @@ export function useProtocolMessageHandler({
           console.warn('[App] Dropping question with no sessionId');
           break;
         }
+        const q = message.question;
+        // Dedup only against currently tracked cards for this session so a
+        // resent live question after disconnect, reconnect, or state clear is
+        // always accepted.
+        if (
+          getSessionQuestions(questionsRef.current, questionSessionId).some(
+            (existing) => existing.id === q.id,
+          )
+        ) {
+          break;
+        }
+
         // Map daemon Question to UIQuestion (pure function, unit-tested in
         // lib/question-mapping.test.ts). #798 part 4: prefer the wire
         // message's own timestamp over local receipt time.
@@ -850,18 +847,17 @@ export function useProtocolMessageHandler({
         // -- the daemon emits two questions per prompt cycle (HookEventBridge
         // default 3-set + PTY-parsed multi-choice with full sentences) with
         // different ids, so a same-key second arrival would otherwise
-        // overwrite the first regardless of richness. `inReplay` is always
-        // false here (the case already broke above otherwise); threaded
-        // through so applyIncomingQuestion stays self-contained (#798 part 1,
-        // unit-tested in question-collection.test.ts).
-        setQuestions((prev) => applyIncomingQuestion(prev, uiQuestion, inReplay));
-
-        // Mark session as having a pending question
-        setSessions((prev) =>
-          prev.map((s) => (s.id === questionSessionId ? { ...s, questionPending: true } : s)),
+        // overwrite the first regardless of richness. Route through
+        // `commitQuestionsIfChanged` so `questionsRef.current` updates
+        // synchronously before any same-tick `question_snapshot` or
+        // `question_resolved`, and recomputes `questionPending` from that same
+        // committed map.
+        commitQuestionsIfChanged(
+          applyIncomingQuestion(questionsRef.current, uiQuestion, inReplay),
+          questionSessionId,
         );
 
-        // Push (APNS) is the notification channel — no local notification from WebSocket
+        // Push (APNS) is the notification channel; no local notification from WebSocket
         break;
       }
 

@@ -284,15 +284,17 @@ describe('an observed agy call, in the local auto policy', () => {
     expect(agy.decisions.hasOpenHookPrompt()).toBe(true);
   });
 
-  test('is still open after the 90 seconds that end a prompt tracked in the terminal', async () => {
+  test('is still open after the 24-hour leak-stop that ends a prompt tracked in the terminal', async () => {
     const agy = await launch();
     // From here timers and `Date` only move when told to. The hooks still run as real processes
     // that post to the real loopback listener.
     jest.useFakeTimers();
     expect(await agy.preToolUse('ask_question', 'question')).toEqual({ decision: 'allow' });
     expect(await agy.preToolUse('run_command', 'one')).toEqual({ decision: 'ask' });
-    // The question beside it shows that the clock reaches the production limit.
-    jest.advanceTimersByTime(89_999);
+    // ask_question stays waiting past the old 90 s window and up to the 24-hour leak-stop.
+    jest.advanceTimersByTime(90_001);
+    expect(agy.statuses.at(-1)).toBe('waiting');
+    jest.advanceTimersByTime(24 * 60 * 60_000 - 90_002);
     expect(agy.statuses.at(-1)).toBe('waiting');
     jest.advanceTimersByTime(2);
     expect(agy.statuses.at(-1)).not.toBe('waiting');

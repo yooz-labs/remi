@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -1883,6 +1883,195 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(evictHarness.resolved).toHaveLength(1);
     expect(evictHarness.resolved[0]?.resolvedBy).toBe('timeout');
     evictHarness.decisions.dispose();
+  });
+
+  test('terminalPrompts default to a 24-hour leak-stop (no 90s TTL) and clear on real signals without touching liveHolds', async () => {
+    const { decisions, currentQuestions, resolved, promptStates } = setupHarness({
+      holdMs: 5000,
+    });
+    jest.useFakeTimers();
+    try {
+      decisions.presentAskQuestion({
+        toolCallId: 'long-ask-1',
+        toolName: 'ask_question',
+        args: { questions: [{ question: 'Still waiting past 90s?' }] },
+      });
+      const askCard = mustItem(currentQuestions()[0], 'ask card');
+      expect(decisions.isPinned(askCard.id)).toBe(true);
+      expect(decisions.isHeld(askCard.id)).toBe(false);
+      expect(decisions.hasOpenHookPrompt()).toBe(true);
+      expect(promptStates.at(-1)).toBe('waiting');
+
+      // Survives well past the old 90s TTL (and well past holdMs).
+      jest.advanceTimersByTime(120_000);
+      expect(currentQuestions().map((q) => q.id)).toEqual([askCard.id]);
+      expect(decisions.hasOpenHookPrompt()).toBe(true);
+      expect(decisions.isPinned(askCard.id)).toBe(true);
+      expect(resolved).toHaveLength(0);
+
+      // Survives up to 24h - 1ms, then expires at the 24-hour leak-stop.
+      jest.advanceTimersByTime(24 * 60 * 60 * 1000 - 120_001);
+      expect(decisions.hasOpenHookPrompt()).toBe(true);
+      jest.advanceTimersByTime(2);
+      expect(decisions.hasOpenHookPrompt()).toBe(false);
+      expect(currentQuestions()).toHaveLength(0);
+      expect(decisions.isPinned(askCard.id)).toBe(false);
+      expect(resolved.at(-1)?.resolvedBy).toBe('timeout');
+    } finally {
+      jest.useRealTimers();
+    }
+
+    // handlePreInvocation and handleIdle clear terminalPrompts + observed while preserving liveHolds.
+    const h = setupHarness({ holdMs: 60_000 });
+    const holdPromise = h.decisions.holdPreToolUse(
+      { toolCallId: 'hold-1', toolName: 'run_command', args: { command: 'ls' } },
+      () => {},
+    );
+    const holdCard = mustItem(h.currentQuestions()[0], 'hold card');
+    expect(h.decisions.isPinned(holdCard.id)).toBe(true);
+
+    h.decisions.presentAskQuestion({
+      toolCallId: 'ask-preinv',
+      toolName: 'ask_question',
+      args: { questions: [{ question: 'PreInvocation clears me' }] },
+    });
+    const ask1 = mustItem(
+      h.currentQuestions().find((q) => q.id !== holdCard.id),
+      'ask1',
+    );
+    expect(h.decisions.isPinned(ask1.id)).toBe(true);
+    h.decisions.handlePreInvocation();
+    expect(h.decisions.isPinned(ask1.id)).toBe(false);
+    expect(h.currentQuestions().map((q) => q.id)).toEqual([holdCard.id]);
+    expect(h.decisions.isHeld(holdCard.id)).toBe(true);
+    expect(h.decisions.isPinned(holdCard.id)).toBe(true);
+    expect(h.resolved.some((r) => r.qid === ask1.id && r.resolvedBy === 'harness')).toBe(true);
+
+    h.decisions.presentAskQuestion({
+      toolCallId: 'ask-idle',
+      toolName: 'ask_question',
+      args: { questions: [{ question: 'Idle clears me' }] },
+    });
+    const ask2 = mustItem(
+      h.currentQuestions().find((q) => q.id !== holdCard.id),
+      'ask2',
+    );
+    h.decisions.handleIdle();
+    expect(h.decisions.isPinned(ask2.id)).toBe(false);
+    expect(h.currentQuestions().map((q) => q.id)).toEqual([holdCard.id]);
+    expect(h.decisions.isHeld(holdCard.id)).toBe(true);
+    expect(h.resolved.some((r) => r.qid === ask2.id && r.resolvedBy === 'harness')).toBe(true);
+
+    h.decisions.dispose();
+    await holdPromise;
+  });
+
+  test('presentAskQuestion clears its leak-stop timer when present() throws', async () => {
+    const registry = new SessionRegistry();
+    const sessionId = generateId();
+    const resolvedEvents: Array<{ questionId: UUID; resolvedBy?: ResolvedBy }> = [];
+    const decisions = new AgyDecisions({
+      sessionId,
+      sessionRegistry: registry,
+      holdMsForTool: () => 5000,
+      terminalPromptTtlMs: 30,
+      present: () => {
+        throw new Error('present boom');
+      },
+      onQuestionResolved: (_sid, questionId, _reason, resolvedBy) => {
+        resolvedEvents.push({ questionId, resolvedBy });
+      },
+      onPromptStateChange: () => {},
+      log: () => {},
+    });
+    try {
+      expect(
+        decisions.presentAskQuestion({
+          toolCallId: 'throw-ask-1',
+          toolName: 'ask_question',
+          args: { questions: [{ question: 'Throws on present' }] },
+        }),
+      ).toEqual({ decision: 'allow' });
+      expect(decisions.hasOpenHookPrompt()).toBe(false);
+      await Bun.sleep(80);
+      expect(resolvedEvents).toEqual([]);
+    } finally {
+      decisions.dispose();
+      await registry.shutdown();
+    }
+  });
+
+  test('AgyHooksBridge main PreInvocation clears terminalPrompts while subagent PreInvocation does not', async () => {
+    const h = setupHarness();
+    await h.bridge.start();
+    const hooksDoc = JSON.parse(
+      fs.readFileSync(path.join(workDir, '.agents', 'hooks.json'), 'utf8'),
+    ) as Record<string, { PreInvocation?: Array<{ command: string }> }>;
+    const preInvCmd = mustItem(
+      hooksDoc[h.bridge.hookKey]?.PreInvocation?.[0]?.command,
+      'PreInvocation cmd',
+    );
+    const execShellHook = async (cmd: string, payload: unknown, instanceId: string) => {
+      const proc = Bun.spawn(['/bin/sh', '-c', cmd], {
+        cwd: workDir,
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: { ...process.env, [AGY_INSTANCE_ID_ENV]: instanceId },
+      });
+      proc.stdin.write(JSON.stringify(payload));
+      proc.stdin.end();
+      const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+      return { code, stdout };
+    };
+
+    h.decisions.presentAskQuestion({
+      toolCallId: 'bridge-ask-1',
+      toolName: 'ask_question',
+      args: { questions: [{ question: 'Main question' }] },
+    });
+    const askCard = mustItem(h.currentQuestions()[0], 'ask card');
+    expect(h.decisions.hasOpenHookPrompt()).toBe(true);
+
+    // Subagent PreInvocation must NOT clear main terminalPrompts.
+    const subRes = await execShellHook(
+      preInvCmd,
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'sub-conv-1',
+        rootConversationId: 'main-conv-1',
+      },
+      h.bridge.instanceId,
+    );
+    expect(subRes.code).toBe(0);
+    expect(h.currentQuestions().map((q) => q.id)).toEqual([askCard.id]);
+    expect(h.decisions.hasOpenHookPrompt()).toBe(true);
+
+    // Main PreInvocation DOES clear main terminalPrompts and transitions status out of waiting.
+    const mainRes = await execShellHook(
+      preInvCmd,
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'main-conv-1',
+        rootConversationId: 'main-conv-1',
+      },
+      h.bridge.instanceId,
+    );
+    expect(mainRes.code).toBe(0);
+    expect(h.currentQuestions()).toHaveLength(0);
+    expect(h.decisions.hasOpenHookPrompt()).toBe(false);
+    expect(h.promptStates.at(-1)).toBeNull();
+  });
+
+  test('cli.ts createAgyHarness does not wire terminalPromptTtlMs to hold_seconds', () => {
+    const cliSource = fs.readFileSync(path.resolve(import.meta.dir, '../../../src/cli.ts'), 'utf8');
+    const start = cliSource.indexOf('function createAgyHarness()');
+    const end = cliSource.indexOf('function createClaudeHarness()', start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const body = cliSource.slice(start, end);
+    expect(body).not.toContain('terminalPromptTtlMs');
+    expect(body).toContain('permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts)');
   });
 
   test('lock hardening rejects symlinked lockPath, parses backslash single-quoted bridge paths, and cleans empty .agents on lock error', async () => {
