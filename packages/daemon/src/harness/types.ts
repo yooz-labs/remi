@@ -25,6 +25,11 @@ import type {
   ComposerModelSelection,
   ProtocolMessage,
   QuestionOption,
+  SessionControls,
+  SessionControlsAppliedOn,
+  SessionControlsUpdateCode,
+  SessionControlsUpdateOutcome,
+  SessionModelChoice,
   TranscriptContentMessage,
   UUID,
 } from '@remi/shared';
@@ -319,6 +324,20 @@ export interface CompactionOutcome {
   readonly summary?: string | undefined;
 }
 
+export interface SessionControlsUpdateRequest {
+  readonly model?: string | undefined;
+  readonly effort?: string | null | undefined;
+  readonly commit?: ((effect: () => void) => boolean) | undefined;
+}
+
+export interface SessionControlsUpdateOutcomeResult {
+  readonly outcome: SessionControlsUpdateOutcome;
+  readonly code?: SessionControlsUpdateCode | undefined;
+  readonly reason?: string | undefined;
+  readonly appliedOn?: SessionControlsAppliedOn | undefined;
+  readonly controls?: SessionControls | undefined;
+}
+
 /**
  * The lifecycle and identity of one launch (A3a), apart from whether it has a terminal. The
  * instance itself is the identity: one per launch, created once at registration and never
@@ -399,6 +418,19 @@ export interface HarnessSession {
         request: CompactionRequest,
         guard: (phase: 'text' | 'enter') => CompactionGuardResult,
       ) => Promise<CompactionOutcome>)
+    | undefined;
+  /** Whether standalone mid-session model/effort updates are currently ready for this session. */
+  readonly canUpdateSessionControls?: (() => boolean) | undefined;
+  /** Apply a standalone mid-session model and/or effort update without PTY command injection. */
+  readonly updateSessionControls?:
+    | ((
+        request: SessionControlsUpdateRequest,
+        guard: () => boolean,
+      ) => Promise<SessionControlsUpdateOutcomeResult>)
+    | undefined;
+  /** Optional harness-scoped filter over the profile catalog before validating a controls update. */
+  readonly filterSessionControlsChoices?:
+    | ((models: readonly SessionModelChoice[]) => readonly SessionModelChoice[])
     | undefined;
   readonly usage?:
     | {

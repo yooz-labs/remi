@@ -75,8 +75,10 @@ describe('a daemon starts its harness with the arguments after -- (#1179)', () =
   test('a stray word that is not after -- is still ignored, so an existing plist starts as before', async () => {
     const r = await startDaemon(['stray', 'words']);
     const argv = await argvOf(r.agents.claudeDir, r);
-    expect(argv).toHaveLength(4);
+    expect(argv).toHaveLength(6);
     expect(argv[0]).toBe('--session-id');
+    expect(argv[4]).toBe('--plugin-dir');
+    expect(argv[5]).toContain('claude-mod-');
     expect(argv).not.toContain('stray');
     expect(argv).not.toContain('words');
   }, 60000);

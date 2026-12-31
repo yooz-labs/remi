@@ -112,3 +112,26 @@ An interrupted paste uses the existing composer uncertainty path.
 The Codex `"thread"` mode stays unadvertised because the S0 and S5 isolated app-server traces returned the competing turn's ID and changed the configured pair when a selected `turn/start` reached a newly active thread.
 The production writer reads idle status in a separate RPC from `turn/start`, so it cannot close that race.
 Claude Code exposes its reported model as text.
+
+## Amendment for cross-harness mid-session controls (`session_controls_update`, 2026-12-31)
+
+Owner answers Q1=A, Q2=A, and Q3=A add standalone mid-session model and effort switching under protocol version 1 via `session_controls_update_request` and `session_controls_update_result`, gated by capability `session_controls_update`.
+
+- **Wire contract and capability placement:**
+  - `session_controls_update_request` (`c2d`) carries `sessionId`, optional `model`, and optional `effort` (`string | null`, where `null` explicitly clears effort for an effort-less model). At least one of `model` or `effort` must be present. Duplicate keys and unknown fields are rejected by strict JSON decoding.
+  - `session_controls_update_result` (`d2c`) carries `requestId`, `sessionId`, `outcome` (`accepted`, `refused`, `unavailable`, `uncertain`, `failed`), optional `code` (`not_attached`, `unsupported`, `invalid_selection`, `busy`, `binding_changed`, `rejected`, `failed`), optional `reason`, optional `appliedOn` (`immediate`, `next_turn`), and optional `controls`. It is delivered only to the requesting connection and suppressed by `forSessionControlsClient` for connections that did not opt into `session_controls`.
+  - Route eligibility matches `modelSelectionFor`: signed direct connections that opted into `session_controls`, or enrolled Relay connections. Loopback connections under `--no-auth` (`route === 'local'`) are excluded.
+  - Eligible session `hello_ack` frames advertise `session_controls_update` and `composerModelSelection: 'thread'` only when the harness session reports `canUpdateSessionControls() === true` and profile catalog ownership resolves. The hub lists `session_controls_update` in `HUB_CAPABILITIES`.
+  - Per-connection rate limiting caps `session_controls_update_request` at 8 requests per 15 seconds (`refused` with `busy`). All effects and replies run inside ADR 0055 `authority.commit(...)`, and per-session updates are serialized (`busy`).
+  - `HubRelay` forwards `session_controls_update_request` only for `scope === 'full'`, non-query peers whose hub ack lists both `session_actions_relay` and `session_controls_update`. `ChildProxy` checks the child's `session_controls_update` capability, correlates results strictly 1:1 by request/result type, and strips `session_controls_update` on `detach_session_ack`, `session_rotated`, and binding-changing `session_list_response`.
+- **Codex (`thread/settings/update`):**
+  - `composer_submit_request` continues refusing `model` and `effort` for `'thread'` sessions so the S5 `turn/start` active-turn join race remains closed.
+  - Standalone updates call `thread/settings/update { threadId, model, effort }` serialized inside `codexSessionControls`, omitting `serviceTier`, `approvalPolicy`, and `sandboxPolicy`.
+  - Empirical verification on installed `codex 0.179.0` confirmed that omitting `serviceTier` preserves both `priority` and `null` service tiers (even when switching to models whose catalog `defaultServiceTier` is `priority`), preserves approval and sandbox policies, leaves `config.toml` byte-for-byte identical, and accepts both `effort: null` and omitted `effort`.
+  - Post-write disconnects or timeouts return `uncertain` and never replay; `thread/settings/updated` notifications propagate live `session.controls` via `publishSessionControls`.
+- **Claude Code (audited session-scoped Mod and built-in catalog):**
+  - Mid-session switching uses the audited session-scoped Remi Mod described in [ADR 0057](0057-claude-session-controls-mod.md). PTY `/model` and `/effort` injection remains forbidden.
+  - When `[[claude.models]]` is absent from `config.toml` (including fresh installs without `config.toml`), Remi serves a built-in config-overridable fallback catalog (`sonnet`, `opus`, `haiku`, each supporting `low`, `medium`, `high`, `xhigh`, `max` with default `medium`, verified on `claude 2.1.358`). An explicit `[claude] models = []` overrides it to empty; explicit `[[claude.models]]` rows replace it completely and are never intersected against the mod's alias list in `ready.json`.
+- **Antigravity (`agy`):**
+  - Unchanged: keeps `composerModelSelection: 'message'` via `composer_submit_request` (`/model <id> <prompt>` at idle).
+

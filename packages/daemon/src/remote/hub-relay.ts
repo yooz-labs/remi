@@ -13,6 +13,7 @@ import {
   type ProtocolMessage,
   type RelayDeviceRevokeResponseMessage,
   SESSION_CONTROLS_CAPABILITY,
+  SESSION_CONTROLS_UPDATE_CAPABILITY,
   type SessionListRequestMessage,
   type SessionListResponseMessage,
   type TerminalReadRequest,
@@ -1559,11 +1560,20 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return;
     }
     // The verified child's detach ack repeats this if the child detached independently.
-    if (message.type === 'compact_request' || message.type === 'handoff_brief_request') {
+    if (
+      message.type === 'compact_request' ||
+      message.type === 'handoff_brief_request' ||
+      message.type === 'session_controls_update_request'
+    ) {
+      const requiredHubCapabilities =
+        message.type === 'session_controls_update_request'
+          ? [SESSION_ACTIONS_RELAY_CAPABILITY, SESSION_CONTROLS_UPDATE_CAPABILITY]
+          : [SESSION_ACTIONS_RELAY_CAPABILITY];
       if (
+        peer.scope === 'full' &&
         peer.connection?.connectionMode !== 'query' &&
         peer.terminalRoutingAck &&
-        hubSupport(peer.terminalRoutingAck, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported &&
+        hubSupport(peer.terminalRoutingAck, requiredHubCapabilities).supported &&
         (await peer.proxy?.sendSessionAction(message))
       )
         return;

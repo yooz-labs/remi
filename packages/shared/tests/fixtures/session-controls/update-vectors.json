@@ -1,0 +1,142 @@
+{
+  "positive": [
+    {
+      "name": "request_model_and_effort",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"model\":\"sonnet\",\"effort\":\"high\"}",
+      "expected": {
+        "type": "session_controls_update_request",
+        "id": "11111111-1111-4111-8111-111111111111",
+        "timestamp": "2026-12-31T00:00:00.000Z",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "model": "sonnet",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "request_model_with_null_effort_clear",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111112\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"model\":\"haiku\",\"effort\":null}",
+      "expected": {
+        "type": "session_controls_update_request",
+        "id": "11111111-1111-4111-8111-111111111112",
+        "timestamp": "2026-12-31T00:00:00.000Z",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "model": "haiku",
+        "effort": null
+      }
+    },
+    {
+      "name": "request_effort_only",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111113\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"effort\":\"max\"}",
+      "expected": {
+        "type": "session_controls_update_request",
+        "id": "11111111-1111-4111-8111-111111111113",
+        "timestamp": "2026-12-31T00:00:00.000Z",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "effort": "max"
+      }
+    },
+    {
+      "name": "result_accepted_immediate",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333331\",\"timestamp\":\"2026-12-31T00:00:01.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111111\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"accepted\",\"appliedOn\":\"immediate\",\"controls\":{\"model\":{\"id\":\"sonnet\"},\"effort\":\"high\"}}",
+      "expected": {
+        "type": "session_controls_update_result",
+        "id": "33333333-3333-4333-8333-333333333331",
+        "timestamp": "2026-12-31T00:00:01.000Z",
+        "requestId": "11111111-1111-4111-8111-111111111111",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "outcome": "accepted",
+        "appliedOn": "immediate",
+        "controls": {
+          "model": { "id": "sonnet" },
+          "effort": "high"
+        }
+      }
+    },
+    {
+      "name": "result_accepted_next_turn",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333332\",\"timestamp\":\"2026-12-31T00:00:02.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111112\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"accepted\",\"appliedOn\":\"next_turn\",\"controls\":{\"model\":{\"id\":\"haiku\"}}}",
+      "expected": {
+        "type": "session_controls_update_result",
+        "id": "33333333-3333-4333-8333-333333333332",
+        "timestamp": "2026-12-31T00:00:02.000Z",
+        "requestId": "11111111-1111-4111-8111-111111111112",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "outcome": "accepted",
+        "appliedOn": "next_turn",
+        "controls": {
+          "model": { "id": "haiku" }
+        }
+      }
+    },
+    {
+      "name": "result_refused_busy",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333333\",\"timestamp\":\"2026-12-31T00:00:03.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111113\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"refused\",\"code\":\"busy\",\"reason\":\"Too many model update requests.\"}",
+      "expected": {
+        "type": "session_controls_update_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "timestamp": "2026-12-31T00:00:03.000Z",
+        "requestId": "11111111-1111-4111-8111-111111111113",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "outcome": "refused",
+        "code": "busy",
+        "reason": "Too many model update requests."
+      }
+    },
+    {
+      "name": "result_uncertain",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333334\",\"timestamp\":\"2026-12-31T00:00:04.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111113\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"uncertain\",\"code\":\"failed\",\"reason\":\"Connection dropped before confirmation.\"}",
+      "expected": {
+        "type": "session_controls_update_result",
+        "id": "33333333-3333-4333-8333-333333333334",
+        "timestamp": "2026-12-31T00:00:04.000Z",
+        "requestId": "11111111-1111-4111-8111-111111111113",
+        "sessionId": "22222222-2222-4222-8222-222222222222",
+        "outcome": "uncertain",
+        "code": "failed",
+        "reason": "Connection dropped before confirmation."
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "request_missing_model_and_effort",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\"}"
+    },
+    {
+      "name": "request_extra_field",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"model\":\"sonnet\",\"extra\":true}"
+    },
+    {
+      "name": "request_duplicate_model_key",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"model\":\"haiku\",\"model\":\"opus\"}"
+    },
+    {
+      "name": "request_hyphen_effort",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"effort\":\"-high\"}"
+    },
+    {
+      "name": "request_null_model",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"model\":null}"
+    },
+    {
+      "name": "request_empty_session_id",
+      "raw": "{\"type\":\"session_controls_update_request\",\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"\",\"model\":\"sonnet\"}"
+    },
+    {
+      "name": "result_unknown_outcome",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333331\",\"timestamp\":\"2026-12-31T00:00:01.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111111\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"queued\"}"
+    },
+    {
+      "name": "result_unknown_code",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333331\",\"timestamp\":\"2026-12-31T00:00:01.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111111\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"refused\",\"code\":\"bogus\"}"
+    },
+    {
+      "name": "result_unknown_applied_on",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333331\",\"timestamp\":\"2026-12-31T00:00:01.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111111\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"accepted\",\"appliedOn\":\"later\"}"
+    },
+    {
+      "name": "result_bad_controls",
+      "raw": "{\"type\":\"session_controls_update_result\",\"id\":\"33333333-3333-4333-8333-333333333331\",\"timestamp\":\"2026-12-31T00:00:01.000Z\",\"requestId\":\"11111111-1111-4111-8111-111111111111\",\"sessionId\":\"22222222-2222-4222-8222-222222222222\",\"outcome\":\"accepted\",\"controls\":{\"model\":{\"id\":\" \"}}}"
+    }
+  ]
+}

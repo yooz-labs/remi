@@ -7,6 +7,7 @@ import {
   NATIVE_IMAGE_INGRESS_CAPABILITY,
   type NotificationHostRequest,
   SESSION_COMPACTION_CAPABILITY,
+  SESSION_CONTROLS_UPDATE_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   type SubagentControlAction,
   TERMINAL_INPUT_CAPABILITY,
@@ -109,6 +110,7 @@ import {
   type ResumeSessionHandlers,
   createResumeSessionHandlers,
 } from './handlers/resume-session-events.ts';
+import { createSessionControlsUpdateHandlers } from './handlers/session-controls-update-events.ts';
 import { type SessionHandlers, createSessionHandlers } from './handlers/session-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './handlers/session-profiles-events.ts';
@@ -189,6 +191,7 @@ interface CreateConnectionWiringDeps {
     readonly imageInsertionCoordinator: ImageInsertionCoordinator | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
     readonly structuredChatService: StructuredChatService | undefined;
+    forgetSessionControlsUpdate?: ((connectionId: string) => void) | undefined;
   };
   readonly delegation: { readonly subagentControlService: SubagentControlService | undefined };
 }
@@ -260,6 +263,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
       terminalViewService.current?.forgetConnection(id);
       deps.endpoints.chatMediaService?.forgetConnection(id);
       deps.endpoints.structuredChatService?.forgetConnection(id);
+      deps.endpoints.forgetSessionControlsUpdate?.(id);
       deps.delegation.subagentControlService?.forgetConnection(id);
       forgetConnectionToken(id);
       void deps.endpoints.imageStagingService?.invalidateConnection(id);
@@ -297,6 +301,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     browserSessionHost: BrowserLinkSessionHost | undefined;
     fileDownloadSessionHost: FileDownloadSessionHost | undefined;
     chatMediaService: ChatMediaService | undefined;
+    forgetSessionControlsUpdate: ((connectionId: string) => void) | undefined;
   } = {
     nativeAnswerLedger: undefined,
     notificationHostService: undefined,
@@ -309,6 +314,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     browserSessionHost: undefined,
     fileDownloadSessionHost: undefined,
     chatMediaService: undefined,
+    forgetSessionControlsUpdate: undefined,
   };
   const terminalViewService: { current?: TerminalViewService } = {};
   const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
@@ -401,6 +407,9 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
           ? [SESSION_COMPACTION_CAPABILITY]
           : []),
         ...(harness?.readBrief ? [HANDOFF_BRIEF_CAPABILITY] : []),
+        ...(services.composerService?.canUpdateControlsFor(id, session.sessionId)
+          ? [SESSION_CONTROLS_UPDATE_CAPABILITY]
+          : []),
       ];
     })(),
     ...(!serveMode && services.composerService?.canClearFor(id) ? [COMPOSER_CLEAR_CAPABILITY] : []),
@@ -851,6 +860,7 @@ interface CreateSharedEventsDeps {
     readonly nativeAnswerLedger: NativeAnswerLedger | undefined;
     readonly notificationHostService: NotificationHostService | undefined;
     readonly structuredChatService: StructuredChatService | undefined;
+    forgetSessionControlsUpdate?: ((connectionId: string) => void) | undefined;
   };
   readonly delegation: { readonly subagentControlService: SubagentControlService | undefined };
 }
@@ -926,6 +936,24 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         onCheckChanged: createSessionHandlers_.noteChoiceProfileCheck,
       })
     : undefined;
+
+  const sessionControlsUpdateHandlers = !serveMode
+    ? createSessionControlsUpdateHandlers({
+        sessionRegistry,
+        bindingStore,
+        harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),
+        capture: (connection, session) =>
+          deps.endpoints.composerService?.captureControlsUpdate(connection, session) ?? {
+            kind: 'refused',
+            code: 'unsupported',
+            reason: 'Session controls updates are unavailable.',
+          },
+        send: sendToConnection,
+      })
+    : undefined;
+  if (sessionControlsUpdateHandlers) {
+    deps.endpoints.forgetSessionControlsUpdate = sessionControlsUpdateHandlers.forgetConnection;
+  }
 
   function inPolicyScope<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
     return (...args) => remotePolicy.run(() => fn(...args));
@@ -1096,6 +1124,11 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         (connection, session) =>
           deps.endpoints.composerService?.captureSessionAction(connection, session) ?? null,
       ),
+      ...(sessionControlsUpdateHandlers && {
+        onSessionControlsUpdate: inPolicyScope(
+          sessionControlsUpdateHandlers.onSessionControlsUpdate,
+        ),
+      }),
       onCompactRequest: createCompactEventHandlers({
         capture: (connection, session) =>
           deps.endpoints.composerService?.captureSessionAction(connection, session) ?? null,

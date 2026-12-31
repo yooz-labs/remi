@@ -14,6 +14,8 @@ import {
   type NativeAnswerMessage,
   type ProtocolMessage,
   SESSION_COMPACTION_CAPABILITY,
+  SESSION_CONTROLS_UPDATE_CAPABILITY,
+  type SessionControlsUpdateRequestMessage,
   type SessionListResponseMessage,
   TERMINAL_INPUT_CAPABILITY,
   type TerminalReadRequest,
@@ -43,6 +45,26 @@ import {
   encodeRelayChatAuthority,
 } from '../auth/relay-chat-authority';
 import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
+
+type SessionActionRequest =
+  | CompactRequestMessage
+  | HandoffBriefRequest
+  | SessionControlsUpdateRequestMessage;
+
+const SESSION_ACTION_CAPABILITY: Record<SessionActionRequest['type'], string> = {
+  compact_request: SESSION_COMPACTION_CAPABILITY,
+  handoff_brief_request: HANDOFF_BRIEF_CAPABILITY,
+  session_controls_update_request: SESSION_CONTROLS_UPDATE_CAPABILITY,
+};
+
+const SESSION_ACTION_RESULT_TYPE: Record<
+  SessionActionRequest['type'],
+  'compact_result' | 'handoff_brief_result' | 'session_controls_update_result'
+> = {
+  compact_request: 'compact_result',
+  handoff_brief_request: 'handoff_brief_result',
+  session_controls_update_request: 'session_controls_update_result',
+};
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import { ActionRequestIds } from '../session/action-request-ids.ts';
@@ -373,7 +395,7 @@ export class ChildProxy {
   private readonly actions = new Map<
     string,
     {
-      request: CompactRequestMessage | HandoffBriefRequest;
+      request: SessionActionRequest;
       ws: WebSocket;
       binding: string;
       epoch: object;
@@ -383,10 +405,9 @@ export class ChildProxy {
   >();
 
   /** Actions use only the existing verified attachment, without taking sequence ownership. */
-  async sendSessionAction(request: CompactRequestMessage | HandoffBriefRequest): Promise<boolean> {
+  async sendSessionAction(request: SessionActionRequest): Promise<boolean> {
     const { id, sessionId } = request;
-    const capability =
-      request.type === 'compact_request' ? SESSION_COMPACTION_CAPABILITY : HANDOFF_BRIEF_CAPABILITY;
+    const capability = SESSION_ACTION_CAPABILITY[request.type];
     const child = this.attachedChild(sessionId, capability);
     const binding = child?.hello?.harnessSessionId ?? child?.hello?.claudeSessionId;
     const epoch = child?.actionEpoch;
@@ -845,7 +866,8 @@ export class ChildProxy {
                     !terminalReadCapabilities('session_terminal_read_history').includes(name) &&
                     name !== CHAT_MEDIA_CAPABILITY &&
                     name !== SESSION_COMPACTION_CAPABILITY &&
-                    name !== HANDOFF_BRIEF_CAPABILITY,
+                    name !== HANDOFF_BRIEF_CAPABILITY &&
+                    name !== SESSION_CONTROLS_UPDATE_CAPABILITY,
                 ),
               };
             }
@@ -867,7 +889,9 @@ export class ChildProxy {
                 ...hello,
                 capabilities: child.hello.capabilities?.filter(
                   (name) =>
-                    name !== SESSION_COMPACTION_CAPABILITY && name !== HANDOFF_BRIEF_CAPABILITY,
+                    name !== SESSION_COMPACTION_CAPABILITY &&
+                    name !== HANDOFF_BRIEF_CAPABILITY &&
+                    name !== SESSION_CONTROLS_UPDATE_CAPABILITY,
                 ),
               };
             }
@@ -887,7 +911,9 @@ export class ChildProxy {
                 ...(changedBinding && {
                   capabilities: hello.capabilities?.filter(
                     (name) =>
-                      name !== SESSION_COMPACTION_CAPABILITY && name !== HANDOFF_BRIEF_CAPABILITY,
+                      name !== SESSION_COMPACTION_CAPABILITY &&
+                      name !== HANDOFF_BRIEF_CAPABILITY &&
+                      name !== SESSION_CONTROLS_UPDATE_CAPABILITY,
                   ),
                 }),
                 ...(row?.controls && { controls: row.controls }),
@@ -926,7 +952,9 @@ export class ChildProxy {
             return;
           }
           const actionResult =
-            incoming.type === 'compact_result' || incoming.type === 'handoff_brief_result';
+            incoming.type === 'compact_result' ||
+            incoming.type === 'handoff_brief_result' ||
+            incoming.type === 'session_controls_update_result';
           const actionErrorId =
             incoming.type === 'error' ? incoming.details?.['requestId'] : undefined;
           const actionId = actionResult ? incoming.requestId : actionErrorId;
@@ -938,8 +966,7 @@ export class ChildProxy {
               action.request.sessionId !== sessionId ||
               (actionResult &&
                 (incoming.sessionId !== sessionId ||
-                  (action.request.type === 'compact_request') !==
-                    (incoming.type === 'compact_result'))) ||
+                  SESSION_ACTION_RESULT_TYPE[action.request.type] !== incoming.type)) ||
               (incoming.type === 'error' &&
                 incoming.details?.['sessionId'] !== undefined &&
                 incoming.details['sessionId'] !== sessionId)

@@ -76,6 +76,8 @@ import {
   createResumeSessionResponse,
   createSessionChoicesRequest,
   createSessionChoicesResponse,
+  createSessionControlsUpdateRequest,
+  createSessionControlsUpdateResult,
   createSessionHistoryRequest,
   createSessionHistoryResponse,
   createSessionListRequest,
@@ -730,6 +732,22 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
         ],
       },
     ),
+  session_controls_update_request: () => ({
+    ...createSessionControlsUpdateRequest(SESSION_ID, {
+      model: 'fixture-model',
+      effort: 'high',
+    }),
+    id: REQUEST_ID,
+    timestamp: FIXED_TIME,
+  }),
+  session_controls_update_result: () => ({
+    ...createSessionControlsUpdateResult(REQUEST_ID, SESSION_ID, 'accepted', {
+      appliedOn: 'immediate',
+      controls: { model: { id: 'fixture-model' }, effort: 'high' },
+    }),
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+  }),
   profile_status_request: () => createProfileStatusRequest(),
   profile_check_request: () => createProfileCheckRequest('work'),
   profile_status_response: () =>

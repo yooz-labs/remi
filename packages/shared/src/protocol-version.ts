@@ -107,6 +107,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   session_profiles: 'list profiles and start a session in a chosen profile',
   profile_usage: 'show or refresh profile usage',
   session_controls: 'list launch choices and report session model and effort',
+  session_controls_update: 'update model and effort for the attached session',
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
   terminal_view_styled: 'read terminal colors and cell positions',
