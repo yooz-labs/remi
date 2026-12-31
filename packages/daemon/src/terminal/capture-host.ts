@@ -164,11 +164,11 @@ export class TerminalCaptureHost {
           this.retire(capture);
         else this.monitor(capture);
       },
-      ended: () => this.retire(capture),
+      ended: () => this.retire(capture, undefined, { notify: false }),
       unavailable: () => this.retire(capture),
     });
     if (!capture.observation || this.closing || pty.sessionState !== 'created') {
-      this.retire(capture);
+      this.retire(capture, undefined, { notify: false });
       return false;
     }
     this.missing.delete(sessionId);
@@ -184,12 +184,14 @@ export class TerminalCaptureHost {
   private ingest(capture: Capture, bytes: Uint8Array): boolean {
     const screen = capture.screen;
     if (screen?.available && !bytes.byteLength) return true;
+    if (!screen?.available) return false;
     if (
-      !screen?.available ||
       bytes.byteLength >
-        SCREEN_LIMITS.queuedBytes - screen.pending.bytes - (capture.ingress?.used ?? 0)
-    )
+      SCREEN_LIMITS.queuedBytes - screen.pending.bytes - (capture.ingress?.used ?? 0)
+    ) {
+      screen.retire('backpressure');
       return false;
+    }
     const ingress = capture.ingress;
     if (ingress) {
       if (bytes.byteLength <= ingress.bytes.byteLength - ingress.used) {
@@ -201,13 +203,19 @@ export class TerminalCaptureHost {
     }
     if (!screen.pending.operations || bytes.byteLength >= INGRESS_BATCH_BYTES)
       return screen.observe(bytes);
-    if (screen.pending.operations >= SCREEN_LIMITS.queuedOperations) return false;
+    if (screen.pending.operations >= SCREEN_LIMITS.queuedOperations) {
+      screen.retire('backpressure');
+      return false;
+    }
     // Capacity, including unused padding, plus primitive-owned bytes never exceeds 64 KiB.
     const capacity = Math.min(
       INGRESS_BATCH_BYTES,
       SCREEN_LIMITS.queuedBytes - screen.pending.bytes,
     );
-    if (capacity < bytes.byteLength) return false;
+    if (capacity < bytes.byteLength) {
+      screen.retire('backpressure');
+      return false;
+    }
     const buffer = new Uint8Array(capacity);
     buffer.set(bytes);
     capture.ingress = { bytes: buffer, used: bytes.byteLength };
@@ -381,7 +389,7 @@ export class TerminalCaptureHost {
 
   retireSession(sessionId: string): void {
     const capture = this.captures.get(sessionId);
-    if (capture) this.retire(capture);
+    if (capture) this.retire(capture, undefined, { notify: false });
     this.missing.delete(sessionId);
   }
 
@@ -390,12 +398,18 @@ export class TerminalCaptureHost {
     return this.missing.get(sessionId);
   }
 
-  private retire(capture: Capture, failure?: 'storage_unavailable'): void {
+  private retire(
+    capture: Capture,
+    failure?: 'storage_unavailable',
+    options?: { readonly notify?: boolean },
+  ): void {
     if (capture.retired) return;
     capture.retired = true;
+    const wasLive = capture.screen !== null;
     for (const view of capture.views) this.retireView(view);
     if (this.captures.get(capture.sessionId) === capture) {
       this.captures.delete(capture.sessionId);
+      const backpressure = capture.screen?.reason === 'backpressure';
       const reason =
         failure ??
         (capture.screen?.reason === 'unsupported_screen' ? 'unsupported_screen' : 'not_captured');
@@ -404,8 +418,11 @@ export class TerminalCaptureHost {
         const detail = capture.screen?.unsupportedDetail ?? 'no diagnostic';
         // Retirement can start in a PTY callback. Keep log I/O off that callback.
         queueMicrotask(() => logError(`[terminal] unsupported_screen: ${detail}`));
+      } else if (backpressure) {
+        queueMicrotask(() => logError('[terminal] backpressure: capture retired'));
       }
-      if (reason !== 'not_captured') capture.onUnavailable?.();
+      if (options?.notify !== false && (wasLive || reason !== 'not_captured'))
+        capture.onUnavailable?.();
     }
     capture.observation?.dispose();
     capture.observation = null;
@@ -466,7 +483,8 @@ export class TerminalCaptureHost {
 
   async closeAll(): Promise<boolean> {
     this.closing = true;
-    for (const capture of this.captures.values()) this.retire(capture);
+    for (const capture of this.captures.values())
+      this.retire(capture, undefined, { notify: false });
     await Promise.all([...this.retiring].map((capture) => capture.idle));
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;

@@ -98,3 +98,34 @@ Styled projections drop color globally when the complete styled frame would
 exceed the existing limit. Every cell position still belongs to the complete
 viewport. History reads fit a suffix of up to 30 rows into a single bounded
 reply, and the borrowed projection uses the same send accounting as a snapshot.
+
+## Amendment: pre-xterm SGR conceal redaction and bounded OSC/DCS discard (2026-12-30, OJC-1 and OJC-3)
+
+Following owner decisions OJC-1 and OJC-3 (2026-12-30), the pre-xterm filter in
+`BoundedScreen` handles two non-fatal TUI sequence classes without retiring the
+screen or weakening memory or privacy bounds:
+
+- **SGR conceal (OJC-1):** The scanner tracks `concealed` state across normal
+  and alternate screen buffers (`CSI ? 47/1047/1048/1049 h/l` processed
+  left-to-right, `ESC 7`/`8`, `CSI s`/`u`, active-buffer `CSI ! p` DECSTR, and
+  full `ESC c` RIS) and never forwards SGR `8` to `@xterm/headless`. While
+  concealed, text scalars are redacted before xterm using deterministic
+  Unicode-6 cell widths (`0` dropped without charging `combiningBytes`, `1`
+  replaced with one space, `2` replaced with two spaces), and `CSI Ps b` (`REP`)
+  is space-substituted or suppressed so hidden bytes never enter emulator
+  memory, snapshots, history, or wire frames. `projectRow()` retains its
+  `cell.isInvisible()` rejection as defense-in-depth. Malformed or ambiguous
+  SGR parameters still fail closed.
+- **Bounded non-display OSC and DCS queries (OJC-3):** Any syntactically valid
+  1-to-5 digit OSC selector (including valueless resets terminated by `BEL` or
+  `ST`) and DCS capability queries (`ESC P + q ... ST` `XTGETTCAP`,
+  `ESC P $ q ... ST` `DECRQSS`) are discarded in place under the existing 16 KiB
+  `ignoredOscBytes` limit without forwarding to `@xterm/headless`. `OSC 1337`
+  inline image draws (`File=`), unknown DCS selectors (such as Sixel), invalid
+  terminators, C0/C1 payload controls, and payloads exceeding 16 KiB still fail
+  closed. Non-display DEC private modes, `XTSMGRAPHICS`, and non-display
+  `XTSAVE`/`XTRESTORE` lists are stripped before xterm; display/layout modes
+  and empty `XTSAVE`/`XTRESTORE` lists remain refused. Pure O(1) cursor-move
+  CSI counts (`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `d`, `f`) up to `999999`
+  are clamped to viewport limits before forwarding, while `REP` and edit/scroll
+  operations keep strict viewport-bound refusal.

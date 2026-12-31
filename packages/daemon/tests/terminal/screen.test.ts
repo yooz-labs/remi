@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { Terminal } from '@xterm/headless';
 import { bundledPackages } from '../../../../scripts/third-party-notices';
-import { BoundedScreen, SCREEN_LIMITS } from '../../src/terminal/screen';
+import { BoundedScreen, SCREEN_LIMITS, unicodeV6Width } from '../../src/terminal/screen';
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
 async function write(model: BoundedScreen, text: string): Promise<void> {
@@ -166,6 +166,16 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['color scheme notifications on', '?2031', 'h'],
     ['in-band resize notifications on', '?2048', 'h'],
     ['in-band resize notifications off', '?2048', 'l'],
+    ['auto-repeat DEC mode 8 on', '?8', 'h'],
+    ['X10 mouse DEC mode 9 on', '?9', 'h'],
+    ['hilite mouse DEC mode 1001 on', '?1001', 'h'],
+    ['SGR-pixels mouse DEC mode 1016 on', '?1016', 'h'],
+    ['meta sends escape DEC mode 1036 on', '?1036', 'h'],
+    ['alt sends escape DEC mode 1039 off', '?1039', 'l'],
+    ['application escape DEC mode 7727 on', '?7727', 'h'],
+    ['XTSMGRAPHICS query', '?2;1;0', 'S'],
+    ['XTSAVE non-display mode', '?1000', 's'],
+    ['XTRESTORE non-display modes', '?1000;2004;1016', 'r'],
   ])('strips %s before xterm can process or reply', async (_, parameters, final) => {
     const model = new BoundedScreen(40, 4);
     const terminal = Reflect.get(model, 'terminal') as Terminal;
@@ -217,10 +227,25 @@ describe('bounded read-only terminal screen (#1608)', () => {
   });
 
   test.each([
-    ['concealed content', '\x1b[8mhidden'],
     ['ambiguous color that enables concealment', '\x1b[38;2;0:0;8mhidden'],
+    ['malformed colon underline style', '\x1b[4:6mhidden'],
+    ['empty colon underline style', '\x1b[4:mhidden'],
+    ['truncated colon RGB color', '\x1b[38:2:10:20mhidden'],
+    ['truncated colon RGB with empty colorspace', '\x1b[38:2::10:20mhidden'],
+    ['out-of-range colon RGB channel', '\x1b[38:2::10:20:256mhidden'],
+    ['empty colon RGB channel', '\x1b[38:2::10::30mhidden'],
+    ['out-of-range colon 256 color', '\x1b[38:5:256mhidden'],
+    ['empty semicolon RGB channel', '\x1b[38;2;10;;30mhidden'],
+    ['colon inside semicolon RGB operand', '\x1b[38;2;0:0;1;2mhidden'],
+    ['unsupported colon subparameter on reset', '\x1b[0:0mhidden'],
     ['repeated combined cells', `e\u0301\x1b[239b\r${'X'.repeat(240)}`],
     ['graphics', '\x1bPqgraphic\x1b\\'],
+    ['unknown DCS + selector', '\x1bP+x123\x1b\\'],
+    ['unknown DCS $ selector', '\x1bP$x123\x1b\\'],
+    ['DCS terminated by BEL', '\x1bP+q544e\x07'],
+    ['DCS with C0 in payload', '\x1bP+q54\x184e\x1b\\'],
+    ['DCS with invalid terminator', '\x1bP+q544e\x1b[Hvisible'],
+    ['oversized DCS payload', `\x1bP+q${'a'.repeat(SCREEN_LIMITS.ignoredOscBytes)}\x1b\\`],
     ['unknown APC', '\x1b_Xpayload\x1b\\'],
     ['Kitty graphics terminated by BEL', '\x1b_Ga=q;AAAA\x07'],
     ['Kitty graphics with C0 in its payload', '\x1b_Ga=q;AAA\x18A\x1b\\'],
@@ -233,13 +258,22 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['OSC graphics', '\x1b]1337;File=owned\x07'],
     ['cancelled OSC', '\x1b]0;title\x18visible'],
     ['malformed OSC terminator', '\x1b]0;title\x1b[Hvisible'],
+    ['malformed valueless OSC terminator', '\x1b]110\x1b[Hvisible'],
     ['bare C1 terminator in an Antigravity report', '\x1b]7501;payload\u009cvisible\x07'],
-    ['invalid Antigravity report selector', '\x1b]7502;payload\x07'],
+    ['non-numeric OSC selector', '\x1b]abc;payload\x07'],
+    ['overlong OSC selector', '\x1b]123456;payload\x07'],
+    ['empty OSC selector', '\x1b]\x07'],
     ['oversized Antigravity report', `\x1b]7501;${'a'.repeat(SCREEN_LIMITS.ignoredOscBytes)}\x07`],
+    ['oversized generic OSC report', `\x1b]99;${'a'.repeat(SCREEN_LIMITS.ignoredOscBytes)}\x07`],
     ['oversized Kitty control', `\x1b[>${'1'.repeat(128)}u`],
     ['invalid Kitty operation', '\x1b[=5;8u'],
     ['unrecognized SGR prefix', '\x1b[>4;8mhidden'],
     ['invalid mode query syntax', '\x1b[?2026;8$p'],
+    ['display-mode XTSAVE', '\x1b[?25s'],
+    ['mixed display-mode XTSAVE', '\x1b[?1000;25s'],
+    ['display-mode XTRESTORE', '\x1b[?1049r'],
+    ['empty XTSAVE', '\x1b[?s'],
+    ['empty XTRESTORE', '\x1b[?r'],
     ['unsupported display mode', '\x1b[?2028h'],
     ['unsupported mode mixed with host modes', '\x1b[?2027;2048;69h'],
     ['non-private grapheme mode on', '\x1b[2027h'],
@@ -249,7 +283,10 @@ describe('bounded read-only terminal screen (#1608)', () => {
     ['tab reset after custom stop', '\x1b[5G\x1bH\x1b[?5W'],
     ['tab reset after clearing stops', '\x1b[3g\x1b[?5W'],
     ['oversized control', `\x1b[${'1;'.repeat(80)}H`],
+    ['oversized cursor clamp parameter', '\x1b[1000000C'],
     ['oversized repeat parameter', '\x1b[241b'],
+    ['oversized edit parameter', '\x1b[241@'],
+    ['oversized scroll parameter', '\x1b[241S'],
     ['repeated alternate-mode work', `\x1b[?${'1049;'.repeat(8)}1049h`],
     ['amplified full-screen clears', '\x1b[2J'.repeat(64)],
     ['oversized metadata', `\x1b]0;${'a'.repeat(16385)}\x07`],
@@ -366,11 +403,243 @@ test('T2 retains only normal scroll-off rows with stable positions and bounded e
     const reset = model.historyPosition();
     await write(model, '\x1bc');
     expect(model.page(reset)).toMatchObject({ expired: true, lines: [] });
-    await write(model, '\x1b[8mconcealed');
+    await write(model, '\x1bPqgraphic\x1b\\');
     expect(model.page(model.historyPosition())).toBeNull();
   } finally {
     model.retire();
   }
+});
+
+describe('T1 SGR conceal redaction, colon SGR, cursor clamp, and bounded OSC/DCS', () => {
+  test('unicodeV6Width matches @xterm/headless 6.0.0 cell widths on representative scalars', async () => {
+    const model = new BoundedScreen(20, 2);
+    const terminal = Reflect.get(model, 'terminal') as Terminal;
+    try {
+      const samples = [
+        'A',
+        'é',
+        '\u0301',
+        '\u1161',
+        '\u302a',
+        '\u3099',
+        '\u303f',
+        '界',
+        '㊙',
+        'Ａ',
+        '𠀀',
+      ];
+      for (const ch of samples) {
+        const cp = ch.codePointAt(0) ?? 0;
+        const expected = unicodeV6Width(cp);
+        await write(model, `\x1b[2J\x1b[H${expected === 0 ? `a${ch}` : ch}`);
+        const line = terminal.buffer.active.getLine(0);
+        const cell = line?.getCell(0);
+        if (expected === 0) {
+          expect(cell?.getWidth()).toBe(1);
+          expect(cell?.getChars()).toBe(`a${ch}`);
+          expect(model.snapshot()?.cursor?.column).toBe(1);
+        } else {
+          expect(cell?.getWidth()).toBe(expected);
+          expect(model.snapshot()?.cursor?.column).toBe(expected);
+        }
+      }
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('redacts SGR conceal to exact-width spaces with zero hidden bytes in xterm or outputs', async () => {
+    const model = new BoundedScreen(40, 3);
+    const terminal = Reflect.get(model, 'terminal') as Terminal;
+    const writeToTerminal = terminal.write.bind(terminal);
+    const writes: (string | Uint8Array)[] = [];
+    terminal.write = (data, callback) => {
+      writes.push(data);
+      writeToTerminal(data, callback);
+    };
+    try {
+      await write(model, '\x1b[8mhidden');
+      expect(model.available).toBe(true);
+      expect(model.snapshot()?.cursor).toEqual({ row: 0, column: 6 });
+      expect(terminal.buffer.active.getLine(0)?.translateToString(false).slice(0, 6)).toBe(
+        '      ',
+      );
+      expect(model.snapshot()?.lines[0]).toBe('      ');
+      expect(model.picture()?.[0]?.text).toBe('');
+
+      await write(model, '\r\n\x1b[8msecret\x1b[28mvisible\r\n\x1b[0;8msecret\x1b[mvisible');
+      expect(model.snapshot()?.lines[1]).toBe('      visible');
+      expect(model.snapshot()?.lines[2]).toBe('      visible');
+      expect(model.picture()?.[1]?.text).toBe('      visible');
+      expect(model.picture()?.[2]?.text).toBe('      visible');
+
+      // Compound SGR processed left-to-right; SGR 8 never reaches xterm.
+      await write(model, '\r\n\x1b[31;8mTOPSECRET\x1b[8;0mOK\x1b[8;28mEND');
+      expect(model.snapshot()?.lines[2]).toBe('         OKEND');
+      // First line scrolled into history must also contain zero hidden characters.
+      const historyPage = model.page(model.historyPosition());
+      expect(historyPage?.lines).toHaveLength(1);
+      expect(historyPage?.lines[0]?.text).toBe('');
+      const allWrites = writes.map(String).join('');
+      expect(allWrites).not.toContain('hidden');
+      expect(allWrites).not.toContain('secret');
+      expect(allWrites).not.toContain('TOPSECRET');
+      expect(allWrites).not.toContain('\x1b[8m');
+      for (let row = 0; row < terminal.buffer.normal.length; row++) {
+        const text = terminal.buffer.normal.getLine(row)?.translateToString(false) ?? '';
+        expect(text).not.toContain('hidden');
+        expect(text).not.toContain('secret');
+        expect(text).not.toContain('TOPSECRET');
+      }
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('redacts wide CJK, combining marks, and CSI REP under conceal without leaking or charging combiningBytes', async () => {
+    const model = new BoundedScreen(40, 4);
+    try {
+      await write(model, '\x1b[8m界e\u0301秘\x1b[28mX');
+      expect(model.snapshot()?.lines[0]).toBe('     X');
+      expect(model.picture()?.[0]?.text).toBe('     X');
+      expect(Reflect.get(model, 'combiningBytes')).toBe(0);
+
+      // REP while concealed space-substitutes and never repeats hidden or pre-conceal chars.
+      await write(model, '\r\n\x1b[8mQ\x1b[3b\x1b[28mV');
+      expect(model.snapshot()?.lines[1]).toBe('    V');
+      await write(model, '\r\nA\x1b[8m\x1b[3b\x1b[28mV');
+      expect(model.snapshot()?.lines[2]).toBe('A   V');
+      // REP after SGR 8 was active/stripped since the last non-concealed char is suppressed.
+      await write(model, '\r\nA\x1b[8;28m\x1b[3bZ');
+      expect(model.snapshot()?.lines[3]).toBe('AZ');
+      // Scroll concealed lines into history and verify zero hidden letters in page().
+      await write(model, '\r\nB\x1b[2b\r\nC');
+      expect(model.snapshot()?.lines[2]).toBe('BBB');
+      expect(model.snapshot()?.lines[3]).toBe('C');
+      const page = model.page(model.historyPosition());
+      expect(page?.lines.map((line) => line.text)).toEqual(['     X', '    V']);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('tracks conceal state across ?1048h/l, ?1049h/l, ESC 7/8, CSI s/u, DECSTR, and RIS', async () => {
+    const model = new BoundedScreen(40, 4);
+    try {
+      // ?1048h/l saves and restores cursor and conceal in the active buffer.
+      await write(model, 'A\x1b[8m\x1b[?1048h\x1b[28mX\x1b[?1048lsecret\x1b[28mB');
+      expect(model.snapshot()?.lines[0]).toBe('A      B');
+
+      // ESC 7/8 and CSI s/u save and restore conceal in the active buffer.
+      await write(model, '\x1b[2J\x1b[H\x1b[8m\x1b7\x1b[28mC\x1b8hid\x1b[28mD');
+      expect(model.snapshot()?.lines[0]).toBe('   D');
+      await write(model, '\x1b[2J\x1b[H\x1b[8m\x1b[s\x1b[28mE\x1b[uhid\x1b[28mF');
+      expect(model.snapshot()?.lines[0]).toBe('   F');
+
+      // ?1049h saves normal conceal before switching to alt; DECSTR on alt resets only alt slot;
+      // ?1049l returns to normal and restores the saved normal conceal state.
+      await write(
+        model,
+        '\x1b[2J\x1b[H\x1b[8m\x1b[?1049h\x1b[H\x1b[?1048h\x1b[!pALT\x1b[?1048l\x1b[4GOK',
+      );
+      expect(model.snapshot()?.lines[0]).toBe('ALTOK');
+      await write(model, '\x1b[?1049lhidden\x1b[28mBACK');
+      expect(model.snapshot()?.lines[0]).toBe('      BACK');
+
+      // Left-to-right DEC private modes: ?1047;1048h switches to alt first, then saves into alt slot.
+      await write(
+        model,
+        '\x1b[2J\x1b[H\x1b[28m\x1b[?1048h\x1b[8m\x1b[?1047;1048h\x1b[28m\x1b[?1048lXX\x1b[28mY',
+      );
+      expect(model.snapshot()?.lines[0]).toBe('  Y');
+      // Normal saved slot was false; returning via ?1049l restores false.
+      await write(model, '\x1b[?1049lVIS');
+      expect(model.snapshot()?.lines[0]).toBe('VIS');
+
+      // RIS (ESC c) resets activeBuffer to normal, concealed to false, and both saved slots.
+      await write(model, '\x1b[8m\x1b[?1049h\x1b[?1048h\x1bc\x1b[?1048lPLAIN\x1b8\x1b[6GCLEAR');
+      expect(model.snapshot()?.lines[0]).toBe('PLAINCLEAR');
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('normalizes valid colon SGR subparameters and drops underline styles/colors', async () => {
+    const model = new BoundedScreen(20, 2);
+    try {
+      await write(
+        model,
+        '\x1b[4:3mA\x1b[38:2::10:20:30mB\x1b[48:5:42mC\x1b[58:2::255:0:0mD\x1b[38:2:1:4:5:6mE\x1b[0m',
+      );
+      const row = model.picture()?.[0];
+      expect(row?.text).toBe('ABCDE');
+      const palette = Buffer.from(row?.palette ?? '', 'base64url');
+      const colors = Array.from({ length: palette.length / 4 }, (_, i) =>
+        palette.readUInt32LE(i * 4),
+      );
+      expect(colors).toContain(0x0a141e + 257);
+      expect(colors).toContain(42 + 1);
+      expect(colors).toContain(0x040506 + 257);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('clamps O(1) cursor-positioning CSI counts to viewport limits', async () => {
+    const model = new BoundedScreen(20, 4);
+    try {
+      await write(model, 'A\x1b[999CB');
+      expect(model.snapshot()?.lines[0]).toBe(`A${' '.repeat(18)}B`);
+      await write(model, '\x1b[999;999HZ');
+      expect(model.snapshot()?.lines[3]).toBe(`${' '.repeat(19)}Z`);
+      await write(model, '\x1b[1000D\x1b[999A!');
+      expect(model.snapshot()?.lines[0]).toBe(`!${' '.repeat(18)}B`);
+      await write(model, '\x1b[999B\x1b[999G@');
+      expect(model.snapshot()?.lines[3]).toBe(`${' '.repeat(19)}@`);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('discards valid non-display OSCs and split-chunk DCS queries without forwarding to xterm', async () => {
+    const model = new BoundedScreen(40, 4);
+    const terminal = Reflect.get(model, 'terminal') as Terminal;
+    const writeToTerminal = terminal.write.bind(terminal);
+    const writes: (string | Uint8Array)[] = [];
+    terminal.write = (data, callback) => {
+      writes.push(data);
+      writeToTerminal(data, callback);
+    };
+    try {
+      // Split-chunk valueless OSC terminated by ST (ESC \ split right after osc-code).
+      await write(model, 'L\x1b]110\x1b');
+      expect(model.snapshot()).toBeNull();
+      await write(model, '\\\x1b]110\x07\x1b]99;i=1:d=0;hi\x1b\\\x1b]7502;ok\x07');
+      await write(model, '\x1b]1337;SetUserVar=a=1\x07\x1b]1337;CurrentDir=/tmp\x07');
+      // Split-chunk DCS XTGETTCAP (+q) and DECRQSS ($q).
+      await write(model, '\x1bP+');
+      expect(model.snapshot()).toBeNull();
+      await write(model, 'q544e\x1b');
+      expect(model.snapshot()).toBeNull();
+      await write(model, '\\\x1bP$');
+      expect(model.snapshot()).toBeNull();
+      await write(model, 'q m\x1b\\R');
+      expect(model.snapshot()?.lines[0]).toBe('LR');
+      expect(writes).toEqual(['L', 'R']);
+    } finally {
+      model.retire();
+    }
+  });
+
+  test('rejects split-chunk OSC 1337 File= inline image draw', async () => {
+    const model = new BoundedScreen(40, 4);
+    await write(model, 'ok\x1b]1337;Fi');
+    expect(model.available).toBe(true);
+    await write(model, 'le=owned\x07');
+    expect(model.available).toBe(false);
+    expect(model.reason).toBe('unsupported_screen');
+    expect(model.unsupportedDetail).toBe('unsupported OSC 1337 File');
+  });
 });
 
 test.each([

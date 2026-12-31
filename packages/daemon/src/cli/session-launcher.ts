@@ -527,7 +527,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
         const transportAllowed =
           connection.structuredChatProxyAuthority ||
           (feature === 'terminal_view'
-            ? isProtectedDirectTerminalTransport(connection)
+            ? terminalFailure !== undefined || isProtectedDirectTerminalTransport(connection)
             : connection.connectionListenerTransport === 'public-tls');
         if (!transportAllowed || !key || !attachment) continue;
         const grant = readConnectionAuthorizationEpoch(
@@ -574,7 +574,10 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           const latest = currentOwnedSession();
           if (latest?.sessionId !== sessionId) return;
           const capabilities = capabilitiesForConnection(id, {
-            ...(feature === 'terminal_view' && { terminalView: !terminalFailure }),
+            ...(feature === 'terminal_view' && {
+              terminalView:
+                !terminalFailure && Boolean(terminalViewService.current?.isAvailable(id, epoch)),
+            }),
             fileDownload:
               deps.endpoints.fileDownloadSessionHost?.service?.isAvailable(id, epoch) ?? false,
           });

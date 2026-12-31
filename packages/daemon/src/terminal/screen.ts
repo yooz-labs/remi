@@ -48,30 +48,224 @@ type ScanMode =
   | 'csi'
   | 'charset'
   | 'osc-code'
+  | 'dcs-code'
   | 'apc-code'
   | 'string'
   | 'string-escape';
+// Input and host-only non-layout DEC private modes are stripped before xterm.
 // Alternate scroll, grapheme clustering, color-scheme and resize notifications
 // are handled by the host. The snapshot keeps the pinned Unicode-6 cell widths.
-const ignoredPrivateModes = new Set([1007, 2027, 2031, 2048]);
-const safeOsc = new Set([
-  '0',
-  '1',
-  '2',
-  '4',
-  '7',
-  '8',
-  '9',
-  '10',
-  '11',
-  '12',
-  '52',
-  '104',
-  '133',
-  '633',
-  '777',
-  '7501',
+const ignoredPrivateModes = new Set([
+  8, 9, 1001, 1007, 1016, 1034, 1036, 1039, 1042, 1043, 2027, 2031, 2048, 7727,
 ]);
+const nonDisplayPrivateModes = new Set([
+  ...ignoredPrivateModes,
+  1,
+  12,
+  66,
+  1000,
+  1002,
+  1003,
+  1004,
+  1005,
+  1006,
+  1015,
+  2004,
+]);
+const CURSOR_CLAMP_FINALS = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'd', 'f']);
+const VERTICAL_CURSOR_FINALS = new Set(['A', 'B', 'E', 'F', 'd']);
+const MAX_CLAMPED_CURSOR_PARAM = 999999;
+
+// Exact Unicode-6 combining/zero-width ranges matching @xterm/headless 6.0.0 UnicodeV6.
+const BMP_ZERO_WIDTH_RANGES: readonly (readonly [number, number])[] = [
+  [768, 879],
+  [1155, 1158],
+  [1160, 1161],
+  [1425, 1469],
+  [1471, 1471],
+  [1473, 1474],
+  [1476, 1477],
+  [1479, 1479],
+  [1536, 1539],
+  [1552, 1557],
+  [1611, 1630],
+  [1648, 1648],
+  [1750, 1764],
+  [1767, 1768],
+  [1770, 1773],
+  [1807, 1807],
+  [1809, 1809],
+  [1840, 1866],
+  [1958, 1968],
+  [2027, 2035],
+  [2305, 2306],
+  [2364, 2364],
+  [2369, 2376],
+  [2381, 2381],
+  [2385, 2388],
+  [2402, 2403],
+  [2433, 2433],
+  [2492, 2492],
+  [2497, 2500],
+  [2509, 2509],
+  [2530, 2531],
+  [2561, 2562],
+  [2620, 2620],
+  [2625, 2626],
+  [2631, 2632],
+  [2635, 2637],
+  [2672, 2673],
+  [2689, 2690],
+  [2748, 2748],
+  [2753, 2757],
+  [2759, 2760],
+  [2765, 2765],
+  [2786, 2787],
+  [2817, 2817],
+  [2876, 2876],
+  [2879, 2879],
+  [2881, 2883],
+  [2893, 2893],
+  [2902, 2902],
+  [2946, 2946],
+  [3008, 3008],
+  [3021, 3021],
+  [3134, 3136],
+  [3142, 3144],
+  [3146, 3149],
+  [3157, 3158],
+  [3260, 3260],
+  [3263, 3263],
+  [3270, 3270],
+  [3276, 3277],
+  [3298, 3299],
+  [3393, 3395],
+  [3405, 3405],
+  [3530, 3530],
+  [3538, 3540],
+  [3542, 3542],
+  [3633, 3633],
+  [3636, 3642],
+  [3655, 3662],
+  [3761, 3761],
+  [3764, 3769],
+  [3771, 3772],
+  [3784, 3789],
+  [3864, 3865],
+  [3893, 3893],
+  [3895, 3895],
+  [3897, 3897],
+  [3953, 3966],
+  [3968, 3972],
+  [3974, 3975],
+  [3984, 3991],
+  [3993, 4028],
+  [4038, 4038],
+  [4141, 4144],
+  [4146, 4146],
+  [4150, 4151],
+  [4153, 4153],
+  [4184, 4185],
+  [4448, 4607],
+  [4959, 4959],
+  [5906, 5908],
+  [5938, 5940],
+  [5970, 5971],
+  [6002, 6003],
+  [6068, 6069],
+  [6071, 6077],
+  [6086, 6086],
+  [6089, 6099],
+  [6109, 6109],
+  [6155, 6157],
+  [6313, 6313],
+  [6432, 6434],
+  [6439, 6440],
+  [6450, 6450],
+  [6457, 6459],
+  [6679, 6680],
+  [6912, 6915],
+  [6964, 6964],
+  [6966, 6970],
+  [6972, 6972],
+  [6978, 6978],
+  [7019, 7027],
+  [7616, 7626],
+  [7678, 7679],
+  [8203, 8207],
+  [8234, 8238],
+  [8288, 8291],
+  [8298, 8303],
+  [8400, 8431],
+  [12330, 12335],
+  [12441, 12442],
+  [43014, 43014],
+  [43019, 43019],
+  [43045, 43046],
+  [64286, 64286],
+  [65024, 65039],
+  [65056, 65059],
+  [65279, 65279],
+  [65529, 65531],
+];
+
+const NON_BMP_ZERO_WIDTH_RANGES: readonly (readonly [number, number])[] = [
+  [68097, 68099],
+  [68101, 68102],
+  [68108, 68111],
+  [68152, 68154],
+  [68159, 68159],
+  [119143, 119145],
+  [119155, 119170],
+  [119173, 119179],
+  [119210, 119213],
+  [119362, 119364],
+  [917505, 917505],
+  [917536, 917631],
+  [917760, 917999],
+];
+
+function inCodePointRanges(cp: number, ranges: readonly (readonly [number, number])[]): boolean {
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const range = ranges[mid];
+    if (!range) return false;
+    if (cp > range[1]) low = mid + 1;
+    else if (cp < range[0]) high = mid - 1;
+    else return true;
+  }
+  return false;
+}
+
+/** Deterministic Unicode-6 cell width matching @xterm/headless 6.0.0 UnicodeV6. */
+export function unicodeV6Width(cp: number): 0 | 1 | 2 {
+  if (cp < 32) return 0;
+  if (cp < 127) return 1;
+  if (cp < 160) return 0;
+  if (cp < 65536) {
+    if (inCodePointRanges(cp, BMP_ZERO_WIDTH_RANGES)) return 0;
+    if (
+      (cp >= 4352 && cp <= 4447) ||
+      cp === 9001 ||
+      cp === 9002 ||
+      (cp >= 11904 && cp <= 42191 && cp !== 12351) ||
+      (cp >= 44032 && cp <= 55203) ||
+      (cp >= 63744 && cp <= 64255) ||
+      (cp >= 65040 && cp <= 65049) ||
+      (cp >= 65072 && cp <= 65135) ||
+      (cp >= 65280 && cp <= 65376) ||
+      (cp >= 65504 && cp <= 65510)
+    )
+      return 2;
+    return 1;
+  }
+  if (inCodePointRanges(cp, NON_BMP_ZERO_WIDTH_RANGES)) return 0;
+  if ((cp >= 131072 && cp <= 196605) || (cp >= 196608 && cp <= 262141)) return 2;
+  return 1;
+}
+
 // Covers the pinned Unicode-6 zero-width table, including Hangul V/T jamo.
 // Charge cumulatively: overwritten combined strings may remain in private line maps.
 const joining = /[\p{Mark}\p{Cf}\u06de\u1160-\u11ff]/u;
@@ -84,33 +278,101 @@ function ignoredNegotiation(final: string, parameters: string): boolean {
   }
   // xterm modifyOtherKeys and ANSI/DEC mode status queries have no display effect.
   if (final === 'm') return /^>4(?:;[012])?$/u.test(parameters);
-  return final === 'p' && /^\??[0-9]{1,9}\$$/u.test(parameters);
+  if (final === 'p') return /^\??[0-9]{1,9}\$$/u.test(parameters);
+  // XTSMGRAPHICS capability queries have no display effect.
+  if (final === 'S') return /^\?[0-9]{1,4}(?:;[0-9]{1,4}){1,3}$/u.test(parameters);
+  // XTSAVE/XTRESTORE only for non-empty lists of non-display input/host DEC modes.
+  if ((final === 's' || final === 'r') && parameters.startsWith('?')) {
+    if (!/^\?[0-9]+(?:;[0-9]+)*$/u.test(parameters)) return false;
+    const modes = parameters.slice(1).split(';').map(Number);
+    return modes.length <= 32 && modes.every((mode) => nonDisplayPrivateModes.has(mode));
+  }
+  return false;
 }
 
-function safeAttributes(parameters: string): string | null | false {
-  if (!/^[0-9;]*$/u.test(parameters)) return null;
+interface ParsedAttributes {
+  readonly sequence: string;
+  readonly concealed: boolean;
+  readonly sawConceal: boolean;
+}
+
+function safeAttributes(parameters: string, concealed: boolean): ParsedAttributes | null {
+  if (!/^[0-9;:]*$/u.test(parameters)) return null;
   const fields = parameters.split(';');
   // The pinned parser accepts at most 32 parameters. Keep the same interpretation
   // for color operands and refuse ambiguous modes before forwarding any attributes.
   if (fields.length > 32) return null;
   const retained: string[] = [];
+  let nextConcealed = concealed;
+  let sawConceal = false;
   for (let index = 0; index < fields.length; index++) {
-    const code = Number(fields[index]);
-    if (code === 8) return false;
-    if ([38, 48, 58].includes(code)) {
+    const field = fields[index] ?? '';
+    if (field.includes(':')) {
+      const parts = field.split(':');
+      const head = parts[0] ?? '';
+      if (!head.length) return null;
+      const code = Number(head);
+      if (code === 4) {
+        const style = parts[1] ?? '';
+        if (parts.length !== 2 || !style.length || Number(style) > 5) return null;
+        continue;
+      }
+      if (code === 38 || code === 48 || code === 58) {
+        const mode = parts[1] ?? '';
+        if (mode === '5') {
+          const color = parts[2] ?? '';
+          if (parts.length !== 3 || !color.length || Number(color) > 255) return null;
+          if (code !== 58) retained.push(String(code), '5', String(Number(color)));
+          continue;
+        }
+        if (mode === '2') {
+          let rgb: readonly string[];
+          if (parts.length === 5) {
+            rgb = [parts[2] ?? '', parts[3] ?? '', parts[4] ?? ''];
+          } else if (parts.length === 6) {
+            // Optional colorspace id at parts[2] may be empty or digits.
+            rgb = [parts[3] ?? '', parts[4] ?? '', parts[5] ?? ''];
+          } else {
+            return null;
+          }
+          if (rgb.some((value) => !value.length || Number(value) > 255)) return null;
+          if (code !== 58) retained.push(String(code), '2', ...rgb.map((v) => String(Number(v))));
+          continue;
+        }
+        return null;
+      }
+      return null;
+    }
+    const code = Number(field);
+    if (code === 8) {
+      nextConcealed = true;
+      sawConceal = true;
+      continue;
+    }
+    if (code === 28) {
+      nextConcealed = false;
+      continue;
+    }
+    if (code === 0) {
+      nextConcealed = false;
+      retained.push('0');
+      continue;
+    }
+    if (code === 38 || code === 48 || code === 58) {
       const mode = fields[index + 1];
       const inputs = mode === '5' ? 1 : mode === '2' ? 3 : 0;
       const values = fields.slice(index + 2, index + 2 + inputs);
       if (
         !inputs ||
         values.length !== inputs ||
-        values.some((value) => !value.length || Number(value) > 255)
+        values.some((value) => !/^[0-9]+$/u.test(value) || Number(value) > 255)
       )
         return null;
-      if (code !== 58) retained.push(String(code), String(mode), ...values);
+      if (code !== 58)
+        retained.push(String(code), String(mode), ...values.map((v) => String(Number(v))));
       index += inputs + 1;
     } else if (
-      [0, 7, 27, 39, 49].includes(code) ||
+      [7, 27, 39, 49].includes(code) ||
       (code >= 30 && code <= 37) ||
       (code >= 40 && code <= 47) ||
       (code >= 90 && code <= 97) ||
@@ -119,7 +381,11 @@ function safeAttributes(parameters: string): string | null | false {
       retained.push(String(code));
     }
   }
-  return retained.length ? `\x1b[${retained.join(';')}m` : '';
+  return {
+    sequence: retained.length ? `\x1b[${retained.join(';')}m` : '',
+    concealed: nextConcealed,
+    sawConceal,
+  };
 }
 
 /** Bounded read-only screen primitive (#1608): no PTY input, transport or domain authority. */
@@ -134,9 +400,16 @@ export class BoundedScreen {
   private finishWrite: ((ok: boolean) => void) | undefined;
   private scanMode: ScanMode = 'text';
   private control = '';
-  private stringKind: 'OSC' | 'APC' = 'OSC';
+  private stringKind: 'OSC' | 'APC' | 'DCS' = 'OSC';
   private stringBytes = 0;
+  private oscCheck1337File = false;
+  private osc1337Prefix = '';
   private combiningBytes = 0;
+  private concealed = false;
+  private activeBuffer: 'normal' | 'alternate' = 'normal';
+  private savedConcealedNormal = false;
+  private savedConcealedAlternate = false;
+  private repBlockedByConceal = false;
   private cursorVisible = true;
   private defaultTabStops = true;
   private synchronizedOutput = false;
@@ -419,11 +692,29 @@ export class BoundedScreen {
     this.queuedBytes = 0;
     this.queuedOperations = 0;
     this.control = '';
+    this.oscCheck1337File = false;
+    this.osc1337Prefix = '';
+    this.concealed = false;
+    this.activeBuffer = 'normal';
+    this.savedConcealedNormal = false;
+    this.savedConcealedAlternate = false;
+    this.repBlockedByConceal = false;
     this.cachedSnapshot = undefined;
     this.resetHistory();
     this.finishWrite?.(false);
     this.finishWrite = undefined;
     terminal?.dispose();
+  }
+
+  private saveConcealed(): void {
+    if (this.activeBuffer === 'alternate') this.savedConcealedAlternate = this.concealed;
+    else this.savedConcealedNormal = this.concealed;
+  }
+
+  private restoreConcealed(): void {
+    this.concealed =
+      this.activeBuffer === 'alternate' ? this.savedConcealedAlternate : this.savedConcealedNormal;
+    if (this.concealed) this.repBlockedByConceal = true;
   }
 
   private validSize(columns: number, rows: number): boolean {
@@ -537,12 +828,24 @@ export class BoundedScreen {
           return this.unsupported(`${this.stringKind} byte limit exceeded`);
         if (this.scanMode === 'string-escape') {
           if (character !== '\\') return this.unsupported(`invalid ${this.stringKind} terminator`);
+          this.oscCheck1337File = false;
+          this.osc1337Prefix = '';
           this.scanMode = 'text';
         } else if (code === 7 && this.stringKind === 'OSC') {
+          this.oscCheck1337File = false;
+          this.osc1337Prefix = '';
           this.scanMode = 'text';
         } else if (code === 27) this.scanMode = 'string-escape';
         else if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
           return this.unsupported(`control code in ${this.stringKind} payload`);
+        else if (this.oscCheck1337File) {
+          this.osc1337Prefix += character;
+          if (this.osc1337Prefix === 'File=') return this.unsupported('unsupported OSC 1337 File');
+          if (!'File='.startsWith(this.osc1337Prefix)) {
+            this.oscCheck1337File = false;
+            this.osc1337Prefix = '';
+          }
+        }
         continue;
       }
       if (this.scanMode === 'apc-code') {
@@ -550,15 +853,41 @@ export class BoundedScreen {
         this.scanMode = 'string';
         continue;
       }
+      if (this.scanMode === 'dcs-code') {
+        if (!this.control) {
+          if (character === '+' || character === '$') {
+            this.control = character;
+            continue;
+          }
+          return this.unsupported('unrecognized DCS selector');
+        }
+        if (character !== 'q') return this.unsupported('unrecognized DCS selector');
+        this.control = '';
+        this.scanMode = 'string';
+        continue;
+      }
       if (this.scanMode === 'osc-code') {
         if (character === ';' && this.control) {
-          if (!safeOsc.has(this.control))
-            return this.unsupported(`unrecognized OSC ${this.control}`);
+          this.oscCheck1337File = Number(this.control) === 1337;
+          this.osc1337Prefix = '';
           this.control = '';
           this.scanMode = 'string';
           continue;
         }
-        if (!/[0-9]/u.test(character) || this.control.length >= 4)
+        if (code === 7 && this.control) {
+          this.control = '';
+          this.scanMode = 'text';
+          continue;
+        }
+        if (code === 27 && this.control) {
+          this.control = '';
+          this.stringBytes = 1;
+          this.oscCheck1337File = false;
+          this.osc1337Prefix = '';
+          this.scanMode = 'string-escape';
+          continue;
+        }
+        if (!/[0-9]/u.test(character) || this.control.length >= 5)
           return this.unsupported('invalid OSC selector');
         this.control += character;
         continue;
@@ -567,11 +896,14 @@ export class BoundedScreen {
         if (character === '[') {
           this.scanMode = 'csi';
           this.control += character;
-        } else if (character === ']' || character === '_') {
-          this.scanMode = character === ']' ? 'osc-code' : 'apc-code';
-          this.stringKind = character === ']' ? 'OSC' : 'APC';
+        } else if (character === ']' || character === '_' || character === 'P') {
+          this.scanMode =
+            character === ']' ? 'osc-code' : character === '_' ? 'apc-code' : 'dcs-code';
+          this.stringKind = character === ']' ? 'OSC' : character === '_' ? 'APC' : 'DCS';
           this.control = '';
           this.stringBytes = 0;
+          this.oscCheck1337File = false;
+          this.osc1337Prefix = '';
         } else if ('()*+#'.includes(character)) {
           this.scanMode = 'charset';
           this.control += character;
@@ -579,10 +911,17 @@ export class BoundedScreen {
           output.push(this.control + character);
           work += character === 'c' ? 2 * cells : columns + rows;
           if (character === 'H') this.defaultTabStops = false;
+          if (character === '7') this.saveConcealed();
+          if (character === '8') this.restoreConcealed();
           if (character === 'c') {
             this.cursorVisible = true;
             this.defaultTabStops = true;
             this.synchronizedOutput = false;
+            this.activeBuffer = 'normal';
+            this.concealed = false;
+            this.savedConcealedNormal = false;
+            this.savedConcealedAlternate = false;
+            this.repBlockedByConceal = false;
           }
           this.scanMode = 'text';
           this.control = '';
@@ -649,11 +988,26 @@ export class BoundedScreen {
               (cost, mode) => cost + ([47, 1047, 1049].includes(mode) ? 2 * cells : 1),
               0,
             );
-            if (privateMode && modes.includes(25)) {
-              this.cursorVisible = character === 'h';
-            }
-            if (privateMode && modes.includes(2026)) {
-              this.synchronizedOutput = character === 'h';
+            if (privateMode) {
+              const set = character === 'h';
+              for (const mode of modes) {
+                if (mode === 25) this.cursorVisible = set;
+                else if (mode === 2026) this.synchronizedOutput = set;
+                else if (mode === 47 || mode === 1047)
+                  this.activeBuffer = set ? 'alternate' : 'normal';
+                else if (mode === 1048) {
+                  if (set) this.saveConcealed();
+                  else this.restoreConcealed();
+                } else if (mode === 1049) {
+                  if (set) {
+                    this.saveConcealed();
+                    this.activeBuffer = 'alternate';
+                  } else {
+                    this.activeBuffer = 'normal';
+                    this.restoreConcealed();
+                  }
+                }
+              }
             }
             const retained = privateMode
               ? modes.filter((mode) => !ignoredPrivateModes.has(mode))
@@ -661,41 +1015,72 @@ export class BoundedScreen {
             if (retained.length)
               output.push(`\x1b[${privateMode ? '?' : ''}${retained.join(';')}${character}`);
           }
-          // Project supported styles, but never expose text hidden by conceal.
+          // Project supported styles; track SGR conceal pre-xterm and never forward SGR 8.
           if (character === 'm') {
-            const attributes = safeAttributes(parameters);
-            if (attributes === false) return this.unsupported('SGR conceal');
+            const attributes = safeAttributes(parameters, this.concealed);
             if (attributes === null)
               return this.unsupported('invalid or unsupported SGR parameters');
-            if (attributes) output.push(attributes);
+            this.concealed = attributes.concealed;
+            if (attributes.sawConceal || this.concealed) this.repBlockedByConceal = true;
+            if (attributes.sequence) output.push(attributes.sequence);
           }
           if (!'mncqthl'.includes(character)) {
+            let emitted = this.control;
             if (character === 'p' && parameters === '!') {
               work += cells;
               this.cursorVisible = true;
               this.synchronizedOutput = false;
+              this.concealed = false;
+              if (this.activeBuffer === 'alternate') this.savedConcealedAlternate = false;
+              else this.savedConcealedNormal = false;
+              this.repBlockedByConceal = false;
             } else {
               if (!/^[0-9;]*$/u.test(parameters))
                 return this.unsupported(`unsupported CSI ${character} parameters`);
-              const counts = parameters.split(';').map(Number);
-              if (counts.some((count) => count > SCREEN_LIMITS.columns))
+              const rawParts = parameters.split(';');
+              const counts = rawParts.map(Number);
+              if (CURSOR_CLAMP_FINALS.has(character)) {
+                if (counts.some((count) => count > MAX_CLAMPED_CURSOR_PARAM))
+                  return this.unsupported(`CSI ${character} parameter exceeds limit`);
+                const clamped = rawParts.map((part, index) => {
+                  if (!part.length) return '';
+                  const value = Number(part);
+                  const limit =
+                    character === 'H' || character === 'f'
+                      ? index === 0
+                        ? SCREEN_LIMITS.rows
+                        : SCREEN_LIMITS.columns
+                      : VERTICAL_CURSOR_FINALS.has(character)
+                        ? SCREEN_LIMITS.rows
+                        : SCREEN_LIMITS.columns;
+                  return String(Math.min(value, limit));
+                });
+                emitted = `\x1b[${clamped.join(';')}${character}`;
+              } else if (counts.some((count) => count > SCREEN_LIMITS.columns)) {
                 return this.unsupported(`CSI ${character} parameter exceeds limit`);
+              }
               // REP can copy a combined cell into otherwise uncharged private
               // line-map entries. Conservatively refuse it after joining input.
               if (character === 'b' && this.combiningBytes)
                 return this.unsupported('CSI REP after joining input');
               if (character === 'g') this.defaultTabStops = false;
+              if (character === 's') this.saveConcealed();
+              if (character === 'u') this.restoreConcealed();
+              const repeatCount = character === 'b' ? counts[0] || 1 : 0;
               work += 'JLMST'.includes(character)
                 ? cells
                 : '@KP X'.includes(character)
                   ? columns
                   : character === 'b'
-                    ? counts[0] || 1
+                    ? repeatCount
                     : 1;
+              if (character === 'b' && (this.concealed || this.repBlockedByConceal)) {
+                emitted = this.concealed ? ' '.repeat(repeatCount) : '';
+              }
             }
+            // Attributes were normalized above. Ignore terminal replies and window metadata.
+            if (emitted) output.push(emitted);
           }
-          // Attributes were normalized above. Ignore terminal replies and window metadata.
-          if (!'mncqthl'.includes(character)) output.push(this.control);
           this.control = '';
           this.scanMode = 'text';
         }
@@ -715,12 +1100,20 @@ export class BoundedScreen {
         return this.unsupported(`unsupported display control U+${code.toString(16)}`);
       } else {
         work++;
-        if (joining.test(character)) {
-          this.combiningBytes += Buffer.byteLength(character);
-          if (this.combiningBytes > SCREEN_LIMITS.combiningBytes)
-            return this.unsupported('cumulative joining byte limit exceeded');
+        if (this.concealed) {
+          this.repBlockedByConceal = true;
+          const width = unicodeV6Width(code);
+          if (width === 1) output.push(' ');
+          else if (width === 2) output.push('  ');
+        } else {
+          if (joining.test(character)) {
+            this.combiningBytes += Buffer.byteLength(character);
+            if (this.combiningBytes > SCREEN_LIMITS.combiningBytes)
+              return this.unsupported('cumulative joining byte limit exceeded');
+          }
+          if (unicodeV6Width(code) > 0) this.repBlockedByConceal = false;
+          output.push(character);
         }
-        output.push(character);
       }
     }
     if (work > maximumWork) return this.unsupported('slice work limit exceeded');
