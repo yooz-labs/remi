@@ -3,6 +3,7 @@ import {
   COMPOSER_CLEAR_CAPABILITY,
   SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_CONTROLS_CAPABILITY,
+  TERMINAL_INPUT_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
 } from '@remi/shared';
 
@@ -41,7 +42,11 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
   UNIFIED_COMPOSER_CAPABILITY,
 ];
 
-/** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
+/**
+ * Capabilities advertised by the session-less hub (`serveMode`).
+ * The terminal view and input entries are also advertised per connection by eligible attached
+ * session daemons (`cli/session-endpoints.ts`).
+ */
 export const HUB_CAPABILITIES: readonly string[] = [
   SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_CONTROLS_CAPABILITY,
@@ -49,6 +54,7 @@ export const HUB_CAPABILITIES: readonly string[] = [
   'terminal_view_relay',
   'terminal_view_styled',
   'terminal_view_history',
+  TERMINAL_INPUT_CAPABILITY,
   COMPOSER_CLEAR_CAPABILITY,
   // The hub has no image. It carries the frames of a session behind it (ADR 0054).
   CHAT_MEDIA_CAPABILITY,

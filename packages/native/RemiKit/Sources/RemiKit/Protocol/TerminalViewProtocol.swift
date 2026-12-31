@@ -9,6 +9,7 @@ public enum TerminalViewLimits {
     public static let columns = 240
     public static let rows = 60
     public static let bindingBytes = WireGuards.bindingBytes
+    public static let inputBytes = 256
 }
 
 /// What a refused request was asking for.
@@ -17,6 +18,7 @@ public enum TerminalViewOperation: String, Sendable, Equatable, CaseIterable {
     case read = "session_terminal_read"
     case readStyled = "session_terminal_read_styled"
     case readHistory = "session_terminal_read_history"
+    case input = "session_terminal_input"
     case close = "session_terminal_close"
 }
 
@@ -29,7 +31,8 @@ public enum TerminalViewRefusalCode: String, Sendable, Equatable, CaseIterable {
     case unsupportedScreen = "unsupported_screen"
 }
 
-/// Client to daemon: start a read-only view of the attached session's terminal.
+/// Client to daemon: start a terminal view of the attached session (defaults to read-only;
+/// bounded `session_terminal_input` is permitted when `terminal_input` is advertised, no resize).
 public struct SessionTerminalOpen: Sendable, Equatable {
     public let header: WireHeader
     public let binding: AttachedBinding
@@ -172,6 +175,59 @@ public struct SessionTerminalClosed: Sendable, Equatable {
     }
 }
 
+/// Client to daemon: bounded UTF-8 keystrokes for the active terminal view.
+public struct SessionTerminalInput: Sendable, Equatable {
+    public let header: WireHeader
+    public let viewId: String
+    /// Canonical unpadded base64url encoding 1...256 valid UTF-8 bytes with no NUL or C1 controls.
+    public let data: String
+
+    public init(header: WireHeader, viewId: String, data: String) {
+        self.header = header
+        self.viewId = viewId
+        self.data = data
+    }
+
+    /// Encodes bounded UTF-8 bytes into canonical unpadded base64url, returning nil when invalid.
+    public static func encodeInputData(_ bytes: Data) -> String? {
+        guard isValidInputBytes(bytes) else { return nil }
+        return WireGuards.encodeBase64URL(bytes)
+    }
+
+    /// Decodes and validates canonical unpadded base64url terminal input bytes.
+    public static func decodeInputData(_ encoded: String) -> Data? {
+        let maxEncoded = (TerminalViewLimits.inputBytes * 4 + 2) / 3
+        guard !encoded.isEmpty, encoded.utf8.count <= maxEncoded,
+              let bytes = WireGuards.decodeBase64URL(encoded),
+              isValidInputBytes(bytes)
+        else { return nil }
+        return bytes
+    }
+
+    static func isValidInputBytes(_ bytes: Data) -> Bool {
+        guard (1...TerminalViewLimits.inputBytes).contains(bytes.count) else { return false }
+        let raw = [UInt8](bytes)
+        if raw.contains(0x00) { return false }
+        guard let text = String(validating: raw, as: UTF8.self) else { return false }
+        return !text.unicodeScalars.contains { (0x80...0x9F).contains($0.value) }
+    }
+}
+
+/// Daemon to client: the host accepted `acceptedBytes` of input for the active view.
+public struct SessionTerminalInputResult: Sendable, Equatable {
+    public let header: WireHeader
+    public let requestId: String
+    public let viewId: String
+    public let acceptedBytes: Int
+
+    public init(header: WireHeader, requestId: String, viewId: String, acceptedBytes: Int) {
+        self.header = header
+        self.requestId = requestId
+        self.viewId = viewId
+        self.acceptedBytes = acceptedBytes
+    }
+}
+
 /// A short correlated refusal; it carries no path, content or diagnostic.
 public struct SessionTerminalRefused: Sendable, Equatable {
     public let header: WireHeader
@@ -187,9 +243,9 @@ public struct SessionTerminalRefused: Sendable, Equatable {
     }
 }
 
-/// The twelve `session_terminal_*` messages (ADR 0047). Structural validity only: a valid frame
-/// grants no authority, lease or revision freshness, and direct use still requires signed WSS
-/// admission, child route ownership and opt-in `[daemon.panes].terminal_view`.
+/// The fourteen `session_terminal_*` messages (ADR 0047). Structural validity only: a valid frame
+/// grants no authority, lease or revision freshness, and direct use still requires signed WSS,
+/// Tailscale or loopback admission, child route ownership and opt-in `[daemon.panes].terminal_view`.
 public enum TerminalViewMessage: Sendable, Equatable {
     case open(SessionTerminalOpen)
     case opened(SessionTerminalOpened)
@@ -200,6 +256,8 @@ public enum TerminalViewMessage: Sendable, Equatable {
     case readHistory(SessionTerminalReadHistory)
     case historyPage(SessionTerminalHistoryPage)
     case unchanged(SessionTerminalUnchanged)
+    case input(SessionTerminalInput)
+    case inputResult(SessionTerminalInputResult)
     case close(SessionTerminalClose)
     case closed(SessionTerminalClosed)
     case refused(SessionTerminalRefused)
@@ -250,6 +308,22 @@ public enum TerminalViewMessage: Sendable, Equatable {
                 SessionTerminalClosed(
                     header: try f.header(), requestId: try f.uuid4("requestId"),
                     viewId: try f.encoded("viewId", bytes: 16...16)))
+        case "session_terminal_input":
+            let f = try fields(false, ["viewId", "data"])
+            let data = try f.string("data")
+            guard SessionTerminalInput.decodeInputData(data) != nil else {
+                throw WireFrameError.invalid("data")
+            }
+            return .input(
+                SessionTerminalInput(
+                    header: try f.header(), viewId: try f.encoded("viewId", bytes: 16...16), data: data))
+        case "session_terminal_input_result":
+            let f = try fields(true, ["viewId", "acceptedBytes"])
+            return .inputResult(
+                SessionTerminalInputResult(
+                    header: try f.header(), requestId: try f.uuid4("requestId"),
+                    viewId: try f.encoded("viewId", bytes: 16...16),
+                    acceptedBytes: try f.integer("acceptedBytes", in: 1...TerminalViewLimits.inputBytes)))
         case "session_terminal_unchanged":
             let f = try fields(true, ["viewId", "revision"])
             return .unchanged(
@@ -404,6 +478,14 @@ public enum TerminalViewMessage: Sendable, Equatable {
             return wireObject(
                 type: "session_terminal_unchanged", header: m.header, requestId: m.requestId,
                 [("viewId", view(m.viewId)), ("revision", .number(Double(m.revision)))])
+        case .input(let m):
+            return wireObject(
+                type: "session_terminal_input", header: m.header,
+                [("viewId", view(m.viewId)), ("data", .string(m.data))])
+        case .inputResult(let m):
+            return wireObject(
+                type: "session_terminal_input_result", header: m.header, requestId: m.requestId,
+                [("viewId", view(m.viewId)), ("acceptedBytes", .number(Double(m.acceptedBytes)))])
         case .close(let m):
             return wireObject(type: "session_terminal_close", header: m.header, [("viewId", view(m.viewId))])
         case .closed(let m):

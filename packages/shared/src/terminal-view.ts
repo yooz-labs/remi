@@ -23,16 +23,19 @@ export const TERMINAL_VIEW_LIMITS = {
   rows: 60,
   pageRows: 30,
   bindingBytes: IMAGE_WIRE_LIMITS.bindingBytes,
+  inputBytes: 256,
 } as const;
 export const TERMINAL_VIEW_OPERATIONS = [
   'session_terminal_open',
   'session_terminal_read',
   'session_terminal_read_styled',
   'session_terminal_read_history',
+  'session_terminal_input',
   'session_terminal_close',
 ] as const;
 export const TERMINAL_STYLED_CAPABILITY = 'terminal_view_styled';
 export const TERMINAL_HISTORY_CAPABILITY = 'terminal_view_history';
+export const TERMINAL_INPUT_CAPABILITY = 'terminal_input';
 export type TerminalViewOperation = (typeof TERMINAL_VIEW_OPERATIONS)[number];
 export const TERMINAL_VIEW_REFUSAL_CODES = [
   'malformed',
@@ -136,6 +139,14 @@ export interface SessionTerminalClose extends Envelope<'session_terminal_close'>
 export interface SessionTerminalClosed extends Response<'session_terminal_closed'> {
   readonly viewId: string;
 }
+export interface SessionTerminalInput extends Envelope<'session_terminal_input'> {
+  readonly viewId: string;
+  readonly data: string;
+}
+export interface SessionTerminalInputResult extends Response<'session_terminal_input_result'> {
+  readonly viewId: string;
+  readonly acceptedBytes: number;
+}
 export interface SessionTerminalRefused extends Response<'session_terminal_refused'> {
   readonly operation: TerminalViewOperation;
   readonly code: TerminalViewRefusalCode;
@@ -150,6 +161,8 @@ export type TerminalViewMessage =
   | SessionTerminalHistoryPage
   | SessionTerminalSnapshot
   | SessionTerminalUnchanged
+  | SessionTerminalInput
+  | SessionTerminalInputResult
   | SessionTerminalClose
   | SessionTerminalClosed
   | SessionTerminalRefused;
@@ -165,6 +178,8 @@ export const TERMINAL_VIEW_DIRECTIONS = {
   session_terminal_styled_snapshot: 'd2c',
   session_terminal_history_page: 'd2c',
   session_terminal_unchanged: 'd2c',
+  session_terminal_input: 'c2d',
+  session_terminal_input_result: 'd2c',
   session_terminal_close: 'c2d',
   session_terminal_closed: 'd2c',
   session_terminal_refused: 'd2c',
@@ -193,7 +208,11 @@ export type TerminalReadReply = Extract<
 export function isTerminalRead(
   operation: TerminalViewOperation,
 ): operation is TerminalReadRequest['type'] {
-  return operation !== 'session_terminal_open' && operation !== 'session_terminal_close';
+  return (
+    operation === 'session_terminal_read' ||
+    operation === 'session_terminal_read_styled' ||
+    operation === 'session_terminal_read_history'
+  );
 }
 export function terminalReadMatches(
   request: TerminalReadRequest,
@@ -229,6 +248,42 @@ export function terminalReadCapabilities(type: TerminalViewOperation): readonly 
   if (type === 'session_terminal_read_history')
     return [TERMINAL_STYLED_CAPABILITY, TERMINAL_HISTORY_CAPABILITY];
   return type === 'session_terminal_read_styled' ? [TERMINAL_STYLED_CAPABILITY] : [];
+}
+export function terminalOperationCapabilities(type: TerminalViewOperation): readonly string[] {
+  if (type === 'session_terminal_input') return [TERMINAL_INPUT_CAPABILITY];
+  return terminalReadCapabilities(type);
+}
+
+const terminalInputDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const MAX_TERMINAL_INPUT_B64U = Math.ceil((TERMINAL_VIEW_LIMITS.inputBytes * 4) / 3);
+const C1_CONTROL = /[\u0080-\u009f]/u;
+
+/** Decode and validate bounded UTF-8 terminal input bytes; rejects NUL and C1 controls. */
+export function decodeTerminalInputData(encodedData: string): Uint8Array | null {
+  if (
+    typeof encodedData !== 'string' ||
+    encodedData.length === 0 ||
+    encodedData.length > MAX_TERMINAL_INPUT_B64U
+  )
+    return null;
+  let bytes: Uint8Array;
+  try {
+    bytes = fromB64u(encodedData);
+  } catch {
+    return null;
+  }
+  if (bytes.length < 1 || bytes.length > TERMINAL_VIEW_LIMITS.inputBytes) return null;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0) return null;
+  }
+  let text: string;
+  try {
+    text = terminalInputDecoder.decode(bytes);
+  } catch {
+    return null;
+  }
+  if (C1_CONTROL.test(text)) return null;
+  return bytes;
 }
 
 const viewId = encoded(16, 16);
@@ -408,6 +463,18 @@ function validated(value: unknown): TerminalViewMessage | null {
     });
   } else if (type === 'session_terminal_close') valid = exact(object, { ...envelope, viewId });
   else if (type === 'session_terminal_closed') valid = exact(object, { ...response, viewId });
+  else if (type === 'session_terminal_input')
+    valid = exact(object, {
+      ...envelope,
+      viewId,
+      data: (value) => typeof value === 'string' && decodeTerminalInputData(value) !== null,
+    });
+  else if (type === 'session_terminal_input_result')
+    valid = exact(object, {
+      ...response,
+      viewId,
+      acceptedBytes: integer(1, TERMINAL_VIEW_LIMITS.inputBytes),
+    });
   else if (type === 'session_terminal_unchanged')
     valid = exact(object, { ...response, viewId, revision });
   else if (type === 'session_terminal_refused')

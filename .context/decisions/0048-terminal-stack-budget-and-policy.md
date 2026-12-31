@@ -119,3 +119,25 @@ read for the same slot, and the existing authority, deadline and read-spacing
 checks cover both. Ordinary chat and held decisions use their existing
 priority. The independent primitive limit includes history, and complete-stack
 qualification includes the existing native and TLS allowances.
+
+## Amendment: interactive terminal input over Relay (2026-12-31)
+
+Interactive terminal input (`session_terminal_input` and
+`session_terminal_input_result`) uses the existing Relay terminal control lane
+(`CONTROL_LIMIT = 8`) and borrows zero memory from the 4 MiB model ledger or the
+single snapshot lane:
+
+- `session_terminal_input` is classified as a control operation (not a read), so
+  input results never clear an in-flight snapshot read receipt and never occupy
+  the snapshot pong lane.
+- Transient child-socket backpressure (`bufferedAmount !== 0`) in `ChildProxy`
+  reports `busy` rather than `unavailable`, preserving the open view and letting
+  the caller distinguish backpressure from lost capability or detachment.
+- To prevent sustained typing (15-30 keys/s) from starving viewport snapshots or
+  snapshot pong challenges, `RelayTerminalView` tracks `controlsSinceFrame` and
+  yields one turn to a ready `read.frame` or pending `prefix.ping` after 4
+  consecutive control emissions, resetting the counter when a frame or ping is
+  emitted and advancing queued control replies immediately when a control send
+  settles.
+- The 4 MiB per-model, 32 MiB per-home, 8-model, and 1/2/4/8 view caps remain
+  unchanged.

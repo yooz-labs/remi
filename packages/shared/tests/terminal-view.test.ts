@@ -4,15 +4,20 @@ import { isTerminalViewCandidate } from '../src/image-staging-ingress.ts';
 import { MESSAGE_DIRECTION, deserialize, isValidMessage, serialize } from '../src/protocol.ts';
 import {
   type SessionTerminalSnapshot,
+  TERMINAL_INPUT_CAPABILITY,
   TERMINAL_VIEW_DIRECTIONS,
   TERMINAL_VIEW_HARNESSES,
   TERMINAL_VIEW_LIMITS,
   TERMINAL_VIEW_OPERATIONS,
   TERMINAL_VIEW_REFUSAL_CODES,
   type TerminalViewMessage,
+  decodeTerminalInputData,
   decodeTerminalViewFrame,
   encodeTerminalViewFrame,
+  isTerminalRead,
+  terminalOperationCapabilities,
 } from '../src/terminal-view.ts';
+import inputVectors from './fixtures/terminal-view/input-vectors.json';
 import vectors from './fixtures/terminal-view/vectors.json';
 
 const snapshot = vectors.positive.find((v) => v.name === 'snapshot-wide-combining')
@@ -133,7 +138,7 @@ describe('terminal view structural codec/registry (NOT host/transport/native)', 
   test('raw prefix selection rejects malformed and duplicate terminal/legacy mixtures', () => {
     const open = vectors.positive[0]?.raw ?? '';
     for (const input of [
-      open.replace('session_terminal_open', 'session_terminal_input'),
+      open.replace('session_terminal_open', 'session_terminal_resize'),
       `${open.slice(0, -1)},"type":"ping"}`,
       `{"type":"ping",${open.slice(1)}`,
       open.replace('"type"', '"t\\u0079pe"'),
@@ -206,4 +211,76 @@ test('T2 styled and history frames include envelope bytes in the ceiling', () =>
     expect(decodeTerminalViewFrame(original + pad)).not.toBeNull();
     expect(decodeTerminalViewFrame(`${original + pad} `)).toBeNull();
   }
+});
+
+describe('interactive terminal input structural codec and classification', () => {
+  for (const vector of inputVectors.positive)
+    test(`positive: ${vector.name}`, () => {
+      const expected = vector.expected as TerminalViewMessage;
+      expect(decodeTerminalViewFrame(vector.raw)).toEqual(expected);
+      expect(decodeTerminalViewFrame(new TextEncoder().encode(vector.raw))).toEqual(expected);
+      expect(encodeTerminalViewFrame(expected)).toBe(vector.raw);
+      expect(isTerminalViewCandidate(vector.raw)).toBe(true);
+      const legacy = deserialize(vector.raw);
+      if (expected.type in MESSAGE_DIRECTION) {
+        expect(legacy as unknown).toEqual(expected);
+      } else {
+        expect(legacy).toBeNull();
+        expect(isValidMessage(expected)).toBe(false);
+      }
+      expect(TERMINAL_VIEW_DIRECTIONS[expected.type]).toBe(
+        TERMINAL_VIEW_OPERATIONS.some((type) => type === expected.type) ? 'c2d' : 'd2c',
+      );
+    });
+
+  for (const vector of inputVectors.negative)
+    test(`negative: ${vector.name}`, () => {
+      expect(decodeTerminalViewFrame(vector.raw)).toBeNull();
+      expect(deserialize(vector.raw)).toBeNull();
+    });
+
+  test('isTerminalRead classifies input as non-read and capabilities require terminal_input', () => {
+    expect(isTerminalRead('session_terminal_input')).toBe(false);
+    expect(isTerminalRead('session_terminal_open')).toBe(false);
+    expect(isTerminalRead('session_terminal_close')).toBe(false);
+    expect(isTerminalRead('session_terminal_read')).toBe(true);
+    expect(isTerminalRead('session_terminal_read_styled')).toBe(true);
+    expect(isTerminalRead('session_terminal_read_history')).toBe(true);
+    expect(TERMINAL_INPUT_CAPABILITY).toBe('terminal_input');
+    expect(terminalOperationCapabilities('session_terminal_input')).toEqual(['terminal_input']);
+    expect(terminalOperationCapabilities('session_terminal_open')).toEqual([]);
+    expect(terminalOperationCapabilities('session_terminal_close')).toEqual([]);
+    expect(terminalOperationCapabilities('session_terminal_read')).toEqual([]);
+    expect(terminalOperationCapabilities('session_terminal_read_styled')).toEqual([
+      'terminal_view_styled',
+    ]);
+    expect(terminalOperationCapabilities('session_terminal_read_history')).toEqual([
+      'terminal_view_styled',
+      'terminal_view_history',
+    ]);
+  });
+
+  test('decodeTerminalInputData validates exact UTF-8, C0/DEL/ANSI allowances and NUL/C1 rejections', () => {
+    expect(Array.from(decodeTerminalInputData('bHMgLWxhDQ') ?? [])).toEqual(
+      Array.from(new TextEncoder().encode('ls -la\r')),
+    );
+    expect(new TextDecoder().decode(decodeTerminalInputData('55WMw6nwkIyw') ?? undefined)).toBe(
+      '界é\u{10330}',
+    );
+    expect(Array.from(decodeTerminalInputData('AwkNGw') ?? [])).toEqual([0x03, 0x09, 0x0d, 0x1b]);
+    expect(Array.from(decodeTerminalInputData('fw') ?? [])).toEqual([0x7f]);
+    expect(
+      new TextDecoder().decode(decodeTerminalInputData('G1tBG1tCG1tDG1tEG1ta') ?? undefined),
+    ).toBe('\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z');
+    expect(decodeTerminalInputData('')).toBeNull();
+    expect(decodeTerminalInputData('YQBi')).toBeNull();
+    expect(decodeTerminalInputData('__4')).toBeNull();
+    expect(decodeTerminalInputData('ww')).toBeNull();
+    expect(decodeTerminalInputData('woA')).toBeNull();
+    expect(decodeTerminalInputData('wps')).toBeNull();
+    expect(decodeTerminalInputData('wp8')).toBeNull();
+    expect(decodeTerminalInputData('YQ==')).toBeNull();
+    expect(decodeTerminalInputData('YR')).toBeNull();
+    expect(decodeTerminalInputData('YWI+')).toBeNull();
+  });
 });

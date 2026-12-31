@@ -161,6 +161,8 @@ public struct RemiBoardTile<Question: View>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage(RemiComposerSendShortcut.preferenceKey)
+    private var sendShortcutRaw = RemiComposerSendShortcut.defaultValue.rawValue
     /// Local fallback keeps Mac tiles and other callers independent of screen-owned state.
     @State private var internalSendState = RemiBoardTileSendState()
     /// Grows the tile's fixed heights with the reader's text size, so large type is not clipped.
@@ -238,6 +240,10 @@ public struct RemiBoardTile<Question: View>: View {
         guard extras.cornerResize != nil, extras.placement == nil else { return 0 }
         return RemiBoardCardResize.trailingControlInset
     }
+    private var sendShortcut: RemiComposerSendShortcut {
+        .resolve(rawValue: sendShortcutRaw)
+    }
+
     private var canSend: Bool {
         !draft.isSending && RemiBoardTileStateRules.canSend(
             draft: draft.text, isLive: session.isLive, state: sendState,
@@ -626,8 +632,32 @@ public struct RemiBoardTile<Question: View>: View {
                 .lineLimit(1...4)
                 .focused(focus, equals: tileKey)
                 .disabled(!session.isLive)
-                .onSubmit(send)
+                .onKeyPress(.return, phases: [.down, .repeat]) { press in
+                    let action = RemiComposerReturnKey.action(
+                        modifiers: press.modifiers,
+                        canSend: canSend,
+                        isComposing: RemiComposerReturnKey.isComposingText,
+                        shortcut: sendShortcut
+                    )
+                    switch action {
+                    case .send:
+                        if press.phase == .down { send() }
+                        return .handled
+                    case .ignore: return .handled
+                    case .passThrough: return .ignored
+                    }
+                }
+                #if os(macOS)
+                .onSubmit {
+                    if RemiComposerReturnKey.action(
+                        modifiers: RemiComposerReturnKey.heldModifiers,
+                        canSend: canSend,
+                        isComposing: RemiComposerReturnKey.isComposingText,
+                        shortcut: sendShortcut
+                    ) == .send { send() }
+                }
                 .submitLabel(.send)
+                #endif
             Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.title3)

@@ -64,6 +64,31 @@ struct TerminalRenderTests {
                             leave: { if uses.opened.remove($0) != nil { uses.left += 1 } }, act: { uses.acted.append($0) })
     }
 
+    final class LayoutProbe {
+        var scrollWidth: CGFloat = 0
+        var contentFrame: CGRect = .zero
+    }
+
+    @MainActor @Observable
+    final class WidthBox {
+        var width: CGFloat
+        init(_ width: CGFloat) { self.width = width }
+    }
+
+    struct ResizableSession: View {
+        let terminal: RemiSessionTerminal
+        let uses: Uses
+        let widthBox: WidthBox
+        let probe: LayoutProbe
+        let chosen: RemiSessionView
+
+        var body: some View {
+            Session(device: .mac, terminal: terminal, question: nil, uses: uses, layoutProbe: probe, chosen: chosen)
+                .frame(width: widthBox.width, height: 760, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
     /// The session as both screens build it: the bar with the switch, the panes and the message box.
     struct Session: View {
         let device: Device
@@ -72,6 +97,7 @@ struct TerminalRenderTests {
         let uses: Uses
         /// A field beside the session, as the search of the sessions is.
         var searches = false
+        var layoutProbe: LayoutProbe? = nil
         @State var chosen: RemiSessionView
         @State private var width = RemiSessionViewWidth(0)
         @State private var draft = SessionDraft()
@@ -94,11 +120,20 @@ struct TerminalRenderTests {
                 RemiSessionPanes(shown: shown, width: width) {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+                            Color.clear.frame(height: 1)
+                                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("session-canvas")) }) {
+                                    layoutProbe?.contentFrame = $0
+                                }
                             ForEach(RemiPreviewData.transcript) { RemiTranscriptEntryView(entry: $0) }
                         }
                         .padding(RemiTheme.Spacing.m)
                         .remiReadableScrollColumn()
                     }
+                    .frame(maxWidth: .infinity)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.width) {
+                        layoutProbe?.scrollWidth = $0
+                    }
+                    .coordinateSpace(name: "session-canvas")
                     .remiTerminalInPlace(shown == .terminal) { pane }
                     .remiWaitingQuestionLine(shown == .terminal ? question : nil) { chosen = .chat }
                     .remiSessionInteractionBar(draft: draft, state: .liveMain(promptWaiting: question != nil),
@@ -173,6 +208,103 @@ struct TerminalRenderTests {
             #expect(!words.isEmpty && words.allSatisfy { column.insetBy(dx: -1, dy: 0).contains($0.frame) },
                     "from \(start): \(words.map(\.frame)) in \(column)")
             view.close()
+        }
+    }
+
+    @Test func bothBackToChatRestoresScrollViewAndTranscriptWidth() async throws {
+        let probe = LayoutProbe(), uses = Uses()
+        let canvas = Device.mac.size
+        let view = render(
+            Session(device: .mac, terminal: terminal(.picture(Self.screen, staleSince: nil), uses),
+                    question: nil, uses: uses, layoutProbe: probe, chosen: .chat),
+            .light, canvas
+        )
+        defer { view.close() }
+        try await view.settle()
+        let initialScrollWidth = probe.scrollWidth
+        let initialContent = probe.contentFrame
+        let expectedWidth = min(RemiTheme.Size.readableContentWidth, canvas.width) - RemiTheme.Spacing.m * 2
+        let expectedMinX = (canvas.width - min(RemiTheme.Size.readableContentWidth, canvas.width)) / 2 + RemiTheme.Spacing.m
+        #expect(abs(initialScrollWidth - canvas.width) <= 1, "initial scroll width \(initialScrollWidth)")
+        #expect(abs(initialContent.width - expectedWidth) <= 1, "initial content \(initialContent)")
+        #expect(abs(initialContent.minX - expectedMinX) <= 1, "initial minX \(initialContent)")
+
+        try await view.choose(segment: 2)
+        let chatWidth = RemiSessionViewWidth(canvas.width).chatWidth
+        #expect(abs(probe.scrollWidth - chatWidth) <= 1, "both scroll width \(probe.scrollWidth)")
+        #expect(abs(probe.contentFrame.width - (chatWidth - RemiTheme.Spacing.m * 2)) <= 1, "both content \(probe.contentFrame)")
+
+        try await view.choose(segment: 0)
+        #expect(abs(probe.scrollWidth - initialScrollWidth) <= 1,
+                "after Both -> Chat scroll width \(probe.scrollWidth) vs \(initialScrollWidth)")
+        #expect(abs(probe.contentFrame.width - initialContent.width) <= 1,
+                "after Both -> Chat content width \(probe.contentFrame) vs \(initialContent)")
+        #expect(abs(probe.contentFrame.minX - initialContent.minX) <= 1,
+                "after Both -> Chat content minX \(probe.contentFrame) vs \(initialContent)")
+    }
+
+    @Test func bothToTerminalToChatRestoresFullWidthAndCenteredColumn() async throws {
+        let probe = LayoutProbe(), uses = Uses()
+        let canvas = Device.mac.size
+        let view = render(
+            Session(device: .mac, terminal: terminal(.picture(Self.screen, staleSince: nil), uses),
+                    question: nil, uses: uses, layoutProbe: probe, chosen: .chat),
+            .light, canvas
+        )
+        defer { view.close() }
+        try await view.settle()
+        let initialScrollWidth = probe.scrollWidth
+        let initialContent = probe.contentFrame
+        let expectedWidth = min(RemiTheme.Size.readableContentWidth, canvas.width) - RemiTheme.Spacing.m * 2
+        let expectedMinX = (canvas.width - min(RemiTheme.Size.readableContentWidth, canvas.width)) / 2 + RemiTheme.Spacing.m
+        #expect(abs(initialScrollWidth - canvas.width) <= 1, "initial scroll width \(initialScrollWidth)")
+        #expect(abs(initialContent.width - expectedWidth) <= 1, "initial content \(initialContent)")
+        #expect(abs(initialContent.minX - expectedMinX) <= 1, "initial minX \(initialContent)")
+
+        try await view.choose(segment: 2)
+        let chatWidth = RemiSessionViewWidth(canvas.width).chatWidth
+        #expect(abs(probe.scrollWidth - chatWidth) <= 1, "both scroll width \(probe.scrollWidth)")
+        #expect(abs(probe.contentFrame.width - (chatWidth - RemiTheme.Spacing.m * 2)) <= 1, "both content \(probe.contentFrame)")
+
+        try await view.choose(segment: 1)
+        #expect(view.shows("Terminal, view only"))
+
+        try await view.choose(segment: 0)
+        #expect(abs(probe.scrollWidth - initialScrollWidth) <= 1,
+                "after Both -> Terminal -> Chat scroll width \(probe.scrollWidth) vs \(initialScrollWidth)")
+        #expect(abs(probe.contentFrame.width - initialContent.width) <= 1,
+                "after Both -> Terminal -> Chat content \(probe.contentFrame) vs \(initialContent)")
+        #expect(abs(probe.contentFrame.minX - initialContent.minX) <= 1,
+                "after Both -> Terminal -> Chat minX \(probe.contentFrame) vs \(initialContent)")
+    }
+
+    @Test func shrinkingAfterVisitingBothResizesWithoutLockingWide() async throws {
+        let probe = LayoutProbe(), uses = Uses(), widthBox = WidthBox(1_200)
+        let view = render(
+            ResizableSession(terminal: terminal(.picture(Self.screen, staleSince: nil), uses),
+                             uses: uses, widthBox: widthBox, probe: probe, chosen: .chat),
+            .light, CGSize(width: 1_200, height: 760)
+        )
+        defer { view.close() }
+        try await view.settle()
+        try await view.choose(segment: 2)
+        let initialChatWidth = RemiSessionViewWidth(1_200).chatWidth
+        #expect(abs(probe.scrollWidth - initialChatWidth) <= 1, "both scroll width \(probe.scrollWidth)")
+        #expect(abs(probe.contentFrame.width - (initialChatWidth - RemiTheme.Spacing.m * 2)) <= 1, "both content \(probe.contentFrame)")
+        try await view.choose(segment: 0)
+
+        for nextWidth: CGFloat in [1_200, 800, 500] {
+            widthBox.width = nextWidth
+            try await view.settle()
+            let column = min(RemiTheme.Size.readableContentWidth, nextWidth)
+            let expectedContentWidth = column - RemiTheme.Spacing.m * 2
+            let expectedMinX = (nextWidth - column) / 2 + RemiTheme.Spacing.m
+            #expect(abs(probe.scrollWidth - nextWidth) <= 1,
+                    "width \(nextWidth): scroll width \(probe.scrollWidth)")
+            #expect(abs(probe.contentFrame.width - expectedContentWidth) <= 1,
+                    "width \(nextWidth): content \(probe.contentFrame) expected width \(expectedContentWidth)")
+            #expect(abs(probe.contentFrame.minX - expectedMinX) <= 1,
+                    "width \(nextWidth): content \(probe.contentFrame) expected minX \(expectedMinX)")
         }
     }
 
@@ -506,6 +638,173 @@ struct TerminalRenderTests {
             #expect(!view.shows("Terminal, view only") && view.element("Answer") == nil)
             view.close()
         }
+    }
+
+    // MARK: Interactive terminal input UI and Escape priority (I3)
+
+    @MainActor @Observable
+    final class InteractiveTerminalBox {
+        var state = TerminalInputState(supportsInput: true, temporarilyUnlocked: false, notice: nil)
+        var sent: [Data] = []
+    }
+
+    private struct InteractiveEscapeSession: View {
+        let box: InteractiveTerminalBox
+        let uses: Uses
+        var inlineConfirm = false
+        @State var chosen: RemiSessionView = .terminal
+        @State var inlineCancelled = false
+
+        var body: some View {
+            let sessionTerminal = RemiSessionTerminal(
+                machineName: "Studio",
+                pane: { .picture(TerminalRenderTests.screen, staleSince: nil) },
+                open: { uses.opened.insert($0); uses.opens += 1 },
+                leave: { if uses.opened.remove($0) != nil { uses.left += 1 } },
+                act: { uses.acted.append($0) },
+                inputState: { box.state },
+                setTemporarilyUnlocked: { box.state.temporarilyUnlocked = $0 },
+                sendInput: { box.sent.append($0); return true }
+            )
+            VStack(spacing: 0) {
+                if chosen == .terminal {
+                    RemiTerminalPaneView(terminal: sessionTerminal, onOpenChat: { chosen = .chat })
+                } else {
+                    Text("Returned to chat")
+                }
+                if inlineConfirm && !inlineCancelled {
+                    Text("Confirm cancel active")
+                        .remiEscapeCancels(true) { inlineCancelled = true }
+                }
+            }
+            .remiEscapeReturnsToChat(chosen == .terminal) { chosen = .chat }
+        }
+    }
+
+    @Test func interactiveTerminalUnlockBannerSpecialKeysAndLock() async throws {
+        let suite = "TerminalRenderTests.unlock.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: RemiTerminalInputPreference.key)
+
+        // 1. Without terminal_input support: no Enable input button, no banner, no special keys.
+        let unsupported = render(
+            RemiTerminalPaneContent(
+                pane: .picture(Self.screen, staleSince: nil),
+                machineName: "Studio",
+                act: { _ in },
+                inputState: TerminalInputState(supportsInput: false),
+                canUseInput: false,
+                inputActive: false
+            ).defaultAppStorage(defaults),
+            .light, CGSize(width: 700, height: 520)
+        )
+        try await unsupported.settle()
+        #expect(unsupported.shows("View only"))
+        #expect(unsupported.element("Enable terminal input for this session") == nil)
+        #expect(!unsupported.shows(RemiTerminalPaneContent.cautionCopy))
+        unsupported.close()
+
+        // 2. With terminal_input support (global Off): Enable input -> banner + Lock + special keys -> Lock.
+        let box = InteractiveTerminalBox(), uses = Uses()
+        let view = render(
+            InteractiveEscapeSession(box: box, uses: uses).defaultAppStorage(defaults),
+            .light, CGSize(width: 760, height: 560)
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows("View only"))
+        #expect(!view.shows(RemiTerminalPaneContent.cautionCopy))
+        let enableButton = try #require(view.element("Enable terminal input for this session"))
+        #expect(enableButton.isEnabled)
+
+        try await view.press("Enable terminal input for this session")
+        #expect(box.state.temporarilyUnlocked)
+        #expect(view.shows(RemiTerminalPaneContent.cautionCopy))
+        #expect(view.element("Lock terminal to read-only") != nil)
+
+        try await view.press("Control C")
+        try await view.press("Tab")
+        try await view.press("Enter")
+        #expect(box.sent == [Data([0x03]), Data([0x09]), Data([0x0D])])
+
+        // Focused interactive terminal intercepts Escape and sends 0x1B instead of returning to Chat.
+        try view.pressEscape()
+        try await view.settle()
+        #expect(box.sent.last == Data([0x1B]))
+        #expect(!view.shows("Returned to chat"))
+
+        // Locking returns to read-only, hides banner/keys, and Escape returns to Chat.
+        try await view.press("Lock terminal to read-only")
+        #expect(!box.state.temporarilyUnlocked)
+        #expect(!view.shows(RemiTerminalPaneContent.cautionCopy))
+        try view.pressEscape()
+        try await view.settle()
+        #expect(view.shows("Returned to chat"))
+    }
+
+    @Test func inlineConfirmationStillCancelsAheadOfInteractiveTerminalEscape() async throws {
+        let suite = "TerminalRenderTests.confirm.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: RemiTerminalInputPreference.key)
+
+        let box = InteractiveTerminalBox(), uses = Uses()
+        let view = render(
+            InteractiveEscapeSession(box: box, uses: uses, inlineConfirm: true).defaultAppStorage(defaults),
+            .light, CGSize(width: 760, height: 560)
+        )
+        defer { view.close() }
+        try await view.settle()
+        try await view.press("Enable terminal input for this session")
+        #expect(view.shows("Confirm cancel active"))
+
+        try view.pressEscape()
+        try await view.settle()
+        #expect(!view.shows("Confirm cancel active"))
+        #expect(box.sent.isEmpty, "Inline confirmation must consume Escape ahead of terminal input")
+        #expect(!view.shows("Returned to chat"))
+    }
+
+    @Test(arguments: Look.allCases)
+    func globalTerminalInputBannerShowsAlwaysOnIndicator(_ look: Look) async throws {
+        let suite = "TerminalRenderTests.global.\(look.rawValue).\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemiTerminalInputPreference.key)
+
+        let box = InteractiveTerminalBox(), uses = Uses()
+        box.state = TerminalInputState(supportsInput: true, temporarilyUnlocked: false, notice: "Terminal input is busy.")
+        let view = render(
+            InteractiveEscapeSession(box: box, uses: uses).defaultAppStorage(defaults),
+            look, CGSize(width: 390, height: 640)
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows(RemiTerminalPaneContent.cautionCopy))
+        #expect(view.shows("Always on in Preferences"))
+        #expect(view.shows("Terminal input is busy."))
+        #expect(view.element("Lock terminal to read-only") == nil)
+    }
+
+    @Test func expiredInputNoticeRendersDuringStaleReopenWindow() async throws {
+        let view = render(
+            RemiTerminalPaneContent(
+                pane: .picture(Self.screen, staleSince: Date().addingTimeInterval(-2)),
+                machineName: "Studio",
+                act: { _ in },
+                inputState: TerminalInputState(
+                    supportsInput: true, temporarilyUnlocked: false, notice: "Terminal view expired."
+                ),
+                canUseInput: false,
+                inputActive: false
+            ),
+            .light, CGSize(width: 700, height: 520)
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows("Terminal view expired."))
+        #expect(!view.shows(RemiTerminalPaneContent.cautionCopy))
     }
 }
 #endif

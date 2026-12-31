@@ -204,6 +204,8 @@ extension TerminalViewMessage {
         case .readHistory(let m): m.header.sessionId
         case .historyPage(let m): m.header.sessionId
         case .unchanged(let m): m.header.sessionId
+        case .input(let m): m.header.sessionId
+        case .inputResult(let m): m.header.sessionId
         case .close(let m): m.header.sessionId
         case .closed(let m): m.header.sessionId
         case .refused(let m): m.header.sessionId

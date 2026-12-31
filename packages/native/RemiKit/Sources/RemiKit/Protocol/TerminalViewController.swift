@@ -14,10 +14,10 @@ public struct TerminalHistoryDisplay: Sendable, Equatable {
     public var loading = false
 }
 
-/// The client side of one read-only terminal view (ADR 0047) as a pure value: no sockets, no
+/// The client side of one terminal view's read/lease cycle (ADR 0047, amended 2026-12-31) as a pure value: no sockets, no
 /// timers, no clock reads. A caller feeds it the person's intents and the host's messages with
 /// the current time, and sends the actions it returns (it builds each frame from the action's
-/// request id and its own header fields).
+/// request id and its own header fields); bounded `session_terminal_input` is sent outside this read loop.
 ///
 /// The rules:
 /// - one request is outstanding at a time; a response is accepted only for the session this
@@ -44,7 +44,8 @@ public struct TerminalHistoryDisplay: Sendable, Equatable {
 /// - `busy` is not an outcome at first: the same request goes out again after 0.3, 0.6 and 1.2 seconds
 ///   (a view that has just been closed is one reason for it), and only then is the view refused. An
 ///   answer starts the count over;
-/// - there is no operation for input or resize: a terminal view only reads (ADR 0046).
+/// - this controller owns only view lifecycle and reads; interactive input (`session_terminal_input`)
+///   is sent outside its single-request read loop, and resize remains excluded (ADR 0047/0048).
 ///
 /// The client's clock grants no authority: the host's `expired` refusal is the truth, and the
 /// clock only lets the app reopen before asking would fail.
@@ -270,6 +271,13 @@ public struct TerminalViewController: Sendable, Equatable {
     /// The picture may not be shown any more, and nothing here needs it.
     mutating func forgetScreen() { screen = nil }
 
+    /// Pulls `nextReadAt` earlier after accepted terminal input so echoed keystrokes render
+    /// promptly, without overlapping an in-flight request.
+    public mutating func schedulePromptRefresh(now: TimeInterval, delay: TimeInterval) {
+        guard case .open = state, pending == nil else { return }
+        nextReadAt = min(nextReadAt, now + max(0, delay))
+    }
+
     // MARK: Time
 
     private mutating func advance(now: TimeInterval, date: Date) -> [Action] {
@@ -432,8 +440,8 @@ public struct TerminalViewController: Sendable, Equatable {
             self.closing = nil
             return []
 
-        case .open, .read, .readStyled, .readHistory, .close:
-            return []  // client-direction frames are never answers
+        case .open, .read, .readStyled, .readHistory, .input, .inputResult, .close:
+            return []  // client-direction and input frames are handled outside the read state machine
         }
     }
 

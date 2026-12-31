@@ -6,7 +6,8 @@ import UIKit
 import AppKit
 #endif
 
-/// A read-only picture of a terminal screen (ADR 0046, #1639).
+/// A picture of a terminal screen (ADR 0046/0047, #1639; defaults to read-only, with opt-in
+/// interactive input wired through `RemiTerminalPaneView` and no resize).
 ///
 /// - The text is 13 points, and down to 11 when that makes every column fit. Beyond that the screen
 ///   scrolls sideways; a row is never wrapped. Blank rows at the end are left out.
@@ -19,6 +20,8 @@ public struct RemiTerminalScreenView: View {
     let presentation: RemiTerminalScreenPresentation
     let history: TerminalHistoryDisplay?
     let historyIntent: (Bool) -> Void
+    let inputActive: Bool
+    let onTapToFocus: (() -> Void)?
 
     private enum ScrollTarget: Hashable {
         case history(Int)
@@ -31,10 +34,14 @@ public struct RemiTerminalScreenView: View {
     @State private var width: CGFloat = 0
 
     public init(snapshot: SessionTerminalSnapshot, history: TerminalHistoryDisplay? = nil,
-                historyIntent: @escaping (Bool) -> Void = { _ in }) {
+                historyIntent: @escaping (Bool) -> Void = { _ in },
+                inputActive: Bool = false,
+                onTapToFocus: (() -> Void)? = nil) {
         presentation = RemiTerminalScreenPresentation(snapshot)
         self.history = history
         self.historyIntent = historyIntent
+        self.inputActive = inputActive
+        self.onTapToFocus = onTapToFocus
     }
 
     /// The largest size at which `columns` fit in `width`, within the two bounds.
@@ -145,6 +152,11 @@ public struct RemiTerminalScreenView: View {
                 .onChange(of: history?.viewId) { _, _ in
                     scroll.scrollTo(ScrollTarget.live, anchor: .bottomLeading)
                 }
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if inputActive { onTapToFocus?() }
+                    }
+                )
             }
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
@@ -174,7 +186,7 @@ public struct RemiTerminalScreenView: View {
             Button("Copy screen", systemImage: "doc.on.doc") { RemiClipboard.copy(presentation.plainText) }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(presentation.accessibilityLabel)
+        .accessibilityLabel(inputActive ? "Terminal, interactive input enabled" : presentation.accessibilityLabel)
         .accessibilityValue(presentation.lastLine)
         .accessibilityAction(named: "Read the screen") {
             AccessibilityNotification.Announcement(presentation.spokenText).post()

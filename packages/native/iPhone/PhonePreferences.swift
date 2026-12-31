@@ -22,6 +22,8 @@ struct PhonePreferencesSheet: View {
     @AppStorage(PhonePreferenceKey.notificationSounds) private var soundsEnabled = true
     @AppStorage(PhonePreferenceKey.haptics) private var hapticsEnabled = true
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
+    @AppStorage(RemiComposerSendShortcut.preferenceKey)
+    private var sendShortcutRaw = RemiComposerSendShortcut.defaultValue.rawValue
     @State private var authorizationState = NotificationAuthorizationState.unknown
     @State private var copiedIdentity = false
 
@@ -36,6 +38,19 @@ struct PhonePreferencesSheet: View {
         NavigationStack {
             Form {
                 Section("Chat") { RemiChatMediaSetting().pickerStyle(.inline) }
+
+                Section {
+                    RemiComposerSendShortcutSetting()
+                        .pickerStyle(.menu)
+                } header: {
+                    Label("Hardware Keyboard", systemImage: "keyboard")
+                } footer: {
+                    Text(RemiComposerSendShortcut.resolve(rawValue: sendShortcutRaw).detail)
+                }
+
+                Section("Terminal") {
+                    RemiTerminalInputSetting()
+                }
 
                 Section {
                     Toggle("Question notifications", isOn: $notificationsEnabled)

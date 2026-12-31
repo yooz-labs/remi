@@ -48,7 +48,7 @@ import {
   now,
   relayV2,
   serialize,
-  terminalReadCapabilities,
+  terminalOperationCapabilities,
 } from '@remi/shared';
 import type { AdapterEvents, ConnectionAdapter } from '../adapters/connection-adapter.ts';
 import {
@@ -1344,7 +1344,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     const correlation = { id: request.id, sessionId: request.sessionId, operation: request.type };
     const refuse = (code: 'busy' | 'unavailable') => terminal.refuse(correlation, code);
     const read = isTerminalRead(request.type);
-    const needs = terminalReadCapabilities(request.type);
+    const needs = terminalOperationCapabilities(request.type);
     if (
       needs.length &&
       (!peer.terminalRoutingAck || !hubSupport(peer.terminalRoutingAck, needs).supported)
@@ -1360,10 +1360,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     try {
       // The strict decoder has already checked the original UTF-8 before any conversion.
       const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-      const socket = peer.proxy.sendTerminal(request, original);
-      if (!socket) refuse('unavailable');
-      else if (read) terminal.begin(request as TerminalReadRequest, socket);
-      else terminal.trackControl(correlation, socket);
+      const outcome = peer.proxy.sendTerminal(request, original);
+      if (outcome === 'busy' || outcome === 'unavailable') refuse(outcome);
+      else if (read) terminal.begin(request as TerminalReadRequest, outcome);
+      else terminal.trackControl(correlation, outcome);
     } catch {
       refuse('unavailable');
     }

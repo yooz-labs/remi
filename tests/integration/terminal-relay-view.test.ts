@@ -99,6 +99,9 @@ interface Options {
   readonly announceApprovals?: boolean;
   readonly styledHub?: boolean;
   readonly styledChild?: boolean;
+  readonly inputHub?: boolean;
+  readonly inputChild?: boolean;
+  readonly recordInput?: boolean;
   readonly measure?: boolean;
 }
 
@@ -137,6 +140,9 @@ async function startTerminal(
     announceApprovals = false,
     styledHub = true,
     styledChild = true,
+    inputHub = true,
+    inputChild = true,
+    recordInput = false,
     measure = false,
   }: Options,
 ) {
@@ -177,17 +183,37 @@ async function startTerminal(
   const capture = new TerminalCaptureHost(home);
   const sessionId = randomUUID();
   const prefix = join(home, 'pty');
+  const stdinPath = `${prefix}.stdin.bin`;
   const binding = { harness: 'claude' as const, harnessSessionId: randomUUID() };
   const pty = new PTYSession(
     {
       command: process.execPath,
-      args: [
-        '--no-env-file',
-        join(import.meta.dir, '../../packages/daemon/tests/helpers/terminal-output-child.ts'),
-        '--owned-output-child',
-        prefix,
-        screenText[0] as string,
-      ],
+      args: recordInput
+        ? [
+            '--no-env-file',
+            '-e',
+            `const fs = require('node:fs');
+process.stdin.setRawMode(true);
+process.stdin.on('data', (chunk) => fs.appendFileSync(${JSON.stringify(stdinPath)}, chunk));
+process.stdin.resume();
+let sequence = 0;
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(`${prefix}.command`)})) return;
+  const cmd = JSON.parse(fs.readFileSync(${JSON.stringify(`${prefix}.command`)}, 'utf8'));
+  if (cmd.sequence <= sequence) return;
+  sequence = cmd.sequence;
+  if (cmd.kind === 'output') process.stdout.write(Buffer.from(cmd.output, 'base64'));
+}, 5);
+process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
+process.stdout.write(${JSON.stringify(screenText[0])}, () => fs.writeFileSync(${JSON.stringify(`${prefix}.ready`)}, 'ok'));`,
+          ]
+        : [
+            '--no-env-file',
+            join(import.meta.dir, '../../packages/daemon/tests/helpers/terminal-output-child.ts'),
+            '--owned-output-child',
+            prefix,
+            screenText[0] as string,
+          ],
       cwd: home,
       env: { HOME: userHome, REMI_HOME: home, TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
       size: measure ? { cols: 240, rows: 60 } : { cols: 40, rows: 4 },
@@ -198,7 +224,9 @@ async function startTerminal(
     await pty.close(1000);
     if (pty.childPid !== null) {
       expect(pty.isRunning).toBe(false);
-      expect(JSON.parse(readFileSync(`${prefix}.input`, 'utf8')).inputBytes).toBe(0);
+      if (!recordInput) {
+        expect(JSON.parse(readFileSync(`${prefix}.input`, 'utf8')).inputBytes).toBe(0);
+      }
     }
     const released = await capture.closeAll();
     if (measure) {
@@ -318,6 +346,7 @@ async function startTerminal(
               ? [
                   'terminal_view',
                   ...(styledChild ? ['terminal_view_styled', 'terminal_view_history'] : []),
+                  ...(inputChild ? ['terminal_input'] : []),
                 ]
               : [],
           }),
@@ -387,7 +416,9 @@ async function startTerminal(
             capabilities: advertised
               ? HUB_CAPABILITIES.filter(
                   (name) =>
-                    styledHub || !['terminal_view_styled', 'terminal_view_history'].includes(name),
+                    (styledHub ||
+                      !['terminal_view_styled', 'terminal_view_history'].includes(name)) &&
+                    (inputHub || name !== 'terminal_input'),
                 )
               : [],
           }),
@@ -593,6 +624,13 @@ async function startTerminal(
     type: 'session_terminal_close' as const,
     viewId,
   });
+  const sendInput = (viewId: string, bytes: Uint8Array) => ({
+    ...envelope(),
+    type: 'session_terminal_input' as const,
+    viewId,
+    data: Buffer.from(bytes).toString('base64url'),
+  });
+  const readStdin = () => (existsSync(stdinPath) ? readFileSync(stdinPath) : Buffer.alloc(0));
   const reply = (request: TerminalViewRequest, timeout?: number) =>
     wait(
       (m) =>
@@ -663,6 +701,10 @@ async function startTerminal(
     open,
     read,
     close,
+    sendInput,
+    readStdin,
+    pty,
+    sessionId,
     available,
     committedApprovals: () => committedApprovals,
     stackBaseline,
@@ -2312,3 +2354,280 @@ signaling_url = "${worker.wsUrl}"
   },
   55_000,
 );
+
+test('Relay forwards session_terminal_input with ciphertext at Worker, preserves in-flight snapshot read, returns busy on child backpressure and yields to read/ping under sustained typing', async () => {
+  await withTerminal(
+    async (f) => {
+      expect(f.hubAck.capabilities).toContain('terminal_input');
+      expect(f.childAck.capabilities).toContain('terminal_input');
+      const view = await f.openView();
+
+      // 1. Exact bytes forwarded through HubRelay -> ChildProxy -> child PTY, ciphertext only at Worker.
+      const marker = 'relay-input-secret-42\r';
+      const payload = Buffer.from(marker, 'utf8');
+      const inputReq = f.sendInput(view, payload);
+      await f.send(inputReq);
+      expect(await f.reply(inputReq)).toMatchObject({
+        type: 'session_terminal_input_result',
+        viewId: view,
+        acceptedBytes: payload.byteLength,
+      });
+      await until(
+        () => f.readStdin().byteLength >= payload.byteLength,
+        'child PTY received exact Relay input bytes',
+      );
+      expect(f.readStdin()).toEqual(payload);
+      expect(f.pty.input.state).toBe('draft');
+      for (const frame of f.wire.frames) {
+        expect(Buffer.from(frame.bytes).includes(marker)).toBe(false);
+      }
+
+      // 2. Sending input while a snapshot read is in flight does not clobber the read receipt.
+      const peer = f.relayPeer();
+      Reflect.set(peer, 'pendingApplications', 1);
+      const readReq = f.read(view);
+      await f.send(readReq);
+      await until(f.waitingSnapshot, 'snapshot waiting at hub while read is in flight');
+      const concurrentBytes = Buffer.from('\x1b[A', 'utf8');
+      const concurrentInput = f.sendInput(view, concurrentBytes);
+      await f.send(concurrentInput);
+      expect(await f.reply(concurrentInput)).toMatchObject({
+        type: 'session_terminal_input_result',
+        viewId: view,
+        acceptedBytes: concurrentBytes.byteLength,
+      });
+      // Release ordinary hold and verify the snapshot still arrives cleanly.
+      Reflect.set(peer, 'pendingApplications', 0);
+      const snapshot = await f.reply(readReq);
+      expect(snapshot).toMatchObject({
+        type: 'session_terminal_snapshot',
+        viewId: view,
+      });
+      const ping = await f.pingAfter(f.messages.indexOf(snapshot));
+      await f.send(createPong(ping.id));
+      await until(() => !Reflect.get(peer.terminal ?? {}, 'prefix'), 'snapshot lane settled');
+
+      // 3. Transient child-socket backpressure (bufferedAmount !== 0) refuses with busy, not unavailable.
+      const proxy = peer.proxy;
+      if (!proxy) throw new Error('Missing child proxy');
+      const children = Reflect.get(proxy, 'children') as Map<string, { ws: WebSocket }>;
+      const childEntry = children.get(f.sessionId);
+      if (!childEntry) throw new Error('Missing attached child socket');
+      Object.defineProperty(childEntry.ws, 'bufferedAmount', { configurable: true, value: 16 });
+      try {
+        const backpressured = f.sendInput(view, Buffer.from('z'));
+        await f.send(backpressured);
+        expect(await f.reply(backpressured)).toMatchObject({
+          type: 'session_terminal_refused',
+          operation: 'session_terminal_input',
+          code: 'busy',
+        });
+      } finally {
+        Reflect.deleteProperty(childEntry.ws, 'bufferedAmount');
+      }
+
+      // 4. Anti-starvation: 4 real control emissions yield to a waiting read.frame before queued controls.
+      const terminal = peer.terminal;
+      if (!terminal) throw new Error('Missing RelayTerminalView');
+      await Bun.sleep(1050);
+      for (let i = 0; i < 4; i++) {
+        const req = f.sendInput(view, Buffer.from(`w${i}`));
+        await f.send(req);
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+      Reflect.set(peer, 'pendingApplications', 1);
+      Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
+      const starvedRead = f.read(view);
+      await f.send(starvedRead);
+      await until(f.waitingSnapshot, 'snapshot ready to test anti-starvation');
+      const queuedInputs = [
+        f.sendInput(view, Buffer.from('q0')),
+        f.sendInput(view, Buffer.from('q1')),
+      ];
+      for (const req of queuedInputs) await f.send(req);
+      await until(
+        () => (Reflect.get(terminal, 'controls') as unknown[]).length >= 2,
+        'two queued input replies waiting alongside ready snapshot',
+      );
+      Reflect.set(peer, 'pendingSends', 0);
+      Reflect.set(peer, 'pendingApplications', 0);
+      const starvedSnap = await f.reply(starvedRead);
+      expect(starvedSnap.type).toBe('session_terminal_snapshot');
+      const starvedPing = await f.pingAfter(f.messages.indexOf(starvedSnap));
+      const queuedReplies = await Promise.all(queuedInputs.map((req) => f.reply(req)));
+      const snapIndex = f.messages.indexOf(starvedSnap);
+      for (const reply of queuedReplies) {
+        expect(reply.type).toBe('session_terminal_input_result');
+        expect(snapIndex).toBeLessThan(f.messages.indexOf(reply));
+      }
+
+      // 5. Anti-starvation for prefix.ping: 4 real control emissions yield to a waiting challenge ping.
+      await Bun.sleep(1550);
+      Reflect.set(peer, 'pendingApplications', 1);
+      for (let i = 0; i < 4; i++) {
+        const req = f.sendInput(view, Buffer.from(`p${i}`));
+        await f.send(req);
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+      Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
+      const busyRead = f.read(view);
+      await f.send(busyRead);
+      const pingQueuedInputs = [
+        f.sendInput(view, Buffer.from('r0')),
+        f.sendInput(view, Buffer.from('r1')),
+      ];
+      for (const req of pingQueuedInputs) await f.send(req);
+      await until(
+        () =>
+          Reflect.get(terminal, 'prefix')?.pingStarted === false &&
+          (Reflect.get(terminal, 'controls') as unknown[]).length >= 3,
+        'rechallenge ping and queued input replies ready together',
+      );
+      const pingSearchFrom = f.messages.indexOf(starvedPing);
+      Reflect.set(peer, 'pendingSends', 0);
+      Reflect.set(peer, 'pendingApplications', 0);
+      const rechallengePing = await f.pingAfter(pingSearchFrom);
+      const pingQueuedReplies = await Promise.all(pingQueuedInputs.map((req) => f.reply(req)));
+      const rechallengeIndex = f.messages.indexOf(rechallengePing);
+      for (const reply of pingQueuedReplies) {
+        expect(reply.type).toBe('session_terminal_input_result');
+        expect(rechallengeIndex).toBeLessThan(f.messages.indexOf(reply));
+      }
+      expect(await f.reply(busyRead)).toMatchObject({
+        type: 'session_terminal_refused',
+        code: 'busy',
+      });
+      await f.send(createPong(rechallengePing.id));
+    },
+    { recordInput: true },
+  );
+}, 25_000);
+
+test('Relay drains queued session_terminal_input replies when endRead fires during an anti-starvation yield', async () => {
+  await withTerminal(
+    async (f) => {
+      const view = await f.openView();
+      const peer = f.relayPeer();
+      const terminal = peer.terminal;
+      if (!terminal) throw new Error('Missing RelayTerminalView');
+
+      // Drive 4 real control emissions so controlsSinceFrame reaches the yield threshold naturally.
+      for (let i = 0; i < 4; i++) {
+        const req = f.sendInput(view, Buffer.from(`e${i}`));
+        await f.send(req);
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+
+      Reflect.set(peer, 'pendingApplications', 1);
+      Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
+      const expiringRead = f.read(view);
+      await f.send(expiringRead);
+      await until(f.waitingSnapshot, 'snapshot ready before read expiry during yield');
+      const queuedInputs = [
+        f.sendInput(view, Buffer.from('d0')),
+        f.sendInput(view, Buffer.from('d1')),
+      ];
+      for (const req of queuedInputs) await f.send(req);
+      await until(
+        () => (Reflect.get(terminal, 'controls') as unknown[]).length >= 2,
+        'queued input replies waiting before endRead fires',
+      );
+
+      // Force read expiry right as advance() enters with yieldToFrame === true.
+      const pendingRead = Reflect.get(terminal, 'read') as { deadline: number } | undefined;
+      if (!pendingRead) throw new Error('Missing pending read');
+      pendingRead.deadline = performance.now() - 1;
+      Reflect.set(peer, 'pendingSends', 0);
+      Reflect.set(peer, 'pendingApplications', 0);
+
+      for (const req of queuedInputs) {
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+      expect(await f.reply(expiringRead)).toMatchObject({
+        type: 'session_terminal_refused',
+        operation: 'session_terminal_read',
+        code: 'expired',
+      });
+    },
+    { recordInput: true },
+  );
+}, 20_000);
+
+test('Relay refuses session_terminal_input with unavailable when child or hub lacks terminal_input or after detach', async () => {
+  // Child lacks terminal_input while advertising terminal_view.
+  await withTerminal(
+    async (f) => {
+      expect(f.hubAck.capabilities).toContain('terminal_input');
+      expect(f.childAck.capabilities).toContain('terminal_view');
+      expect(f.childAck.capabilities).not.toContain('terminal_input');
+      const view = await f.openView();
+      const req = f.sendInput(view, Buffer.from('x'));
+      await f.send(req);
+      expect(await f.reply(req)).toMatchObject({
+        type: 'session_terminal_refused',
+        operation: 'session_terminal_input',
+        code: 'unavailable',
+      });
+    },
+    { inputChild: false },
+  );
+
+  // Hub lacks terminal_input while advertising terminal_view_relay.
+  await withTerminal(
+    async (f) => {
+      expect(f.hubAck.capabilities).toContain('terminal_view_relay');
+      expect(f.hubAck.capabilities).not.toContain('terminal_input');
+      expect(f.childAck.capabilities).toContain('terminal_input');
+      const view = await f.openView();
+      const req = f.sendInput(view, Buffer.from('x'));
+      await f.send(req);
+      expect(await f.reply(req)).toMatchObject({
+        type: 'session_terminal_refused',
+        operation: 'session_terminal_input',
+        code: 'unavailable',
+      });
+    },
+    { inputHub: false },
+  );
+
+  // After detach_session, session_terminal_input is refused with unavailable and 0 bytes written.
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    await f.send(createDetachSession(f.sessionId));
+    expect(
+      await f.wait((m) => m.type === 'detach_session_ack' && m.sessionId === f.sessionId),
+    ).toMatchObject({ success: true });
+    const req = f.sendInput(view, Buffer.from('x'));
+    await f.send(req);
+    expect(await f.reply(req)).toMatchObject({
+      type: 'session_terminal_refused',
+      operation: 'session_terminal_input',
+      code: 'unavailable',
+    });
+  });
+
+  // After device revocation, session_terminal_input writes 0 PTY bytes and channel closes.
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    revokeGrantInProcess(f.trust, f.device.fingerprint);
+    const req = f.sendInput(view, Buffer.from('x'));
+    try {
+      await f.send(req);
+    } catch {
+      // Socket may already be closing after revocation.
+    }
+    await until(f.isDisconnected, 'revoked relay channel closes without PTY writes');
+  });
+}, 35_000);

@@ -304,6 +304,7 @@ struct SessionScreen: View {
                         .scrollTargetLayout()
                         .remiReadableScrollColumn()
                     }
+                    .frame(maxWidth: .infinity)
                     .modifier(RemiTranscriptScrollBehavior(followsLatest: followBinding, atLatest: $atLatest,
                         isReviewing: isSearchPresented || focusedQuestionID != nil,
                         onFollow: { scrollToLatest(using: proxy) }))

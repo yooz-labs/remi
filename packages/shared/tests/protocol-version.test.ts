@@ -50,6 +50,7 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'terminal_view_styled',
       'terminal_view_history',
       'terminal_view_relay',
+      'terminal_input',
       'chat_media',
       'handoff_brief',
       'session_actions_relay',
@@ -78,6 +79,9 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
     );
     expect(PROTOCOL_CAPABILITIES['chat_acceptance']).toBe(
       'confirm that the attached Claude session accepted a sent chat message',
+    );
+    expect(PROTOCOL_CAPABILITIES['terminal_input']).toBe(
+      'type into the terminal of the attached session',
     );
     expect(PROTOCOL_CAPABILITIES['workspaces']).toBe('start a session in a new git worktree');
     expect(PROTOCOL_CAPABILITIES['image_staging']).toBe(

@@ -66,7 +66,9 @@ export async function openTerminalPeer(
             terminal?.type === 'session_terminal_read_styled' ||
             terminal?.type === 'session_terminal_read_history' ||
             terminal?.type === 'session_terminal_styled_snapshot' ||
-            terminal?.type === 'session_terminal_history_page'
+            terminal?.type === 'session_terminal_history_page' ||
+            terminal?.type === 'session_terminal_input' ||
+            terminal?.type === 'session_terminal_input_result'
           )
             receiveExtension?.(terminal);
           else {
@@ -83,7 +85,8 @@ export async function openTerminalPeer(
         channel.send(
           Buffer.from(
             message.type === 'session_terminal_read_styled' ||
-              message.type === 'session_terminal_read_history'
+              message.type === 'session_terminal_read_history' ||
+              message.type === 'session_terminal_input'
               ? encodeTerminalViewFrame(message)
               : serialize(message),
           ),

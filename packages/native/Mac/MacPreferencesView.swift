@@ -43,6 +43,8 @@ struct MacPreferencesView: View {
     @State private var proposedName = ""
     @State private var securePersistenceFailure: String?
     @AppStorage("remi.mac.show-menu-bar") private var showMenuBar = true
+    @AppStorage(RemiComposerSendShortcut.preferenceKey)
+    private var sendShortcutRaw = RemiComposerSendShortcut.defaultValue.rawValue
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
@@ -136,6 +138,14 @@ struct MacPreferencesView: View {
         ) {
             PreferencesCard(title: "Chat", systemImage: "bubble.left") {
                 RemiChatMediaSetting()
+                Divider()
+                RemiComposerSendShortcutSetting()
+                Text(RemiComposerSendShortcut.resolve(rawValue: sendShortcutRaw).detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            PreferencesCard(title: "Terminal", systemImage: "terminal") {
+                RemiTerminalInputSetting()
             }
             PreferencesCard(title: "Menu bar", systemImage: "menubar.rectangle") {
                 Toggle("Show Remi in the menu bar", isOn: $showMenuBar)

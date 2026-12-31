@@ -431,6 +431,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'terminal_view_relay',
       'terminal_view_styled',
       'terminal_view_history',
+      'terminal_input',
       'composer_clear',
       'chat_media',
     ]);
@@ -557,6 +558,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'terminal_view_relay',
       'terminal_view_styled',
       'terminal_view_history',
+      'terminal_input',
       'composer_clear',
       'chat_media',
     ]);
