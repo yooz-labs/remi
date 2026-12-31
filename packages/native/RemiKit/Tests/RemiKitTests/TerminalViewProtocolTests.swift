@@ -168,7 +168,7 @@ struct TerminalViewProtocolTests {
                 _ = try TerminalViewMessage.decode(refused(operation.rawValue, code.rawValue))
             }
         }
-        #expect(TerminalViewRefusalCode.allCases.count == 6 && TerminalViewOperation.allCases.count == 5)
+        #expect(TerminalViewRefusalCode.allCases.count == 6 && TerminalViewOperation.allCases.count == 6)
         expectShapeRefusal { try TerminalViewMessage.decode(refused("session_terminal_open", "Busy")) }
         expectShapeRefusal { try TerminalViewMessage.decode(refused("session_terminal_opened", "busy")) }
     }
@@ -211,5 +211,82 @@ struct TerminalViewProtocolTests {
             header: header, requestId: header.id, viewId: "AAECAwQFBgcICQoLDA0ODw", revision: 0, columns: 5, rows: 2,
             lines: ["only one"], cursor: nil)
         expectShapeRefusal { try TerminalViewMessage.snapshot(bad).encodedFrame() }
+    }
+
+    // MARK: Interactive terminal input vectors (ADR 0014 two-sided conformance)
+
+    private struct InputCorpus {
+        let positive: [(name: String, raw: String, expected: WireJSON)]
+        let negative: [(name: String, raw: String)]
+    }
+
+    private static func inputVectors() throws -> InputCorpus {
+        let url = FixtureConformanceTests.fixtures
+            .deletingLastPathComponent()
+            .appendingPathComponent("terminal-view/input-vectors.json")
+        let root = try WireJSON.parse(Data(contentsOf: url), maxBytes: 1_048_576, maxNodes: 65_536)
+        guard case .object(let object) = root,
+              case .array(let posItems)? = object.value(for: "positive"),
+              case .array(let negItems)? = object.value(for: "negative")
+        else { throw WireFrameError.invalid("corpus") }
+
+        var positive: [(String, String, WireJSON)] = []
+        for item in posItems {
+            guard case .object(let entry) = item,
+                  case .string(let name)? = entry.value(for: "name"),
+                  case .string(let raw)? = entry.value(for: "raw"),
+                  let expected = entry.value(for: "expected")
+            else { throw WireFrameError.invalid("positive") }
+            positive.append((name, raw, expected))
+        }
+        var negative: [(String, String)] = []
+        for item in negItems {
+            guard case .object(let entry) = item,
+                  case .string(let name)? = entry.value(for: "name"),
+                  case .string(let raw)? = entry.value(for: "raw")
+            else { throw WireFrameError.invalid("negative") }
+            negative.append((name, raw))
+        }
+        return InputCorpus(positive: positive, negative: negative)
+    }
+
+    @Test func inputVectorCorpusMatchesSharedContract() throws {
+        let corpus = try Self.inputVectors()
+        #expect(corpus.positive.count == 9)
+        #expect(corpus.negative.count == 17)
+
+        for vector in corpus.positive {
+            let message = try TerminalViewMessage.decode(vector.raw)
+            #expect(WireVectors.sorted(message.json) == WireVectors.sorted(vector.expected), "\(vector.name)")
+            #expect(try message.encodedFrame() == vector.raw, "\(vector.name)")
+            #expect(try TerminalViewMessage.decode(Data(vector.raw.utf8)) == message, "\(vector.name)")
+        }
+
+        for vector in corpus.negative {
+            expectShapeRefusal("\(vector.name)") {
+                try TerminalViewMessage.decode(vector.raw)
+            }
+        }
+    }
+
+    @Test func encodeAndDecodeTerminalInputDataEnforcesStrictBounds() {
+        #expect(SessionTerminalInput.encodeInputData(Data()) == nil)
+        #expect(SessionTerminalInput.encodeInputData(Data(repeating: 0x61, count: 256))?.count == 342)
+        #expect(SessionTerminalInput.encodeInputData(Data(repeating: 0x61, count: 257)) == nil)
+        #expect(SessionTerminalInput.encodeInputData(Data([0x61, 0x00, 0x62])) == nil)
+        #expect(SessionTerminalInput.encodeInputData(Data([0xFF, 0xFE])) == nil)
+        #expect(SessionTerminalInput.encodeInputData(Data([0xC3])) == nil)
+        // C1 control scalars U+0080, U+009B, U+009F are refused; C0 (0x01...0x1F) and DEL (0x7F) are allowed.
+        #expect(SessionTerminalInput.encodeInputData(Data("\u{0080}".utf8)) == nil)
+        #expect(SessionTerminalInput.encodeInputData(Data("\u{009B}".utf8)) == nil)
+        #expect(SessionTerminalInput.encodeInputData(Data("\u{009F}".utf8)) == nil)
+        let allowedControls = Data([0x03, 0x09, 0x0D, 0x1B, 0x7F])
+        let encodedControls = SessionTerminalInput.encodeInputData(allowedControls)
+        #expect(encodedControls != nil)
+        #expect(encodedControls.flatMap(SessionTerminalInput.decodeInputData) == allowedControls)
+        // Non-canonical trailing bits ("YR" vs canonical "YQ") are refused.
+        #expect(SessionTerminalInput.decodeInputData("YQ") == Data([0x61]))
+        #expect(SessionTerminalInput.decodeInputData("YR") == nil)
+        #expect(SessionTerminalInput.decodeInputData("YQ==") == nil)
     }
 }

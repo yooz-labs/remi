@@ -36,6 +36,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// The hub routes terminal views over the relay (ADR 0047). The session's own ack still has to list
     /// `terminal_view`.
     case terminalViewRelay = "terminal_view_relay"
+    /// The daemon accepts bounded interactive terminal input (`session_terminal_input`) for this session (ADR 0047/0048).
+    case terminalInput = "terminal_input"
     /// The Board's delegated-worker wire (M2). Listing it describes wire support only: a takeover
     /// additionally needs a signed direct connection attached to the worker.
     case subagentBoard = "subagent_board"
@@ -75,6 +77,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .terminalViewStyled: "read terminal colors and cell positions"
         case .terminalViewHistory: "page terminal history"
         case .terminalViewRelay: "route terminal views through Relay"
+        case .terminalInput: "type into the terminal of the attached session"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"
         case .composerClear: "clear unsent text at the computer"

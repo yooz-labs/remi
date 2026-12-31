@@ -829,7 +829,7 @@ public actor RemiConnection {
             }
             let request = try? TerminalViewMessage.decode(data)
             switch request {
-            case .open, .read, .readStyled, .readHistory, .close: break
+            case .open, .read, .readStyled, .readHistory, .input, .close: break
             default:
                 throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing terminal request.")
             }
@@ -878,6 +878,8 @@ public actor RemiConnection {
             needs = [.terminalViewStyled]
         case .readHistory, .historyPage:
             needs = [.terminalViewStyled, .terminalViewHistory]
+        case .input, .inputResult:
+            needs = [.terminalInput]
         default:
             needs = []
         }
@@ -2524,7 +2526,7 @@ public actor RemiConnection {
             eventHandler(.pushRegistration(result))
         case "session_terminal_opened", "session_terminal_snapshot", "session_terminal_unchanged",
             "session_terminal_closed", "session_terminal_refused", "session_terminal_styled_snapshot",
-            "session_terminal_history_page":
+            "session_terminal_history_page", "session_terminal_input_result":
             // The same carrier and admission checks apply to requests and responses.
             if terminalCarrierBlock(terminalPolicy) == nil, let message = try? TerminalViewMessage.decode(data),
                admitsTerminalExtension(message) {

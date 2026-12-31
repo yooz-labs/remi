@@ -270,6 +270,13 @@ public struct TerminalViewController: Sendable, Equatable {
     /// The picture may not be shown any more, and nothing here needs it.
     mutating func forgetScreen() { screen = nil }
 
+    /// Pulls the next read forward after accepted terminal input so echoed keystrokes render
+    /// promptly without violating host pacing or overlapping an in-flight request.
+    public mutating func schedulePromptRefresh(now: TimeInterval, delay: TimeInterval) {
+        guard case .open = state, pending == nil else { return }
+        nextReadAt = min(nextReadAt, now + max(0, delay))
+    }
+
     // MARK: Time
 
     private mutating func advance(now: TimeInterval, date: Date) -> [Action] {
@@ -432,8 +439,8 @@ public struct TerminalViewController: Sendable, Equatable {
             self.closing = nil
             return []
 
-        case .open, .read, .readStyled, .readHistory, .close:
-            return []  // client-direction frames are never answers
+        case .open, .read, .readStyled, .readHistory, .input, .inputResult, .close:
+            return []  // client-direction and input frames are handled outside the read state machine
         }
     }
 

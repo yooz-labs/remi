@@ -12,6 +12,13 @@ public extension View {
         background(RemiEscapeKey(isOn: isOn, priority: .returnToChat, action: action).accessibilityHidden(true))
     }
 
+    /// Sends Escape to the focused interactive terminal ahead of returning to Chat, while still
+    /// yielding to open inline confirmations, sheets, active IME composition, and text fields
+    /// elsewhere in the window.
+    func remiEscapeForTerminalInput(_ isOn: Bool, action: @escaping () -> Void) -> some View {
+        background(RemiEscapeKey(isOn: isOn, priority: .terminalInput, action: action).accessibilityHidden(true))
+    }
+
     /// Cancels an inline confirmation when Escape is pressed in this window, ahead of returning from
     /// Terminal to Chat, unless a sheet is attached, an input method is composing marked text, or
     /// focus is in a text field outside the enclosing escape scope (#2008).
@@ -28,7 +35,8 @@ public extension View {
 
 private enum RemiEscapePriority: Int, Comparable {
     case returnToChat = 0
-    case inlineConfirmation = 1
+    case terminalInput = 1
+    case inlineConfirmation = 2
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }

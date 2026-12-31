@@ -8,6 +8,24 @@ public enum TerminalPane: Sendable, Equatable {
     case reason(TerminalReason)
 }
 
+/// Reactive interactive terminal input state for one session.
+public struct TerminalInputState: Sendable, Equatable {
+    public var supportsInput: Bool
+    public var temporarilyUnlocked: Bool
+    public var notice: String?
+
+    public init(supportsInput: Bool = false, temporarilyUnlocked: Bool = false, notice: String? = nil) {
+        self.supportsInput = supportsInput
+        self.temporarilyUnlocked = temporarilyUnlocked
+        self.notice = notice
+    }
+}
+
+struct PendingTerminalInput: Equatable {
+    let viewId: String
+    let sentAt: TimeInterval
+}
+
 /// Per-session record of the last attachment observed on a sidecar `TerminalRelayLink`.
 struct ObservedLinkAttachment: Equatable {
     let linkID: UUID
@@ -35,6 +53,8 @@ struct TerminalWatch: Equatable {
     var lastHostAnswer: TimeInterval?
     /// Last sidecar relay attachment observed for this session so sibling updates do not look fresh.
     var observedLinkAttachment: ObservedLinkAttachment?
+    /// In-flight `session_terminal_input` requests, bounded to `MachineStore.maxPendingTerminalInputs`.
+    var pendingInputRequests: [String: PendingTerminalInput] = [:]
 }
 
 /// The last picture, with what it is a picture of. Only `MachineStore.shownPicture` shows it.
@@ -56,6 +76,7 @@ struct TerminalRoute {
         let binding: AttachedBinding
         var styled = false
         var history = false
+        var input = false
     }
     let id: ID
     let connection: RemiConnection
@@ -108,12 +129,96 @@ extension MachineStore {
     static let terminalLinkLinger: Duration = .seconds(20)
     /// The one viewer of a caller that has no windows to tell apart.
     public nonisolated static let soleTerminalViewer = UUID()
+    /// Maximum unconfirmed terminal input frames tracked per session view.
+    static let maxPendingTerminalInputs = 16
 
     // MARK: Looking
 
     /// What Terminal shows in its place. `opening` until the first look has got anywhere.
     public func terminalPane(machineID: String, sessionID: String) -> TerminalPane {
         terminalPanes[sessionKey(machineID: machineID, sessionID: sessionID)] ?? .opening
+    }
+
+    /// Interactive terminal input state for this session (observed via `@Observable` `terminalInputStates`).
+    public func terminalInputState(machineID: String, sessionID: String) -> TerminalInputState {
+        terminalInputStates[sessionKey(machineID: machineID, sessionID: sessionID)] ?? TerminalInputState()
+    }
+
+    /// Temporarily unlocks or re-locks interactive terminal input for this session.
+    public func setTerminalTemporarilyUnlocked(_ unlocked: Bool, machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        var state = terminalInputStates[key] ?? TerminalInputState()
+        if unlocked {
+            guard state.supportsInput else { return }
+            state.temporarilyUnlocked = true
+            state.notice = nil
+        } else {
+            state.temporarilyUnlocked = false
+            state.notice = nil
+        }
+        storeTerminalInputState(state, for: key)
+    }
+
+    /// Sends bounded UTF-8 keystrokes to the active terminal view. Never blocks on read cadence
+    /// and never automatically replays failed, refused, or timed-out input.
+    @discardableResult
+    public func sendTerminalInput(_ bytes: Data, machineID: String, sessionID: String) -> Bool {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        let now = terminalClock()
+        pruneExpiredTerminalInputs(key, now: now)
+        guard let encoded = SessionTerminalInput.encodeInputData(bytes) else { return false }
+        guard var watch = terminalWatches[key], let opened = watch.route, opened.input,
+              let controller = terminalViews[key], controller.isActive else {
+            setTerminalInputNotice("Terminal input is unavailable.", for: key)
+            return false
+        }
+        if let admission = watch.admission, revalidateSecureDirectAdmission(admission) != nil {
+            retireTerminalViews { $0 == key }
+            return false
+        }
+        guard case .ready(let route) = terminalRoute(key), route.id == opened else {
+            setTerminalInputNotice("Terminal input is unavailable.", for: key)
+            return false
+        }
+        if case .opening = controller.state {
+            // Brief automatic 5-minute lease-renewal window: keep temporary unlock intact and do not replay.
+            setTerminalInputNotice("Refreshing terminal connection. Try again in a moment.", for: key)
+            return false
+        }
+        guard case .open(let viewId, _) = controller.state, !viewId.isEmpty else {
+            setTerminalInputNotice("Terminal input is unavailable.", for: key)
+            return false
+        }
+        guard watch.pendingInputRequests.count < Self.maxPendingTerminalInputs else {
+            setTerminalInputNotice("Terminal input is busy.", for: key)
+            return false
+        }
+        let requestId = UUID().uuidString.lowercased()
+        let header = WireHeader(id: requestId, timestamp: WireTimestamp.string(), sessionId: key.sessionID)
+        let message = TerminalViewMessage.input(SessionTerminalInput(header: header, viewId: viewId, data: encoded))
+        guard let frame = try? message.encodedFrame() else { return false }
+
+        watch.pendingInputRequests[requestId] = PendingTerminalInput(viewId: viewId, sentAt: now)
+        terminalWatches[key] = watch
+        setTerminalInputNotice(nil, for: key)
+
+        if let paneFrameSender {
+            paneFrameSender(frame)
+            return true
+        }
+        let policy = paneTransportPolicy, connection = route.connection, epoch = watch.epoch, prior = paneSendTails[key]
+        paneSendTails[key] = Task { [weak self] in
+            await prior?.value
+            guard !Task.isCancelled else { return }
+            do {
+                try await connection.sendEncodedFrame(frame, policy: policy)
+            } catch {
+                guard !Task.isCancelled, let self, self.terminalWatches[key]?.epoch == epoch else { return }
+                self.terminalWatches[key]?.pendingInputRequests.removeValue(forKey: requestId)
+                self.setTerminalInputNotice("Could not send terminal input.", for: key)
+            }
+        }
+        return true
     }
 
     /// Someone looks at this session's terminal, or asks once more after a reason.
@@ -160,8 +265,10 @@ extension MachineStore {
         terminalWatches[key] = watch
         guard watch.viewers.isEmpty else { return }
         terminalWatches[key]?.picture = nil
+        terminalWatches[key]?.pendingInputRequests.removeAll()
         terminalPanes[key] = nil
         terminalHistories[key] = nil
+        terminalInputStates[key] = nil
         if var controller = terminalViews[key] {
             let actions = controller.handle(.leave, now: terminalClock(), date: Date())
             terminalViews[key] = controller
@@ -178,7 +285,22 @@ extension MachineStore {
 
     /// The read that is due first goes first, so that no session waits for another one for long.
     func tickTerminals() {
-        for key in terminalWatches.keys.sorted(by: { readIsDue($0) < readIsDue($1) }) { advanceTerminal(key) }
+        let now = terminalClock()
+        for key in terminalWatches.keys.sorted(by: { readIsDue($0) < readIsDue($1) }) {
+            pruneExpiredTerminalInputs(key, now: now)
+            advanceTerminal(key)
+        }
+    }
+
+    private func pruneExpiredTerminalInputs(_ key: MachineSessionKey, now: TimeInterval) {
+        guard var watch = terminalWatches[key], !watch.pendingInputRequests.isEmpty else { return }
+        let before = watch.pendingInputRequests.count
+        watch.pendingInputRequests = watch.pendingInputRequests.filter {
+            now - $0.value.sentAt < TerminalViewController.responseTimeout
+        }
+        if watch.pendingInputRequests.count != before {
+            terminalWatches[key] = watch
+        }
     }
 
     private func readIsDue(_ key: MachineSessionKey) -> TimeInterval { terminalViews[key]?.nextReadAt ?? 0 }
@@ -267,8 +389,11 @@ extension MachineStore {
     }
 
     private func isTerminalLive(_ key: MachineSessionKey) -> Bool {
-        guard case .open(_, .some) = terminalViews[key]?.state else { return false }
-        return true
+        guard let controller = terminalViews[key], controller.isActive else { return false }
+        if case .open(_, .some) = controller.state { return true }
+        // Keep the live picture steady across an automatic same-route 5-minute lease renewal
+        // while the view reopens on the same route (still bounded by `terminalPictureIsStale`).
+        return controller.screen != nil && terminalWatches[key]?.lastHostAnswer != nil
     }
 
     /// The one place that decides whether a picture may be shown, whatever its view is doing: it is of the
@@ -330,6 +455,42 @@ extension MachineStore {
         if terminalPanes[key] != pane { terminalPanes[key] = pane }
         let history = picture?.staleSince == nil && picture != nil ? terminalViews[key]?.history : nil
         if terminalHistories[key] != history { terminalHistories[key] = history }
+        syncTerminalInputState(key)
+    }
+
+    private func syncTerminalInputState(_ key: MachineSessionKey) {
+        guard let watch = terminalWatches[key], !watch.viewers.isEmpty else {
+            terminalInputStates[key] = nil
+            return
+        }
+        var state = terminalInputStates[key] ?? TerminalInputState()
+        let supports: Bool
+        if let opened = watch.route, opened.input,
+           let controller = terminalViews[key], controller.isActive,
+           case .ready(let route) = terminalRoute(key), route.id == opened {
+            supports = true
+        } else {
+            supports = false
+        }
+        state.supportsInput = supports
+        if !supports {
+            state.temporarilyUnlocked = false
+        }
+        storeTerminalInputState(state, for: key)
+    }
+
+    private func setTerminalInputNotice(_ notice: String?, for key: MachineSessionKey) {
+        var state = terminalInputStates[key] ?? TerminalInputState()
+        state.notice = notice
+        storeTerminalInputState(state, for: key)
+    }
+
+    private func storeTerminalInputState(_ state: TerminalInputState, for key: MachineSessionKey) {
+        if state == TerminalInputState() {
+            if terminalInputStates[key] != nil { terminalInputStates[key] = nil }
+        } else if terminalInputStates[key] != state {
+            terminalInputStates[key] = state
+        }
     }
 
     private func setTerminalView(_ key: MachineSessionKey, _ controller: TerminalViewController) {
@@ -343,10 +504,15 @@ extension MachineStore {
         guard var watch = terminalWatches[key] else { return }
         switch controller.state {
         case .opening, .open, .closed: return
-        case .expired, .interrupted: watch.issue = .stopped
-        case .refused(.malformed) where !watch.askedAgainAfterMalformed: watch.askedAgainAfterMalformed = true
+        case .expired, .interrupted:
+            watch.issue = .stopped
+            watch.pendingInputRequests.removeAll()
+        case .refused(.malformed) where !watch.askedAgainAfterMalformed:
+            watch.askedAgainAfterMalformed = true
+            watch.pendingInputRequests.removeAll()
         case .refused(let code):
             watch.picture = nil
+            watch.pendingInputRequests.removeAll()
             switch code {
             case .malformed: watch.issue = .unavailable
             case .busy: watch.issue = .busy
@@ -356,10 +522,17 @@ extension MachineStore {
             case .bindingChanged:
                 watch.issue = .conversationChanged
                 // The list names the conversation of now, and the view for it opens by itself.
-                if let endpoint = routeBySession[key] { requestSessions(from: endpoint) }
+                if let endpoint = routeBySession[key] ?? machine(withIdentifier: key.machineID)?.endpoint {
+                    requestSessions(from: endpoint)
+                }
             }
         }
         terminalWatches[key] = watch
+        if var state = terminalInputStates[key] {
+            state.supportsInput = false
+            state.temporarilyUnlocked = false
+            storeTerminalInputState(state, for: key)
+        }
     }
 
     /// The connection of the view is gone, or may not carry it any more. The host ends it with that.
@@ -374,12 +547,14 @@ extension MachineStore {
             watch.epoch = UUID()
             watch.issue = nil
             watch.askedAgainAfterMalformed = false
+            watch.pendingInputRequests.removeAll()
         }
         if !keepingPicture {
             watch.picture = nil
             terminalViews[key] = nil
         }
         terminalWatches[key] = watch
+        terminalInputStates[key] = nil
     }
 
     /// The authority behind these views is gone: their pictures go now. A look goes on, and says why.
@@ -387,6 +562,7 @@ extension MachineStore {
         for key in Set(terminalViews.keys).union(terminalWatches.keys) where predicate(key) {
             terminalViews[key] = nil
             terminalHistories[key] = nil
+            terminalInputStates[key] = nil
             paneSendTails.removeValue(forKey: key)?.cancel()
             guard var watch = terminalWatches[key] else { continue }
             guard !watch.viewers.isEmpty else {
@@ -479,6 +655,7 @@ extension MachineStore {
         terminalWatches.removeAll()
         terminalPanes.removeAll()
         terminalHistories.removeAll()
+        terminalInputStates.removeAll()
         return connections
     }
 
@@ -534,7 +711,7 @@ extension MachineStore {
         }
         let optional = Self.terminalExtensions(child: hello.ack)
         return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: nil, binding: binding,
-                                              styled: optional.styled, history: optional.history),
+                                              styled: optional.styled, history: optional.history, input: optional.input),
                                     connection: connection, admission: admission))
     }
 
@@ -567,7 +744,8 @@ extension MachineStore {
         guard Self.offersTerminal(hello.ack) else { return .waiting(.unavailable) }
         let optional = Self.terminalExtensions(child: hello.ack)
         return .ready(TerminalRoute(id: .init(endpoint: endpoint, connection: generation, socket: hello.socket.id,
-                                              binding: binding, styled: optional.styled, history: optional.history),
+                                              binding: binding, styled: optional.styled, history: optional.history,
+                                              input: optional.input),
                                     connection: connection, admission: nil))
     }
 
@@ -630,16 +808,20 @@ extension MachineStore {
         guard Self.offersTerminal(child.ack) else { return .waiting(.unavailable) }
         let optional = Self.terminalExtensions(child: child.ack, hub: routingAck)
         return .ready(TerminalRoute(id: .init(endpoint: relay, connection: generation, socket: socket, binding: binding,
-                                              styled: optional.styled, history: optional.history),
+                                              styled: optional.styled, history: optional.history, input: optional.input),
                                     connection: connection, admission: nil))
     }
 
-    static func terminalExtensions(child: HubSupportAck, hub: HubSupportAck? = nil) -> (styled: Bool, history: Bool) {
+    static func terminalExtensions(child: HubSupportAck, hub: HubSupportAck? = nil) -> (styled: Bool, history: Bool, input: Bool) {
         func supports(_ needs: [HubCapability]) -> Bool {
             HubSupport.check(child, needs: [.terminalView] + needs).isSupported
                 && (hub.map { HubSupport.check($0, needs: [.terminalViewRelay] + needs).isSupported } ?? true)
         }
-        return (supports([.terminalViewStyled]), supports([.terminalViewStyled, .terminalViewHistory]))
+        return (
+            supports([.terminalViewStyled]),
+            supports([.terminalViewStyled, .terminalViewHistory]),
+            supports([.terminalInput])
+        )
     }
 
     /// The enrolled relay route of a computer whose chat runs elsewhere, under the same machine key.
@@ -859,7 +1041,45 @@ extension MachineStore {
             retireTerminalViews { $0 == key }
             return
         }
-        let now = terminalClock(), date = Date(), wasActive = controller.isActive
+        let now = terminalClock()
+        if case .inputResult(let res) = message {
+            if let pending = terminalWatches[key]?.pendingInputRequests[res.requestId],
+               case .open(let activeViewId, _) = controller.state,
+               WireGuards.same(pending.viewId, activeViewId),
+               WireGuards.same(res.viewId, activeViewId) {
+                terminalWatches[key]?.pendingInputRequests.removeValue(forKey: res.requestId)
+                terminalWatches[key]?.lastHostAnswer = now
+                setTerminalInputNotice(nil, for: key)
+                controller.schedulePromptRefresh(now: now, delay: opened.endpoint.relayPin == nil ? 0.15 : 0.35)
+                setTerminalView(key, controller)
+                syncTerminalInputState(key)
+                advanceTerminal(key)
+            }
+            return
+        }
+        if case .refused(let ref) = message, ref.operation == .input {
+            guard terminalWatches[key]?.pendingInputRequests.removeValue(forKey: ref.requestId) != nil else { return }
+            switch ref.code {
+            case .busy:
+                setTerminalInputNotice("Terminal input is busy.", for: key)
+            case .expired:
+                endTerminalView(key, keepingPicture: true)
+                advanceTerminal(key)
+                setTerminalInputNotice("Terminal view expired.", for: key)
+            case .bindingChanged:
+                endTerminalView(key, keepingPicture: false)
+                terminalWatches[key]?.issue = .conversationChanged
+                if let endpoint = routeBySession[key] ?? machine(withIdentifier: key.machineID)?.endpoint {
+                    requestSessions(from: endpoint)
+                }
+                presentTerminal(key)
+                setTerminalInputNotice("Terminal input is unavailable.", for: key)
+            case .malformed, .unavailable, .unsupportedScreen:
+                setTerminalInputNotice("Terminal input is unavailable.", for: key)
+            }
+            return
+        }
+        let date = Date(), wasActive = controller.isActive
         let actions = controller.handle(.message(message), now: now, date: date)
         setTerminalView(key, controller)
         if controller.tookReadAnswer || controller.tookPageAnswer {

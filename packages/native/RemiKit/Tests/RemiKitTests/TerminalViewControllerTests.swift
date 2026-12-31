@@ -393,7 +393,7 @@ struct TerminalViewControllerTests {
         #expect(!actions.isEmpty)
         #expect(TerminalViewOperation.allCases.map(\.rawValue) == [
             "session_terminal_open", "session_terminal_read", "session_terminal_read_styled",
-            "session_terminal_read_history", "session_terminal_close",
+            "session_terminal_read_history", "session_terminal_input", "session_terminal_close",
         ])
     }
 

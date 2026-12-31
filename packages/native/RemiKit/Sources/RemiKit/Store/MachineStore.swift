@@ -51,6 +51,8 @@ public final class MachineStore {
     /// What Terminal shows for each session that someone looks at (T1b).
     var terminalHistories: [MachineSessionKey: TerminalHistoryDisplay] = [:]
     var terminalPanes: [MachineSessionKey: TerminalPane] = [:]
+    /// Reactive interactive terminal input capability, per-session unlock, and notice state.
+    public internal(set) var terminalInputStates: [MachineSessionKey: TerminalInputState] = [:]
     @ObservationIgnored var terminalWatches: [MachineSessionKey: TerminalWatch] = [:]
     @ObservationIgnored var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
     /// The relay channel for pictures beside a plain direct connection, by machine.

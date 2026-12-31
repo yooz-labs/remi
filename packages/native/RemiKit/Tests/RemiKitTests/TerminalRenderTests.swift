@@ -639,5 +639,159 @@ struct TerminalRenderTests {
             view.close()
         }
     }
+
+    // MARK: Interactive terminal input UI and Escape priority (I3)
+
+    @MainActor @Observable
+    final class InteractiveTerminalBox {
+        var state = TerminalInputState(supportsInput: true, temporarilyUnlocked: false, notice: nil)
+        var sent: [Data] = []
+    }
+
+    private struct InteractiveEscapeSession: View {
+        let box: InteractiveTerminalBox
+        let uses: Uses
+        var inlineConfirm = false
+        @State var chosen: RemiSessionView = .terminal
+        @State var inlineCancelled = false
+
+        var body: some View {
+            let sessionTerminal = RemiSessionTerminal(
+                machineName: "Studio",
+                pane: { .picture(TerminalRenderTests.screen, staleSince: nil) },
+                open: { uses.opened.insert($0); uses.opens += 1 },
+                leave: { if uses.opened.remove($0) != nil { uses.left += 1 } },
+                act: { uses.acted.append($0) },
+                inputState: { box.state },
+                setTemporarilyUnlocked: { box.state.temporarilyUnlocked = $0 },
+                sendInput: { box.sent.append($0); return true }
+            )
+            VStack(spacing: 0) {
+                if chosen == .terminal {
+                    RemiTerminalPaneView(terminal: sessionTerminal, onOpenChat: { chosen = .chat })
+                } else {
+                    Text("Returned to chat")
+                }
+                if inlineConfirm && !inlineCancelled {
+                    Text("Confirm cancel active")
+                        .remiEscapeCancels(true) { inlineCancelled = true }
+                }
+            }
+            .remiEscapeReturnsToChat(chosen == .terminal) { chosen = .chat }
+        }
+    }
+
+    @Test func interactiveTerminalUnlockBannerSpecialKeysAndLock() async throws {
+        let defaults = UserDefaults.standard
+        let previousGlobal = defaults.object(forKey: RemiTerminalInputPreference.key)
+        defaults.set(false, forKey: RemiTerminalInputPreference.key)
+        defer {
+            if let previousGlobal { defaults.set(previousGlobal, forKey: RemiTerminalInputPreference.key) }
+            else { defaults.removeObject(forKey: RemiTerminalInputPreference.key) }
+        }
+
+        // 1. Without terminal_input support: no Enable input button, no banner, no special keys.
+        let unsupported = render(
+            RemiTerminalPaneContent(
+                pane: .picture(Self.screen, staleSince: nil),
+                machineName: "Studio",
+                act: { _ in },
+                inputState: TerminalInputState(supportsInput: false),
+                canUseInput: false,
+                inputActive: false
+            ),
+            .light, CGSize(width: 700, height: 520)
+        )
+        try await unsupported.settle()
+        #expect(unsupported.shows("View only"))
+        #expect(unsupported.element("Enable terminal input for this session") == nil)
+        #expect(!unsupported.shows(RemiTerminalPaneContent.cautionCopy))
+        unsupported.close()
+
+        // 2. With terminal_input support (global Off): Enable input -> banner + Lock + special keys -> Lock.
+        let box = InteractiveTerminalBox(), uses = Uses()
+        let view = render(
+            InteractiveEscapeSession(box: box, uses: uses),
+            .light, CGSize(width: 760, height: 560)
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows("View only"))
+        #expect(!view.shows(RemiTerminalPaneContent.cautionCopy))
+        let enableButton = try #require(view.element("Enable terminal input for this session"))
+        #expect(enableButton.isEnabled)
+
+        try await view.press("Enable terminal input for this session")
+        #expect(box.state.temporarilyUnlocked)
+        #expect(view.shows(RemiTerminalPaneContent.cautionCopy))
+        #expect(view.element("Lock terminal to read-only") != nil)
+
+        try await view.press("Control C")
+        try await view.press("Tab")
+        try await view.press("Enter")
+        #expect(box.sent == [Data([0x03]), Data([0x09]), Data([0x0D])])
+
+        // Focused interactive terminal intercepts Escape and sends 0x1B instead of returning to Chat.
+        try view.pressEscape()
+        try await view.settle()
+        #expect(box.sent.last == Data([0x1B]))
+        #expect(!view.shows("Returned to chat"))
+
+        // Locking returns to read-only, hides banner/keys, and Escape returns to Chat.
+        try await view.press("Lock terminal to read-only")
+        #expect(!box.state.temporarilyUnlocked)
+        #expect(!view.shows(RemiTerminalPaneContent.cautionCopy))
+        try view.pressEscape()
+        try await view.settle()
+        #expect(view.shows("Returned to chat"))
+    }
+
+    @Test func inlineConfirmationStillCancelsAheadOfInteractiveTerminalEscape() async throws {
+        let defaults = UserDefaults.standard
+        let previousGlobal = defaults.object(forKey: RemiTerminalInputPreference.key)
+        defaults.set(false, forKey: RemiTerminalInputPreference.key)
+        defer {
+            if let previousGlobal { defaults.set(previousGlobal, forKey: RemiTerminalInputPreference.key) }
+            else { defaults.removeObject(forKey: RemiTerminalInputPreference.key) }
+        }
+
+        let box = InteractiveTerminalBox(), uses = Uses()
+        let view = render(
+            InteractiveEscapeSession(box: box, uses: uses, inlineConfirm: true),
+            .light, CGSize(width: 760, height: 560)
+        )
+        defer { view.close() }
+        try await view.settle()
+        try await view.press("Enable terminal input for this session")
+        #expect(view.shows("Confirm cancel active"))
+
+        try view.pressEscape()
+        try await view.settle()
+        #expect(!view.shows("Confirm cancel active"))
+        #expect(box.sent.isEmpty, "Inline confirmation must consume Escape ahead of terminal input")
+        #expect(!view.shows("Returned to chat"))
+    }
+
+    @Test(arguments: Look.allCases)
+    func globalTerminalInputBannerShowsAlwaysOnIndicator(_ look: Look) async throws {
+        let view = render(
+            RemiTerminalPaneContent(
+                pane: .picture(Self.screen, staleSince: nil),
+                machineName: "Studio",
+                act: { _ in },
+                inputState: TerminalInputState(supportsInput: true, temporarilyUnlocked: false, notice: "Terminal input is busy."),
+                globalInputEnabled: true,
+                canUseInput: true,
+                inputActive: true
+            ),
+            look, CGSize(width: 390, height: 640)
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows(RemiTerminalPaneContent.cautionCopy))
+        #expect(view.shows("Always on in Preferences"))
+        #expect(view.shows("Terminal input is busy."))
+        #expect(view.element("Lock terminal to read-only") == nil)
+    }
 }
 #endif

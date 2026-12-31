@@ -48,6 +48,10 @@ struct PhonePreferencesSheet: View {
                     Text(RemiComposerSendShortcut.resolve(rawValue: sendShortcutRaw).detail)
                 }
 
+                Section("Terminal") {
+                    RemiTerminalInputSetting()
+                }
+
                 Section {
                     Toggle("Question notifications", isOn: $notificationsEnabled)
                     Toggle("Turn-complete notifications", isOn: $turnCompleteEnabled)
