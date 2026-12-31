@@ -49,6 +49,7 @@ public struct RemiSessionTerminal {
                 case .reconnect: if let endpoint = endpoint() { store.retryConnection(for: endpoint) }
                 case .checkApproval: if let endpoint = endpoint() { store.retryApproval(for: endpoint) }
                 case .allowRelay: if let endpoint = endpoint() { store.setConnectionPreference(.automatic, for: endpoint) }
+                case .useTailscale: if let endpoint = endpoint() { store.setConnectionPreference(.tailscaleOnly, for: endpoint) }
                 case .pairRelay: onPairRelay()
                 case .copySetting: RemiClipboard.copy(TerminalReason.setting)
                 // The pane asks again, and the session screen goes to Chat.
@@ -151,7 +152,7 @@ public struct RemiTerminalPaneView: View {
         terminal.act(action)
         switch action {
         case .openChat: onOpenChat()
-        case .tryAgain, .reconnect, .checkApproval, .allowRelay: terminal.open(viewer)
+        case .tryAgain, .reconnect, .checkApproval, .allowRelay, .useTailscale: terminal.open(viewer)
         case .copySetting, .pairRelay: break
         }
     }
