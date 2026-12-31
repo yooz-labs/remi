@@ -235,3 +235,23 @@ the same lease that controls viewport reads.
 A current attached session hello can explain a proved reservation storage
 failure or a parser refusal with `storage_unavailable` or `unsupported_screen`.
 Older apps and unknown reason codes use the generic explanation.
+
+## Amendment: pre-xterm SGR conceal redaction and bounded OSC/DCS discard (2026-12-30, OJC-1 and OJC-3)
+
+Following owner decisions OJC-1 and OJC-3 (2026-12-30), the wire shapes, bounds,
+and security invariants of protocol version 1 remain unchanged while the daemon
+producer in `BoundedScreen` stops treating SGR conceal (`\x1b[8m`), valid
+1-to-5 digit non-display OSC sequences (excluding `OSC 1337;File=`), and DCS
+`+q`/`$q` capability queries as fatal screen refusals:
+
+- Concealed terminal text is redacted to exact-width spaces before entering
+  `@xterm/headless`, so zero concealed scalars appear in `snapshot`,
+  `styled_snapshot`, or `history_page` frames.
+- Valid 1-to-5 digit non-display OSC sequences (excluding `OSC 1337;File=`
+  inline images) and DCS `+q`/`$q` capability queries are discarded before xterm
+  under the existing 16 KiB metadata budget without generating terminal replies
+  or affecting wire frames.
+- Authenticated direct LAN connections that are ineligible for `terminal_view`
+  may still receive `hello_ack` refreshes carrying `terminalUnavailable`
+  metadata when `whyUnavailable` reports a reason, while `terminal_view` remains
+  strictly excluded from their advertised capabilities.

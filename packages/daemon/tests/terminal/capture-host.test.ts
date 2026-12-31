@@ -292,7 +292,7 @@ test('unsupported output retires capture while original PTY output continues', a
       expect(f.inputReceipt().inputBytes).toBe(0);
       const log = fs.readFileSync(logPath, 'utf8');
       expect(log.split('\n').filter((line) => line.includes('unsupported_screen'))).toEqual([
-        '[error] [terminal] unsupported_screen: unrecognized ESC final 0x50',
+        '[error] [terminal] unsupported_screen: unrecognized DCS selector',
       ]);
       expect(log).not.toContain('private state');
       expect(log).not.toContain('owned unsupported');
@@ -574,5 +574,102 @@ test('T2 a view reservation storage failure retires the live capture with its re
     } finally {
       fs.writeFileSync(ledger, original);
     }
+  });
+});
+
+test('T1 ingest backpressure logs diagnostic without terminal content and fires onUnavailable', async () => {
+  await fixture(async (f) => {
+    const logPath = join(f.home, 'remi-backpressure.log');
+    expect(startLogFileSession(logPath).fd).not.toBeNull();
+    configureLogger({ writeLog: writeToLog });
+    let unavailableCalls = 0;
+    try {
+      expect(
+        await f.host.prepare(f.sessionId, f.pty, {
+          onUnavailable: () => {
+            unavailableCalls++;
+          },
+        }),
+      ).toBe(true);
+      await f.pty.start();
+      await f.ready();
+      (await take(f, 'FIRST')).release();
+      const record = (
+        Reflect.get(f.host, 'captures') as Map<string, { screen: BoundedScreen }>
+      ).get(f.sessionId);
+      if (!record) throw new Error('Owned capture record absent');
+      const emulator = Reflect.get(record.screen, 'terminal') as {
+        write(data: string | Uint8Array, callback?: () => void): void;
+      };
+      const descriptor = Object.getOwnPropertyDescriptor(emulator, 'write');
+      const original = emulator.write;
+      let releaseWrite: (() => void) | undefined;
+      let blocked = false;
+      emulator.write = (data, callback) =>
+        original.call(emulator, data, () => {
+          if (!blocked && callback) {
+            blocked = true;
+            releaseWrite = callback;
+          } else {
+            callback?.();
+          }
+        });
+      try {
+        // Flood > 64 KiB while parser drain is held to trigger ingest() byte overflow.
+        const secretChunk = 'SECRET_BACKPRESSURE_PAYLOAD_'.repeat(3000);
+        await f.command('output', secretChunk);
+        await until(() => f.host.contextFor(f.sessionId) === null);
+      } finally {
+        releaseWrite?.();
+        if (descriptor) Object.defineProperty(emulator, 'write', descriptor);
+        else Reflect.deleteProperty(emulator, 'write');
+      }
+      expect(f.host.whyMissing(f.sessionId)).toBe('not_captured');
+      expect(unavailableCalls).toBe(1);
+      await Bun.sleep(10);
+      const log = fs.readFileSync(logPath, 'utf8');
+      expect(log.split('\n').filter((line) => line.includes('[terminal] backpressure:'))).toEqual([
+        '[error] [terminal] backpressure: capture retired',
+      ]);
+      expect(log).not.toContain('SECRET_BACKPRESSURE_PAYLOAD');
+    } finally {
+      __resetLoggerForTests();
+      endLogFileSession();
+    }
+  });
+});
+
+test('T1 normal ended shutdown and retireSession do not invoke onUnavailable', async () => {
+  await fixture(async (f) => {
+    let unavailableCalls = 0;
+    expect(
+      await f.host.prepare(f.sessionId, f.pty, {
+        onUnavailable: () => {
+          unavailableCalls++;
+        },
+      }),
+    ).toBe(true);
+    await f.pty.start();
+    await f.ready();
+    (await take(f, 'FIRST')).release();
+    await f.pty.close(1000);
+    await until(() => f.host.contextFor(f.sessionId) === null);
+    expect(unavailableCalls).toBe(0);
+  });
+
+  await fixture(async (f) => {
+    let unavailableCalls = 0;
+    expect(
+      await f.host.prepare(f.sessionId, f.pty, {
+        onUnavailable: () => {
+          unavailableCalls++;
+        },
+      }),
+    ).toBe(true);
+    await f.pty.start();
+    await f.ready();
+    (await take(f, 'FIRST')).release();
+    f.host.retireSession(f.sessionId);
+    expect(unavailableCalls).toBe(0);
   });
 });
