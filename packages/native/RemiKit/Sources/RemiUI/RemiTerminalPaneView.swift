@@ -274,7 +274,7 @@ struct RemiTerminalPaneContent: View {
             headerRow(snapshot: snapshot, staleSince: staleSince)
             if inputActive {
                 cautionBanner
-            } else if staleSince == nil, let notice = inputState.notice, !notice.isEmpty {
+            } else if let notice = inputState.notice, !notice.isEmpty {
                 Text(verbatim: notice)
                     .font(.caption)
                     .foregroundStyle(.secondary)

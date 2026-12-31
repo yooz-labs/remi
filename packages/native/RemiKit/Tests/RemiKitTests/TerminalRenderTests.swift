@@ -786,5 +786,25 @@ struct TerminalRenderTests {
         #expect(view.shows("Terminal input is busy."))
         #expect(view.element("Lock terminal to read-only") == nil)
     }
+
+    @Test func expiredInputNoticeRendersDuringStaleReopenWindow() async throws {
+        let view = render(
+            RemiTerminalPaneContent(
+                pane: .picture(Self.screen, staleSince: Date().addingTimeInterval(-2)),
+                machineName: "Studio",
+                act: { _ in },
+                inputState: TerminalInputState(
+                    supportsInput: true, temporarilyUnlocked: false, notice: "Terminal view expired."
+                ),
+                canUseInput: false,
+                inputActive: false
+            ),
+            .light, CGSize(width: 700, height: 520)
+        )
+        defer { view.close() }
+        try await view.settle()
+        #expect(view.shows("Terminal view expired."))
+        #expect(!view.shows(RemiTerminalPaneContent.cautionCopy))
+    }
 }
 #endif
