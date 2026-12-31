@@ -1946,6 +1946,7 @@ test('session_terminal_input enforces 32-frame, 4096-byte and 4-pending burst li
     }
     await until(() => f.record()?.inputPending === 4, 'four concurrent input writes queued');
     const tokensBeforeOverflow = f.record()?.inputFrameTokens;
+    assert(tokensBeforeOverflow !== undefined);
     const overflow = await f.submit(f.makeInput(opened.viewId, Buffer.from('y')));
     expect(overflow).toMatchObject({
       type: 'session_terminal_refused',
@@ -1954,7 +1955,7 @@ test('session_terminal_input enforces 32-frame, 4096-byte and 4-pending burst li
     });
     expect(f.record()?.inputPending).toBe(4);
     expect(f.record()?.state).toBe('open');
-    expect(f.record()?.inputFrameTokens).toBeGreaterThanOrEqual(tokensBeforeOverflow ?? 0);
+    expect(f.record()?.inputFrameTokens).toBeGreaterThanOrEqual(tokensBeforeOverflow);
     releaseQueue?.();
     await until(
       () =>
@@ -2146,7 +2147,10 @@ test('session_terminal_input refuses no-view, unknown viewId, malformed, closed,
     code: 'binding_changed',
   });
   expect(rec.inputPending).toBe(0);
-  await until(() => records(f).size === 0, 'binding_changed record retired before fresh open');
+  await until(
+    () => records(f).size === 0 && views(f).length === 0,
+    'binding_changed record and view reservation retired before fresh open',
+  );
 
   // 8. Suspended capture context retires view silently on direct and writes 0 bytes.
   const reopened3 = await peer.submit(peer.open());
@@ -2210,8 +2214,6 @@ test('revoked grant between enqueue and PTY write writes 0 bytes, stays silent o
   await f.trust.removeAuthorizedKey(peer.identity.fingerprint);
   releaseDirectQueue?.();
   await until(() => directRec.inputPending === 0, 'direct inputPending released after revocation');
-  const ping = createPing();
-  peer.ws.send(serialize(ping));
   await Bun.sleep(40);
   expect(
     peer.frames.some((frame) => 'requestId' in frame && frame.requestId === directInputId),

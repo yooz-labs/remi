@@ -2426,43 +2426,144 @@ test('Relay forwards session_terminal_input with ciphertext at Worker, preserves
         Reflect.deleteProperty(childEntry.ws, 'bufferedAmount');
       }
 
-      // 4. Anti-starvation: sustained typing yields to a waiting read.frame / prefix.ping after 4 controls.
+      // 4. Anti-starvation: 4 real control emissions yield to a waiting read.frame before queued controls.
       const terminal = peer.terminal;
       if (!terminal) throw new Error('Missing RelayTerminalView');
       await Bun.sleep(1050);
+      for (let i = 0; i < 4; i++) {
+        const req = f.sendInput(view, Buffer.from(`w${i}`));
+        await f.send(req);
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
       Reflect.set(peer, 'pendingApplications', 1);
+      Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
       const starvedRead = f.read(view);
       await f.send(starvedRead);
       await until(f.waitingSnapshot, 'snapshot ready to test anti-starvation');
-      Reflect.set(terminal, 'controlsSinceFrame', 4);
-      // Queue multiple input replies behind controlsSinceFrame >= 4 while snapshot is ready.
-      const rapidIds: string[] = [];
-      for (let i = 0; i < 4; i++) {
-        const req = f.sendInput(view, Buffer.from(String(i)));
-        rapidIds.push(req.id);
-        await f.send(req);
-      }
+      const queuedInputs = [
+        f.sendInput(view, Buffer.from('q0')),
+        f.sendInput(view, Buffer.from('q1')),
+      ];
+      for (const req of queuedInputs) await f.send(req);
       await until(
-        () => (Reflect.get(terminal, 'controls') as unknown[]).length >= 1,
-        'rapid input replies queued',
+        () => (Reflect.get(terminal, 'controls') as unknown[]).length >= 2,
+        'two queued input replies waiting alongside ready snapshot',
       );
-      const beforeRelease = f.messages.length;
+      Reflect.set(peer, 'pendingSends', 0);
       Reflect.set(peer, 'pendingApplications', 0);
       const starvedSnap = await f.reply(starvedRead);
       expect(starvedSnap.type).toBe('session_terminal_snapshot');
       const starvedPing = await f.pingAfter(f.messages.indexOf(starvedSnap));
-      for (const id of rapidIds) {
-        await f.wait((m) => 'requestId' in m && m.requestId === id);
-      }
-      // Snapshot was emitted promptly instead of being starved behind all control replies.
+      const queuedReplies = await Promise.all(queuedInputs.map((req) => f.reply(req)));
       const snapIndex = f.messages.indexOf(starvedSnap);
-      expect(snapIndex).toBeGreaterThanOrEqual(beforeRelease);
-      expect(f.messages.indexOf(starvedPing)).toBeGreaterThan(snapIndex);
-      await f.send(createPong(starvedPing.id));
+      for (const reply of queuedReplies) {
+        expect(reply.type).toBe('session_terminal_input_result');
+        expect(snapIndex).toBeLessThan(f.messages.indexOf(reply));
+      }
+
+      // 5. Anti-starvation for prefix.ping: 4 real control emissions yield to a waiting challenge ping.
+      await Bun.sleep(1550);
+      Reflect.set(peer, 'pendingApplications', 1);
+      for (let i = 0; i < 4; i++) {
+        const req = f.sendInput(view, Buffer.from(`p${i}`));
+        await f.send(req);
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+      Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
+      const busyRead = f.read(view);
+      await f.send(busyRead);
+      const pingQueuedInputs = [
+        f.sendInput(view, Buffer.from('r0')),
+        f.sendInput(view, Buffer.from('r1')),
+      ];
+      for (const req of pingQueuedInputs) await f.send(req);
+      await until(
+        () =>
+          Reflect.get(terminal, 'prefix')?.pingStarted === false &&
+          (Reflect.get(terminal, 'controls') as unknown[]).length >= 3,
+        'rechallenge ping and queued input replies ready together',
+      );
+      const pingSearchFrom = f.messages.indexOf(starvedPing);
+      Reflect.set(peer, 'pendingSends', 0);
+      Reflect.set(peer, 'pendingApplications', 0);
+      const rechallengePing = await f.pingAfter(pingSearchFrom);
+      const pingQueuedReplies = await Promise.all(pingQueuedInputs.map((req) => f.reply(req)));
+      const rechallengeIndex = f.messages.indexOf(rechallengePing);
+      for (const reply of pingQueuedReplies) {
+        expect(reply.type).toBe('session_terminal_input_result');
+        expect(rechallengeIndex).toBeLessThan(f.messages.indexOf(reply));
+      }
+      expect(await f.reply(busyRead)).toMatchObject({
+        type: 'session_terminal_refused',
+        code: 'busy',
+      });
+      await f.send(createPong(rechallengePing.id));
     },
     { recordInput: true },
   );
 }, 25_000);
+
+test('Relay drains queued session_terminal_input replies when endRead fires during an anti-starvation yield', async () => {
+  await withTerminal(
+    async (f) => {
+      const view = await f.openView();
+      const peer = f.relayPeer();
+      const terminal = peer.terminal;
+      if (!terminal) throw new Error('Missing RelayTerminalView');
+
+      // Drive 4 real control emissions so controlsSinceFrame reaches the yield threshold naturally.
+      for (let i = 0; i < 4; i++) {
+        const req = f.sendInput(view, Buffer.from(`e${i}`));
+        await f.send(req);
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+
+      Reflect.set(peer, 'pendingApplications', 1);
+      Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
+      const expiringRead = f.read(view);
+      await f.send(expiringRead);
+      await until(f.waitingSnapshot, 'snapshot ready before read expiry during yield');
+      const queuedInputs = [
+        f.sendInput(view, Buffer.from('d0')),
+        f.sendInput(view, Buffer.from('d1')),
+      ];
+      for (const req of queuedInputs) await f.send(req);
+      await until(
+        () => (Reflect.get(terminal, 'controls') as unknown[]).length >= 2,
+        'queued input replies waiting before endRead fires',
+      );
+
+      // Force read expiry right as advance() enters with yieldToFrame === true.
+      const pendingRead = Reflect.get(terminal, 'read') as { deadline: number } | undefined;
+      if (!pendingRead) throw new Error('Missing pending read');
+      pendingRead.deadline = performance.now() - 1;
+      Reflect.set(peer, 'pendingSends', 0);
+      Reflect.set(peer, 'pendingApplications', 0);
+
+      for (const req of queuedInputs) {
+        expect(await f.reply(req)).toMatchObject({
+          type: 'session_terminal_input_result',
+          viewId: view,
+        });
+      }
+      expect(await f.reply(expiringRead)).toMatchObject({
+        type: 'session_terminal_refused',
+        operation: 'session_terminal_read',
+        code: 'expired',
+      });
+    },
+    { recordInput: true },
+  );
+}, 20_000);
 
 test('Relay refuses session_terminal_input with unavailable when child or hub lacks terminal_input or after detach', async () => {
   // Child lacks terminal_input while advertising terminal_view.

@@ -353,11 +353,20 @@ export class RelayTerminalView {
       prefix.deadline = undefined;
       this.log('expired');
     }
-    if (!this.idle() || this.sendingControl || (this.controls.length && !yieldToFrame)) return;
+    const activeYield = yieldToFrame && Boolean(this.prefix || this.read);
+    if (yieldToFrame && !activeYield && this.controls.length > 0) {
+      this.advanceControl();
+    }
+    if (!this.idle() || this.sendingControl || (this.controls.length && !activeYield)) return;
     if (prefix) {
       if (!prefix.emitted || prefix.pingStarted) {
         // Only a matching pong or actual channel closure can release an assigned prefix.
-        if (prefix.pingEmitted && prefix.deadline === undefined && !this.pending.size)
+        if (
+          prefix.pingEmitted &&
+          prefix.deadline === undefined &&
+          !this.pending.size &&
+          !this.controls.length
+        )
           this.stopTick();
         return;
       }
@@ -382,7 +391,7 @@ export class RelayTerminalView {
       return;
     }
     if (!this.read) {
-      if (!this.pending.size) this.stopTick();
+      if (!this.pending.size && !this.controls.length) this.stopTick();
       return;
     }
     const frame = read?.frame;

@@ -42,7 +42,11 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
   UNIFIED_COMPOSER_CAPABILITY,
 ];
 
-/** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
+/**
+ * Capabilities advertised by the session-less hub (`serveMode`).
+ * The terminal view and input entries are also advertised per connection by eligible attached
+ * session daemons (`cli/session-endpoints.ts`).
+ */
 export const HUB_CAPABILITIES: readonly string[] = [
   SESSION_ACTIONS_RELAY_CAPABILITY,
   SESSION_CONTROLS_CAPABILITY,

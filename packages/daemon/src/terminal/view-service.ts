@@ -1,4 +1,4 @@
-/** Read-only views on eligible signed direct routes and verified Relay children. */
+/** Terminal views and bounded interactive input (ADR 0047 amendment) on eligible signed direct routes and verified Relay children. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   type TerminalHistoryPosition,
@@ -457,12 +457,16 @@ export class TerminalViewService {
         if (connection.terminalRelayChild) {
           this.refuseRelay(connection, request, 'busy');
         } else if (record && record.state === 'open') {
-          const lookEpoch = readConnectionAuthorizationEpoch(
-            connection,
-            this.host.identityStore,
-            this.host.relayAuthority,
-          );
-          if (this.current(record, lookEpoch, true) === null) sendInputRefusal('busy');
+          try {
+            const lookEpoch = readConnectionAuthorizationEpoch(
+              connection,
+              this.host.identityStore,
+              this.host.relayAuthority,
+            );
+            if (this.current(record, lookEpoch, true) === null) sendInputRefusal('busy');
+          } catch {
+            // Stay silent on direct peers if read-only authority lookup fails.
+          }
         }
         return;
       }
@@ -558,24 +562,23 @@ export class TerminalViewService {
             if (grantWasBusy(error, grantEntered)) {
               if (connection.terminalRelayChild) {
                 this.refuseRelay(connection, request, 'busy');
-              } else {
-                const lookEpoch = readConnectionAuthorizationEpoch(
-                  connection,
-                  this.host.identityStore,
-                  this.host.relayAuthority,
-                );
-                if (this.current(record, lookEpoch, true) === null) sendInputRefusal('busy');
+              } else if (record.state === 'open') {
+                try {
+                  const lookEpoch = readConnectionAuthorizationEpoch(
+                    connection,
+                    this.host.identityStore,
+                    this.host.relayAuthority,
+                  );
+                  if (this.current(record, lookEpoch, true) === null) sendInputRefusal('busy');
+                } catch {
+                  // Stay silent on direct peers if read-only authority lookup fails.
+                }
               }
               replied = true;
               return false;
             }
-            const runtimeEnded = !authority.sessionRuntime.isRunning;
-            if (runtimeEnded || !grantEntered) this.retire(record);
-            if (connection.terminalRelayChild) {
-              this.refuseRelay(connection, request, 'unavailable');
-            } else if (grantEntered) {
-              sendInputRefusal('unavailable');
-            }
+            this.retire(record);
+            this.refuseRelay(connection, request, 'unavailable');
             replied = true;
             return false;
           }

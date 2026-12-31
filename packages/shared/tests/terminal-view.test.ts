@@ -281,6 +281,6 @@ describe('interactive terminal input structural codec and classification', () =>
     expect(decodeTerminalInputData('wp8')).toBeNull();
     expect(decodeTerminalInputData('YQ==')).toBeNull();
     expect(decodeTerminalInputData('YR')).toBeNull();
-    expect(decodeTerminalInputData('+/8')).toBeNull();
+    expect(decodeTerminalInputData('YWI+')).toBeNull();
   });
 });

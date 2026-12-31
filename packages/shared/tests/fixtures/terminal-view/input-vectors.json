@@ -157,7 +157,7 @@
     },
     {
       "name": "input-standard-base64-chars",
-      "raw": "{\"type\":\"session_terminal_input\",\"id\":\"00000000-0000-4000-8000-000000000001\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"00000000-0000-4000-8000-000000000003\",\"viewId\":\"AAECAwQFBgcICQoLDA0ODw\",\"data\":\"+/8\"}"
+      "raw": "{\"type\":\"session_terminal_input\",\"id\":\"00000000-0000-4000-8000-000000000001\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"sessionId\":\"00000000-0000-4000-8000-000000000003\",\"viewId\":\"AAECAwQFBgcICQoLDA0ODw\",\"data\":\"YWI+\"}"
     },
     {
       "name": "input-extra-field",
