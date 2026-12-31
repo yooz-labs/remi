@@ -24,7 +24,8 @@ struct TerminalWatch: Equatable {
     var admission: SecureDirectAdmission?
     /// So that a late failure of an old view does not end a new one.
     var epoch = UUID()
-    /// A refusal or a timeout on this route. It stays until the route changes or the person tries again.
+    /// A refusal or a timeout on this route. It stays until the route changes, the person tries again,
+    /// or `noteTerminalCapabilityChange` clears a recoverable issue on a fresh healthy session `hello_ack`.
     var issue: TerminalReason?
     var waitingSince: TimeInterval?
     var waitingFor: TerminalReason?
@@ -119,7 +120,8 @@ extension MachineStore {
     @discardableResult
     public func openTerminal(machineID: String, sessionID: String, viewer: UUID = soleTerminalViewer) -> TerminalStart {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        var watch = terminalWatches[key] ?? TerminalWatch()
+        var watch = terminalWatches[key] ?? TerminalWatch(
+            observedLinkAttachment: currentObservedLinkAttachment(for: key))
         watch.viewers.insert(viewer)
         if terminalViews[key]?.isActive != true {
             watch.issue = nil
@@ -391,7 +393,9 @@ extension MachineStore {
                 terminalWatches[key] = nil
                 continue
             }
-            watch = TerminalWatch(viewers: watch.viewers)
+            watch = TerminalWatch(
+                viewers: watch.viewers,
+                observedLinkAttachment: currentObservedLinkAttachment(for: key))
             terminalWatches[key] = watch
             terminalPanes[key] = .opening
         }
@@ -424,7 +428,11 @@ extension MachineStore {
     }
 
     /// Clears recoverable terminal issues when a fresh session `hello_ack` restores viewing.
-    /// Security and authority issues are never cleared automatically.
+    /// Callers must pass only a genuinely new session `hello_ack` for the session's active endpoint.
+    /// `.suspended` and `.unavailable` clear whenever `terminal_view` is advertised with no
+    /// `terminalUnavailable` reason while viewers are watching. `.busy`, `.stopped`, and
+    /// `.unsupportedScreen` clear only on an observed absent-to-present `terminal_view` transition
+    /// (`hadTerminal == false`). Security and authority issues are never cleared automatically.
     func noteTerminalCapabilityChange(
         for key: MachineSessionKey,
         hadTerminal: Bool?,
@@ -724,6 +732,13 @@ extension MachineStore {
                 current: { [weak self] in await self?.terminalLinks[machineID]?.id == id }, resume: {})
             if started == nil { self.terminalLinks[machineID] = nil }
         }
+    }
+
+    private func currentObservedLinkAttachment(for key: MachineSessionKey) -> ObservedLinkAttachment? {
+        guard let link = terminalLinks[key.machineID], link.phase != .stopped,
+              let attachment = link.children[key.sessionID] else { return nil }
+        return ObservedLinkAttachment(
+            linkID: link.id, attachmentID: attachment.id, offersTerminal: Self.offersTerminal(attachment.ack))
     }
 
     private func terminalLinkChanged(_ link: TerminalRelayLink, machineID: String) {

@@ -43,9 +43,9 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
     case conversationChanged
     /// The view ended: its time was over, or no answer came.
     case stopped
-    /// Screen capture paused temporarily during heavy output or a wide window.
+    /// Screen capture paused temporarily after heavy output or out-of-range window dimensions; resumes on a full-viewport reset.
     case suspended
-    /// Chat is on plain local Wi-Fi and a Tailscale route is already configured.
+    /// Chat is on an unencrypted non-Tailscale direct route and a permitted plain Tailscale route is configured.
     case useTailscale
     case sessionEnded
     /// The computer gave no reason.
@@ -132,7 +132,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .appOutdated: "This version and \(machine) do not understand each other."
         case .needsEncryption: "Pair \(machine) over the relay to see it. Chat stays as it is."
         case .relayNotAllowed: "You chose to reach \(machine) without it."
-        case .useTailscale: "Local Wi-Fi is unencrypted, and \(machine) has a Tailscale address ready."
+        case .useTailscale: "This direct connection is unencrypted, and \(machine) has a Tailscale address configured."
         case .relayUnreachable: "Check that the relay is on there."
         case .sessionUnreachable: "\(machine) is connected, but this session is not."
         case .notStarted: "The agent has not started one. It may be waiting for an answer on \(machine)."
@@ -145,7 +145,7 @@ public enum TerminalReason: String, Sendable, Equatable, CaseIterable {
         case .unsupportedScreen: "Open the terminal on \(machine) to see this screen."
         case .conversationChanged: "Open the terminal again for the new one."
         case .stopped: "No picture came for a while."
-        case .suspended: "Capture paused during heavy output or a wide window and returns on the next redraw."
+        case .suspended: "Capture paused during heavy output or a window size limit and returns on the next full reset."
         case .sessionEnded: "Its terminal is gone. The conversation is in Chat."
         case .unavailable: "\(machine) did not say why."
         }

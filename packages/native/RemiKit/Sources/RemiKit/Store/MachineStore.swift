@@ -1244,9 +1244,12 @@ public final class MachineStore {
             if let sessionID = acknowledgment.sessionId {
                 noteSessionControls(acknowledgment.controls, machineIndex: index, sessionID: sessionID)
                 let key = MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)
-                if !acknowledgment.isSessionlessHub {
+                if !acknowledgment.isSessionlessHub,
+                   terminalWatches[key]?.route.map({ $0.endpoint == endpoint }) ?? true {
                     let hadTerminal = previousHello.flatMap {
-                        $0.generation == generation ? Self.offersTerminal($0.ack) : nil
+                        !identityChanged && $0.generation == generation && $0.socketEpoch == callbackEpoch
+                            && !$0.isSessionlessHub && $0.sessionId == sessionID
+                            ? Self.offersTerminal($0.ack) : nil
                     }
                     noteTerminalCapabilityChange(
                         for: key,
