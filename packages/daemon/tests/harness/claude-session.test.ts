@@ -55,7 +55,7 @@ import { SecurePushTransport } from '../../src/notifications/secure-push-transpo
 import { createTurnEventSink } from '../../src/notifications/turn-events.ts';
 import { TurnTimer } from '../../src/notifications/turn-timer.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
-import { SubagentAlerter } from '../../src/permission-relay/index.ts';
+import { PermissionRelayGate, SubagentAlerter } from '../../src/permission-relay/index.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
@@ -325,7 +325,7 @@ describe('ClaudeHarness.createSession', () => {
     await until(() => session.decisions.hasMainHold(), 'the prompt to be held');
     const card = [...(sessionRegistry.getSession(sessionId)?.currentQuestions.values() ?? [])][0];
     if (!card) throw new Error('the held prompt did not reach the registry as a card');
-    return { decisions: session.decisions, card, response, sessionId, messageApi };
+    return { session, decisions: session.decisions, card, response, sessionId, messageApi };
   }
 
   /** Feed a captured real permission dialog into the session's real tracker. */
@@ -1645,6 +1645,101 @@ describe('ClaudeHarness.createSession', () => {
     expect(wrapper.decisions.hasOpenHookPrompt()).toBe(true);
     wrapper.decisions.noteTerminalEscape();
     expect(wrapper.decisions.hasOpenHookPrompt()).toBe(false);
+  });
+
+  test('wrapper PTY bare Escape (local and attach) clears main post-handback prompts, spares live holds, and cleans up listeners', async () => {
+    // 1. Local wrapper bare Escape clears a main post-handback prompt via ptySession.input.onBareEscape.
+    prompts = { hold_seconds: 1, daemon_hold_seconds: 3540 };
+    const wrapper = await holdPrompt(true);
+    await until(() => !wrapper.decisions.hasMainHold(), 'wrapper handback deadline');
+    expect(wrapper.decisions.hasOpenHookPrompt()).toBe(true);
+    wrapper.session.pty.input.observeWrite('\x1b', 'local');
+    expect(wrapper.decisions.hasOpenHookPrompt()).toBe(false);
+
+    // 2. Interactive Terminal View ('attach') bare Escape also clears a main post-handback prompt.
+    const wrapperAttach = await holdPrompt(true);
+    await until(() => !wrapperAttach.decisions.hasMainHold(), 'wrapper attach handback deadline');
+    expect(wrapperAttach.decisions.hasOpenHookPrompt()).toBe(true);
+    wrapperAttach.session.pty.input.observeWrite('\x1b', 'attach');
+    expect(wrapperAttach.decisions.hasOpenHookPrompt()).toBe(false);
+
+    // 3. A live hold is untouched by bare Escape (Claude aborts the held hook itself).
+    prompts = { hold_seconds: 90, daemon_hold_seconds: 3540 };
+    const live = await holdPrompt(false);
+    expect(live.decisions.hasMainHold()).toBe(true);
+    live.session.pty.input.observeWrite('\x1b', 'local');
+    expect(live.decisions.hasMainHold()).toBe(true);
+    expect(live.decisions.hasOpenHookPrompt()).toBe(true);
+
+    // 4. dispose() removes the bare-Escape listener so later PTY writes do not reach the gate.
+    let escapeCallsAfterDispose = 0;
+    const origNote = wrapper.decisions.noteTerminalEscape.bind(wrapper.decisions);
+    wrapper.decisions.noteTerminalEscape = () => {
+      escapeCallsAfterDispose += 1;
+      origNote();
+    };
+    wrapper.session.dispose();
+    wrapper.session.pty.input.observeWrite('\x1b', 'local');
+    expect(escapeCallsAfterDispose).toBe(0);
+
+    // 5. Constructor/setup failure catch path also unsubscribes the bare-Escape listener.
+    const capturedPty: { current: HarnessSession['pty'] | null } = { current: null };
+    hookServer = newHookServer();
+    const failingHarness = new ClaudeHarness(new TranscriptDiscovery({ projectsDir: tmpDir }), {
+      ...buildDeps(),
+      prepareBrowser: async () => ({
+        browserPath: '/tmp/fake-browser',
+        check: () => {},
+        attach: (pty) => {
+          capturedPty.current = pty;
+          throw new Error('attach failure during setup');
+        },
+        starting: () => {},
+        started: () => {},
+        failed: async () => {},
+        consumerEnded: () => {},
+        dispose: () => {},
+      }),
+    });
+    const failSessionId = generateId();
+    const failMessageApi = createMessageApiForSession(
+      {
+        sessionRegistry,
+        transcriptWatchers,
+        deviceTokens: new Map(),
+        pushConfig: () => ({ signalingUrl: 'http://127.0.0.1:1' }),
+        updateRemiStatus: () => {},
+        maxBulletLength: 200,
+        sendMessage: () => {},
+      },
+      failSessionId,
+    ).messageApi;
+    await expect(
+      failingHarness.createSession({
+        sessionId: failSessionId,
+        workingDirectory: tmpDir,
+        extraArgs: [],
+        passThrough: false,
+        reservedRows: 0,
+        messageApi: failMessageApi,
+        sendAndRecord: () => {},
+        sendMessage: () => {},
+      }),
+    ).rejects.toThrow('attach failure during setup');
+    expect(capturedPty.current).not.toBeNull();
+    // Listener was unsubscribed in catch; firing bare Escape must not reach PermissionRelayGate.
+    let escapeCallsAfterSetupFailure = 0;
+    const originalGateEscape = PermissionRelayGate.prototype.noteTerminalEscape;
+    PermissionRelayGate.prototype.noteTerminalEscape = function (...args) {
+      escapeCallsAfterSetupFailure += 1;
+      return originalGateEscape.apply(this, args);
+    };
+    try {
+      capturedPty.current?.input.observeWrite('\x1b', 'local');
+      expect(escapeCallsAfterSetupFailure).toBe(0);
+    } finally {
+      PermissionRelayGate.prototype.noteTerminalEscape = originalGateEscape;
+    }
   });
 
   test('a session with no hook server reads as nothing held', async () => {

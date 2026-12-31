@@ -473,6 +473,12 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
           const machine = descriptor
             ? { ...descriptor, capabilities: selectedCapabilities }
             : undefined;
+          const current = deps.currentOwnedSession?.();
+          const binding =
+            current?.sessionId === targetSessionId
+              ? { identity: current.identity, transcriptPath: current.transcriptPath }
+              : undefined;
+          const identity = binding?.identity ?? { harness: harnessId, harnessSessionId: null };
           send(connectionId, createResumeSessionResponse(true, requestId, targetSessionId as UUID));
           send(
             connectionId,
@@ -496,12 +502,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               ),
               terminalUnavailable: deps.terminalUnavailable?.(targetSessionId as UUID),
               attachState: result.attachState,
-              binding: (() => {
-                const current = deps.currentOwnedSession?.();
-                return current?.sessionId === targetSessionId
-                  ? { identity: current.identity, transcriptPath: current.transcriptPath }
-                  : undefined;
-              })(),
+              binding,
               machine,
             }),
           );
@@ -518,6 +519,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
             (m) => send(connectionId, m),
             targetSessionId as UUID,
             result.currentQuestions,
+            identity,
           );
           if (resent > 0) {
             log(`Re-sent ${resent} pending question(s) to resumed connection ${connectionId}`);

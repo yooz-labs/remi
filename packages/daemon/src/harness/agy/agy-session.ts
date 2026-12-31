@@ -316,7 +316,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     log: deps.log,
   });
 
-  deps.sessionRegistry.setQuestionEvictionGuard(sessionId, (id) => decisions.isHeld(id));
+  deps.sessionRegistry.setQuestionEvictionGuard(sessionId, (id) => decisions.isPinned(id));
 
   const transcript = new AgyTranscriptWatcher({
     sessionId,
@@ -607,19 +607,26 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   // agy fires no hook when Escape ends a turn; these two are what remains
   // (`docs/unified-composer-characterization.md`, E7).
-  pty.input.onBareEscape(() => decisions.endObserved());
+  const offBareEscape = pty.input.onBareEscape(() => decisions.noteTerminalEscape());
   pty.onAgentState((report) => {
     if (report.state === 'blocked') decisions.noteObservedDialog();
     // Once OSC leaves working/blocked (rest, error, clear, or unknown), a later working report needs new hook evidence.
     if (report.state !== 'working' && report.state !== 'blocked') mainTurnStopped = false;
-    if (report.state !== 'idle') return;
-    decisions.endObserved();
+    if (report.state !== 'idle' || pty.modes.alternateScreen) return;
     // The driver's listener runs first and decides whether this report ended its turn.
-    if (input.turn() === 'idle') {
+    // Update `baseStatus` before `decisions.handleIdle()` so clearing a waiting terminal prompt
+    // transitions directly from `'waiting'` to `'idle'` without an intermediate `'thinking'`.
+    const turnIdle = input.turn() === 'idle';
+    if (turnIdle) {
       idleReported = true;
       // Stop can still follow a normal OSC idle report and needs the old turn's elapsed time.
       idleTurnStartedAtMs = turnStartedAtMs ?? idleTurnStartedAtMs;
       turnStartedAtMs = null;
+      baseStatus = 'idle';
+    }
+    decisions.handleIdle();
+    if (turnIdle) {
+      publishStatus();
     }
   });
 
@@ -629,6 +636,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     boundConversationId = null;
     deps.onControlsChanged?.(sessionId, undefined);
     cancelTrustNotice();
+    offBareEscape();
     input.dispose();
     decisions.dispose();
     hooksBridge.uninstallSync();

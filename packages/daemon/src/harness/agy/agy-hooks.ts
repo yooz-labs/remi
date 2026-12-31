@@ -757,7 +757,7 @@ export class AgyHooksBridge {
 
     if (event === 'PreInvocation') {
       this.turnSeq += 1;
-      this.deps.decisions.endObserved();
+      this.deps.decisions.handlePreInvocation();
       this.safeNotify(() => this.deps.onPreInvocation(payload));
       writeJson(res, 200, {});
       return;

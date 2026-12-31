@@ -298,6 +298,7 @@ export async function createClaudeSession(
     disposed ? null : sessionRegistry.getQuestion(sessionId, questionId),
   );
   let closeBinder: (() => void) | null = null;
+  let offBareEscape: (() => void) | null = null;
   /** Set with the PTY, before Claude starts and any hook can arrive. */
   let input: ClaudeInput | null = null;
   const removeHookListeners: Array<() => void> = [];
@@ -629,6 +630,7 @@ export async function createClaudeSession(
     );
 
     decisions.reportsBlocked = () => ptySession.agentState.state === 'blocked';
+    offBareEscape = ptySession.input.onBareEscape(() => decisions.noteTerminalEscape());
     browserLaunch?.attach(ptySession);
     // Without hooks nothing says when Claude is ready, so there is no driver and only typed chat.
     if (launchHookServer) {
@@ -859,6 +861,8 @@ export async function createClaudeSession(
           reason: 'Session closed before compaction completed.',
         });
         for (const remove of removeHookListeners) remove();
+        offBareEscape?.();
+        offBareEscape = null;
         input?.dispose();
         try {
           usage?.dispose();
@@ -880,6 +884,8 @@ export async function createClaudeSession(
   } catch (error) {
     disposed = true;
     for (const remove of removeHookListeners) remove();
+    offBareEscape?.();
+    offBareEscape = null;
     input?.dispose();
     try {
       usage?.dispose();

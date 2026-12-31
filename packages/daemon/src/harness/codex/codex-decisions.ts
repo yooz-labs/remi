@@ -349,6 +349,12 @@ export class CodexDecisions implements DecisionChannel {
     return entry?.state === 'live' && entry.spec.actionable;
   }
 
+  /** True for any live card (actionable or terminalOnly) that QuestionStore must not evict. */
+  isPinned(questionId: UUID): boolean {
+    const entry = this.byId.get(questionId);
+    return entry?.state === 'live';
+  }
+
   /** A sent answer is still pending until Codex resolves it; retired main requests also block. */
   blocksStructuredChat(): boolean {
     return (

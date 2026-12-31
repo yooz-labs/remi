@@ -674,6 +674,78 @@ describe('CodexHarness', () => {
       expect(session.decisions.forceRelease('test')).toEqual({ resolved: 0 });
       expect(session.decisions.screen).toBeUndefined();
     });
+
+    test('QuestionStore eviction guard pins live terminalOnly approval cards past the cap of 8', async () => {
+      const server = startServer();
+      const threadId = crypto.randomUUID();
+      server.createRollout(threadId);
+      const deps = buildDeps(server);
+      const sessionId = crypto.randomUUID() as UUID;
+      const messageApi = new MessageAPI(
+        { sessionId, initialBulletId: 1, maxBulletLength: 500 },
+        {
+          onQuestion: (q) => deps.sessionRegistry.addQuestion(sessionId, q),
+        },
+      );
+      const session = new CodexHarness(deps).createSession({
+        sessionId,
+        workingDirectory: workDir,
+        extraArgs: ['resume', threadId],
+        passThrough: false,
+        reservedRows: 5,
+        messageApi,
+        sendAndRecord: () => {},
+        sendMessage: () => {},
+      });
+      launched.push(session);
+      deps.sessionRegistry.registerSession(sessionId, workDir, session.pty, messageApi);
+      await session.start();
+      await until(() => server.clientIds().length === 1, 'app-server connected');
+      await until(
+        () => server.received.some((f) => f.frame['method'] === 'thread/resume'),
+        'thread resumed',
+      );
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        server.request(
+          {
+            method: 'item/fileChange/requestApproval',
+            params: { threadId, reason: 'edit pinned file' },
+          },
+          threadId,
+        );
+        await until(
+          () => (deps.sessionRegistry.getSession(sessionId)?.currentQuestions.size ?? 0) === 1,
+          'terminalOnly card registered',
+        );
+        const terminalOnly = [
+          ...(deps.sessionRegistry.getSession(sessionId)?.currentQuestions.values() ?? []),
+        ][0];
+        if (!terminalOnly) throw new Error('missing terminalOnly card');
+        expect(terminalOnly.terminalOnly).toBe(true);
+        expect(session.decisions.isHeld(terminalOnly.id)).toBe(false);
+
+        // Flood with 10 unpinned cards: the cap of 8 must evict older unpinned cards and keep terminalOnly.
+        for (let i = 0; i < 10; i++) {
+          deps.sessionRegistry.addQuestion(sessionId, {
+            id: crypto.randomUUID() as UUID,
+            text: `unpinned filler ${i}`,
+            options: [],
+            allowsFreeText: false,
+            isAnswered: false,
+          });
+        }
+        const remaining = [
+          ...(deps.sessionRegistry.getSession(sessionId)?.currentQuestions.values() ?? []),
+        ];
+        expect(remaining).toHaveLength(8);
+        expect(remaining.some((q) => q.id === terminalOnly.id)).toBe(true);
+        expect(remaining.some((q) => q.text === 'unpinned filler 0')).toBe(false);
+      } finally {
+        console.warn = warn;
+      }
+    });
   });
 
   describe('what Codex printed when it died at startup (LV-4)', () => {

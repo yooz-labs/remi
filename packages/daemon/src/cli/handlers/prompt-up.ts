@@ -35,11 +35,11 @@
  * entry can outlive its dialog. Ways out: an answer the hook sees (the tool
  * runs, `Stop`, a new user prompt; a subagent's next tool call or
  * `SubagentStop`), a bare Esc sent through remi (the web Esc button,
- * Telegram's `/interrupt`, an attach client's Esc key), which clears the main
- * agent's entries (`noteTerminalEscape`), and `remi unstick`. An Esc typed at
- * a wrapper session's own terminal does not pass through remi, so it is not
- * seen. The opposite direction: once an entry ages out, a dialog still on
- * screen whose parse was cleared (a text status guess) is no longer guarded;
+ * Telegram's `/interrupt`, an attach client's Esc key, or a wrapper local
+ * terminal / Interactive Terminal View bare Esc observed via
+ * `ptySession.input.onBareEscape` for Claude and `agy`), which clears the main
+ * agent's entries (`noteTerminalEscape`), and `remi unstick`. The opposite
+ * direction: once an entry ages out, a dialog still on screen whose parse was
  * chat would be typed into it and Stop would type `/exit`.
  *
  * Stop stays on this signal even while an entry may be stale (lead

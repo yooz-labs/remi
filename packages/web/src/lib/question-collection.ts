@@ -51,12 +51,11 @@ export function questionKey(sessionId: string, agentId?: string | undefined): st
  * Extracted as the exact insertion logic App.tsx composes at the call site
  * (rather than only inline there) so the #798 fix is unit-testable
  * independent of the WebSocket/React plumbing (mirrors the #718 review
- * precedent for `mapQuestionToUIQuestion`). App.tsx additionally short-
- * circuits BEFORE calling this on `inReplay`, so a replayed message never
- * touches its `lastQuestionIdRef` dedup ref either -- poisoning that ref
- * with a replayed id would dedupe away the live resend of the SAME id that
- * immediately follows the replay batch. Returns the SAME reference when the
- * message is skipped (replay) or a richer existing card wins.
+ * precedent for `mapQuestionToUIQuestion`). `useProtocolMessageHandler`
+ * short-circuits before calling this on `inReplay` and deduplicates only
+ * against active tracked cards for the session in `questionsRef.current`, so a
+ * live resend after disconnect or clear is always accepted. Returns the SAME
+ * reference when the message is skipped (replay) or a richer existing card wins.
  */
 export function applyIncomingQuestion(
   questions: Map<string, UIQuestion>,
