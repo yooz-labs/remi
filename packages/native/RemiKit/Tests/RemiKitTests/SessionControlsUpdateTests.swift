@@ -547,8 +547,33 @@ struct SessionControlsUpdateStoreTests {
         #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID) == nil)
         #expect(store.drafts[key].modelChoiceNotice == "Could not confirm model change. Check the session's current settings.")
 
-        // AUTH_REQUIRED and SESSION_ENDED are NOT swallowed by receiveSessionControlsUpdateError.
+        // Target-mismatch error retires pending + cancels timeout without overwriting draft notice.
         store.sessionControlsUpdateTimeout = .seconds(15)
+        store.drafts[key].modelChoiceNotice = nil
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let rTargetMismatch = try #require(sent.last)
+        let pendingBefore = try #require(store.pendingSessionControlsUpdates[rTargetMismatch.id])
+        // Change session profile so composerModelTarget no longer matches pending.target (without running reconcile).
+        store.sessionProfileRecords[key] = SessionProfileRecord(
+            profile: SessionProfileRef(id: "other", label: "Other", state: .current),
+            source: .census,
+            origin: endpoint
+        )
+        let mismatchError = try JSONDecoder().decode(ErrorMessage.self, from: FixtureConformanceTests.edited("error", [
+            "code": "REQUEST_REFUSED", "message": "Stale target error.",
+            "details": ["requestId": rTargetMismatch.id, "sessionId": session],
+        ]))
+        #expect(store.receiveSessionControlsUpdateError(mismatchError, endpoint: endpoint, socket: socket))
+        #expect(store.pendingSessionControlsUpdates[rTargetMismatch.id] == nil)
+        #expect(pendingBefore.timeout.isCancelled)
+        #expect(store.sessionControlsUpdates[key] == nil)
+        #expect(store.drafts[key].modelChoiceNotice == nil)
+        store.sessionProfileRecords[key] = nil
+
+        // AUTH_REQUIRED is NOT swallowed by receiveSessionControlsUpdateError.
         store.updateSessionControls(
             machineID: key.machineID, sessionID: key.sessionID, target: target,
             selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
@@ -562,6 +587,58 @@ struct SessionControlsUpdateStoreTests {
         // AUTH_REQUIRED passed through to MachineStore error handler, clearing sessionControlsBySession.
         #expect(store.sessionControlsBySession[key] == nil)
         #expect(store.sessionControlsUpdates[key] == nil)
+
+        // SESSION_ENDED is also NOT swallowed by receiveSessionControlsUpdateError.
+        let hubEndpoint = MachineEndpoint(host: "192.0.2.52", port: 28440)
+        let childEndpoint = hubEndpoint.sessionChild(port: 28441)
+        let directKey = Data(repeating: 17, count: 32)
+        let endedStore = MachineStore(endpoints: [hubEndpoint], identity: ClientIdentity(), clientVersion: "P3", clientId: "fixture-ended")
+        endedStore.ownedSuppressConnectionStart = true
+        endedStore.start()
+        defer { endedStore.stop() }
+        let hubGen = try #require(endedStore.connectionGenerations[hubEndpoint])
+        let childGen = UUID()
+        let childSocket = UUID()
+        endedStore.ownedObserveParentHello(hubEndpoint, key: directKey)
+        let directHub = try makeAck(sessionID: nil, mode: nil, caps: ["unified_composer", "session_controls"])
+        let directChild = try makeAck(
+            sessionID: session, mode: "thread", caps: ["unified_composer", "session_controls_update"],
+            controls: ["model": ["id": "opus", "label": "Opus"], "effort": "high"]
+        )
+        endedStore.receive(.hello(directHub, authorityPublicKey: directKey), from: hubEndpoint, generation: hubGen)
+        let endedMachineID = try #require(endedStore.machines.first?.id)
+        let endedKey = MachineSessionKey(machineID: endedMachineID, sessionID: session)
+        endedStore.connectionGenerations[childEndpoint] = childGen
+        endedStore.parentByConnection[childEndpoint] = hubEndpoint
+        endedStore.routeBySession[endedKey] = childEndpoint
+        endedStore.machines[0].sessions = [DiscoverableSession(
+            sessionId: session, name: "Session", projectPath: "/fixture", status: "idle",
+            lastActivity: nil, source: "daemon", lastMessage: nil, harness: "claude", canAttach: true,
+            wsPort: childEndpoint.port, claudeSessionId: nil, transcriptPath: nil, canResume: false,
+            machineId: endedMachineID, harnessSessionId: "conv-1", controls: directChild.controls
+        )]
+        endedStore.receive(.hello(directChild, authorityPublicKey: directKey), from: childEndpoint, generation: childGen)
+        endedStore.receive(.composerAdmission(socket: childSocket, hub: nil), from: childEndpoint, generation: childGen)
+        endedStore.receive(.composerAttachment(sessionID: session, ComposerAttachment(directChild), socket: childSocket),
+                           from: childEndpoint, generation: childGen)
+        let endedTarget = try #require(endedStore.composerModelTarget(machineID: endedKey.machineID, sessionID: endedKey.sessionID))
+        var endedSent: [SessionControlsUpdateRequest] = []
+        endedStore.sessionControlsUpdateSender = { request, _ in
+            endedSent.append(request)
+            return .handedOff
+        }
+        endedStore.updateSessionControls(
+            machineID: endedKey.machineID, sessionID: endedKey.sessionID, target: endedTarget,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let r6 = try #require(endedSent.last)
+        let endedError = try JSONDecoder().decode(ErrorMessage.self, from: FixtureConformanceTests.edited("error", [
+            "code": "SESSION_ENDED", "message": "Session ended.",
+            "details": ["requestId": r6.id, "sessionId": session],
+        ]))
+        endedStore.receive(.error(endedError, boardOrigin: childSocket), from: childEndpoint, generation: childGen)
+        #expect(endedStore.sessionControlsBySession[endedKey] == nil)
+        #expect(endedStore.sessionControlsUpdates[endedKey] == nil)
     }
 
     @Test func emptyEffortsModelSelectionWorksInStageComposerModelAndMessageModeNeverSendsUpdate() throws {

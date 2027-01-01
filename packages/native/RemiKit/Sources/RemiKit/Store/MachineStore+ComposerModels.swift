@@ -189,8 +189,12 @@ extension MachineStore {
               let model = selection.selectedModel(in: models) else { return }
 
         let draft = drafts[key]
-        let currentEffort = sessionControlsUpdates[key]?.selection.effort
-            ?? sessionControls(machineID: machineID, sessionID: sessionID)?.effort
+        let currentEffort: String?
+        if let existing = sessionControlsUpdates[key], existing.target == target {
+            currentEffort = existing.selection.effort
+        } else {
+            currentEffort = sessionControls(machineID: machineID, sessionID: sessionID)?.effort
+        }
 
         let resolvedEffort: String?
         let wireEffort: SessionControlsUpdateEffort
@@ -385,16 +389,34 @@ extension MachineStore {
         guard case .string(let id)? = error.details?["requestId"],
               let pending = pendingSessionControlsUpdates[id],
               pending.updateTarget.endpoint == endpoint,
-              pending.updateTarget.socket == socket,
-              composerModelTarget(machineID: pending.key.machineID, sessionID: pending.key.sessionID) == pending.target
+              pending.updateTarget.socket == socket
         else { return false }
         if let session = error.details?["sessionId"] {
             guard case .string(let sessionID) = session,
                   WireGuards.same(pending.key.sessionID, sessionID) else { return false }
         }
+        pendingSessionControlsUpdates.removeValue(forKey: id)
+        pending.permit.retire()
+        pending.timeout.cancel()
+
+        let key = pending.key
+        guard composerModelTarget(machineID: key.machineID, sessionID: key.sessionID) == pending.target else {
+            if sessionControlsUpdates[key]?.target == pending.target { sessionControlsUpdates[key] = nil }
+            return true
+        }
+        if sessionControlsUpdates[key]?.target == pending.target {
+            if let prev = pending.previousNextTurn {
+                sessionControlsUpdates[key] = SessionControlsUpdateState(
+                    phase: .nextTurn(selection: prev.selection, label: prev.label),
+                    target: pending.target
+                )
+            } else {
+                sessionControlsUpdates[key] = nil
+            }
+        }
         let message = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
         let notice = message.isEmpty ? Self.controlsUpdateFailedNotice : HubText.oneLine(message, limit: 256)
-        finishSessionControlsUpdateFailed(id, notice: notice)
+        drafts[key].modelChoiceNotice = notice
         return true
     }
 

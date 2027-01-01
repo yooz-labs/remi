@@ -298,6 +298,10 @@ describe('useComposerModel standalone thread controls update', () => {
       expect(m.model.picker?.appliedNextTurn).toBe(true);
       expect(m.model.picker?.selection).toEqual({ model: 'haiku' });
 
+      // Re-selecting Haiku after next_turn (effortless model while running turn has effort 'high') is a no-op.
+      act(() => m.model.picker?.select({ model: 'haiku' }));
+      expect(m.sentUpdates).toHaveLength(2);
+
       // Authoritative session.controls update clears nextTurn target.
       m.setSession({ controls: { model: { id: 'haiku', label: 'Haiku' } } });
       expect(m.model.picker?.appliedNextTurn).toBe(false);

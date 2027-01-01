@@ -391,7 +391,15 @@ export function useComposerModel({
         const listed = selectedModel(choices, selection);
         if (!listed) return;
 
-        const currentEffort = nextTurnUpdate?.selection.effort ?? session.controls?.effort;
+        const effectiveSelection: ComposerModelSelection | undefined = nextTurnUpdate
+          ? nextTurnUpdate.selection
+          : session.controls
+            ? {
+                model: session.controls.model.id,
+                ...(session.controls.effort !== undefined && { effort: session.controls.effort }),
+              }
+            : undefined;
+        const currentEffort = effectiveSelection?.effort;
         let effort: string | null;
         if (listed.efforts.length === 0) {
           effort = null;
@@ -411,9 +419,11 @@ export function useComposerModel({
           model: listed.id,
           ...(effort !== null && { effort }),
         };
-        const effectiveModel = nextTurnUpdate?.selection.model ?? session.controls?.model.id;
-        const effectiveEffort = nextTurnUpdate?.selection.effort ?? session.controls?.effort;
-        if (effectiveModel === nextSelection.model && effectiveEffort === nextSelection.effort) {
+        if (
+          effectiveSelection &&
+          effectiveSelection.model === nextSelection.model &&
+          effectiveSelection.effort === nextSelection.effort
+        ) {
           return;
         }
         const request = createSessionControlsUpdateRequest(session.id, {
