@@ -1875,7 +1875,7 @@ export function useProtocolMessageHandler({
       case 'compact_result':
         break;
 
-      // Mid-session model/effort update wire messages (UI switcher ships separately in P3).
+      // Mid-session model/effort update wire messages (results are intercepted in App.tsx before handleMessage).
       case 'session_controls_update_request':
       case 'session_controls_update_result':
         break;
