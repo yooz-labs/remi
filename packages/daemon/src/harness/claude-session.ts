@@ -895,18 +895,20 @@ export async function createClaudeSession(
             session?.controls?.model.id ??
             mod.readyInfo()?.initialModel ??
             undefined;
-          const modelChanged = request.model !== undefined && request.model !== prevModel;
 
           let attemptedWrite = false;
           let written = false;
           const perform = () => {
             if (disposed || !ptySession.isRunning || !mod.isReady() || !guard()) return;
             attemptedWrite = true;
-            written = mod.writeControl({
-              model: request.model,
-              effort: request.effort,
-              clearEffort: request.effort === null,
-            });
+            written = mod.writeControl(
+              {
+                model: request.model,
+                effort: request.effort,
+                clearEffort: request.effort === null,
+              },
+              { currentModel: prevModel },
+            );
           };
           if (request.commit) {
             if (!request.commit(perform)) {
@@ -940,16 +942,13 @@ export async function createClaudeSession(
             session?.controls?.model.id ??
             mod.readyInfo()?.initialModel ??
             undefined;
-          const targetEffort =
-            request.effort === null
-              ? undefined
-              : request.effort !== undefined
-                ? request.effort
-                : modelChanged
-                  ? undefined
-                  : currentState?.clearEffort
-                    ? undefined
-                    : (currentState?.effort ?? session?.controls?.effort);
+          const targetEffort = currentState?.clearEffort
+            ? undefined
+            : typeof currentState?.effort === 'string'
+              ? currentState.effort
+              : request.model !== undefined
+                ? undefined
+                : session?.controls?.effort;
           const controls: SessionControls | undefined = targetModel
             ? {
                 model: { id: targetModel },

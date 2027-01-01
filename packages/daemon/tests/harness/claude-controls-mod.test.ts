@@ -605,4 +605,70 @@ describe('createClaudeSession controls mod integration', () => {
       }
     }
   });
+
+  test('effort-only update on initial model followed by same-model and cross-model switches keeps control.json and controls aligned', async () => {
+    const f = await launchFakeClaude({ isBuiltinModelCatalog: true });
+    try {
+      const pluginIdx = f.argv.indexOf('--plugin-dir');
+      expect(pluginIdx).toBeGreaterThanOrEqual(0);
+      const modDir = f.argv[pluginIdx + 1] as string;
+      const modSrc = readFileSync(join(modDir, 'hooks', 'mod.js'), 'utf8');
+      const nonceMatch = /const NONCE = "([0-9a-f]{64})";/.exec(modSrc);
+      const nonce = nonceMatch?.[1] as string;
+
+      writeFileSync(
+        join(modDir, 'ready.json'),
+        JSON.stringify({
+          nonce,
+          initialModel: 'sonnet',
+          availableModels: ['sonnet', 'opus', 'haiku'],
+        }),
+      );
+      await until(() => f.session.canUpdateSessionControls?.() === true);
+      const managed = f.registry.getSession(f.id);
+      if (managed) managed.currentStatus = 'idle';
+
+      // Step 1: effort-only update while on initial model 'sonnet'.
+      const step1 = await f.session.updateSessionControls?.({ effort: 'high' }, () => true);
+      expect(step1).toEqual({
+        outcome: 'accepted',
+        appliedOn: 'immediate',
+        controls: { model: { id: 'sonnet' }, effort: 'high' },
+      });
+      expect(JSON.parse(readFileSync(join(modDir, 'control.json'), 'utf8'))).toEqual({
+        nonce,
+        effort: 'high',
+      });
+      expect(managed?.controls).toEqual({ model: { id: 'sonnet' }, effort: 'high' });
+
+      // Step 2: same-model update ({ model: 'sonnet' }, effort omitted) keeps effort in BOTH control.json and controls.
+      const step2 = await f.session.updateSessionControls?.({ model: 'sonnet' }, () => true);
+      expect(step2).toEqual({
+        outcome: 'accepted',
+        appliedOn: 'immediate',
+        controls: { model: { id: 'sonnet' }, effort: 'high' },
+      });
+      expect(JSON.parse(readFileSync(join(modDir, 'control.json'), 'utf8'))).toEqual({
+        nonce,
+        model: 'sonnet',
+        effort: 'high',
+      });
+      expect(managed?.controls).toEqual({ model: { id: 'sonnet' }, effort: 'high' });
+
+      // Step 3: switching to a different model ({ model: 'opus' }, effort omitted) drops effort in BOTH control.json and controls.
+      const step3 = await f.session.updateSessionControls?.({ model: 'opus' }, () => true);
+      expect(step3).toEqual({
+        outcome: 'accepted',
+        appliedOn: 'immediate',
+        controls: { model: { id: 'opus' } },
+      });
+      expect(JSON.parse(readFileSync(join(modDir, 'control.json'), 'utf8'))).toEqual({
+        nonce,
+        model: 'opus',
+      });
+      expect(managed?.controls).toEqual({ model: { id: 'opus' } });
+    } finally {
+      await f.cleanup();
+    }
+  });
 });

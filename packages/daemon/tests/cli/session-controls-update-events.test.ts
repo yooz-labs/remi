@@ -571,4 +571,24 @@ describe('session_controls_update_events handler', () => {
     );
     expect(sent).toEqual([]);
   });
+
+  test('switching to an effort-less model with effort omitted passes effort: null to updateSessionControls', async () => {
+    const f = await createDirectHarnessFixture({ authEnabled: true });
+    const client = await f.openClient([
+      SESSION_CONTROLS_CAPABILITY,
+      SESSION_CONTROLS_UPDATE_CAPABILITY,
+    ]);
+    try {
+      const res = await client.sendUpdate({ model: 'legacy-haiku' });
+      expect(res).toMatchObject({
+        outcome: 'accepted',
+        appliedOn: 'immediate',
+        controls: { model: { id: 'legacy-haiku' } },
+      });
+      expect(f.updateCalls).toEqual([{ model: 'legacy-haiku', effort: null }]);
+    } finally {
+      client.ws.close();
+      await f.cleanup();
+    }
+  });
 });

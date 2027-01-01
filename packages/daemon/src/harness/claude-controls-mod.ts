@@ -380,7 +380,10 @@ export interface ClaudeControlsModHandle {
   isReady(): boolean;
   readyInfo(): ClaudeControlsModReady | null;
   filterBuiltinModels(models: readonly SessionModelChoice[]): readonly SessionModelChoice[];
-  writeControl(update: ClaudeControlsModState): boolean;
+  writeControl(
+    update: ClaudeControlsModState,
+    options?: { readonly currentModel?: string | undefined },
+  ): boolean;
   currentControl(): ClaudeControlsModState | null;
   startWatching(): void;
   pollNow(): void;
@@ -532,9 +535,14 @@ export function createClaudeControlsMod(
     }
   }
 
-  function writeControl(update: ClaudeControlsModState): boolean {
+  function writeControl(
+    update: ClaudeControlsModState,
+    options?: { readonly currentModel?: string | undefined },
+  ): boolean {
     if (disposed || ready === null) return false;
-    const modelChanged = update.model !== undefined && update.model !== controlState?.model;
+    const effectivePrevModel =
+      controlState?.model ?? options?.currentModel ?? ready.initialModel ?? undefined;
+    const modelChanged = update.model !== undefined && update.model !== effectivePrevModel;
     const nextModel = update.model !== undefined ? update.model : controlState?.model;
     const clearEffort =
       update.clearEffort === true || update.effort === null
