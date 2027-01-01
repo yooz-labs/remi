@@ -230,7 +230,9 @@ describe('unconfigured profile launch characterization', () => {
   for (const wrapper of [false, true]) {
     test(`${wrapper ? 'wrapper' : 'daemon'} preserves the inherited profile environment`, async () => {
       const d = await startDaemon(wrapper);
-      expect(read(path.join(d.fakeDir, 'argv'))).toMatch(/^--session-id \S+ -n remi:\d+$/);
+      expect(read(path.join(d.fakeDir, 'argv'))).toMatch(
+        /^--session-id \S+ -n remi:\d+ --plugin-dir \S+\/claude-mod-\S+$/,
+      );
       expect(read(path.join(d.fakeDir, 'claude_config_dir'))).toBe(
         path.join(d.home, 'inherited-claude'),
       );
@@ -247,9 +249,9 @@ describe('daemon launch of Claude (black-box characterization, #1164)', () => {
     const entry = liveEntry(d);
     if (!entry) throw new Error('no live-sessions entry');
 
-    // argv: `--session-id <uuid> -n remi:<port>`, nothing else.
+    // argv: `--session-id <uuid> -n remi:<port> --plugin-dir <hooksDir>/claude-mod-<id>`.
     const argv = read(path.join(d.fakeDir, 'argv'));
-    const match = /^--session-id (\S+) -n remi:(\d+)$/.exec(argv);
+    const match = /^--session-id (\S+) -n remi:(\d+) --plugin-dir \S+\/claude-mod-\S+$/.exec(argv);
     expect(match).not.toBeNull();
     const argvSessionId = match?.[1] as string;
     expect(argvSessionId).toMatch(UUID_RE);

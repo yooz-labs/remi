@@ -427,6 +427,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'unified_composer',
       'session_actions_relay',
       'session_controls',
+      'session_controls_update',
       'profile_status',
       'terminal_view_relay',
       'terminal_view_styled',
@@ -554,6 +555,7 @@ describe('a hub creating a session for a harness (#1179)', () => {
       'unified_composer',
       'session_actions_relay',
       'session_controls',
+      'session_controls_update',
       'profile_status',
       'terminal_view_relay',
       'terminal_view_styled',
@@ -791,12 +793,14 @@ describe('a hub creating a session for a harness (#1179)', () => {
     expect(response.success, why(r, response)).toBe(true);
     expect('notice' in response).toBe(false);
     const argv = await waitForArgv(r.agents.claudeDir);
-    // The model the request named, and remi's own `--session-id <uuid> -n remi:<port>`.
+    // The model the request named, and remi's own `--session-id <uuid> -n remi:<port> --plugin-dir <dir>`.
     expect(argv.slice(0, 2)).toEqual(['--model', 'opus']);
     expect(argv.slice(2, 3)).toEqual(['--session-id']);
     expect(argv[3]).toMatch(UUID_RE);
     expect(argv[4]).toBe('-n');
-    expect(argv).toHaveLength(6);
+    expect(argv[6]).toBe('--plugin-dir');
+    expect(argv[7]).toContain('claude-mod-');
+    expect(argv).toHaveLength(8);
   }, 90000);
 
   test('a request that names no harness and brings no arguments is the Claude launch it always was', async () => {
@@ -805,9 +809,11 @@ describe('a hub creating a session for a harness (#1179)', () => {
     expect(response.success, why(r, response)).toBe(true);
     expect('notice' in response).toBe(false);
     const argv = await waitForArgv(r.agents.claudeDir);
-    expect(argv).toHaveLength(4);
+    expect(argv).toHaveLength(6);
     expect(argv[0]).toBe('--session-id');
     expect(argv[2]).toBe('-n');
+    expect(argv[4]).toBe('--plugin-dir');
+    expect(argv[5]).toContain('claude-mod-');
     expect(fs.existsSync(path.join(r.agents.codexDir, 'argv'))).toBe(false);
   }, 90000);
 

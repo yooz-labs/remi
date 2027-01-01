@@ -45,6 +45,7 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'session_profiles',
       'profile_usage',
       'session_controls',
+      'session_controls_update',
       'profile_status',
       'terminal_view',
       'terminal_view_styled',
@@ -82,6 +83,9 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
     );
     expect(PROTOCOL_CAPABILITIES['terminal_input']).toBe(
       'type into the terminal of the attached session',
+    );
+    expect(PROTOCOL_CAPABILITIES['session_controls_update']).toBe(
+      'update model and effort for the attached session',
     );
     expect(PROTOCOL_CAPABILITIES['workspaces']).toBe('start a session in a new git worktree');
     expect(PROTOCOL_CAPABILITIES['image_staging']).toBe(

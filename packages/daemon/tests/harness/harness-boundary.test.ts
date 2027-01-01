@@ -73,6 +73,7 @@ const FORBIDDEN_DIRS = ['hooks', 'permission-relay', 'transcript', 'cli/session-
 const FORBIDDEN_FILES = [
   'harness/index',
   'harness/claude',
+  'harness/claude-controls-mod',
   'harness/claude-session',
   'harness/claude-chat',
   'harness/claude-transcript-path',
@@ -89,6 +90,7 @@ const FORBIDDEN_FILES = [
 const HARNESS_RUNTIME = [
   'harness/index',
   'harness/claude',
+  'harness/claude-controls-mod',
   'harness/claude-session',
   'harness/claude-chat',
 ] as const;

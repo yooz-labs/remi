@@ -92,6 +92,7 @@ import {
   requirePreflight,
 } from './cli/subcommand-dispatch.ts';
 import { createWrapperTerminal, startWrapperRuntime } from './cli/wrapper-runtime.ts';
+import { isDefaultClaudeCatalog } from './config/claude-models.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
 import { listAgyModelChoices } from './harness/agy/agy-model-choices.ts';
 import {
@@ -664,6 +665,7 @@ const {
   transcriptIndex,
   pendingHarnessBindingPush,
   publishSessionControls,
+  publishControlsCapability,
   publishContextUsage,
   publishSessionList,
 } = registries;
@@ -1078,6 +1080,7 @@ function createCodexHarness(): CodexHarness {
     cleanup,
     selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
     onControlsChanged: publishSessionControls,
+    onControlsCapabilityChanged: publishControlsCapability,
     onContextUsage: publishContextUsage,
     // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
     // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
@@ -1132,6 +1135,9 @@ function createClaudeHarness(): ClaudeHarness {
     usageFor: prepareClaudeUsage,
     selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
     onControlsChanged: publishSessionControls,
+    controlsModHooksDir: path.join(REMI_DIR, 'hooks'),
+    isBuiltinModelCatalog: isDefaultClaudeCatalog(remiConfig.claudeModels),
+    onControlsCapabilityChanged: publishControlsCapability,
     ...(profileMetadata && { profileMetadata }),
     ...(launchEnvironment && { profileEnv: launchEnvironment }),
     sessionRegistry,

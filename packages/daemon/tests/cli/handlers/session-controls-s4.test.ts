@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type ProtocolMessage, createSessionChoicesRequest } from '@remi/shared';
 import { createCreateSessionHandlers } from '../../../src/cli/handlers/create-session-events.ts';
-import { parseClaudeModels } from '../../../src/config/claude-models.ts';
+import { DEFAULT_CLAUDE_MODELS, parseClaudeModels } from '../../../src/config/claude-models.ts';
 import { parseConfigText } from '../../../src/config/config.ts';
 import { validateAgyRemoteArgs } from '../../../src/harness/agy/agy-args.ts';
 import { listAgyModelChoices } from '../../../src/harness/agy/agy-model-choices.ts';
@@ -151,9 +151,21 @@ expects = "subscription"
   };
 }
 
-test('empty Claude config lists only the client default and invalid rows fail closed', async () => {
-  for (const config of ['', '[claude]\nmodels = []']) {
-    const f = fixture(config);
+test('absent Claude config serves built-in defaults, empty override lists none, and invalid rows fail closed', async () => {
+  {
+    const f = fixture('');
+    try {
+      expect(await f.choices('work', 'claude')).toMatchObject({
+        status: 'listed',
+        models: DEFAULT_CLAUDE_MODELS,
+      });
+      expect(existsSync(f.ledger)).toBe(false);
+    } finally {
+      f.close();
+    }
+  }
+  {
+    const f = fixture('[claude]\nmodels = []');
     try {
       expect(await f.choices('work', 'claude')).toMatchObject({ status: 'listed', models: [] });
       expect(existsSync(f.ledger)).toBe(false);

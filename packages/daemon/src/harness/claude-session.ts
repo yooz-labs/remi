@@ -42,7 +42,12 @@ import { readClaudeBrief } from './claude-brief.ts';
  * policy at each launch).
  */
 
-import { MAX_COMPACT_INSTRUCTIONS_LENGTH, boundedEscape, errorToString } from '@remi/shared';
+import {
+  MAX_COMPACT_INSTRUCTIONS_LENGTH,
+  type SessionControls,
+  boundedEscape,
+  errorToString,
+} from '@remi/shared';
 import type { Question, ResolvedBy, UUID } from '@remi/shared';
 
 import { hasLiveQuestionOnScreen } from '../api/live-questions.ts';
@@ -84,6 +89,11 @@ import {
   claudeArgsWithSelection,
   validateClaudeLocalArgs,
 } from './claude-args.ts';
+import {
+  type ClaudeControlsModHandle,
+  claudeArgsBlockControlsMod,
+  createClaudeControlsMod,
+} from './claude-controls-mod.ts';
 import { type ClaudeInput, createClaudeInput } from './claude-input.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import { isPromptUp } from './managed-pty-driver.ts';
@@ -107,6 +117,12 @@ import type {
 export interface ClaudeLaunchDeps {
   selection?: import('@remi/shared').SessionChoiceSelection;
   onControlsChanged?: HookBridgeDeps['onControlsChanged'];
+  /** Directory under which the private session-scoped Claude controls mod is created (ADR 0057). */
+  controlsModHooksDir?: string | undefined;
+  /** True when the daemon uses the built-in Claude alias fallback catalog rather than explicit `[[claude.models]]`. */
+  isBuiltinModelCatalog?: boolean | undefined;
+  /** Fired when standalone session controls readiness changes (e.g. `ready.json` validated). */
+  onControlsCapabilityChanged?: ((sessionId: UUID) => void) | undefined;
   usageFor?: (sessionId: UUID) =>
     | {
         readonly destination: string;
@@ -301,6 +317,7 @@ export async function createClaudeSession(
   let offBareEscape: (() => void) | null = null;
   /** Set with the PTY, before Claude starts and any hook can arrive. */
   let input: ClaudeInput | null = null;
+  let controlsMod: ClaudeControlsModHandle | null = null;
   const removeHookListeners: Array<() => void> = [];
   let browserLaunch: BrowserLinkLaunch | undefined;
   let usage: ReturnType<NonNullable<ClaudeLaunchDeps['usageFor']>>;
@@ -430,6 +447,23 @@ export async function createClaudeSession(
       [...optionArgs, ...(ctx.hostArgs ?? [])],
       deps.selection,
     );
+    if (
+      deps.controlsModHooksDir !== undefined &&
+      !claudeArgsBlockControlsMod(options, deps.profileEnv ?? process.env)
+    ) {
+      controlsMod = createClaudeControlsMod({
+        hooksDir: deps.controlsModHooksDir,
+        sessionId,
+        onReady: () => {
+          if (!disposed) deps.onControlsCapabilityChanged?.(sessionId);
+        },
+        onObserved: (observed) => {
+          if (!disposed) deps.onControlsChanged?.(sessionId, observed);
+        },
+        log,
+      });
+    }
+    const modArgs = controlsMod ? ['--plugin-dir', controlsMod.pluginDir] : [];
     const binding = resolveClaudeBinding(options, {
       displayName: `remi:${deps.wsPort()}`,
     });
@@ -608,7 +642,7 @@ export async function createClaudeSession(
       {
         sessionId,
         workingDirectory,
-        extraArgs: [...binding.args, ...promptArgs],
+        extraArgs: [...binding.args, ...modArgs, ...promptArgs],
         passThrough,
         reservedRows,
         ...((browserLaunch || deps.profileEnv || deps.usageFor) && {
@@ -825,6 +859,114 @@ export async function createClaudeSession(
         compact,
         compactAvailable: () => launchHookServer?.isRunning === true,
       }),
+      ...(controlsMod !== null && {
+        canUpdateSessionControls: () =>
+          !disposed && ptySession.isRunning && controlsMod?.isReady() === true,
+        ...(deps.isBuiltinModelCatalog && {
+          filterSessionControlsChoices: (models) =>
+            controlsMod ? controlsMod.filterBuiltinModels(models) : models,
+        }),
+        updateSessionControls: async (request, guard) => {
+          const mod = controlsMod;
+          if (disposed || !ptySession.isRunning || !mod || !mod.isReady()) {
+            return {
+              outcome: 'unavailable',
+              code: 'unsupported',
+              reason: 'Claude session controls are not ready for this session.',
+            };
+          }
+          if (!guard()) {
+            return {
+              outcome: 'refused',
+              code: 'not_attached',
+              reason: 'Session attachment or authorization changed.',
+            };
+          }
+          const session = sessionRegistry.getSession(sessionId);
+          const turnState = input?.driver.turn?.();
+          const isTurnActive =
+            turnState === 'running' ||
+            session?.currentStatus === 'thinking' ||
+            session?.currentStatus === 'waiting';
+          const appliedOn = isTurnActive ? 'next_turn' : 'immediate';
+
+          const prevModel =
+            mod.currentControl()?.model ??
+            session?.controls?.model.id ??
+            mod.readyInfo()?.initialModel ??
+            undefined;
+
+          let attemptedWrite = false;
+          let written = false;
+          const perform = () => {
+            if (disposed || !ptySession.isRunning || !mod.isReady() || !guard()) return;
+            attemptedWrite = true;
+            written = mod.writeControl(
+              {
+                model: request.model,
+                effort: request.effort,
+                clearEffort: request.effort === null,
+              },
+              { currentModel: prevModel },
+            );
+          };
+          if (request.commit) {
+            if (!request.commit(perform)) {
+              return {
+                outcome: 'refused',
+                code: 'not_attached',
+                reason: 'Session authorization changed before applying the update.',
+              };
+            }
+          } else {
+            perform();
+          }
+          if (!attemptedWrite) {
+            return {
+              outcome: 'refused',
+              code: 'binding_changed',
+              reason: 'Session state or readiness changed before applying the update.',
+            };
+          }
+          if (!written) {
+            return {
+              outcome: 'failed',
+              code: 'failed',
+              reason: 'Could not write session control state.',
+            };
+          }
+          const currentState = mod.currentControl();
+          const targetModel =
+            request.model ??
+            currentState?.model ??
+            session?.controls?.model.id ??
+            mod.readyInfo()?.initialModel ??
+            undefined;
+          const targetEffort = currentState?.clearEffort
+            ? undefined
+            : typeof currentState?.effort === 'string'
+              ? currentState.effort
+              : request.model !== undefined
+                ? undefined
+                : session?.controls?.effort;
+          const controls: SessionControls | undefined = targetModel
+            ? {
+                model: { id: targetModel },
+                ...(targetEffort !== undefined && { effort: targetEffort }),
+              }
+            : undefined;
+          // Do not optimistically overwrite active Turn 1's reported controls while a turn runs;
+          // Turn 2's observed.json / claudeAnswerControls confirms the switch instead.
+          if (appliedOn === 'immediate' && controls !== undefined) {
+            deps.onControlsChanged?.(sessionId, controls);
+          }
+          return {
+            outcome: 'accepted',
+            appliedOn,
+            ...(controls !== undefined && { controls }),
+          };
+        },
+      }),
       ...(input !== null && { input: input.driver }),
       ...(usage && {
         usage: {
@@ -837,6 +979,7 @@ export async function createClaudeSession(
         browserLaunch?.starting();
         try {
           await ptySession.start();
+          controlsMod?.startWatching();
           try {
             usage?.start();
           } catch {
@@ -864,6 +1007,8 @@ export async function createClaudeSession(
         offBareEscape?.();
         offBareEscape = null;
         input?.dispose();
+        controlsMod?.dispose();
+        controlsMod = null;
         try {
           usage?.dispose();
         } catch {
@@ -887,6 +1032,8 @@ export async function createClaudeSession(
     offBareEscape?.();
     offBareEscape = null;
     input?.dispose();
+    controlsMod?.dispose();
+    controlsMod = null;
     try {
       usage?.dispose();
     } catch {

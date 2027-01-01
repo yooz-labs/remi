@@ -33,7 +33,7 @@ import {
   profileCheckIntervalSeconds,
   profileCheckTimeoutSeconds,
 } from '../profiles/profile-config.ts';
-import { parseClaudeModels } from './claude-models.ts';
+import { DEFAULT_CLAUDE_MODELS, parseClaudeModels } from './claude-models.ts';
 import { remiHome } from './remi-home.ts';
 import { registryTemplateTable } from './settings-registry.ts';
 
@@ -301,7 +301,7 @@ export interface RemiConfig {
 export const DEFAULT_CONFIG: RemiConfig = {
   profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
-  claudeModels: [],
+  claudeModels: DEFAULT_CLAUDE_MODELS,
   agy: { permission_cards: 'auto' },
   awake: {
     level1: true,

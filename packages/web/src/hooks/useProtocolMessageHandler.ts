@@ -1875,6 +1875,11 @@ export function useProtocolMessageHandler({
       case 'compact_result':
         break;
 
+      // Mid-session model/effort update wire messages (UI switcher ships separately in P3).
+      case 'session_controls_update_request':
+      case 'session_controls_update_result':
+        break;
+
       // M2: a delegated worker's parent and latch changed, or its delegation ended (both fields
       // absent). A take-over result that was in flight is now older than this state.
       case 'subagent_session_state': {

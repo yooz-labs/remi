@@ -1857,7 +1857,7 @@ describe('what cli.ts hands the harness (#1164)', () => {
     for (const field of [
       'sessionId,',
       'workingDirectory,',
-      'extraArgs: [...binding.args, ...promptArgs],',
+      'extraArgs: [...binding.args, ...modArgs, ...promptArgs],',
       'passThrough,',
       'reservedRows,',
     ])

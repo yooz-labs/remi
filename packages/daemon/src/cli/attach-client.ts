@@ -480,6 +480,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       handoff_brief_result: 'ignore',
       compact_request: 'ignore',
       compact_result: 'ignore',
+      session_controls_update_request: 'ignore',
+      session_controls_update_result: 'ignore',
       // M2: Board worker state and control belong to remote clients, not terminal attach.
       subagent_session_state: 'ignore',
       subagent_control_request: 'ignore',

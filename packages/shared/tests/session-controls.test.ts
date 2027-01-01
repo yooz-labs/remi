@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   SESSION_CONTROLS_CAPABILITY,
+  SESSION_CONTROLS_UPDATE_CAPABILITY,
   deserialize,
   forSessionControlsClient,
   serialize,
@@ -143,4 +145,57 @@ test('hello acknowledges model selection only at the corresponding scope', () =>
       else expect(ack).not.toHaveProperty('composerModelSelection');
     }
   }
+});
+
+describe('session_controls_update golden vectors and legacy suppression', () => {
+  const vectors = JSON.parse(
+    readFileSync(
+      new URL('./fixtures/session-controls/update-vectors.json', import.meta.url),
+      'utf8',
+    ),
+  ) as {
+    positive: Array<{ name: string; raw: string; expected: Record<string, unknown> }>;
+    negative: Array<{ name: string; raw: string }>;
+  };
+
+  test('exports the session_controls_update capability', () => {
+    expect(SESSION_CONTROLS_UPDATE_CAPABILITY).toBe('session_controls_update');
+  });
+
+  test.each(vectors.positive)('positive vector: $name', ({ raw, expected }) => {
+    const decoded = deserialize(raw);
+    expect(decoded as unknown).toEqual(expected);
+    if (!decoded) throw new Error('expected decoded message');
+    expect(deserialize(serialize(decoded)) as unknown).toEqual(expected);
+  });
+
+  test.each(vectors.negative)('negative vector: $name', ({ raw }) => {
+    expect(deserialize(raw)).toBeNull();
+  });
+
+  test('rejects non-ISO-8601 timestamps on session_controls_update messages', () => {
+    const badReq = JSON.stringify({
+      type: 'session_controls_update_request',
+      id: '00000000-0000-4000-8000-000000000001',
+      timestamp: 'not-a-timestamp',
+      sessionId: '00000000-0000-4000-8000-000000000002',
+      model: 'sonnet',
+    });
+    const badRes = JSON.stringify({
+      type: 'session_controls_update_result',
+      id: '00000000-0000-4000-8000-000000000003',
+      timestamp: '2026-12-31 00:00:00',
+      requestId: '00000000-0000-4000-8000-000000000001',
+      sessionId: '00000000-0000-4000-8000-000000000002',
+      outcome: 'accepted',
+    });
+    expect(deserialize(badReq)).toBeNull();
+    expect(deserialize(badRes)).toBeNull();
+  });
+
+  test('forSessionControlsClient suppresses session_controls_update_result without session_controls', () => {
+    const result = FIXTURE_BUILDERS.session_controls_update_result();
+    expect(forSessionControlsClient(result, [])).toBeUndefined();
+    expect(forSessionControlsClient(result, [SESSION_CONTROLS_CAPABILITY])).toBe(result);
+  });
 });

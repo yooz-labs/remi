@@ -1,8 +1,32 @@
 /** Model choices and reported session settings (ADR 0056). */
 export const SESSION_CONTROLS_CAPABILITY = 'session_controls';
+export const SESSION_CONTROLS_UPDATE_CAPABILITY = 'session_controls_update';
 export const SESSION_CHOICE_MODELS_MAX = 64;
 export const SESSION_CHOICE_EFFORTS_MAX = 16;
 const TEXT_MAX = 128;
+
+export const SESSION_CONTROLS_UPDATE_OUTCOMES = [
+  'accepted',
+  'refused',
+  'unavailable',
+  'uncertain',
+  'failed',
+] as const;
+export type SessionControlsUpdateOutcome = (typeof SESSION_CONTROLS_UPDATE_OUTCOMES)[number];
+
+export const SESSION_CONTROLS_UPDATE_CODES = [
+  'not_attached',
+  'unsupported',
+  'invalid_selection',
+  'busy',
+  'binding_changed',
+  'rejected',
+  'failed',
+] as const;
+export type SessionControlsUpdateCode = (typeof SESSION_CONTROLS_UPDATE_CODES)[number];
+
+export const SESSION_CONTROLS_APPLIED_ON = ['immediate', 'next_turn'] as const;
+export type SessionControlsAppliedOn = (typeof SESSION_CONTROLS_APPLIED_ON)[number];
 
 export interface SessionModelChoice {
   readonly id: string;

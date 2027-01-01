@@ -1,0 +1,15 @@
+{
+  "type": "session_controls_update_result",
+  "id": "fixture-message-id",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "requestId": "fixture-request-id",
+  "sessionId": "fixture-session-id",
+  "outcome": "accepted",
+  "appliedOn": "immediate",
+  "controls": {
+    "model": {
+      "id": "fixture-model"
+    },
+    "effort": "high"
+  }
+}
