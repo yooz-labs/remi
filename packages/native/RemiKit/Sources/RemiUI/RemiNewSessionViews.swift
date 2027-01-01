@@ -1027,6 +1027,7 @@ struct RemiModelPicker: View {
     let status: String?
     let choices: SessionChoicesState?
     var inSession = false
+    var allowsDefaultOption = true
     var selectedModelID: String? = nil
     let select: (SessionChoiceSelection) -> Void
 
@@ -1126,11 +1127,15 @@ struct RemiModelPicker: View {
 
     private var modelListContent: some View {
         VStack(spacing: 0) {
-            defaultOptionRow
-                .padding(.horizontal, RemiTheme.Spacing.s)
-                .padding(.vertical, RemiTheme.Spacing.xs)
-            ForEach(filtered.visible) { model in
-                Divider().padding(.leading, 36)
+            if allowsDefaultOption {
+                defaultOptionRow
+                    .padding(.horizontal, RemiTheme.Spacing.s)
+                    .padding(.vertical, RemiTheme.Spacing.xs)
+            }
+            ForEach(Array(filtered.visible.enumerated()), id: \.element.id) { index, model in
+                if allowsDefaultOption || index > 0 {
+                    Divider().padding(.leading, 36)
+                }
                 modelOptionRow(model)
                     .id(model.id)
                     .padding(.horizontal, RemiTheme.Spacing.s)

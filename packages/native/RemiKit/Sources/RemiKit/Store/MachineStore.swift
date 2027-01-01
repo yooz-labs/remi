@@ -274,6 +274,15 @@ public final class MachineStore {
     /// The latest model and effort reported for each session (ADR 0056), from its `hello_ack`
     /// or live daemon row. Absent means "Model unreported".
     public internal(set) var sessionControlsBySession: [MachineSessionKey: SessionControls] = [:]
+    /// Per-session mid-session model/effort update state (`.pending` or `.nextTurn`) for standalone
+    /// `.thread` updates (ADR 0056 amendment).
+    public internal(set) var sessionControlsUpdates: [MachineSessionKey: SessionControlsUpdateState] = [:]
+    @ObservationIgnored var pendingSessionControlsUpdates: [String: PendingSessionControlsUpdate] = [:]
+    @ObservationIgnored var sessionControlsUpdateTimeout: Duration = .seconds(15)
+    #if DEBUG
+    /// Test hook for `session_controls_update_request` delivery without a live socket.
+    @ObservationIgnored var sessionControlsUpdateSender: (@MainActor (SessionControlsUpdateRequest, SessionControlsUpdateTarget) -> RemiConnection.ChatSendResult)?
+    #endif
     /// The `controls` carried by the first admitted session-bearing `hello_ack` per session
     /// (distinct from `session_list_response` rows).
     @ObservationIgnored var firstSessionHelloControlsBySession: [MachineSessionKey: SessionControls?] = [:]
@@ -1557,6 +1566,8 @@ public final class MachineStore {
                                             machineIndex: index)
         case .sessionActionResult(let result, let socket):
             receiveSessionAction(result, endpoint: endpoint, socket: socket)
+        case .sessionControlsUpdateResult(let result, let socket):
+            receiveSessionControlsUpdateResult(result, endpoint: endpoint, socket: socket)
         case .sessionContextUsage(let sessionID, let usage):
             sessionContextReports[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = usage
         case .sessionControls(let sessionID, let controls):
@@ -1639,6 +1650,8 @@ public final class MachineStore {
             }
         case .error(let error, let socket, let boardOrigin):
             if let boardOrigin, receiveSessionActionError(error, endpoint: endpoint, socket: boardOrigin),
+               error.code != "SESSION_ENDED", error.code != "AUTH_REQUIRED" { return }
+            if let boardOrigin, receiveSessionControlsUpdateError(error, endpoint: endpoint, socket: boardOrigin),
                error.code != "SESSION_ENDED", error.code != "AUTH_REQUIRED" { return }
             noteChatMediaError(error, on: endpoint)
             if let route = usageRoute(), receiveProfileUsageError(error, on: route) { return }

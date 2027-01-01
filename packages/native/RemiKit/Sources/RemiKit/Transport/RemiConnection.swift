@@ -269,6 +269,7 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case sessionChoicesUnreadable(requestID: String)
     /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
     case sessionActionResult(SessionActionResult, socket: UUID)
+    case sessionControlsUpdateResult(SessionControlsUpdateResult, socket: UUID)
     case sessionContextUsage(sessionID: String, usage: SessionContextUsage?)
     case sessionControls(sessionID: String, controls: SessionControls?)
     /// The answer to a profile status, check, settings or guide request (#1789).
@@ -986,6 +987,7 @@ public actor RemiConnection {
         let composer: UnifiedComposerController.Submission?
         let composerClear: UnifiedComposerController.ClearSubmission?
         let sessionAction: (SessionActionRequest, SessionActionKind, SessionActionTarget, StructuredChatSendPermit)?
+        let sessionControlsUpdate: (SessionControlsUpdateRequest, SessionControlsUpdateTarget, StructuredChatSendPermit)?
         let profileGate: ProfileSendGate?
         var invoked = false
         init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
@@ -993,7 +995,8 @@ public actor RemiConnection {
              structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil,
              composerClear: UnifiedComposerController.ClearSubmission? = nil,
              profileGate: ProfileSendGate? = nil,
-             sessionAction: (SessionActionRequest, SessionActionKind, SessionActionTarget, StructuredChatSendPermit)? = nil) {
+             sessionAction: (SessionActionRequest, SessionActionKind, SessionActionTarget, StructuredChatSendPermit)? = nil,
+             sessionControlsUpdate: (SessionControlsUpdateRequest, SessionControlsUpdateTarget, StructuredChatSendPermit)? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
             self.legacySession = legacySession
@@ -1004,6 +1007,7 @@ public actor RemiConnection {
             self.composerClear = composerClear
             self.profileGate = profileGate
             self.sessionAction = sessionAction
+            self.sessionControlsUpdate = sessionControlsUpdate
         }
 
         /// The session that a message of the older path goes to.
@@ -1019,6 +1023,20 @@ public actor RemiConnection {
             try await deliver(try encoder.encode(request), validateBeforeSend: nil, chatAttempt: attempt)
             return .handedOff
         } catch { return attempt.invoked ? .uncertain : .notInvoked }
+    }
+
+    func sendSessionControlsUpdate(
+        _ request: SessionControlsUpdateRequest, target: SessionControlsUpdateTarget,
+        permit: StructuredChatSendPermit
+    ) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: target.socket, sessionControlsUpdate: (request, target, permit))
+        do {
+            try await deliver(try request.encode(), validateBeforeSend: nil, chatAttempt: attempt)
+            return .handedOff
+        } catch {
+            if error is DeviceKeyUnproven { return .deviceKeyUnproven }
+            return attempt.invoked ? .uncertain : .notInvoked
+        }
     }
 
     /// Sends once, directly to the same signed local hub that admitted the editor.
@@ -1267,6 +1285,23 @@ public actor RemiConnection {
                       HubSupport.check(.init(hub), needs: [.sessionActionsRelay]).isSupported else {
                     throw RelayFailure.closed
                 }
+            }
+            try validateDeviceKey()
+            guard permit.claim() else { throw RelayFailure.closed }
+            return
+        }
+        if let (request, target, permit) = attempt.sessionControlsUpdate {
+            guard !configuration.terminalOnly, boardSocketID == target.socket,
+                  let attachment = composerAttachments[request.sessionId], attachment.isAttached,
+                  attachment.binding == target.binding,
+                  attachment.ack.composerModelSelection == .thread,
+                  HubSupport.check(attachment.ack, needs: [.sessionControlsUpdate]).isSupported
+            else { throw RelayFailure.closed }
+            if configuration.relayPin != nil {
+                guard let hub = admittedHello, hub.sessionId == nil,
+                      hub.composerModelSelection == .relay,
+                      HubSupport.check(.init(hub), needs: [.sessionActionsRelay, .sessionControlsUpdate, .sessionControls]).isSupported
+                else { throw RelayFailure.closed }
             }
             try validateDeviceKey()
             guard permit.claim() else { throw RelayFailure.closed }
@@ -2396,6 +2431,11 @@ public actor RemiConnection {
             if applicationAdmitted, let socket = boardSocketID,
                let result = try? SessionActionResult.decode(data) {
                 eventHandler(.sessionActionResult(result, socket: socket))
+            }
+        case "session_controls_update_result":
+            if applicationAdmitted, let socket = boardSocketID,
+               let result = try? SessionControlsUpdateResult.decode(data) {
+                eventHandler(.sessionControlsUpdateResult(result, socket: socket))
             }
         case "question":
             eventHandler(.question(try decoder.decode(QuestionMessage.self, from: data)))

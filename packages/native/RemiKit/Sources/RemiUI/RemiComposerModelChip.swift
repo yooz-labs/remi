@@ -17,6 +17,14 @@ public struct RemiComposerModelActions {
 
     var target: ComposerModelTarget? { store.composerModelTarget(machineID: machineID, sessionID: sessionID) }
 
+    var updateState: SessionControlsUpdateState? {
+        store.sessionControlsUpdateState(machineID: machineID, sessionID: sessionID)
+    }
+
+    var isWorking: Bool {
+        store.isSessionWorking(machineID: machineID, sessionID: sessionID)
+    }
+
     func reconcile() { store.reconcileComposerModel(machineID: machineID, sessionID: sessionID) }
 }
 
@@ -37,12 +45,29 @@ struct RemiComposerModelChip: View {
     private var modelChoice: ComposerDraftModelChoice? { draft.modelChoice }
 
     private var title: String {
-        guard let choice = modelChoice, actions?.target != nil else {
+        guard let actions, let target = actions.target else {
             return RemiSessionModelHeader.displayText(for: controls)
         }
-        let controls = SessionControls(model: .init(id: choice.selection.model, label: choice.label),
-                                       effort: choice.selection.effort)
-        let label = RemiSessionModelHeader.displayText(for: controls)
+        if target.mode == .thread {
+            if let update = actions.updateState {
+                let targetControls = SessionControls(
+                    model: .init(id: update.selection.model, label: update.label),
+                    effort: update.selection.effort
+                )
+                let label = RemiSessionModelHeader.displayText(for: targetControls)
+                switch update.phase {
+                case .pending: return label
+                case .nextTurn: return "Next: \(label)"
+                }
+            }
+            return RemiSessionModelHeader.displayText(for: controls)
+        }
+        guard let choice = modelChoice else {
+            return RemiSessionModelHeader.displayText(for: controls)
+        }
+        let staged = SessionControls(model: .init(id: choice.selection.model, label: choice.label),
+                                     effort: choice.selection.effort)
+        let label = RemiSessionModelHeader.displayText(for: staged)
         switch choice.state {
         case .pending: return "Next: \(label)"
         case .confirmed: return label
@@ -88,7 +113,8 @@ struct RemiComposerModelChip: View {
     }
 
     private func button(actions: RemiComposerModelActions, target: ComposerModelTarget) -> some View {
-        Button {
+        let updateState = target.mode == .thread ? actions.updateState : nil
+        return Button {
             choices = nil
             ticket = actions.store.requestComposerModels(
                 machineID: actions.machineID, sessionID: actions.sessionID, target: target
@@ -109,7 +135,9 @@ struct RemiComposerModelChip: View {
             showing = true
         } label: {
             HStack(spacing: RemiTheme.Spacing.xxs) {
-                if modelChoice?.state == .pending {
+                if updateState?.isPending == true {
+                    ProgressView().controlSize(.mini).accessibilityHidden(true)
+                } else if updateState?.isNextTurn == true || (target.mode == .message && modelChoice?.state == .pending) {
                     Image(systemName: "clock").accessibilityHidden(true)
                 }
                 Text(verbatim: title).lineLimit(1)
@@ -125,17 +153,46 @@ struct RemiComposerModelChip: View {
     }
 
     private func picker(actions: RemiComposerModelActions, target: ComposerModelTarget) -> some View {
-        RemiComposerModelPicker(
-            profileLabel: target.profileLabel, usage: usage, choices: choices, selected: modelChoice?.selection,
+        let updateState = target.mode == .thread ? actions.updateState : nil
+        let selected: ComposerModelSelection? = if target.mode == .thread {
+            updateState?.selection ?? controls.map { ComposerModelSelection(model: $0.model.id, effort: $0.effort) }
+        } else {
+            modelChoice?.selection
+        }
+        return RemiComposerModelPicker(
+            profileLabel: target.profileLabel,
+            usage: usage,
+            choices: choices,
+            selected: selected,
+            mode: target.mode,
+            isWorking: actions.isWorking,
+            appliedNextTurn: updateState?.isNextTurn == true,
+            isUpdating: updateState?.isPending == true,
+            notice: target.mode == .thread ? draft.modelChoiceNotice : nil,
             close: { showing = false },
             newSession: {
                 showing = false
                 actions.newSession()
             }
         ) { selection, models in
-            actions.store.stageComposerModel(machineID: actions.machineID, sessionID: actions.sessionID,
-                                             target: target, selection: selection, models: models)
-            if selection.model == nil || target.mode == .message { showing = false }
+            if target.mode == .thread {
+                actions.store.updateSessionControls(
+                    machineID: actions.machineID,
+                    sessionID: actions.sessionID,
+                    target: target,
+                    selection: selection,
+                    models: models
+                )
+            } else {
+                actions.store.stageComposerModel(
+                    machineID: actions.machineID,
+                    sessionID: actions.sessionID,
+                    target: target,
+                    selection: selection,
+                    models: models
+                )
+                if selection.model == nil || target.mode == .message { showing = false }
+            }
         }
     }
 }
@@ -145,9 +202,21 @@ struct RemiComposerModelPicker: View {
     let usage: RemiSessionProfileUsage?
     let choices: SessionChoicesState?
     let selected: ComposerModelSelection?
+    var mode: ComposerModelSelectionMode = .message
+    var isWorking: Bool = false
+    var appliedNextTurn: Bool = false
+    var isUpdating: Bool = false
+    var notice: String? = nil
     let close: () -> Void
     let newSession: () -> Void
     let select: (SessionChoiceSelection, [SessionModelChoice]) -> Void
+
+    private var subtitle: String {
+        if mode == .thread {
+            return (isWorking || appliedNextTurn) ? "Applies to next turn" : "Updates this session"
+        }
+        return "Used from your next message."
+    }
 
     var body: some View {
         let models: [SessionModelChoice] = if case .listed(let models) = choices { models } else { [] }
@@ -170,12 +239,33 @@ struct RemiComposerModelPicker: View {
                     .frame(minHeight: RemiTheme.Size.minimumTapTarget)
             }
             .padding(.horizontal, RemiTheme.Spacing.m)
-            Text("Used from your next message.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, RemiTheme.Spacing.m)
-            RemiModelPicker(models: models, chosenModel: chosen, selectedEffort: selected?.effort,
-                            status: status, choices: choices, inSession: true, selectedModelID: selected?.model) { selection in
+            HStack(spacing: RemiTheme.Spacing.xs) {
+                if isUpdating {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                }
+                Text(verbatim: subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, RemiTheme.Spacing.m)
+            if let notice, !notice.isEmpty {
+                Text(verbatim: notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+            }
+            RemiModelPicker(
+                models: models,
+                chosenModel: chosen,
+                selectedEffort: selected?.effort,
+                status: status,
+                choices: choices,
+                inSession: true,
+                allowsDefaultOption: mode != .thread,
+                selectedModelID: selected?.model
+            ) { selection in
+                guard !isUpdating else { return }
                 select(selection, models)
             }
             Button("New session on another profile", action: newSession)

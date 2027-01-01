@@ -203,12 +203,16 @@ extension MachineStore {
     func noteSessionControls(_ controls: SessionControls?, machineIndex index: Int, sessionID: String) {
         let machineID = machines[index].id
         let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        let previous = sessionControlsBySession[key]
         if firstSessionHelloControlsBySession[key] == nil {
             firstSessionHelloControlsBySession[key] = controls
         }
         sessionControlsBySession[key] = controls
         if let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }) {
             machines[index].sessions[row].controls = controls
+        }
+        if controls != previous, sessionControlsUpdates[key]?.isNextTurn == true {
+            sessionControlsUpdates[key] = nil
         }
     }
 
@@ -219,10 +223,17 @@ extension MachineStore {
         let machineID = machines[index].id
         for session in sessions {
             let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)
+            let previous = sessionControlsBySession[key]
             if session.source == "daemon" {
                 sessionControlsBySession[key] = session.controls
+                if session.controls != previous, sessionControlsUpdates[key]?.isNextTurn == true {
+                    sessionControlsUpdates[key] = nil
+                }
             } else if let controls = session.controls {
                 sessionControlsBySession[key] = controls
+                if controls != previous, sessionControlsUpdates[key]?.isNextTurn == true {
+                    sessionControlsUpdates[key] = nil
+                }
             }
         }
     }
