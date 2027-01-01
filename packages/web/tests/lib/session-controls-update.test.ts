@@ -264,16 +264,20 @@ describe('useComposerModel standalone thread controls update', () => {
       expect(m.model.picker?.isUpdating).toBe(true);
       expect(m.model.picker?.choices?.status).toBe('listed');
 
-      // Accepted immediate updates authoritative session.controls and clears spinner.
+      // Accepted immediate omitting model.label preserves display label when model.id matches.
       const firstResult = createSessionControlsUpdateResult(first.message.id, sessionId, 'accepted', {
         appliedOn: 'immediate',
-        controls: { model: { id: 'sonnet', label: 'Sonnet' }, effort: 'high' },
+        controls: { model: { id: 'sonnet' }, effort: 'high' },
       });
       act(() => m.model.receiveUpdateResult(m.connectionId, firstResult, m.routes.get(sessionId)?.actionScope));
       m.render();
       expect(m.model.picker?.isUpdating).toBe(false);
       expect(m.session.controls).toEqual({ model: { id: 'sonnet', label: 'Sonnet' }, effort: 'high' });
       expect(m.model.notice).toBeUndefined();
+
+      // No-op re-selection of current model+effort sends no redundant request.
+      act(() => m.model.picker?.select({ model: 'sonnet', effort: 'high' }));
+      expect(m.sentUpdates).toHaveLength(1);
 
       // 2. Empty-efforts model (Haiku) succeeds and encodes explicit effort: null, plus next_turn behavior.
       act(() => m.model.picker?.select({ model: 'haiku' }));
@@ -382,6 +386,118 @@ describe('useComposerModel standalone thread controls update', () => {
       m.close();
     }
   });
+
+  test('send failure, duplicate-in-flight guard, stale mismatch rejection, unavailable/failed, and nextTurn retention', async () => {
+    const m = mountThreadModel({ updateTimeoutMs: 25 });
+    try {
+      m.render();
+      m.load();
+
+      // 1. sendSessionAction returning false clears spinner and shows failure notice.
+      m.setAllowActionSend(false);
+      act(() => m.model.picker?.select({ model: 'haiku' }));
+      expect(m.sentUpdates).toHaveLength(1);
+      expect(m.model.picker?.isUpdating).toBe(false);
+      expect(m.model.notice).toBe('Could not update model.');
+      m.setAllowActionSend(true);
+
+      // 2. Establish nextTurnUpdate (Haiku).
+      act(() => m.model.picker?.select({ model: 'haiku' }));
+      expect(m.sentUpdates).toHaveLength(2);
+      const r2 = m.sentUpdates[1];
+      if (!r2) throw new Error('Expected second update');
+      act(() =>
+        m.model.receiveUpdateResult(
+          m.connectionId,
+          createSessionControlsUpdateResult(r2.message.id, sessionId, 'accepted', {
+            appliedOn: 'next_turn',
+            controls: { model: { id: 'haiku', label: 'Haiku' } },
+          }),
+          m.routes.get(sessionId)?.actionScope,
+        ),
+      );
+      expect(m.model.picker?.appliedNextTurn).toBe(true);
+      expect(m.model.picker?.selection).toEqual({ model: 'haiku' });
+
+      // 3. Duplicate-in-flight guard blocks concurrent request while pending.
+      act(() => m.model.picker?.select({ model: 'sonnet', effort: 'low' }));
+      expect(m.sentUpdates).toHaveLength(3);
+      act(() => m.model.picker?.select({ model: 'opus', effort: 'max' }));
+      expect(m.sentUpdates).toHaveLength(3);
+
+      // 4. Stale/mismatched receiveUpdateResult and receiveUpdateError are ignored.
+      const r3 = m.sentUpdates[2];
+      if (!r3) throw new Error('Expected third update');
+      act(() => {
+        m.model.receiveUpdateResult(
+          'other-conn' as ConnectionId,
+          createSessionControlsUpdateResult(r3.message.id, sessionId, 'refused', { code: 'busy' }),
+          m.routes.get(sessionId)?.actionScope,
+        );
+        m.model.receiveUpdateResult(
+          m.connectionId,
+          createSessionControlsUpdateResult(r3.message.id, 'other-session', 'refused', { code: 'busy' }),
+          m.routes.get(sessionId)?.actionScope,
+        );
+        m.model.receiveUpdateResult(
+          m.connectionId,
+          createSessionControlsUpdateResult(r3.message.id, sessionId, 'refused', { code: 'busy' }),
+          {},
+        );
+        expect(
+          m.model.receiveUpdateError(
+            m.connectionId,
+            createError('REQUEST_REFUSED', 'Wrong attachment', { requestId: r3.message.id, sessionId }),
+            () => ({}),
+          ),
+        ).toBe(false);
+      });
+      expect(m.model.picker?.isUpdating).toBe(true);
+
+      // 5. Unavailable outcome keeps prior nextTurnUpdate (Haiku) and shows fallback notice when reason is omitted.
+      act(() =>
+        m.model.receiveUpdateResult(
+          m.connectionId,
+          createSessionControlsUpdateResult(r3.message.id, sessionId, 'unavailable', { code: 'unsupported' }),
+          m.routes.get(sessionId)?.actionScope,
+        ),
+      );
+      expect(m.model.picker?.isUpdating).toBe(false);
+      expect(m.model.picker?.appliedNextTurn).toBe(true);
+      expect(m.model.picker?.selection).toEqual({ model: 'haiku' });
+      expect(m.model.notice).toBe('Could not update model.');
+
+      // 6. Failed outcome keeps prior nextTurnUpdate and displays server reason.
+      act(() => m.model.picker?.select({ model: 'sonnet', effort: 'low' }));
+      const r4 = m.sentUpdates[3];
+      if (!r4) throw new Error('Expected fourth update');
+      act(() =>
+        m.model.receiveUpdateResult(
+          m.connectionId,
+          createSessionControlsUpdateResult(r4.message.id, sessionId, 'failed', {
+            code: 'failed',
+            reason: 'RPC failed.',
+          }),
+          m.routes.get(sessionId)?.actionScope,
+        ),
+      );
+      expect(m.model.picker?.appliedNextTurn).toBe(true);
+      expect(m.model.picker?.selection).toEqual({ model: 'haiku' });
+      expect(m.model.notice).toBe('RPC failed.');
+
+      // 7. Timeout clears nextTurnUpdate (matching Native uncertain cleanup).
+      act(() => m.model.picker?.select({ model: 'sonnet', effort: 'low' }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      m.render();
+      expect(m.model.picker?.isUpdating).toBe(false);
+      expect(m.model.picker?.appliedNextTurn).toBe(false);
+      expect(m.model.notice).toBe("Could not confirm model change. Check the session's current settings.");
+    } finally {
+      m.close();
+    }
+  });
 });
 
 describe('ComposerModelChip and ModelPicker thread UI copy and empty efforts', () => {
@@ -400,7 +516,7 @@ describe('ComposerModelChip and ModelPicker thread UI copy and empty efforts', (
     );
     expect(haikuMarkup).not.toContain('Use session model');
     expect(haikuMarkup).not.toContain('Send without a model choice');
-    expect(haikuMarkup).not.toContain('<legend class="text-sm text-[var(--color-text-secondary)]">Effort</legend>');
+    expect(haikuMarkup).not.toContain('Effort');
     expect(haikuMarkup).toContain('Haiku');
 
     const opusMarkup = renderToStaticMarkup(
@@ -495,5 +611,79 @@ describe('ComposerModelChip and ModelPicker thread UI copy and empty efforts', (
     relay.hello(child, messageBinding);
     expect(relay.get(sessionId)?.modelSelection?.mode).toBe('message');
     expect(relay.get(sessionId)?.controlsUpdate).toBe(false);
+  });
+
+  test('open ComposerModelChip thread dialog renders mode copy, hides Use session model, and disables fieldset while updating', () => {
+    const dom = installMiniDom();
+    const root = createRoot(dom.host);
+    const listed = { status: 'listed' as const, models: [...threadModels], observedAt: now() };
+    const controls: SessionControls = { model: { id: 'opus', label: 'Opus' }, effort: 'high' };
+    try {
+      // Idle thread dialog: "Updates this session", enabled fieldset, no "Use session model".
+      act(() =>
+        root.render(
+          createElement(ComposerModelChip, {
+            controls,
+            picker: {
+              mode: 'thread',
+              profile: 'Default profile',
+              choices: listed,
+              selection: { model: 'opus', effort: 'high' },
+              label: 'Opus',
+              isWorking: false,
+              appliedNextTurn: false,
+              isUpdating: false,
+              load() {},
+              select() {},
+              newSession() {},
+            },
+          }),
+        ),
+      );
+      const trigger = dom.host.querySelector('button');
+      if (!trigger) throw new Error('Expected trigger button');
+      act(() => {
+        trigger.click();
+      });
+      const dialog = dom.host.querySelector('[role="dialog"]');
+      expect(dialog?.getAttribute('aria-label')).toBe('Choose session model');
+      expect(dialog?.textContent).toContain('Updates this session');
+      expect(dialog?.textContent).not.toContain('Use session model');
+      const fieldsetsIdle = dialog?.querySelectorAll('fieldset') ?? [];
+      expect(fieldsetsIdle.length).toBeGreaterThan(0);
+      for (const fs of fieldsetsIdle) expect(fs.hasAttribute('disabled')).toBe(false);
+
+      // Working + updating thread dialog: "Applies to next turn" and disabled fieldsets.
+      act(() =>
+        root.render(
+          createElement(ComposerModelChip, {
+            controls,
+            picker: {
+              mode: 'thread',
+              profile: 'Default profile',
+              choices: listed,
+              selection: { model: 'sonnet', effort: 'low' },
+              label: 'Sonnet',
+              isWorking: true,
+              appliedNextTurn: true,
+              isUpdating: true,
+              notice: 'Too many model update requests.',
+              load() {},
+              select() {},
+              newSession() {},
+            },
+          }),
+        ),
+      );
+      const updatedDialog = dom.host.querySelector('[role="dialog"]');
+      expect(updatedDialog?.textContent).toContain('Applies to next turn');
+      expect(updatedDialog?.textContent).toContain('Too many model update requests.');
+      const fieldsetsUpdating = updatedDialog?.querySelectorAll('fieldset') ?? [];
+      expect(fieldsetsUpdating.length).toBeGreaterThan(0);
+      for (const fs of fieldsetsUpdating) expect(fs.hasAttribute('disabled')).toBe(true);
+    } finally {
+      act(() => root.unmount());
+      dom.restore();
+    }
   });
 });

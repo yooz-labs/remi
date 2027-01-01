@@ -263,6 +263,7 @@ struct RemiComposerModelPicker: View {
                 choices: choices,
                 inSession: true,
                 allowsDefaultOption: mode != .thread,
+                disabled: isUpdating,
                 selectedModelID: selected?.model
             ) { selection in
                 guard !isUpdating else { return }

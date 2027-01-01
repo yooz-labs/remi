@@ -1,7 +1,8 @@
 import Foundation
 
-/// Keyed on stable socket, catalog route, binding, mode, and profile (not per-ack `attachment.id`
-/// UUID) so benign `hello_ack` refreshes preserve in-flight control updates and open pickers.
+/// Keyed on stable endpoint, socket, catalog route, binding, mode, and profile (not per-ack
+/// `attachment.id` UUID) so benign `hello_ack` refreshes preserve in-flight control updates
+/// and open pickers.
 public struct ComposerModelTarget: Sendable, Equatable {
     let endpoint: MachineEndpoint
     let socket: UUID
@@ -123,7 +124,7 @@ extension MachineStore {
         guard let machine = machine(withIdentifier: machineID) else { return false }
         let status = machine.sessionActivity[sessionID]?.status
             ?? machine.sessions.first(where: { $0.sessionId == sessionID })?.status
-        return status == "thinking" || status == "executing" || status == "working" || status == "running"
+        return status == "thinking" || status == "executing"
     }
 
     @discardableResult
@@ -217,6 +218,18 @@ extension MachineStore {
             wireEffort = reconciled.map { .set($0) } ?? .unchanged
         }
 
+        let requestedSelection = ComposerModelSelection(model: model.id, effort: resolvedEffort)
+        let effectiveSelection: ComposerModelSelection?
+        if let existing = sessionControlsUpdates[key], existing.target == target {
+            effectiveSelection = existing.selection
+        } else if let reported = sessionControls(machineID: machineID, sessionID: sessionID) {
+            effectiveSelection = ComposerModelSelection(model: reported.model.id, effort: reported.effort)
+        } else {
+            effectiveSelection = nil
+        }
+        if effectiveSelection == requestedSelection {
+            return
+        }
         let requestID = UUID().uuidString.lowercased()
         let request = SessionControlsUpdateRequest(
             id: requestID,
@@ -230,7 +243,6 @@ extension MachineStore {
             socket: target.socket,
             binding: target.binding
         )
-        let requestedSelection = ComposerModelSelection(model: model.id, effort: resolvedEffort)
         let previousNextTurn: (selection: ComposerModelSelection, label: String)?
         if let existing = sessionControlsUpdates[key], existing.target == target,
            case .nextTurn(let prevSel, let prevLabel) = existing.phase {
@@ -314,10 +326,20 @@ extension MachineStore {
             let appliedOn = result.appliedOn ?? .immediate
             if appliedOn == .immediate {
                 sessionControlsUpdates[key] = nil
-                let updated = result.controls ?? SessionControls(
-                    model: .init(id: pending.selection.model, label: pending.label),
-                    effort: pending.selection.effort
-                )
+                let updated: SessionControls
+                if let reported = result.controls {
+                    let label = reported.model.label ?? (WireGuards.same(reported.model.id, pending.selection.model)
+                        ? pending.label : nil)
+                    updated = SessionControls(
+                        model: .init(id: reported.model.id, label: label),
+                        effort: reported.effort
+                    )
+                } else {
+                    updated = SessionControls(
+                        model: .init(id: pending.selection.model, label: pending.label),
+                        effort: pending.selection.effort
+                    )
+                }
                 if let index = machines.firstIndex(where: { $0.id == key.machineID }) {
                     noteSessionControls(updated, machineIndex: index, sessionID: key.sessionID)
                 }
@@ -363,7 +385,9 @@ extension MachineStore {
         guard case .string(let id)? = error.details?["requestId"],
               let pending = pendingSessionControlsUpdates[id],
               pending.updateTarget.endpoint == endpoint,
-              pending.updateTarget.socket == socket else { return false }
+              pending.updateTarget.socket == socket,
+              composerModelTarget(machineID: pending.key.machineID, sessionID: pending.key.sessionID) == pending.target
+        else { return false }
         if let session = error.details?["sessionId"] {
             guard case .string(let sessionID) = session,
                   WireGuards.same(pending.key.sessionID, sessionID) else { return false }

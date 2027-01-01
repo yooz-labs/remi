@@ -258,7 +258,7 @@ export class ComposerRoutes {
       const threadSupported =
         route.attachState === 'attached' &&
         Boolean(route.actionScope) &&
-        route.binding.harnessSessionId != null &&
+        Boolean(route.binding.harnessSessionId) &&
         hubSupport(ack, [SESSION_CONTROLS_UPDATE_CAPABILITY]).supported &&
         (this.mode === 'direct' ||
           (this.hub?.composerModelSelection === 'relay' &&

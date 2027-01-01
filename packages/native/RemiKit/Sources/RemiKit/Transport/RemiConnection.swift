@@ -267,10 +267,10 @@ public enum RemiInboundEvent: Sendable, Equatable {
     /// A `session_choices_response` whose shape this app could not read; carries its requestId so the
     /// waiting request settles as unavailable without closing the socket.
     case sessionChoicesUnreadable(requestID: String)
-    /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
     case sessionActionResult(SessionActionResult, socket: UUID)
     case sessionControlsUpdateResult(SessionControlsUpdateResult, socket: UUID)
     case sessionContextUsage(sessionID: String, usage: SessionContextUsage?)
+    /// Configured model and effort reported on a relay child session's `hello_ack` (ADR 0056).
     case sessionControls(sessionID: String, controls: SessionControls?)
     /// The answer to a profile status, check, settings or guide request (#1789).
     case profileStatus(ProfileStatusReply)
@@ -560,6 +560,24 @@ public actor RemiConnection {
         authenticatedServerPublicKey = serverPublicKey
         admittedHello = hello
         applicationAdmitted = true
+    }
+    /// Owned unit tests only: seeds an admitted connection with a board socket and attached session
+    /// so tests can exercise `sendSessionControlsUpdate` guard checks inside `validateChatOrigin`.
+    func ownedAdmitSessionControlsForTesting(
+        serverPublicKey: Data,
+        hubOrSessionHello: HelloAckMessage,
+        attachmentHello: HelloAckMessage,
+        socketID: UUID
+    ) {
+        let task = session.webSocketTask(with: configuration.url)
+        socket = task
+        authenticatedServerPublicKey = serverPublicKey
+        admittedHello = hubOrSessionHello
+        applicationAdmitted = true
+        boardSocketID = socketID
+        if let sessionID = attachmentHello.sessionId {
+            composerAttachments[sessionID] = ComposerAttachment(attachmentHello)
+        }
     }
     /// Owned unit tests only: delivers raw inbound bytes through `handle(_:on:)` on the seeded task.
     func ownedDeliverInboundForTesting(_ data: Data) async throws {

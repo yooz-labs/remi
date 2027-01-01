@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import RemiKit
 @testable import RemiPush
@@ -98,12 +99,23 @@ import SwiftUI
     @Test func protocolGoldenFixturesAndISOTimestampBounds() throws {
         let reqFixture = try FixtureConformanceTests.fixture("session_controls_update_request")
         let decodedReq = try SessionControlsUpdateRequest.decode(reqFixture)
+        #expect(decodedReq.id == "fixture-request-id")
+        #expect(decodedReq.timestamp == "2026-01-01T00:00:00.000Z")
         #expect(decodedReq.sessionId == "fixture-session-id")
+        #expect(decodedReq.model == "fixture-model")
+        #expect(decodedReq.effort == .set("high"))
 
         let resFixture = try FixtureConformanceTests.fixture("session_controls_update_result")
         let decodedRes = try SessionControlsUpdateResult.decode(resFixture)
+        #expect(decodedRes.id == "fixture-message-id")
+        #expect(decodedRes.timestamp == "2026-01-01T00:00:00.000Z")
         #expect(decodedRes.requestId == "fixture-request-id")
         #expect(decodedRes.sessionId == "fixture-session-id")
+        #expect(decodedRes.outcome == .accepted)
+        #expect(decodedRes.code == nil)
+        #expect(decodedRes.reason == nil)
+        #expect(decodedRes.appliedOn == .immediate)
+        #expect(decodedRes.controls == SessionControls(model: .init(id: "fixture-model", label: nil), effort: "high"))
 
         // CONFIG_ISO_TIME allows 0 to 3 fractional digits and literal Z only.
         for valid in [
@@ -258,7 +270,7 @@ struct SessionControlsUpdateStoreTests {
         #expect(store.composerModelTarget(machineID: key.machineID, sessionID: key.sessionID) == target)
         #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.isPending == true)
 
-        // Immediate accepted result updates authoritative controls immediately and clears pending state.
+        // Immediate accepted result omitting model.label preserves pending display label when id matches.
         let immediateResult = SessionControlsUpdateResult(
             id: UUID().uuidString.lowercased(),
             timestamp: WireTimestamp.string(),
@@ -266,12 +278,20 @@ struct SessionControlsUpdateStoreTests {
             sessionId: session,
             outcome: .accepted,
             appliedOn: .immediate,
-            controls: SessionControls(model: .init(id: "sonnet", label: "Sonnet"), effort: "high")
+            controls: SessionControls(model: .init(id: "sonnet", label: nil), effort: "high")
         )
         store.receive(.sessionControlsUpdateResult(immediateResult, socket: socket), from: endpoint, generation: generation)
         #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID) == nil)
-        #expect(store.sessionControls(machineID: key.machineID, sessionID: key.sessionID) == immediateResult.controls)
+        let expectedImmediateControls = SessionControls(model: .init(id: "sonnet", label: "Sonnet"), effort: "high")
+        #expect(store.sessionControls(machineID: key.machineID, sessionID: key.sessionID) == expectedImmediateControls)
         #expect(store.drafts[key].modelChoiceNotice == nil)
+
+        // No-op re-selection of current model+effort does not send a redundant request.
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "high"), models: models
+        )
+        #expect(sent.count == 1)
 
         // 2. Empty-efforts model (Haiku) succeeds and encodes explicit `"effort": null`, plus next_turn behavior.
         store.updateSessionControls(
@@ -302,8 +322,8 @@ struct SessionControlsUpdateStoreTests {
         #expect(nextState.isNextTurn)
         #expect(nextState.selection == ComposerModelSelection(model: "haiku", effort: nil))
 
-        // Unchanged periodic census keeps nextTurn visible; changed census clears nextTurn.
-        store.receive(.sessionControls(sessionID: session, controls: immediateResult.controls), from: endpoint, generation: generation)
+        // Unchanged hello_ack sessionControls (noteSessionControls) keeps nextTurn visible; changed clears nextTurn.
+        store.receive(.sessionControls(sessionID: session, controls: expectedImmediateControls), from: endpoint, generation: generation)
         #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.isNextTurn == true)
         store.receive(.sessionControls(sessionID: session, controls: nextTurnResult.controls), from: endpoint, generation: generation)
         #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID) == nil)
@@ -354,6 +374,196 @@ struct SessionControlsUpdateStoreTests {
         #expect(store.drafts[key].modelChoiceNotice == "Too many model update requests.")
     }
 
+    @Test func sessionListCensusUpdatesAndClearsNextTurnOnAuthoritativeChangeOrNil() throws {
+        let (store, endpoint, generation, socket, key) = try makeRelayStore()
+        defer { store.stop() }
+        let target = try #require(store.composerModelTarget(machineID: key.machineID, sessionID: key.sessionID))
+        var sent: [SessionControlsUpdateRequest] = []
+        store.sessionControlsUpdateSender = { request, _ in
+            sent.append(request)
+            return .handedOff
+        }
+
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "haiku", effort: nil), models: models
+        )
+        let req = try #require(sent.last)
+        let accepted = SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(),
+            timestamp: WireTimestamp.string(),
+            requestId: req.id,
+            sessionId: session,
+            outcome: .accepted,
+            appliedOn: .nextTurn,
+            controls: SessionControls(model: .init(id: "haiku", label: "Haiku"), effort: nil)
+        )
+        store.receive(.sessionControlsUpdateResult(accepted, socket: socket), from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.isNextTurn == true)
+
+        func makeCensus(controls: [String: Any]?) throws -> SessionListResponse {
+            var row: [String: Any] = [
+                "sessionId": session,
+                "name": "Session",
+                "projectPath": "/fixture",
+                "status": "idle",
+                "source": "daemon",
+                "harness": "claude",
+                "canAttach": true,
+                "canResume": false,
+                "harnessSessionId": "conv-1",
+            ]
+            if let controls { row["controls"] = controls }
+            let data = try FixtureConformanceTests.edited("session_list_response", [
+                "sessions": [row],
+            ])
+            return try JSONDecoder().decode(SessionListResponse.self, from: data)
+        }
+
+        // Unchanged daemon row keeps nextTurn visible.
+        store.receive(.sessions(try makeCensus(controls: ["model": ["id": "opus", "label": "Opus"], "effort": "high"])),
+                      from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.isNextTurn == true)
+
+        // Daemon row with controls == nil clears both sessionControls and nextTurn.
+        store.receive(.sessions(try makeCensus(controls: nil)), from: endpoint, generation: generation)
+        #expect(store.sessionControls(machineID: key.machineID, sessionID: key.sessionID) == nil)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID) == nil)
+
+        // Another nextTurn cleared by a changed daemon census row.
+        store.receive(.sessions(try makeCensus(controls: ["model": ["id": "opus", "label": "Opus"], "effort": "high"])),
+                      from: endpoint, generation: generation)
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let req2 = try #require(sent.last)
+        store.receive(.sessionControlsUpdateResult(SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(),
+            timestamp: WireTimestamp.string(),
+            requestId: req2.id,
+            sessionId: session,
+            outcome: .accepted,
+            appliedOn: .nextTurn,
+            controls: SessionControls(model: .init(id: "sonnet", label: "Sonnet"), effort: "low")
+        ), socket: socket), from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.isNextTurn == true)
+        store.receive(.sessions(try makeCensus(controls: ["model": ["id": "sonnet", "label": "Sonnet"], "effort": "low"])),
+                      from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID) == nil)
+        #expect(store.sessionControls(machineID: key.machineID, sessionID: key.sessionID)?.model.id == "sonnet")
+    }
+
+    @Test func negativePathsPreviousNextTurnStaleMismatchOutcomesAndLifecycleErrors() async throws {
+        let (store, endpoint, generation, socket, key) = try makeRelayStore()
+        defer { store.stop() }
+        let target = try #require(store.composerModelTarget(machineID: key.machineID, sessionID: key.sessionID))
+        var sent: [SessionControlsUpdateRequest] = []
+        store.sessionControlsUpdateSender = { request, _ in
+            sent.append(request)
+            return .handedOff
+        }
+
+        // Establish a nextTurn state (Haiku).
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "haiku", effort: nil), models: models
+        )
+        let r1 = try #require(sent.last)
+        store.receive(.sessionControlsUpdateResult(SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+            requestId: r1.id, sessionId: session, outcome: .accepted, appliedOn: .nextTurn,
+            controls: SessionControls(model: .init(id: "haiku", label: "Haiku"), effort: nil)
+        ), socket: socket), from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.selection.model == "haiku")
+
+        // Start a second update (Sonnet), verify stale/mismatched results and errors are ignored.
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let r2 = try #require(sent.last)
+        let wrongSocketResult = SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+            requestId: r2.id, sessionId: session, outcome: .refused, code: .busy, reason: "Wrong socket"
+        )
+        store.receive(.sessionControlsUpdateResult(wrongSocketResult, socket: UUID()), from: endpoint, generation: generation)
+        let wrongSessionResult = SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+            requestId: r2.id, sessionId: "other-session", outcome: .refused, code: .busy, reason: "Wrong session"
+        )
+        store.receive(.sessionControlsUpdateResult(wrongSessionResult, socket: socket), from: endpoint, generation: generation)
+        let wrongError = try JSONDecoder().decode(ErrorMessage.self, from: FixtureConformanceTests.edited("error", [
+            "code": "REQUEST_REFUSED", "message": "Wrong socket",
+            "details": ["requestId": r2.id, "sessionId": session],
+        ]))
+        #expect(!store.receiveSessionControlsUpdateError(wrongError, endpoint: endpoint, socket: UUID()))
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.isPending == true)
+
+        // Unavailable outcome restores previousNextTurn (Haiku) and uses fallback notice when reason is nil.
+        store.receive(.sessionControlsUpdateResult(SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+            requestId: r2.id, sessionId: session, outcome: .unavailable, code: .unsupported, reason: nil
+        ), socket: socket), from: endpoint, generation: generation)
+        let restoredAfterUnavailable = try #require(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID))
+        #expect(restoredAfterUnavailable.isNextTurn)
+        #expect(restoredAfterUnavailable.selection.model == "haiku")
+        #expect(store.drafts[key].modelChoiceNotice == "Could not update model.")
+
+        // Failed outcome also restores previousNextTurn and surfaces server reason.
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let r3 = try #require(sent.last)
+        store.receive(.sessionControlsUpdateResult(SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+            requestId: r3.id, sessionId: session, outcome: .failed, code: .failed, reason: "RPC failed."
+        ), socket: socket), from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.selection.model == "haiku")
+        #expect(store.drafts[key].modelChoiceNotice == "RPC failed.")
+
+        // Error frame restores previousNextTurn.
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let r4 = try #require(sent.last)
+        let refusedError = try JSONDecoder().decode(ErrorMessage.self, from: FixtureConformanceTests.edited("error", [
+            "code": "REQUEST_REFUSED", "message": "Rate limited.",
+            "details": ["requestId": r4.id, "sessionId": session],
+        ]))
+        store.receive(.error(refusedError, boardOrigin: socket), from: endpoint, generation: generation)
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID)?.selection.model == "haiku")
+        #expect(store.drafts[key].modelChoiceNotice == "Rate limited.")
+
+        // Timeout clears pending AND previousNextTurn (uncertain whether update applied).
+        store.sessionControlsUpdateTimeout = .milliseconds(25)
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(store.sessionControlsUpdateState(machineID: key.machineID, sessionID: key.sessionID) == nil)
+        #expect(store.drafts[key].modelChoiceNotice == "Could not confirm model change. Check the session's current settings.")
+
+        // AUTH_REQUIRED and SESSION_ENDED are NOT swallowed by receiveSessionControlsUpdateError.
+        store.sessionControlsUpdateTimeout = .seconds(15)
+        store.updateSessionControls(
+            machineID: key.machineID, sessionID: key.sessionID, target: target,
+            selection: SessionChoiceSelection(model: "sonnet", effort: "low"), models: models
+        )
+        let r5 = try #require(sent.last)
+        let authError = try JSONDecoder().decode(ErrorMessage.self, from: FixtureConformanceTests.edited("error", [
+            "code": "AUTH_REQUIRED", "message": "Authentication expired.",
+            "details": ["requestId": r5.id, "sessionId": session],
+        ]))
+        store.receive(.error(authError, boardOrigin: socket), from: endpoint, generation: generation)
+        // AUTH_REQUIRED passed through to MachineStore error handler, clearing sessionControlsBySession.
+        #expect(store.sessionControlsBySession[key] == nil)
+        #expect(store.sessionControlsUpdates[key] == nil)
+    }
+
     @Test func emptyEffortsModelSelectionWorksInStageComposerModelAndMessageModeNeverSendsUpdate() throws {
         // Thread stageComposerModel accepts empty efforts without error.
         let (threadStore, _, _, _, threadKey) = try makeRelayStore()
@@ -366,7 +576,7 @@ struct SessionControlsUpdateStoreTests {
         #expect(threadStore.drafts[threadKey].modelChoice?.selection == ComposerModelSelection(model: "haiku", effort: nil))
         #expect(threadStore.drafts[threadKey].modelChoiceNotice == nil)
 
-        // Message mode (agy) attaches model to composer_submit_request and never sends session_controls_update_request.
+        // Message mode (agy) uses stageComposerModel for composer_submit_request and refuses updateSessionControls.
         let (msgStore, _, _, _, msgKey) = try makeRelayStore(
             hubCaps: ["unified_composer", "session_controls"],
             childCaps: ["unified_composer"],
@@ -447,15 +657,12 @@ struct SessionControlsUpdateStoreTests {
         #expect(store.drafts[key].modelChoiceNotice == "Could not confirm model change. Check the session's current settings.")
     }
 
-    @Test func connectionRejectsUnadmittedOrRetiredControlsUpdateWithoutWriting() async throws {
-        let endpoint = MachineEndpoint(host: "127.0.0.1", port: 28445)
-        let url = try #require(endpoint.webSocketURL)
-        let connection = RemiConnection(
-            configuration: RemiConnectionConfiguration(url: url, clientVersion: "P3", clientId: "fixture"),
-            identity: ClientIdentity(),
-            stateHandler: { _ in },
-            eventHandler: { _ in }
-        )
+    @Test func connectionValidateChatOriginRejectsRetiredPermitMismatchesAndMissingCapabilities() async throws {
+        let serverKey = Data(repeating: 9, count: 32)
+        let directEndpoint = MachineEndpoint(host: "127.0.0.1", port: 28445)
+        let directURL = try #require(directEndpoint.webSocketURL)
+        let socketID = UUID()
+        let binding = ComposerBinding(harness: "claude", harnessSessionID: "conv-1")
         let request = SessionControlsUpdateRequest(
             id: UUID().uuidString.lowercased(),
             timestamp: WireTimestamp.string(),
@@ -463,21 +670,100 @@ struct SessionControlsUpdateStoreTests {
             model: "sonnet",
             effort: .set("high")
         )
-        let target = SessionControlsUpdateTarget(
-            endpoint: endpoint,
-            socket: UUID(),
-            binding: ComposerBinding(harness: "claude", harnessSessionID: "conv-1")
+
+        // 1. Admitted direct connection with valid capability: retired permit, wrong socket, and wrong binding all return .notInvoked.
+        let validChild = try makeAck(sessionID: session, mode: "thread", caps: ["unified_composer", "session_controls_update"])
+        let receivedEvents = OSAllocatedUnfairLock(initialState: [RemiInboundEvent]())
+        let directConn = RemiConnection(
+            configuration: RemiConnectionConfiguration(url: directURL, clientVersion: "P3", clientId: "fixture"),
+            identity: ClientIdentity(),
+            stateHandler: { _ in },
+            eventHandler: { event in receivedEvents.withLock { $0.append(event) } }
         )
-        let permit = StructuredChatSendPermit()
-        let result = await connection.sendSessionControlsUpdate(request, target: target, permit: permit)
-        guard case .notInvoked = result else {
-            Issue.record("Expected unadmitted connection to return .notInvoked without writing")
+        await directConn.ownedAdmitSessionControlsForTesting(
+            serverPublicKey: serverKey, hubOrSessionHello: validChild, attachmentHello: validChild, socketID: socketID
+        )
+
+        let retiredPermit = StructuredChatSendPermit()
+        retiredPermit.retire()
+        let validTarget = SessionControlsUpdateTarget(endpoint: directEndpoint, socket: socketID, binding: binding)
+        guard case .notInvoked = await directConn.sendSessionControlsUpdate(request, target: validTarget, permit: retiredPermit) else {
+            Issue.record("Retired permit must fail before writing")
             return
         }
+
+        let wrongSocketPermit = StructuredChatSendPermit()
+        let wrongSocketTarget = SessionControlsUpdateTarget(endpoint: directEndpoint, socket: UUID(), binding: binding)
+        guard case .notInvoked = await directConn.sendSessionControlsUpdate(request, target: wrongSocketTarget, permit: wrongSocketPermit) else {
+            Issue.record("Mismatched socket must fail before writing")
+            return
+        }
+        #expect(wrongSocketPermit.claim(), "Guard must reject before claiming permit")
+
+        let wrongBindingPermit = StructuredChatSendPermit()
+        let wrongBindingTarget = SessionControlsUpdateTarget(
+            endpoint: directEndpoint, socket: socketID,
+            binding: ComposerBinding(harness: "claude", harnessSessionID: "conv-other")
+        )
+        guard case .notInvoked = await directConn.sendSessionControlsUpdate(request, target: wrongBindingTarget, permit: wrongBindingPermit) else {
+            Issue.record("Mismatched binding must fail before writing")
+            return
+        }
+        #expect(wrongBindingPermit.claim(), "Guard must reject before claiming permit")
+
+        // Inbound session_controls_update_result decodes and emits event on admitted socket.
+        let inboundResult = SessionControlsUpdateResult(
+            id: UUID().uuidString.lowercased(), timestamp: WireTimestamp.string(),
+            requestId: request.id, sessionId: session, outcome: .accepted, appliedOn: .immediate,
+            controls: SessionControls(model: .init(id: "sonnet", label: "Sonnet"), effort: "high")
+        )
+        try await directConn.ownedDeliverInboundForTesting(try inboundResult.encode())
+        let emitted = receivedEvents.withLock { $0 }
+        #expect(emitted.contains(.sessionControlsUpdateResult(inboundResult, socket: socketID)))
+
+        // 2. Admitted direct connection missing session_controls_update capability fails before permit claim.
+        let incapableChild = try makeAck(sessionID: session, mode: "thread", caps: ["unified_composer"])
+        let incapableConn = RemiConnection(
+            configuration: RemiConnectionConfiguration(url: directURL, clientVersion: "P3", clientId: "fixture"),
+            identity: ClientIdentity(),
+            stateHandler: { _ in },
+            eventHandler: { _ in }
+        )
+        await incapableConn.ownedAdmitSessionControlsForTesting(
+            serverPublicKey: serverKey, hubOrSessionHello: incapableChild, attachmentHello: incapableChild, socketID: socketID
+        )
+        let incapablePermit = StructuredChatSendPermit()
+        guard case .notInvoked = await incapableConn.sendSessionControlsUpdate(request, target: validTarget, permit: incapablePermit) else {
+            Issue.record("Missing session_controls_update capability must fail before writing")
+            return
+        }
+        #expect(incapablePermit.claim())
+
+        // 3. Admitted relay connection missing hub session_controls_update capability fails before permit claim.
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(serverKey))
+        let relayEndpoint = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let relayURL = try #require(relayEndpoint.webSocketURL)
+        let missingHubCap = try makeAck(sessionID: nil, mode: "relay", caps: ["session_actions_relay", "session_controls"])
+        let relayConn = RemiConnection(
+            configuration: RemiConnectionConfiguration(url: relayURL, clientVersion: "P3", clientId: "fixture", relayPin: pin),
+            identity: ClientIdentity(),
+            stateHandler: { _ in },
+            eventHandler: { _ in }
+        )
+        await relayConn.ownedAdmitSessionControlsForTesting(
+            serverPublicKey: serverKey, hubOrSessionHello: missingHubCap, attachmentHello: validChild, socketID: socketID
+        )
+        let relayPermit = StructuredChatSendPermit()
+        let relayTarget = SessionControlsUpdateTarget(endpoint: relayEndpoint, socket: socketID, binding: binding)
+        guard case .notInvoked = await relayConn.sendSessionControlsUpdate(request, target: relayTarget, permit: relayPermit) else {
+            Issue.record("Missing relay hub session_controls_update capability must fail before writing")
+            return
+        }
+        #expect(relayPermit.claim())
     }
 
     #if os(macOS)
-    @Test func threadPickerHidesDefaultOptionShowsModeCopyAndHidesEmptyEfforts() async throws {
+    @Test func threadPickerHidesDefaultOptionShowsModeCopyHidesEmptyEffortsAndDisablesWhileUpdating() async throws {
         let idlePicker = RemiComposerModelPicker(
             profileLabel: "Default profile",
             usage: nil,
@@ -507,7 +793,7 @@ struct SessionControlsUpdateStoreTests {
             mode: .thread,
             isWorking: true,
             appliedNextTurn: true,
-            isUpdating: false,
+            isUpdating: true,
             notice: "Too many model update requests.",
             close: {},
             newSession: {}
@@ -518,6 +804,10 @@ struct SessionControlsUpdateStoreTests {
         #expect(workingView.shows("Applies to next turn"))
         #expect(workingView.shows("Too many model update requests."))
         #expect(workingView.shows("Effort"))
+        let sonnetButton = try #require(workingView.element("Sonnet"))
+        #expect(!sonnetButton.isEnabled)
+        let lowButton = try #require(workingView.element("Low"))
+        #expect(!lowButton.isEnabled)
     }
     #endif
 }

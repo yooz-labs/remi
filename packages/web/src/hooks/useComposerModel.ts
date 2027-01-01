@@ -281,10 +281,20 @@ export function useComposerModel({
           nextTurnUpdate: undefined,
           notice: undefined,
         }));
-        const updated: SessionControls = result.controls ?? {
-          model: { id: entry.selection.model, label: entry.label },
-          ...(entry.selection.effort && { effort: entry.selection.effort }),
-        };
+        const updated: SessionControls = result.controls
+          ? {
+              model: {
+                id: result.controls.model.id,
+                ...((result.controls.model.label || result.controls.model.id === entry.selection.model) && {
+                  label: result.controls.model.label ?? entry.label,
+                }),
+              },
+              ...(result.controls.effort !== undefined && { effort: result.controls.effort }),
+            }
+          : {
+              model: { id: entry.selection.model, label: entry.label },
+              ...(entry.selection.effort && { effort: entry.selection.effort }),
+            };
         onControlsAppliedRef.current?.(connectionId, result.sessionId, updated);
       }
       return;
@@ -294,6 +304,7 @@ export function useComposerModel({
       updateForKey(entry.sessionKey, entry.owner, (latest) => ({
         ...latest,
         pendingUpdate: undefined,
+        nextTurnUpdate: undefined,
         notice: controlsUpdateUncertainNotice,
       }));
       return;
@@ -396,14 +407,19 @@ export function useComposerModel({
           effort = listed.defaultEffort ?? listed.efforts[0] ?? null;
         }
 
-        const request = createSessionControlsUpdateRequest(session.id, {
-          model: listed.id,
-          effort,
-        });
         const nextSelection: ComposerModelSelection = {
           model: listed.id,
           ...(effort !== null && { effort }),
         };
+        const effectiveModel = nextTurnUpdate?.selection.model ?? session.controls?.model.id;
+        const effectiveEffort = nextTurnUpdate?.selection.effort ?? session.controls?.effort;
+        if (effectiveModel === nextSelection.model && effectiveEffort === nextSelection.effort) {
+          return;
+        }
+        const request = createSessionControlsUpdateRequest(session.id, {
+          model: listed.id,
+          effort,
+        });
         const label = choiceText(listed.label);
         const sessionKey = key;
         const capturedOwner = owner;
@@ -414,6 +430,7 @@ export function useComposerModel({
           updateForKey(sessionKey, capturedOwner, (latest) => ({
             ...latest,
             pendingUpdate: undefined,
+            nextTurnUpdate: undefined,
             notice: controlsUpdateUncertainNotice,
           }));
         }, updateTimeoutMs);

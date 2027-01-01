@@ -1028,6 +1028,7 @@ struct RemiModelPicker: View {
     let choices: SessionChoicesState?
     var inSession = false
     var allowsDefaultOption = true
+    var disabled = false
     var selectedModelID: String? = nil
     let select: (SessionChoiceSelection) -> Void
 
@@ -1098,6 +1099,7 @@ struct RemiModelPicker: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
                 .clipShape(RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
+                .disabled(disabled)
             }
 
             if let chosen = chosenModel, !chosen.efforts.isEmpty {
@@ -1113,6 +1115,7 @@ struct RemiModelPicker: View {
                         }
                         .frame(maxHeight: effortListMaxHeight)
                     }
+                    .disabled(disabled)
                 }
                 .layoutPriority(1)
             }
@@ -1208,6 +1211,7 @@ struct RemiModelPicker: View {
         let label = RemiDisplayText.escape(SessionChoicesCopy.choiceText(item.label))
         let spoken = item.isDefault ? "\(label), \(SessionChoicesCopy.defaultModelMarker)" : label
         return Button {
+            guard allowsDefaultOption || !isSelected else { return }
             select(SessionChoiceSelection(model: item.id, effort: nil))
         } label: {
             HStack(alignment: .center, spacing: RemiTheme.Spacing.s) {
@@ -1256,6 +1260,7 @@ struct RemiModelPicker: View {
                     let isSelected = selectedEffort == effort
                     let title = RemiDisplayText.escape(SessionChoicesCopy.effortLabel(effort))
                     Button {
+                        guard allowsDefaultOption || !isSelected else { return }
                         select(SessionChoiceSelection(model: model.id, effort: effort))
                     } label: {
                         Text(verbatim: title)
@@ -1283,6 +1288,7 @@ struct RemiModelPicker: View {
                     let isSelected = selectedEffort == effort
                     let title = RemiDisplayText.escape(SessionChoicesCopy.effortLabel(effort))
                     Button {
+                        guard allowsDefaultOption || !isSelected else { return }
                         select(SessionChoiceSelection(model: model.id, effort: effort))
                     } label: {
                         HStack(spacing: RemiTheme.Spacing.s) {
