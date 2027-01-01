@@ -139,9 +139,68 @@ describe('createResumeSessionHandlers', () => {
 
     const questionMsgs = sendCalls.filter((c) => c.message.type === 'question');
     expect(questionMsgs).toHaveLength(1);
-    const q = questionMsgs[0]?.message as { question: { id: UUID; held?: boolean } };
+    const q = questionMsgs[0]?.message as {
+      question: { id: UUID; held?: boolean };
+      harness?: string;
+      harnessSessionId?: string;
+      claudeSessionId?: string;
+    };
     expect(q.question.id).toBe(pendingId);
     expect(q.question.held).toBe(true); // held flag survives the re-send
+    expect(q.harness).toBe('claude');
+  });
+
+  test('passes resolved session identity to resendPendingQuestions on still-alive resume attach', async () => {
+    const sessionId = sessionRegistry.createSessionId();
+    const claudeId = '44444444-4444-4444-8444-444444444444' as UUID;
+    sessionRegistry.registerSession(sessionId, '/test/dir', fakePTY(), fakeMessageAPI());
+    const pendingId = 'bbbbbbbb-1111-2222-3333-444444444444' as UUID;
+    sessionRegistry.addQuestion(sessionId, {
+      id: pendingId,
+      text: 'Allow Bash: git status',
+      options: [],
+      allowsFreeText: false,
+      isAnswered: false,
+      held: true,
+    });
+
+    const handlers = createResumeSessionHandlers({
+      checkResumeProfile: () => null,
+      readSidecar: () => ({ ok: true, entries: {} }),
+      readProfiles: () => ({ entries: {}, notices: [] }),
+      isHiddenResumeOwner: () => false,
+      childSessions: null,
+      harnessId: 'claude',
+      harnesses: () => ['claude'],
+      currentOwnedSession: () => ({
+        sessionId,
+        claudeSessionId: claudeId,
+        transcriptPath: null,
+        identity: { harness: 'claude', harnessSessionId: claudeId },
+      }),
+      sessionRegistry,
+      sessionStore,
+      bindingStore,
+      transcriptDiscovery,
+      harness: new ClaudeHarness(transcriptDiscovery),
+      createNewSession: async () => undefined,
+      send,
+    });
+
+    await handlers.onResumeSessionRequest(CID, sessionId, REQ);
+
+    const questionMsg = sendCalls.find((c) => c.message.type === 'question')?.message as
+      | {
+          question: { id: UUID };
+          harness?: string;
+          harnessSessionId?: string;
+          claudeSessionId?: string;
+        }
+      | undefined;
+    expect(questionMsg?.question.id).toBe(pendingId);
+    expect(questionMsg?.harness).toBe('claude');
+    expect(questionMsg?.harnessSessionId).toBe(claudeId);
+    expect(questionMsg?.claudeSessionId).toBe(claudeId);
   });
 
   test('rejects when another session is active and the target does not match', async () => {

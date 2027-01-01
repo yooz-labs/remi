@@ -86,6 +86,26 @@ export interface ComposerServiceHost {
   readonly composerFor?: (session: RegisteredHarnessSession) => SessionComposer;
 }
 
+export type ControlsUpdateCaptureResult =
+  | {
+      readonly kind: 'ok';
+      readonly authority: NonNullable<ReturnType<SessionComposerService['captureSessionAction']>>;
+      readonly harness: import('@remi/shared').HarnessId;
+      readonly binding: string;
+      readonly owner: { readonly id: string; readonly revision: string | undefined };
+      readonly readChoices: () => ReturnType<ReadSessionChoices>;
+      readonly isOwnerCurrent: () => boolean;
+    }
+  | {
+      readonly kind: 'refused';
+      readonly code: 'not_attached' | 'unsupported';
+      readonly reason: string;
+      readonly commit: (effect: () => void) => boolean;
+    }
+  | {
+      readonly kind: 'suppress';
+    };
+
 /** `signed`: a device over its own socket. `relay`: a hub's proved child socket. `local`: no auth. */
 type Route = 'signed' | 'relay' | 'local';
 
@@ -180,6 +200,153 @@ export class SessionComposerService {
     };
   }
 
+  /** ADR 0056 route eligibility for mid-session model/effort controls (excludes `--no-auth` local). */
+  controlsUpdateRouteEligible(connectionId: UUID): boolean {
+    const connection = this.connection(connectionId);
+    const route = connection && this.route(connection);
+    if (!connection || !route || route === 'local' || connection.connectionMode === 'query')
+      return false;
+    if (
+      route === 'signed' &&
+      !connection.connectionClientCapabilities.includes(SESSION_CONTROLS_CAPABILITY)
+    )
+      return false;
+    return true;
+  }
+
+  /** Whether this connection may send `session_controls_update_request` to `sessionId`. */
+  canUpdateControlsFor(connectionId: UUID, sessionId: UUID): boolean {
+    if (!this.controlsUpdateRouteEligible(connectionId)) return false;
+    const session = this.host.sessions.getSessionForConnection(connectionId);
+    const harness = this.host.harnessFor(sessionId);
+    const identity = this.host.bindings.getIdentity(sessionId);
+    if (
+      !session ||
+      session.sessionId !== sessionId ||
+      !harness ||
+      harness.runtime !== session.runtime ||
+      !session.runtime.isRunning ||
+      !harness.updateSessionControls ||
+      harness.canUpdateSessionControls?.() !== true ||
+      !identity ||
+      identity.harnessSessionId === null ||
+      !isHarnessId(identity.harness)
+    )
+      return false;
+    try {
+      return (
+        this.host.modelCatalog?.owner(sessionId, identity.harness, identity.harnessSessionId) !==
+        undefined
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Capture ADR 0055 authority and profile catalog ownership for `session_controls_update_request`. */
+  captureControlsUpdate(connectionId: UUID, sessionId: UUID): ControlsUpdateCaptureResult {
+    const connection = this.connection(connectionId);
+    const route = connection && this.route(connection);
+    if (!connection || !route) return { kind: 'suppress' };
+    const isAuthorized = (): boolean => {
+      if (!connection.isConnected) return false;
+      if (route === 'local') return true;
+      const epoch = readConnectionAuthorizationEpoch(
+        connection,
+        this.host.identityStore,
+        this.host.relayAuthority,
+      );
+      return epoch !== null && connectionDeviceIdentity(connection, epoch) !== null;
+    };
+    if (!isAuthorized()) return { kind: 'suppress' };
+    const authCommit = (effect: () => void): boolean => {
+      if (!isAuthorized()) return false;
+      effect();
+      return true;
+    };
+    const session = this.host.sessions.getSessionForConnection(connectionId);
+    if (connection.connectionMode === 'query' || !session || session.sessionId !== sessionId) {
+      return {
+        kind: 'refused',
+        code: 'not_attached',
+        reason: 'This connection is not attached to the requested session.',
+        commit: authCommit,
+      };
+    }
+    if (
+      route === 'local' ||
+      (route === 'signed' &&
+        !connection.connectionClientCapabilities.includes(SESSION_CONTROLS_CAPABILITY))
+    ) {
+      return {
+        kind: 'refused',
+        code: 'unsupported',
+        reason: 'Session model updates require an authenticated session-controls connection.',
+        commit: authCommit,
+      };
+    }
+    const authority = this.captureSessionAction(connectionId, sessionId);
+    if (!authority) {
+      if (!isAuthorized()) return { kind: 'suppress' };
+      return {
+        kind: 'refused',
+        code: 'not_attached',
+        reason: 'The current attachment is unavailable.',
+        commit: authCommit,
+      };
+    }
+    const identity = this.host.bindings.getIdentity(sessionId);
+    if (!identity || identity.harnessSessionId === null || !isHarnessId(identity.harness)) {
+      return {
+        kind: 'refused',
+        code: 'not_attached',
+        reason: 'The session binding is not ready.',
+        commit: authority.commit,
+      };
+    }
+    const catalog = this.host.modelCatalog;
+    if (!catalog) {
+      return {
+        kind: 'refused',
+        code: 'unsupported',
+        reason: 'Model catalog is unavailable for this session.',
+        commit: authority.commit,
+      };
+    }
+    const harness = identity.harness;
+    const binding = identity.harnessSessionId;
+    let owner: ReturnType<typeof catalog.owner>;
+    try {
+      owner = catalog.owner(sessionId, harness, binding);
+    } catch {
+      owner = undefined;
+    }
+    if (!owner) {
+      return {
+        kind: 'refused',
+        code: 'unsupported',
+        reason: 'Model catalog owner is unavailable for this session.',
+        commit: authority.commit,
+      };
+    }
+    return {
+      kind: 'ok',
+      authority,
+      harness,
+      binding,
+      owner,
+      readChoices: () => catalog.choices(owner.id, harness),
+      isOwnerCurrent: () => {
+        try {
+          const current = catalog.owner(sessionId, harness, binding);
+          return current?.id === owner.id && current.revision === owner.revision;
+        } catch {
+          return false;
+        }
+      },
+    };
+  }
+
   modelSelectionFor(connectionId: UUID, sessionId: UUID): ComposerModelSelectionMode | undefined {
     const connection = this.connection(connectionId);
     const route = connection && this.route(connection);
@@ -193,19 +360,20 @@ export class SessionComposerService {
       return undefined;
     const facts = this.sessionFacts(session);
     if (
-      !facts ||
-      facts.harnessSessionId === null ||
-      !isHarnessId(facts.harness) ||
-      facts.composer.modelSelectionMode !== 'message'
-    )
-      return undefined;
-    try {
-      return this.host.modelCatalog?.owner(sessionId, facts.harness, facts.harnessSessionId)
-        ? facts.composer.modelSelectionMode
-        : undefined;
-    } catch {
-      return undefined;
+      facts &&
+      facts.harnessSessionId !== null &&
+      isHarnessId(facts.harness) &&
+      facts.composer.modelSelectionMode === 'message'
+    ) {
+      try {
+        return this.host.modelCatalog?.owner(sessionId, facts.harness, facts.harnessSessionId)
+          ? 'message'
+          : undefined;
+      } catch {
+        return undefined;
+      }
     }
+    return this.canUpdateControlsFor(connectionId, sessionId) ? 'thread' : undefined;
   }
 
   canClearFor(id: UUID): boolean {

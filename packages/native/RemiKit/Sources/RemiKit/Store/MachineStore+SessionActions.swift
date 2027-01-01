@@ -125,6 +125,7 @@ extension MachineStore {
 
     func forgetSessionActionState(_ key: MachineSessionKey) {
         retireSessionActions { _, candidate in candidate == key }
+        forgetSessionControlsUpdates(for: key)
         sessionActionNotices[key] = nil
         sessionContextReports[key] = nil
         sessionControlsBySession[key] = nil
@@ -133,6 +134,7 @@ extension MachineStore {
 
     func forgetSessionActionState(machineIDs: Set<String>) {
         retireSessionActions { _, key in machineIDs.contains(key.machineID) }
+        forgetSessionControlsUpdates(machineIDs: machineIDs)
         sessionActionNotices = sessionActionNotices.filter { !machineIDs.contains($0.key.machineID) }
         sessionContextReports = sessionContextReports.filter { !machineIDs.contains($0.key.machineID) }
         sessionControlsBySession = sessionControlsBySession.filter { !machineIDs.contains($0.key.machineID) }

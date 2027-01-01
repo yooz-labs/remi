@@ -111,9 +111,15 @@ import {
 } from './secure-push-messages.ts';
 import {
   SESSION_CHOICE_MODELS_MAX,
+  SESSION_CONTROLS_APPLIED_ON,
   SESSION_CONTROLS_CAPABILITY,
+  SESSION_CONTROLS_UPDATE_CODES,
+  SESSION_CONTROLS_UPDATE_OUTCOMES,
   type SessionChoicesStatus,
   type SessionControls,
+  type SessionControlsAppliedOn,
+  type SessionControlsUpdateCode,
+  type SessionControlsUpdateOutcome,
   type SessionModelChoice,
   choiceRecord,
   isSessionChoiceEffort,
@@ -288,6 +294,8 @@ export interface ProtocolMessageMap {
   session_profiles_response: SessionProfilesResponseMessage;
   session_choices_request: SessionChoicesRequestMessage;
   session_choices_response: SessionChoicesResponseMessage;
+  session_controls_update_request: SessionControlsUpdateRequestMessage;
+  session_controls_update_result: SessionControlsUpdateResultMessage;
   profile_status_request: ProfileStatusRequestMessage;
   profile_check_request: ProfileCheckRequestMessage;
   profile_status_response: ProfileStatusResponseMessage;
@@ -484,6 +492,8 @@ export const MESSAGE_DIRECTION = {
   session_profiles_response: 'd2c',
   session_choices_request: 'c2d',
   session_choices_response: 'd2c',
+  session_controls_update_request: 'c2d',
+  session_controls_update_result: 'd2c',
   profile_status_request: 'c2d',
   profile_check_request: 'c2d',
   profile_status_response: 'd2c',
@@ -857,6 +867,30 @@ export interface CompactResultMessage {
   readonly code?: CompactResultCode | undefined;
   readonly reason?: string | undefined;
   readonly summary?: string | undefined;
+}
+
+/** Request a mid-session model and/or effort update for the attached session (ADR 0056 amendment). */
+export interface SessionControlsUpdateRequestMessage {
+  readonly type: 'session_controls_update_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly sessionId: UUID;
+  readonly model?: string | undefined;
+  readonly effort?: string | null | undefined;
+}
+
+/** Outcome of a `session_controls_update_request`, delivered only to the requesting connection. */
+export interface SessionControlsUpdateResultMessage {
+  readonly type: 'session_controls_update_result';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly sessionId: UUID;
+  readonly outcome: SessionControlsUpdateOutcome;
+  readonly code?: SessionControlsUpdateCode | undefined;
+  readonly reason?: string | undefined;
+  readonly appliedOn?: SessionControlsAppliedOn | undefined;
+  readonly controls?: SessionControls | undefined;
 }
 
 /**
@@ -2327,6 +2361,12 @@ export function deserialize(data: string): ProtocolMessage | null {
       parseStrictJson(data, 1024 * 1024, 32768);
     }
     if (
+      record?.['type'] === 'session_controls_update_request' ||
+      record?.['type'] === 'session_controls_update_result'
+    ) {
+      parseStrictJson(data, 128 * 1024, 64);
+    }
+    if (
       record?.['type'] === 'create_session_request' &&
       !hasUniqueRootKeys(data, ['model', 'effort'])
     )
@@ -2723,6 +2763,60 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   if (obj['type'] === 'handoff_brief_request' || obj['type'] === 'handoff_brief_result')
     return isHandoffMessage(obj);
 
+  if (obj['type'] === 'session_controls_update_request') {
+    if (!isWireId(obj['id']) || !isWireId(obj['sessionId'])) return false;
+    if (typeof obj['timestamp'] !== 'string' || !CONFIG_ISO_TIME.test(obj['timestamp']))
+      return false;
+    for (const key of Object.keys(obj)) {
+      if (
+        key !== 'type' &&
+        key !== 'id' &&
+        key !== 'timestamp' &&
+        key !== 'sessionId' &&
+        key !== 'model' &&
+        key !== 'effort'
+      )
+        return false;
+    }
+    const hasModel = obj['model'] !== undefined;
+    const hasEffort = obj['effort'] !== undefined;
+    if (!hasModel && !hasEffort) return false;
+    if (hasModel && !isSessionChoiceText(obj['model'])) return false;
+    if (hasEffort && obj['effort'] !== null && !isSessionChoiceEffort(obj['effort'])) return false;
+    return true;
+  }
+
+  if (obj['type'] === 'session_controls_update_result') {
+    if (!isWireId(obj['id']) || !isWireId(obj['requestId']) || !isWireId(obj['sessionId']))
+      return false;
+    if (typeof obj['timestamp'] !== 'string' || !CONFIG_ISO_TIME.test(obj['timestamp']))
+      return false;
+    if (
+      typeof obj['outcome'] !== 'string' ||
+      !(SESSION_CONTROLS_UPDATE_OUTCOMES as readonly string[]).includes(obj['outcome'])
+    )
+      return false;
+    if (
+      obj['code'] !== undefined &&
+      (typeof obj['code'] !== 'string' ||
+        !(SESSION_CONTROLS_UPDATE_CODES as readonly string[]).includes(obj['code']))
+    )
+      return false;
+    if (
+      obj['reason'] !== undefined &&
+      (typeof obj['reason'] !== 'string' || obj['reason'].length > 512)
+    )
+      return false;
+    if (
+      obj['appliedOn'] !== undefined &&
+      (typeof obj['appliedOn'] !== 'string' ||
+        !(SESSION_CONTROLS_APPLIED_ON as readonly string[]).includes(obj['appliedOn']))
+    )
+      return false;
+    if (obj['controls'] !== undefined && !isSessionControls(obj['controls'])) return false;
+    return true;
+  }
+
   if (obj['type'] === 'compact_request') {
     if (typeof obj['sessionId'] !== 'string' || obj['sessionId'].length === 0) return false;
     if (obj['instructions'] !== undefined) {
@@ -3066,6 +3160,56 @@ export function createUserInputResult(
     sessionId,
     messageId,
     outcome,
+  };
+}
+
+/** Optional fields for {@link createSessionControlsUpdateRequest}. */
+export interface CreateSessionControlsUpdateRequestOptions {
+  readonly model?: string | undefined;
+  readonly effort?: string | null | undefined;
+}
+
+/** Create a `session_controls_update_request` for the attached session. */
+export function createSessionControlsUpdateRequest(
+  sessionId: UUID,
+  options: CreateSessionControlsUpdateRequestOptions,
+): SessionControlsUpdateRequestMessage {
+  return {
+    type: 'session_controls_update_request',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    ...(options.model !== undefined && { model: options.model }),
+    ...(options.effort !== undefined && { effort: options.effort }),
+  };
+}
+
+/** Optional fields for {@link createSessionControlsUpdateResult}. */
+export interface CreateSessionControlsUpdateResultOptions {
+  readonly code?: SessionControlsUpdateCode | undefined;
+  readonly reason?: string | undefined;
+  readonly appliedOn?: SessionControlsAppliedOn | undefined;
+  readonly controls?: SessionControls | undefined;
+}
+
+/** Create a `session_controls_update_result` for the requesting connection. */
+export function createSessionControlsUpdateResult(
+  requestId: UUID,
+  sessionId: UUID,
+  outcome: SessionControlsUpdateOutcome,
+  options: CreateSessionControlsUpdateResultOptions = {},
+): SessionControlsUpdateResultMessage {
+  return {
+    type: 'session_controls_update_result',
+    id: generateId(),
+    timestamp: now(),
+    requestId,
+    sessionId,
+    outcome,
+    ...(options.code !== undefined && { code: options.code }),
+    ...(options.reason !== undefined && { reason: options.reason }),
+    ...(options.appliedOn !== undefined && { appliedOn: options.appliedOn }),
+    ...(options.controls !== undefined && { controls: options.controls }),
   };
 }
 
@@ -4703,7 +4847,11 @@ export function forSessionControlsClient(
     }
   }
   if (capabilities.includes(SESSION_CONTROLS_CAPABILITY)) return message;
-  if (message.type === 'session_choices_response') return undefined;
+  if (
+    message.type === 'session_choices_response' ||
+    message.type === 'session_controls_update_result'
+  )
+    return undefined;
   if (message.type === 'create_session_response' && message.code !== undefined) {
     const { code: _code, ...rest } = message;
     return rest;

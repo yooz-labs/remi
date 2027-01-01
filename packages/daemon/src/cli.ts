@@ -92,6 +92,7 @@ import {
   requirePreflight,
 } from './cli/subcommand-dispatch.ts';
 import { createWrapperTerminal, startWrapperRuntime } from './cli/wrapper-runtime.ts';
+import { isDefaultClaudeCatalog } from './config/claude-models.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
 import { listAgyModelChoices } from './harness/agy/agy-model-choices.ts';
 import {
@@ -143,7 +144,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.16'; // REMI_COMPILED_VERSION
+      return '0.9.17-dev.5'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -153,7 +154,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.16'; // REMI_COMPILED_VERSION
+    return '0.9.17-dev.5'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -664,6 +665,7 @@ const {
   transcriptIndex,
   pendingHarnessBindingPush,
   publishSessionControls,
+  publishControlsCapability,
   publishContextUsage,
   publishSessionList,
 } = registries;
@@ -1078,6 +1080,7 @@ function createCodexHarness(): CodexHarness {
     cleanup,
     selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
     onControlsChanged: publishSessionControls,
+    onControlsCapabilityChanged: publishControlsCapability,
     onContextUsage: publishContextUsage,
     // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
     // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
@@ -1116,7 +1119,6 @@ function createAgyHarness(): AgyHarness {
       ),
     holdMsForTool: (hasLocalTerminal, toolName) =>
       permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
-    terminalPromptTtlMs: () => remiConfig.prompts.hold_seconds * 1000,
     maxBulletLength: () => MAX_BULLET_LENGTH,
     onQuestionResolved,
     legacyWriters,
@@ -1133,6 +1135,9 @@ function createClaudeHarness(): ClaudeHarness {
     usageFor: prepareClaudeUsage,
     selection: { model: parsedArgs.sessionModel, effort: parsedArgs.sessionEffort },
     onControlsChanged: publishSessionControls,
+    controlsModHooksDir: path.join(REMI_DIR, 'hooks'),
+    isBuiltinModelCatalog: isDefaultClaudeCatalog(remiConfig.claudeModels),
+    onControlsCapabilityChanged: publishControlsCapability,
     ...(profileMetadata && { profileMetadata }),
     ...(launchEnvironment && { profileEnv: launchEnvironment }),
     sessionRegistry,

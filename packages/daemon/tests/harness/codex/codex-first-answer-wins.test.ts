@@ -625,25 +625,36 @@ describe('a Codex approval, from the app-server to the phone and back', () => {
     await until(() => pending(r).length === 1, 'the new thread card');
   });
 
-  test('the pending-question cap evicts an older card nobody is held for, and never a pending approval', async () => {
+  test('the pending-question cap evicts an older card nobody pins, and never a live approval or terminalOnly card', async () => {
     const r = await attached();
     const warn = console.warn;
     console.warn = () => {};
     try {
-      // One terminalOnly card first: nothing is held for it, so nothing pins it.
-      r.server.request(fileChangeRequest(r.tuiId, 'older unpinned card'), r.tuiId);
-      await until(() => cards(r).length === 1, 'the unpinned card');
-      const unpinned = pending(r)[0] as Question;
-      // Then ten pending approvals: the cap is eight, every approval is pinned.
+      // One genuinely unpinned card first (not tracked as live by CodexDecisions).
+      const unpinned: Question = {
+        id: crypto.randomUUID() as UUID,
+        text: 'older unpinned card',
+        options: [],
+        allowsFreeText: false,
+        isAnswered: false,
+      };
+      r.registry.addQuestion(r.sessionId, unpinned);
+      // One live terminalOnly fileChange card: pinned by CodexDecisions.isPinned while live.
+      r.server.request(fileChangeRequest(r.tuiId, 'pinned terminalOnly card'), r.tuiId);
+      await until(() => cards(r).length === 1, 'the terminalOnly card');
+      const terminalOnly = pending(r).find((q) => q.id !== unpinned.id) as Question;
+      expect(terminalOnly.terminalOnly).toBe(true);
+      expect(r.session.decisions.isHeld(terminalOnly.id)).toBe(false);
+      // Then ten live actionable approvals: the cap is eight, every live card is pinned.
       for (let i = 0; i < 10; i++) {
         r.server.request(commandRequest(r, `touch pinned-${i}`), r.tuiId);
       }
       await until(() => cards(r).length === 11, 'eleven cards');
-      // The cap took the unpinned card and none of the approvals (it goes past eight rather than
-      // evict one of them).
+      // The cap took the unpinned card and none of the live cards (terminalOnly or actionable).
       expect(pending(r).some((q) => q.id === unpinned.id)).toBe(false);
-      expect(pending(r)).toHaveLength(10);
-      expect(pending(r).every((q) => r.session.decisions.isHeld(q.id))).toBe(true);
+      expect(pending(r).some((q) => q.id === terminalOnly.id)).toBe(true);
+      expect(pending(r)).toHaveLength(11);
+      expect(pending(r).filter((q) => r.session.decisions.isHeld(q.id))).toHaveLength(10);
     } finally {
       console.warn = warn;
     }

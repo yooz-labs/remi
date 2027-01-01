@@ -24,11 +24,11 @@ struct ProtocolSupportTests {
                     "terminal_view", "terminal_view_styled", "terminal_view_history", "terminal_view_relay",
                     "terminal_input",
                     "subagent_board", "unified_composer", "composer_clear",
-                    "chat_media", "session_controls", "handoff_brief", "session_actions_relay",
+                    "chat_media", "session_controls", "session_controls_update", "handoff_brief", "session_actions_relay",
                     "session_context_usage", "session_compaction",
                 ])
         #expect(HubCapability.terminalView.isAdvertisedByDaemons == true)
-        #expect(HubCapability.allCases.filter(\.isAdvertisedByDaemons).count == 25)
+        #expect(HubCapability.allCases.filter(\.isAdvertisedByDaemons).count == 26)
     }
 
     @Test func capabilityTextMatchesTheSharedRegistry() throws {

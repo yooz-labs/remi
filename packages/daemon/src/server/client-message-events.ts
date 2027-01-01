@@ -56,6 +56,7 @@ import type {
   PushPreferences,
   SessionChoiceSelection,
   SessionChoicesRequestMessage,
+  SessionControlsUpdateRequestMessage,
   SubagentControlAction,
   UUID,
 } from '@remi/shared';
@@ -170,6 +171,7 @@ export interface ClientMessageEventArgs {
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
   onSessionChoicesRequest: [request: SessionChoicesRequestMessage, allowed: SessionChoiceAuthority];
+  onSessionControlsUpdate: [request: SessionControlsUpdateRequestMessage];
   onProfileStatusRequest: [requestId: UUID];
   onProfileCheckRequest: [requestId: UUID, profileId: string];
   onProfileSettingsRequest: [requestId: UUID, profileId: string];
@@ -250,6 +252,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
   'onSessionChoicesRequest',
+  'onSessionControlsUpdate',
   'onProfileStatusRequest',
   'onProfileCheckRequest',
   'onProfileSettingsRequest',
@@ -325,6 +328,7 @@ export type ClientMessageEvents = {
             | 'onFileDownload'
             | 'onChatMedia'
             | 'onSessionChoicesRequest'
+            | 'onSessionControlsUpdate'
             | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;
@@ -360,6 +364,7 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onFileDownload'
             | 'onChatMedia'
             | 'onSessionChoicesRequest'
+            | 'onSessionControlsUpdate'
             | 'onCreateSessionRequest'
         ? void | Promise<void>
         : void;

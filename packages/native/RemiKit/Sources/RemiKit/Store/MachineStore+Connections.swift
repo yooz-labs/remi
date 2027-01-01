@@ -394,6 +394,8 @@ extension MachineStore {
         resolvedQuestionRemovalTasks.removeAll()
         recentlyResolvedQuestions.removeAll()
         firstSessionHelloControlsBySession.removeAll()
+        retireSessionControlsUpdates { _, _ in true }
+        sessionControlsUpdates.removeAll()
         profileAdmissions.removeAll()
         failAccountProfileRequests { _ in true }
         return (activeConnections, pairingCancellation)

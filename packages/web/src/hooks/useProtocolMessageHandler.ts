@@ -125,8 +125,6 @@ export function useProtocolRefs() {
     ((connId: ConnectionId, sessionId: string) => void) | null
   >(null);
 
-  const lastQuestionIdRef = useRef<string | null>(null);
-
   const requestSessionListRef = useRef<UseConnectionManagerReturn['requestSessionList'] | null>(
     null,
   );
@@ -172,7 +170,6 @@ export function useProtocolRefs() {
     loadedTranscriptsRef,
     getSessionIdRef,
     requestTranscriptLoadRef,
-    lastQuestionIdRef,
     requestSessionListRef,
     connectionModeRef,
     directConnectionUrlRef,
@@ -276,7 +273,6 @@ export function useProtocolMessageHandler({
     | 'connectionModeRef'
     | 'directConnectionUrlRef'
     | 'connectionsRef'
-    | 'lastQuestionIdRef'
     | 'getSessionIdRef'
     | 'connectDirectRef'
     | 'requestSessionListRef'
@@ -332,7 +328,6 @@ export function useProtocolMessageHandler({
     connectionModeRef,
     directConnectionUrlRef,
     connectionsRef,
-    lastQuestionIdRef,
     getSessionIdRef,
     connectDirectRef,
     requestSessionListRef,
@@ -459,7 +454,7 @@ export function useProtocolMessageHandler({
         resyncSurvivorsRef.current.set(sid as UUID, [...existing, ...freshSurvivors]);
       }
       setMessages((prev) => prev.filter((m) => m.sessionId !== sid));
-      setQuestions((prev) => clearSessionQuestions(prev, sid));
+      commitQuestionsIfChanged(clearSessionQuestions(questionsRef.current, sid), sid);
       loadedTranscriptsRef.current.delete(sid);
       if (resyncSurvivorsRef.current.has(sid as UUID)) {
         scheduleResyncFlush(sid as UUID);
@@ -639,7 +634,10 @@ export function useProtocolMessageHandler({
           if (oldSession?.connectionId === connectionId) {
             setActiveSessionId(evictIfActive(activeSessionIdRef.current, oldActive));
             setMessages((prev) => prev.filter((m) => m.sessionId !== oldActive));
-            setQuestions((prev) => clearSessionQuestions(prev, oldActive));
+            commitQuestionsIfChanged(
+              clearSessionQuestions(questionsRef.current, oldActive),
+              oldActive,
+            );
             setCodexNotices((prev) =>
               evictCodexNoticesForSessions(prev, new Set([oldActive]), connectionId),
             );
@@ -742,7 +740,10 @@ export function useProtocolMessageHandler({
         // statusClearsMainQuestion for the rationale. A freshness gate (#652)
         // additionally protects a just-arrived card from a status update racing
         // it in the same burst (the cause of the "flash and vanish" flicker).
-        setQuestions((prev) => clearMainQuestionOnStatus(prev, sessionData.id, sessionData.status));
+        commitQuestionsIfChanged(
+          clearMainQuestionOnStatus(questionsRef.current, sessionData.id, sessionData.status),
+          sessionData.id,
+        );
         break;
       }
 
@@ -820,18 +821,8 @@ export function useProtocolMessageHandler({
         // #798 (mirrors the terminal client's #753 fix): replayed history is
         // not trustworthy for pendingness -- `question_resolved` is
         // broadcast-only and never recorded, so an already-answered question
-        // replays indistinguishably from a pending one. Skip BEFORE touching
-        // lastQuestionIdRef too: poisoning it with a replayed id would dedupe
-        // away the daemon's live resend of the SAME id that immediately
-        // follows the replay batch (pending-question-resend.ts), leaving no
-        // card at all for a genuinely still-pending question.
+        // replays indistinguishably from a pending one.
         if (inReplay) break;
-        const q = message.question;
-        // Dedup: skip if we already have this question (can arrive from multiple connections or hook+PTY)
-        if (q.id === lastQuestionIdRef.current) {
-          break;
-        }
-        lastQuestionIdRef.current = q.id;
 
         // sessionId is mandatory on the wire now (#437); never fall back to
         // the active session (that cross-contaminated when another session or
@@ -841,6 +832,18 @@ export function useProtocolMessageHandler({
           console.warn('[App] Dropping question with no sessionId');
           break;
         }
+        const q = message.question;
+        // Dedup only against currently tracked cards for this session so a
+        // resent live question after disconnect, reconnect, or state clear is
+        // always accepted.
+        if (
+          getSessionQuestions(questionsRef.current, questionSessionId).some(
+            (existing) => existing.id === q.id,
+          )
+        ) {
+          break;
+        }
+
         // Map daemon Question to UIQuestion (pure function, unit-tested in
         // lib/question-mapping.test.ts). #798 part 4: prefer the wire
         // message's own timestamp over local receipt time.
@@ -850,18 +853,17 @@ export function useProtocolMessageHandler({
         // -- the daemon emits two questions per prompt cycle (HookEventBridge
         // default 3-set + PTY-parsed multi-choice with full sentences) with
         // different ids, so a same-key second arrival would otherwise
-        // overwrite the first regardless of richness. `inReplay` is always
-        // false here (the case already broke above otherwise); threaded
-        // through so applyIncomingQuestion stays self-contained (#798 part 1,
-        // unit-tested in question-collection.test.ts).
-        setQuestions((prev) => applyIncomingQuestion(prev, uiQuestion, inReplay));
-
-        // Mark session as having a pending question
-        setSessions((prev) =>
-          prev.map((s) => (s.id === questionSessionId ? { ...s, questionPending: true } : s)),
+        // overwrite the first regardless of richness. Route through
+        // `commitQuestionsIfChanged` so `questionsRef.current` updates
+        // synchronously before any same-tick `question_snapshot` or
+        // `question_resolved`, and recomputes `questionPending` from that same
+        // committed map.
+        commitQuestionsIfChanged(
+          applyIncomingQuestion(questionsRef.current, uiQuestion, inReplay),
+          questionSessionId,
         );
 
-        // Push (APNS) is the notification channel — no local notification from WebSocket
+        // Push (APNS) is the notification channel; no local notification from WebSocket
         break;
       }
 
@@ -903,8 +905,9 @@ export function useProtocolMessageHandler({
         // already removed above, and an answered/absent card owns its own removal.
         if (fade) {
           setTimeout(() => {
-            setQuestions((prev) =>
-              removeQuestionById(prev, resolvedSessionId, resolvedQuestionId),
+            commitQuestionsIfChanged(
+              removeQuestionById(questionsRef.current, resolvedSessionId, resolvedQuestionId),
+              resolvedSessionId,
             );
           }, RESOLVED_TRACE_LINGER_MS);
         }
@@ -1390,17 +1393,25 @@ export function useProtocolMessageHandler({
           const details = (message as { details?: Record<string, unknown> }).details;
           const failedQid = asNonEmptyString(details?.['questionId']);
           if (failedQid) {
-            setQuestions((prev) => {
-              let changed = false;
-              const next = new Map(prev);
-              for (const [k, q] of prev) {
-                if (q.id === failedQid) {
-                  next.set(k, { ...q, submitting: false, autoAnswerFailed: true });
-                  changed = true;
-                }
+            const prev = questionsRef.current;
+            let changed = false;
+            let failedSessionId: string | undefined;
+            const next = new Map(prev);
+            for (const [k, q] of prev) {
+              if (q.id === failedQid) {
+                next.set(k, { ...q, submitting: false, autoAnswerFailed: true });
+                failedSessionId = q.sessionId;
+                changed = true;
               }
-              return changed ? next : prev;
-            });
+            }
+            if (changed) {
+              if (failedSessionId) {
+                commitQuestionsIfChanged(next, failedSessionId);
+              } else {
+                questionsRef.current = next;
+                setQuestions(next);
+              }
+            }
           }
           break;
         }
@@ -1622,21 +1633,20 @@ export function useProtocolMessageHandler({
             // user can retry against the new binding (#434 review).
             // Without this the QuestionCard stays collapsed showing
             // the rejected answer and the user has no retry path.
-            setQuestions((prev) => {
-              // Un-answer any optimistically-collapsed question for the refused
-              // session (across agents) so the user can retry (#434 review).
-              let changed = false;
-              const next = new Map(prev);
-              for (const [key, q] of prev) {
-                if (q.sessionId === refusedSessionId && q.answeredWith !== undefined) {
-                  const restored = { ...q };
-                  delete (restored as { answeredWith?: string }).answeredWith;
-                  next.set(key, restored);
-                  changed = true;
-                }
+            const prev = questionsRef.current;
+            let changed = false;
+            const next = new Map(prev);
+            for (const [key, q] of prev) {
+              if (q.sessionId === refusedSessionId && q.answeredWith !== undefined) {
+                const restored = { ...q };
+                delete (restored as { answeredWith?: string }).answeredWith;
+                next.set(key, restored);
+                changed = true;
               }
-              return changed ? next : prev;
-            });
+            }
+            if (changed) {
+              commitQuestionsIfChanged(next, refusedSessionId);
+            }
           }
           console.warn(
             '[App] STALE_BINDING: server-side binding rotated; re-keying. Detail:',
@@ -1863,6 +1873,11 @@ export function useProtocolMessageHandler({
       case 'handoff_brief_result':
       case 'compact_request':
       case 'compact_result':
+        break;
+
+      // Mid-session model/effort update wire messages (results are intercepted in App.tsx before handleMessage).
+      case 'session_controls_update_request':
+      case 'session_controls_update_result':
         break;
 
       // M2: a delegated worker's parent and latch changed, or its delegation ended (both fields

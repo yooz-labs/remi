@@ -119,6 +119,8 @@ export interface CodexLaunchDeps {
     id: UUID,
     controls: import('@remi/shared').SessionControls | undefined,
   ) => void;
+  /** Fired when standalone session controls readiness changes (e.g. main thread bound & app-server ready, or disconnected). */
+  onControlsCapabilityChanged?: ((id: UUID) => void) | undefined;
   usage?: CodexUsageSink;
   profileMetadata?: Pick<StoredSession, 'profile' | 'profileSnapshot'>;
   completeEnv?: boolean;
@@ -453,7 +455,24 @@ export function createCodexSession(
 
   // The tracker needs the client and the client's events need the tracker, so the events
   // reach it through this holder (nothing arrives before `client.start()`).
-  const link: { tracker?: ThreadTracker; asyncQuestions?: CodexAsyncQuestions } = {};
+  const link: {
+    tracker?: ThreadTracker;
+    asyncQuestions?: CodexAsyncQuestions;
+    pty?: { readonly isRunning: boolean };
+  } = {};
+  let pendingBinding: string | null = null;
+  let lastControlsReady = false;
+  const isControlsReady = () =>
+    !disposed &&
+    (link.pty?.isRunning ?? false) &&
+    client.state === 'ready' &&
+    ((trackedId !== null && link.tracker?.role(trackedId) === 'main') || pendingBinding !== null);
+  const notifyControlsCapabilityIfChanged = () => {
+    const next = isControlsReady();
+    if (next === lastControlsReady) return;
+    lastControlsReady = next;
+    deps.onControlsCapabilityChanged?.(sessionId);
+  };
   // Set first by dispose(): stopping the client reports a drop, which must not re-arm the watchdog.
   let disposed = false;
   /** Why the last attempt to find the socket failed, to word the watchdog's notice. */
@@ -599,6 +618,7 @@ export function createCodexSession(
         decisions.handleDisconnected();
         link.asyncQuestions?.forceRelease(false);
         link.tracker?.handleDisconnected();
+        notifyControlsCapabilityIfChanged();
         armWatchdog();
       } else if (event.type === 'notification') {
         if (
@@ -662,10 +682,10 @@ export function createCodexSession(
     terminal: words,
     ...deps.decisions,
   });
-  // A card whose request is pending is not evicted by the pending-question cap.
+  // A card whose request is pending (actionable or terminalOnly) is not evicted by the pending-question cap.
   deps.sessionRegistry.setQuestionEvictionGuard(
     sessionId,
-    (id) => decisions.isHeld(id) || link.asyncQuestions?.isHeld(id) === true,
+    (id) => decisions.isPinned(id) || link.asyncQuestions?.isHeld(id) === true,
   );
   // The session's chat: its history is read from the app-server on a client's request
   // (`HarnessSession.chat`), and each item that completes on its thread goes to every client.
@@ -742,6 +762,7 @@ export function createCodexSession(
     notice: sendSystemMessage,
     terminal: words,
     onIdentity: (threadId) => {
+      pendingBinding = threadId;
       try {
         deps.bindingStore.updateHarnessIdentity(sessionId, 'codex', threadId);
       } catch (error) {
@@ -754,12 +775,16 @@ export function createCodexSession(
           log(`the store refused the write over another record: ${error.message}`);
         }
         throw error;
+      } finally {
+        pendingBinding = null;
       }
       // What the old thread's descendants were doing says nothing about the new one. On a
       // rotation say so now, since a new thread whose frame carries no status would republish
       // nothing; a first identity has nothing stale to clear, and "unknown" is not "idle".
       const rotating = trackedId !== null;
       trackedId = threadId;
+      // updateHarnessIdentity already triggered the scoped hello_ack refresh with pendingBinding set.
+      lastControlsReady = !disposed && (link.pty?.isRunning ?? false) && client.state === 'ready';
       deps.onContextUsage?.(sessionId, undefined);
       controls.bind(threadId);
       chatEpoch = {};
@@ -799,6 +824,7 @@ export function createCodexSession(
     onAttached: () => {
       controls.attached();
       usage?.attached();
+      notifyControlsCapabilityIfChanged();
       try {
         decisions.handleReattached();
       } finally {
@@ -914,6 +940,7 @@ export function createCodexSession(
       },
     },
   );
+  link.pty = pty;
 
   return {
     pty,
@@ -932,6 +959,24 @@ export function createCodexSession(
         ),
     },
     actionContext: () => chatEpoch,
+    canUpdateSessionControls: isControlsReady,
+    updateSessionControls: (request, guard) => {
+      const epoch = chatEpoch;
+      const binding = trackedId;
+      return controls.update(
+        request,
+        () =>
+          !disposed &&
+          pty.isRunning &&
+          client.state === 'ready' &&
+          epoch === chatEpoch &&
+          binding !== null &&
+          trackedId === binding &&
+          tracker.role(binding) === 'main' &&
+          guard(),
+        () => binding !== null && statuses.get(binding)?.type === 'active',
+      );
+    },
     readBrief: (binding, signal) => {
       const epoch = chatEpoch;
       const current = () =>

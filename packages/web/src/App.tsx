@@ -56,7 +56,11 @@ import { forgetNativeRelayPin } from '@/lib/native-push-trust';
 import { forgetRelayPin } from '@/lib/relay-pins';
 import { delegationBadge } from '@/lib/subagent-board';
 import type { ConnectionId } from '@/types';
-import { type ErrorMessage, type SubagentControlAction } from '@remi/shared';
+import {
+  type ErrorMessage,
+  type SessionControlsUpdateResultMessage,
+  type SubagentControlAction,
+} from '@remi/shared';
 import { useCallback, useMemo, useRef, useState } from 'react';
 
 function App() {
@@ -84,13 +88,20 @@ function App() {
   const { settings, unlockedIdentity } = push;
   const sessionActionResult = useRef<(id: string, result: SessionActionResult) => void>(() => {});
   const sessionActionError = useRef<(id: string, error: ErrorMessage) => boolean>(() => false);
+  const sessionControlsUpdateResult = useRef<(id: ConnectionId, result: SessionControlsUpdateResultMessage) => void>(() => {});
+  const sessionControlsUpdateError = useRef<(id: ConnectionId, error: ErrorMessage) => boolean>(() => false);
   const manager = useConnectionManager({
     onMessage: (id, message) => {
       if (message.type === 'compact_result' || message.type === 'handoff_brief_result') {
         sessionActionResult.current(id, message);
         return;
       }
-      if (message.type === 'error' && sessionActionError.current(id, message)) return;
+      if (message.type === 'session_controls_update_result') {
+        sessionControlsUpdateResult.current(id, message);
+        return;
+      }
+      if (message.type === 'error' && (sessionActionError.current(id, message) || sessionControlsUpdateError.current(id, message)))
+        return;
       handleMessage(id, message);
     },
     onAnswerOutcome: handleRelayAnswerOutcome,
@@ -422,11 +433,25 @@ function App() {
     connection: activeConnection,
     connections,
     sendMessage: manager.sendMessage,
+    sendSessionAction: manager.sendSessionAction,
+    onControlsApplied: (connectionId, sessionId, controls) => {
+      session.setSessions((prev) =>
+        prev.map((row) =>
+          row.connectionId === connectionId && row.id === sessionId
+            ? { ...row, controls }
+            : row,
+        ),
+      );
+    },
     requests: profile.composerChoicesRef,
     usage: usageMachines,
     send: handleSend,
     openNewSession: handleOpenNewSession,
   });
+  sessionControlsUpdateResult.current = (id, result) =>
+    composerModel.receiveUpdateResult(id, result, manager.sessionActionScope(id, result.sessionId));
+  sessionControlsUpdateError.current = (id, error) =>
+    composerModel.receiveUpdateError(id, error, (sessionId) => manager.sessionActionScope(id, sessionId));
 
   // Main content
   const main = activeSession ? (

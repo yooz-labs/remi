@@ -1150,19 +1150,48 @@ describe('remi codex approvals (daemon, black-box characterization, #1178)', () 
     }
   }, 60000);
 
-  test("the registry's cap-eviction warning, reached by a flood of cards nobody pins, names no card text (#1178)", async () => {
+  test("the registry's cap-eviction warning evicts a retired unpinned card without naming card text while live terminalOnly cards stay pinned (#1178)", async () => {
     const a = await attachedDaemon();
     try {
-      // Nine file-change cards at once: they are terminalOnly, so nothing pins them, and the
-      // registry's cap of eight evicts the oldest and warns. That warning must not carry the text.
-      for (let i = 0; i < 9; i++) {
+      // Deliver one file-change card, then drop the app-server link and resolve it while
+      // disconnected so the daemon retires it (unpinned) and does not receive a replay on reconnect.
+      const retiredReqId = a.r.server.request(fileChangeRequest(a.tuiId, 'e2e-flood-0'), a.tuiId);
+      await pollUntil(() => cards(a.received).length === 1, 10000, 'first card');
+      a.r.server.dropClient(a.client);
+      a.r.server.resolve(a.tuiId, retiredReqId);
+      await pollUntil(
+        () => a.r.server.clientIds().some((id) => id !== a.client),
+        10000,
+        'daemon reconnect after drop',
+      );
+      // Wait for the reconnected client to re-subscribe to the thread before sending new cards.
+      await pollUntil(
+        () =>
+          a.r.server.received.filter(
+            (f) => f.client !== a.client && f.frame['method'] === 'thread/resume',
+          ).length > 0,
+        10000,
+        'daemon thread re-subscribe',
+      );
+      // Nine live file-change cards now arrive: live terminalOnly cards stay pinned, so the cap
+      // of eight evicts the retired unpinned card (with redacted chars= and no text) and keeps all
+      // nine live cards (exceeding the cap without evicting any live card).
+      for (let i = 1; i <= 9; i++) {
         a.r.server.request(fileChangeRequest(a.tuiId, `e2e-flood-${i}`), a.tuiId);
       }
-      await pollUntil(() => cards(a.received).length === 9, 10000, 'nine cards');
+      await pollUntil(() => cards(a.received).length === 10, 10000, 'ten cards');
       await pollUntil(
         () => a.r.output.text.includes('pending-question cap (8) exceeded; evicted oldest'),
         8000,
         'the eviction warning',
+      );
+      await pollUntil(
+        () =>
+          a.r.output.text.includes(
+            'pending-question cap (8) exceeded with 9 questions; none is evictable',
+          ),
+        8000,
+        'live cards staying pinned past cap',
       );
       expect(a.r.output.text).toContain('chars=');
       expect(a.r.output.text).not.toContain('e2e-flood');

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { DEFAULT_CLAUDE_MODELS } from '../../src/config/claude-models.ts';
 import { loadConfig } from '../../src/config/config.ts';
 import { LEVEL2_DEFAULTS } from '../../src/power/level2-settings.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
@@ -11,10 +12,10 @@ import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import capturedDevelopBaseline from './develop-config-baseline.json';
 
 // Captured on origin/develop fbd2841d, with updates for hub autostart, `[agy]` (#1881),
-// S4's empty Claude model list, and the battery floor settings (#1773).
+// the built-in Claude model catalog (Q3 Option A), and the battery floor settings (#1773).
 const developBaseline = {
   ...capturedDevelopBaseline,
-  claudeModels: [],
+  claudeModels: DEFAULT_CLAUDE_MODELS,
   awake: {
     ...capturedDevelopBaseline.awake,
     ...LEVEL2_DEFAULTS,

@@ -24,6 +24,40 @@ public enum SessionControlsWire {
         isText(value) && !value.hasPrefix("-")
     }
 
+    /// Matches `isWireId` in `packages/shared/src/protocol.ts`: non-empty, <= 128 UTF-16 code units.
+    public static func isWireID(_ value: String) -> Bool {
+        !value.isEmpty && value.utf16.count <= textMax
+    }
+
+    /// Matches `CONFIG_ISO_TIME` in `packages/shared/src/protocol.ts`:
+    /// `/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/` (0-3 fractional digits, literal `Z` only).
+    public static func isConfigISOTime(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        let count = bytes.count
+        guard count == 20 || (22...24).contains(count) else { return false }
+        func isDigit(_ byte: UInt8) -> Bool { (0x30...0x39).contains(byte) }
+        guard isDigit(bytes[0]), isDigit(bytes[1]), isDigit(bytes[2]), isDigit(bytes[3]),
+              bytes[4] == 0x2D,
+              isDigit(bytes[5]), isDigit(bytes[6]),
+              bytes[7] == 0x2D,
+              isDigit(bytes[8]), isDigit(bytes[9]),
+              bytes[10] == 0x54,
+              isDigit(bytes[11]), isDigit(bytes[12]),
+              bytes[13] == 0x3A,
+              isDigit(bytes[14]), isDigit(bytes[15]),
+              bytes[16] == 0x3A,
+              isDigit(bytes[17]), isDigit(bytes[18]),
+              bytes[count - 1] == 0x5A
+        else { return false }
+        if count > 20 {
+            guard bytes[19] == 0x2E else { return false }
+            for index in 20..<(count - 1) where !isDigit(bytes[index]) {
+                return false
+            }
+        }
+        return true
+    }
+
     public static func isProfileID(_ value: String) -> Bool {
         let bytes = Array(value.utf8)
         guard let first = bytes.first, bytes.count <= 32 else { return false }
@@ -97,6 +131,325 @@ public struct SessionControls: Codable, Sendable, Equatable {
         } else {
             effort = nil
         }
+    }
+
+    static func decode(from json: WireJSON) -> SessionControls? {
+        guard let object = json.objectValue,
+              let rawModel = object.value(for: "model"),
+              let modelObject = rawModel.objectValue,
+              case .string(let id)? = modelObject.value(for: "id"),
+              SessionControlsWire.isText(id)
+        else { return nil }
+        let label: String?
+        if let rawLabel = modelObject.value(for: "label") {
+            guard case .string(let value) = rawLabel, SessionControlsWire.isText(value) else { return nil }
+            label = value
+        } else {
+            label = nil
+        }
+        let effort: String?
+        if let rawEffort = object.value(for: "effort") {
+            guard case .string(let value) = rawEffort, SessionControlsWire.isEffort(value) else { return nil }
+            effort = value
+        } else {
+            effort = nil
+        }
+        return SessionControls(model: Model(id: id, label: label), effort: effort)
+    }
+
+    func wireJSON() -> WireJSON {
+        var modelMembers = [WireObject.Member(key: "id", value: .string(model.id))]
+        if let label = model.label {
+            modelMembers.append(.init(key: "label", value: .string(label)))
+        }
+        var members = [WireObject.Member(key: "model", value: .object(WireObject(members: modelMembers)))]
+        if let effort {
+            members.append(.init(key: "effort", value: .string(effort)))
+        }
+        return .object(WireObject(members: members))
+    }
+}
+
+/// Tri-state effort value for `session_controls_update_request`:
+/// omitted (`unchanged`), explicit JSON `null` (`clear`), or a listed effort string (`set`).
+public enum SessionControlsUpdateEffort: Sendable, Equatable {
+    case unchanged
+    case clear
+    case set(String)
+
+    public var value: String? {
+        if case .set(let effort) = self { return effort }
+        return nil
+    }
+}
+
+public enum SessionControlsUpdateOutcome: String, Codable, Sendable, Equatable, CaseIterable {
+    case accepted
+    case refused
+    case unavailable
+    case uncertain
+    case failed
+}
+
+public enum SessionControlsUpdateCode: String, Codable, Sendable, Equatable, CaseIterable {
+    case notAttached = "not_attached"
+    case unsupported
+    case invalidSelection = "invalid_selection"
+    case busy
+    case bindingChanged = "binding_changed"
+    case rejected
+    case failed
+}
+
+public enum SessionControlsAppliedOn: String, Codable, Sendable, Equatable, CaseIterable {
+    case immediate
+    case nextTurn = "next_turn"
+}
+
+/// `{ "type": "session_controls_update_request" }` (ADR 0056 amendment).
+public struct SessionControlsUpdateRequest: Sendable, Equatable {
+    public static let messageType = "session_controls_update_request"
+    public static let maxFrameBytes = 128 * 1024
+    public static let maxFrameNodes = 64
+    private static let allowedKeys: Set<String> = ["type", "id", "timestamp", "sessionId", "model", "effort"]
+
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let sessionId: String
+    public let model: String?
+    public let effort: SessionControlsUpdateEffort
+
+    public init(
+        id: String,
+        timestamp: String,
+        sessionId: String,
+        model: String? = nil,
+        effort: SessionControlsUpdateEffort = .unchanged
+    ) {
+        self.type = Self.messageType
+        self.id = id
+        self.timestamp = timestamp
+        self.sessionId = sessionId
+        self.model = model
+        self.effort = effort
+    }
+
+    public static func decode(_ data: Data) throws -> SessionControlsUpdateRequest {
+        let parsed = try WireJSON.parse(data, maxBytes: maxFrameBytes, maxNodes: maxFrameNodes)
+        guard let object = parsed.objectValue else {
+            throw WireFrameError.invalid(messageType)
+        }
+        for member in object.members where !allowedKeys.contains(member.key) {
+            throw WireFrameError.invalid(messageType)
+        }
+        guard case .string(let type)? = object.value(for: "type"),
+              type == messageType,
+              case .string(let id)? = object.value(for: "id"),
+              case .string(let timestamp)? = object.value(for: "timestamp"),
+              case .string(let sessionId)? = object.value(for: "sessionId"),
+              SessionControlsWire.isWireID(id),
+              SessionControlsWire.isWireID(sessionId),
+              SessionControlsWire.isConfigISOTime(timestamp)
+        else { throw WireFrameError.invalid(messageType) }
+
+        let model: String?
+        if let rawModel = object.value(for: "model") {
+            guard case .string(let value) = rawModel, SessionControlsWire.isText(value) else {
+                throw WireFrameError.invalid(messageType)
+            }
+            model = value
+        } else {
+            model = nil
+        }
+
+        let effort: SessionControlsUpdateEffort
+        if let rawEffort = object.value(for: "effort") {
+            switch rawEffort {
+            case .null:
+                effort = .clear
+            case .string(let value) where SessionControlsWire.isEffort(value):
+                effort = .set(value)
+            default:
+                throw WireFrameError.invalid(messageType)
+            }
+        } else {
+            effort = .unchanged
+        }
+
+        guard model != nil || effort != .unchanged else {
+            throw WireFrameError.invalid(messageType)
+        }
+
+        return SessionControlsUpdateRequest(
+            id: id,
+            timestamp: timestamp,
+            sessionId: sessionId,
+            model: model,
+            effort: effort
+        )
+    }
+
+    /// Serializes with explicit JSON `null` when `effort == .clear`, and validates round-trip.
+    public func encode() throws -> Data {
+        var members: [WireObject.Member] = [
+            .init(key: "type", value: .string(Self.messageType)),
+            .init(key: "id", value: .string(id)),
+            .init(key: "timestamp", value: .string(timestamp)),
+            .init(key: "sessionId", value: .string(sessionId)),
+        ]
+        if let model {
+            members.append(.init(key: "model", value: .string(model)))
+        }
+        switch effort {
+        case .unchanged:
+            break
+        case .clear:
+            members.append(.init(key: "effort", value: .null))
+        case .set(let value):
+            members.append(.init(key: "effort", value: .string(value)))
+        }
+        let data = Data(WireJSON.object(WireObject(members: members)).serialized().utf8)
+        _ = try Self.decode(data)
+        return data
+    }
+}
+
+/// `{ "type": "session_controls_update_result" }` (ADR 0056 amendment).
+public struct SessionControlsUpdateResult: Sendable, Equatable {
+    public static let messageType = "session_controls_update_result"
+    public static let maxFrameBytes = 128 * 1024
+    public static let maxFrameNodes = 64
+    public static let reasonMaxUTF16 = 512
+
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let requestId: String
+    public let sessionId: String
+    public let outcome: SessionControlsUpdateOutcome
+    public let code: SessionControlsUpdateCode?
+    public let reason: String?
+    public let appliedOn: SessionControlsAppliedOn?
+    public let controls: SessionControls?
+
+    public init(
+        id: String,
+        timestamp: String,
+        requestId: String,
+        sessionId: String,
+        outcome: SessionControlsUpdateOutcome,
+        code: SessionControlsUpdateCode? = nil,
+        reason: String? = nil,
+        appliedOn: SessionControlsAppliedOn? = nil,
+        controls: SessionControls? = nil
+    ) {
+        self.type = Self.messageType
+        self.id = id
+        self.timestamp = timestamp
+        self.requestId = requestId
+        self.sessionId = sessionId
+        self.outcome = outcome
+        self.code = code
+        self.reason = reason
+        self.appliedOn = appliedOn
+        self.controls = controls
+    }
+
+    public static func decode(_ data: Data) throws -> SessionControlsUpdateResult {
+        let parsed = try WireJSON.parse(data, maxBytes: maxFrameBytes, maxNodes: maxFrameNodes)
+        guard let object = parsed.objectValue,
+              case .string(let type)? = object.value(for: "type"),
+              type == messageType,
+              case .string(let id)? = object.value(for: "id"),
+              case .string(let timestamp)? = object.value(for: "timestamp"),
+              case .string(let requestId)? = object.value(for: "requestId"),
+              case .string(let sessionId)? = object.value(for: "sessionId"),
+              case .string(let rawOutcome)? = object.value(for: "outcome"),
+              SessionControlsWire.isWireID(id),
+              SessionControlsWire.isWireID(requestId),
+              SessionControlsWire.isWireID(sessionId),
+              SessionControlsWire.isConfigISOTime(timestamp),
+              let outcome = SessionControlsUpdateOutcome(rawValue: rawOutcome)
+        else { throw WireFrameError.invalid(messageType) }
+
+        let code: SessionControlsUpdateCode?
+        if let rawCode = object.value(for: "code") {
+            guard case .string(let value) = rawCode,
+                  let decoded = SessionControlsUpdateCode(rawValue: value)
+            else { throw WireFrameError.invalid(messageType) }
+            code = decoded
+        } else {
+            code = nil
+        }
+
+        let reason: String?
+        if let rawReason = object.value(for: "reason") {
+            guard case .string(let value) = rawReason, value.utf16.count <= reasonMaxUTF16 else {
+                throw WireFrameError.invalid(messageType)
+            }
+            reason = value
+        } else {
+            reason = nil
+        }
+
+        let appliedOn: SessionControlsAppliedOn?
+        if let rawAppliedOn = object.value(for: "appliedOn") {
+            guard case .string(let value) = rawAppliedOn,
+                  let decoded = SessionControlsAppliedOn(rawValue: value)
+            else { throw WireFrameError.invalid(messageType) }
+            appliedOn = decoded
+        } else {
+            appliedOn = nil
+        }
+
+        let controls: SessionControls?
+        if let rawControls = object.value(for: "controls") {
+            guard let decoded = SessionControls.decode(from: rawControls) else {
+                throw WireFrameError.invalid(messageType)
+            }
+            controls = decoded
+        } else {
+            controls = nil
+        }
+
+        return SessionControlsUpdateResult(
+            id: id,
+            timestamp: timestamp,
+            requestId: requestId,
+            sessionId: sessionId,
+            outcome: outcome,
+            code: code,
+            reason: reason,
+            appliedOn: appliedOn,
+            controls: controls
+        )
+    }
+
+    public func encode() throws -> Data {
+        var members: [WireObject.Member] = [
+            .init(key: "type", value: .string(Self.messageType)),
+            .init(key: "id", value: .string(id)),
+            .init(key: "timestamp", value: .string(timestamp)),
+            .init(key: "requestId", value: .string(requestId)),
+            .init(key: "sessionId", value: .string(sessionId)),
+            .init(key: "outcome", value: .string(outcome.rawValue)),
+        ]
+        if let code {
+            members.append(.init(key: "code", value: .string(code.rawValue)))
+        }
+        if let reason {
+            members.append(.init(key: "reason", value: .string(reason)))
+        }
+        if let appliedOn {
+            members.append(.init(key: "appliedOn", value: .string(appliedOn.rawValue)))
+        }
+        if let controls {
+            members.append(.init(key: "controls", value: controls.wireJSON()))
+        }
+        let data = Data(WireJSON.object(WireObject(members: members)).serialized().utf8)
+        _ = try Self.decode(data)
+        return data
     }
 }
 

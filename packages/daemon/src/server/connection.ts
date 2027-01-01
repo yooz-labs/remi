@@ -33,6 +33,7 @@ import {
   createPong,
   createSecurePushRegisterResponse,
   createSecurePushUnregisterResponse,
+  createSessionControlsUpdateResult,
   createSubagentControlResult,
   decodeChatMediaIngress,
   decodeComposerClearFrame,
@@ -79,6 +80,7 @@ import type {
   RecentRepositoriesRequestMessage,
   RegisterDeviceTokenMessage,
   ResumeSessionRequestMessage,
+  SessionControlsUpdateRequestMessage,
   SessionHistoryRequestMessage,
   SessionListRequestMessage,
   SubagentControlRequestMessage,
@@ -499,6 +501,7 @@ export class Connection {
       message.type !== 'subagent_control_request' &&
       message.type !== 'compact_request' &&
       message.type !== 'handoff_brief_request' &&
+      message.type !== 'session_controls_update_request' &&
       this.messageTracker.checkAndMark(message.id)
     ) {
       if (message.type === 'answer') {
@@ -585,6 +588,7 @@ export class Connection {
         user_input: (m) => this.handleUserInput(m),
         handoff_brief_request: (m) => this.handleHandoffBrief(m),
         compact_request: (m) => this.handleCompactRequest(m),
+        session_controls_update_request: (m) => this.handleSessionControlsUpdateRequest(m),
         subagent_control_request: (m) => this.handleSubagentControlRequest(m),
         answer: (m) => this.handleAnswer(m),
         native_answer: (m) => this.handleNativeAnswer(m),
@@ -1368,6 +1372,57 @@ export class Connection {
 
   private readonly compactRequests = new ActionRequestIds(256);
   private readonly handoffRequests = new ActionRequestIds(256);
+  private readonly controlsUpdateRequests = new ActionRequestIds(256);
+
+  private handleSessionControlsUpdateRequest(message: SessionControlsUpdateRequestMessage): void {
+    if (!this.isConnected) {
+      this.sendError('NOT_CONNECTED', 'Connection not established');
+      return;
+    }
+    if (!this.events.onSessionControlsUpdate) {
+      this.send(
+        createSessionControlsUpdateResult(message.id, message.sessionId, 'refused', {
+          code: 'unsupported',
+          reason: 'Session controls updates are unavailable.',
+        }),
+      );
+      return;
+    }
+    if (this._mode === 'query') {
+      this.send(
+        createSessionControlsUpdateResult(message.id, message.sessionId, 'refused', {
+          code: 'not_attached',
+        }),
+      );
+      return;
+    }
+    if (message.id.length > 128 || !this.controlsUpdateRequests.claim(message.id)) {
+      this.send(
+        createError(
+          'REQUEST_REFUSED',
+          'Session controls update request already used or capacity reached',
+          { requestId: message.id },
+        ),
+      );
+      return;
+    }
+    this.sendAck(message.id, 'delivered');
+    const handle = this.events.onSessionControlsUpdate;
+    void Promise.resolve()
+      .then(() => handle(message))
+      .catch((err) => {
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+        if (this.checkAuthorization(true)) {
+          this.send(
+            createSessionControlsUpdateResult(message.id, message.sessionId, 'failed', {
+              code: 'failed',
+              reason: 'Session controls update failed unexpectedly.',
+            }),
+          );
+        }
+      })
+      .finally(() => this.controlsUpdateRequests.settle(message.id));
+  }
 
   private handleCompactRequest(message: CompactRequestMessage): void {
     if (!this.isConnected) {

@@ -302,6 +302,62 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
       logError(`[SessionList] Could not broadcast: ${errorToString(error)}`);
     }
   }
+  const pendingControlsCapabilityRefresh = new Set<UUID>();
+  function publishControlsCapability(id: UUID): void {
+    if (serveMode || pendingControlsCapabilityRefresh.has(id)) return;
+    pendingControlsCapabilityRefresh.add(id);
+    queueMicrotask(() => {
+      pendingControlsCapabilityRefresh.delete(id);
+      try {
+        remotePolicy.run(() => {
+          const current = deps.currentOwnedSession();
+          const session = sessionRegistry.getSession(id);
+          if (!session || current?.sessionId !== id) return;
+          for (const connectionId of [...session.attachedConnections]) {
+            const action = deps.endpoints.composerService?.captureSessionAction(connectionId, id);
+            if (!action) continue;
+            action.commit(() =>
+              deps.sendToConnection(
+                connectionId,
+                createConnectionHello(
+                  {
+                    machine: machineDescriptor,
+                    capabilitiesForConnection,
+                    harnesses: () => deps.harnessRegistry.available(),
+                    remiVersion: REMI_VERSION,
+                    acceptsTypedChat: sessionAcceptsChat,
+                    chatMode: sessionChatModeFor,
+                    controls: (sid) => sessionRegistry.getSession(sid)?.controls,
+                    contextUsage: (sid) => sessionRegistry.getSession(sid)?.contextUsage,
+                    composerModelSelection: (connId, sid) =>
+                      deps.endpoints.composerService?.modelSelectionFor(connId, sid),
+                    composer: (connId, sid) =>
+                      deps.endpoints.composerService?.supportFor(connId, sid),
+                    terminalUnavailable: (sid) =>
+                      deps.terminalViewService.current?.whyUnavailable(sid),
+                    subagentBoard: deps.subagentBoardFor,
+                  },
+                  connectionId,
+                  id,
+                  {
+                    attachState: 'attached',
+                    binding: {
+                      identity: current.identity,
+                      transcriptPath: current.transcriptPath,
+                    },
+                    ...(current.profile && { profile: current.profile }),
+                  },
+                ),
+              ),
+            );
+          }
+          broadcastSessionList(sessionListBroadcastDeps());
+        });
+      } catch (error) {
+        logError(`[SessionControls] Could not refresh capability: ${errorToString(error)}`);
+      }
+    });
+  }
   function publishReportedSessionControls(id: UUID, controls: SessionControls | undefined): void {
     try {
       const adapter = deps.registry.getAdapter('websocket');
@@ -699,6 +755,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     transcriptIndex,
     pendingHarnessBindingPush,
     publishSessionControls: publishReportedSessionControls,
+    publishControlsCapability,
     publishContextUsage,
     publishSessionList,
   };
