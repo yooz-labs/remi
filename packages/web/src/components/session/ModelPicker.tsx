@@ -13,10 +13,19 @@ interface ModelPickerProps {
   readonly selection: SessionChoiceSelection;
   readonly disabled: boolean;
   readonly inSession?: boolean;
+  readonly hideDefaultOption?: boolean | undefined;
   readonly onSelect: (selection: SessionChoiceSelection) => void;
 }
 
-export function ModelPicker({ choices, machineLabel, selection, disabled, inSession = false, onSelect }: ModelPickerProps) {
+export function ModelPicker({
+  choices,
+  machineLabel,
+  selection,
+  disabled,
+  inSession = false,
+  hideDefaultOption = false,
+  onSelect,
+}: ModelPickerProps) {
   const name = useId();
   const [search, setSearch] = useState('');
   if (!inSession && choices?.status === 'not_offered') return null;
@@ -56,26 +65,31 @@ export function ModelPicker({ choices, machineLabel, selection, disabled, inSess
           />
         )}
         <div className={`${PANEL} mt-1.5`}>
-          <label className={ROW}>
-            <input
-              className={RADIO}
-              type="radio"
-              name={name}
-              aria-label={inSession ? 'Use session model' : 'Default'}
-              aria-describedby={`${name}-default`}
-              checked={inSession ? !selection.model : !model}
-              onChange={() => onSelect({})}
-            />
-            <span>
-              {inSession ? 'Use session model' : 'Default'}
-              <span id={`${name}-default`} className="block text-xs text-[var(--color-text-muted)]">
-                {inSession ? 'Send without a model choice' : 'The model this profile starts with'}
+          {!hideDefaultOption && (
+            <label className={ROW}>
+              <input
+                className={RADIO}
+                type="radio"
+                name={name}
+                aria-label={inSession ? 'Use session model' : 'Default'}
+                aria-describedby={`${name}-default`}
+                checked={inSession ? !selection.model : !model}
+                onChange={() => onSelect({})}
+              />
+              <span>
+                {inSession ? 'Use session model' : 'Default'}
+                <span id={`${name}-default`} className="block text-xs text-[var(--color-text-muted)]">
+                  {inSession ? 'Send without a model choice' : 'The model this profile starts with'}
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+          )}
           <div className={searchable ? 'max-h-44 overflow-y-auto' : undefined}>
             {visibleModels.map((item, index) => (
-              <label key={item.id} className={`${ROW} border-t border-[var(--color-border)]`}>
+              <label
+                key={item.id}
+                className={`${ROW}${!hideDefaultOption || index > 0 ? ' border-t border-[var(--color-border)]' : ''}`}
+              >
                 <input
                   className={RADIO}
                   type="radio"

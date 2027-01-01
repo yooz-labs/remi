@@ -2649,11 +2649,18 @@ export function useConnectionManager(
     sendMessage,
     sessionActionScope: (id, sessionId) => getMc(id)?.composerRoutes.get(sessionId)?.actionScope,
     sendSessionAction: (id: ConnectionId, attachment: object, message: ProtocolMessage) => {
-      if (message.type !== 'compact_request' && message.type !== 'handoff_brief_request') return false;
+      if (
+        message.type !== 'compact_request' &&
+        message.type !== 'handoff_brief_request' &&
+        message.type !== 'session_controls_update_request'
+      )
+        return false;
       const mc = getMc(id);
       const route = mc?.composerRoutes.get(message.sessionId);
-      if (route?.actionScope !== attachment || !(message.type === 'compact_request' ? route.compact : route.brief))
-        return false;
+      if (route?.actionScope !== attachment) return false;
+      if (message.type === 'compact_request' && !route.compact) return false;
+      if (message.type === 'handoff_brief_request' && !route.brief) return false;
+      if (message.type === 'session_controls_update_request' && !route.controlsUpdate) return false;
       return sendToConnection(id, message);
     },
     downloadFile: (id, sessionId, relativePath) => {
