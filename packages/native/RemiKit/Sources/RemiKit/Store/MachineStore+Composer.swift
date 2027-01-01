@@ -212,6 +212,7 @@ extension MachineStore {
     /// The socket ended. What was on its way is unknown, and only the person may go on after that.
     func loseComposerTransport(_ endpoint: MachineEndpoint) {
         retireSessionActions(showUnconfirmed: true) { target, _ in target.endpoint == endpoint }
+        retireSessionControlsUpdates(showUncertain: true) { target, _ in target.endpoint == endpoint }
         sessionContextReports = sessionContextReports.filter { routeBySession[$0.key] != endpoint }
         guard let route = composerRoutes.removeValue(forKey: endpoint) else { return }
         route.controller.transportLost()

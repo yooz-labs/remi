@@ -24,14 +24,27 @@ struct ComposerPaths: Sendable, Equatable {
     }
 
     func modelSelection(for sessionID: String, attachment: ComposerAttachment) -> ComposerModelSelectionMode? {
-        guard path(for: sessionID) == .unified, attachment.sendBinding?.harnessSessionID != nil,
-              HubSupport.check(attachment.ack, needs: [.unifiedComposer]).isSupported,
-              let mode = attachment.ack.composerModelSelection, mode != .relay else { return nil }
-        if route == .relay {
-            guard let hub, hub.composerModelSelection == .relay,
-                  HubSupport.check(hub, needs: [.sessionControls, .unifiedComposer]).isSupported else { return nil }
+        guard let mode = attachment.ack.composerModelSelection, mode != .relay else { return nil }
+        switch mode {
+        case .thread:
+            guard attachment.isAttached, attachment.binding?.harnessSessionID?.isEmpty == false,
+                  HubSupport.check(attachment.ack, needs: [.sessionControlsUpdate]).isSupported else { return nil }
+            if route == .relay {
+                guard let hub, hub.composerModelSelection == .relay,
+                      HubSupport.check(hub, needs: [.sessionActionsRelay, .sessionControlsUpdate, .sessionControls]).isSupported else { return nil }
+            }
+            return .thread
+        case .message:
+            guard path(for: sessionID) == .unified, attachment.sendBinding?.harnessSessionID != nil,
+                  HubSupport.check(attachment.ack, needs: [.unifiedComposer]).isSupported else { return nil }
+            if route == .relay {
+                guard let hub, hub.composerModelSelection == .relay,
+                      HubSupport.check(hub, needs: [.sessionControls, .unifiedComposer]).isSupported else { return nil }
+            }
+            return .message
+        case .relay:
+            return nil
         }
-        return mode
     }
 
     func supportsClear(for sessionID: String, attachment: ComposerAttachment?) -> Bool {

@@ -13,6 +13,7 @@ import {
   type ComposerBinding,
   type ComposerPath,
   SESSION_CONTROLS_CAPABILITY,
+  SESSION_CONTROLS_UPDATE_CAPABILITY,
   UNIFIED_COMPOSER_CAPABILITY,
   type ComposerSupport,
   type ErrorMessage,
@@ -36,6 +37,7 @@ export interface ComposerRoute {
   readonly actionScope?: object | undefined;
   readonly compact?: boolean;
   readonly brief?: boolean;
+  readonly controlsUpdate?: boolean;
   readonly modelSelection?:
     | { readonly mode: 'message' | 'thread'; readonly epoch: object }
     | undefined;
@@ -179,6 +181,7 @@ export class ComposerRoutes {
           clear: false,
           compact: false,
           brief: false,
+          controlsUpdate: false,
           modelSelection: undefined,
         },
         left: true,
@@ -197,6 +200,7 @@ export class ComposerRoutes {
           actionScope: undefined,
           compact: false,
           brief: false,
+          controlsUpdate: false,
           modelSelection: undefined,
         }),
       });
@@ -214,6 +218,7 @@ export class ComposerRoutes {
       clear: false,
       compact: false,
       brief: false,
+      controlsUpdate: false,
       actionScope: undefined,
       modelSelection: undefined,
     };
@@ -248,26 +253,48 @@ export class ComposerRoutes {
       (this.mode === 'direct' ||
         (this.hub && hubSupport(this.hub, [SESSION_ACTIONS_RELAY_CAPABILITY]).supported));
     const mode = ack.composerModelSelection;
-    const modelSelection =
-      path === 'unified' &&
-      route.attachState === 'attached' &&
-      route.composer?.input &&
-      route.binding.harnessSessionId != null &&
-      hubSupport(ack, [UNIFIED_COMPOSER_CAPABILITY]).supported &&
-      (mode === 'thread' || mode === 'message') &&
-      (this.mode === 'direct' ||
-        (this.hub?.composerModelSelection === 'relay' &&
-          hubSupport(this.hub, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY])
-            .supported))
-        ? previous?.mode === mode
-          ? previous
-          : { mode, epoch: {} }
-        : undefined;
+    let modelSelection: ComposerRoute['modelSelection'];
+    if (mode === 'thread') {
+      const threadSupported =
+        route.attachState === 'attached' &&
+        Boolean(route.actionScope) &&
+        Boolean(route.binding.harnessSessionId) &&
+        hubSupport(ack, [SESSION_CONTROLS_UPDATE_CAPABILITY]).supported &&
+        (this.mode === 'direct' ||
+          (this.hub?.composerModelSelection === 'relay' &&
+            hubSupport(this.hub, [
+              SESSION_ACTIONS_RELAY_CAPABILITY,
+              SESSION_CONTROLS_UPDATE_CAPABILITY,
+              SESSION_CONTROLS_CAPABILITY,
+            ]).supported));
+      if (threadSupported) {
+        modelSelection = previous?.mode === 'thread' ? previous : { mode: 'thread', epoch: {} };
+      }
+    } else if (mode === 'message') {
+      const messageSupported =
+        path === 'unified' &&
+        route.attachState === 'attached' &&
+        route.composer?.input &&
+        route.binding.harnessSessionId != null &&
+        hubSupport(ack, [UNIFIED_COMPOSER_CAPABILITY]).supported &&
+        (this.mode === 'direct' ||
+          (this.hub?.composerModelSelection === 'relay' &&
+            hubSupport(this.hub, [SESSION_CONTROLS_CAPABILITY, UNIFIED_COMPOSER_CAPABILITY])
+              .supported));
+      if (messageSupported) {
+        modelSelection = previous?.mode === 'message' ? previous : { mode: 'message', epoch: {} };
+      }
+    }
+    const controlsUpdate =
+      modelSelection?.mode === 'thread' &&
+      Boolean(actions) &&
+      hubSupport(ack, [SESSION_CONTROLS_UPDATE_CAPABILITY]).supported;
     return {
       ...route,
       path,
       compact: !!actions && hubSupport(ack, [SESSION_COMPACTION_CAPABILITY]).supported,
       brief: !!actions && hubSupport(ack, [HANDOFF_BRIEF_CAPABILITY]).supported,
+      controlsUpdate,
       ...(clear || route.clear !== undefined ? { clear } : {}),
       modelSelection,
     };
